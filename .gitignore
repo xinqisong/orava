@@ -1,0 +1,34 @@
+# Rust
+/target/
+**/target/
+
+# Node / 前端
+node_modules/
+dist/
+*.tsbuildinfo
+.vite/
+.eslintcache
+
+# Tauri
+app/src-tauri/gen/schemas/
+
+# 环境变量与密钥
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# 日志
+*.log
+logs/
+
+# 编辑器与系统
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini

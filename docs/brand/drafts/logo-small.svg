@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="72 44 380 380" width="512" height="512">
+  <title>Orava logo 小尺寸版（草稿 v0.1，32 px 及以下使用：去掉胸口，放大耳朵和眼睛）</title>
+  <defs>
+    <mask id="tail-curl">
+      <rect x="0" y="0" width="512" height="512" fill="#fff"/>
+      <circle cx="178" cy="142" r="19" fill="#000"/>
+      <path d="M178 142 L126 150 L134 178 Z" fill="#000"/>
+    </mask>
+  </defs>
+  <g fill="#8A3E1C">
+    <rect x="135" y="170" width="200" height="200" rx="36" transform="rotate(45 235 270)"/>
+    <circle cx="196" cy="118" r="62" mask="url(#tail-curl)"/>
+    <path d="M150 160 Q190 190 236 132 L262 196 L196 224 Z"/>
+    <path d="M296 136 Q302 104 320 92 Q332 116 324 146 Z"/>
+  </g>
+  <rect x="190" y="170" width="200" height="200" rx="36" transform="rotate(45 290 270)" fill="#C25A2B"/>
+  <path d="M266 150 Q266 110 280 88 Q302 104 308 140 Z" fill="#C25A2B"/>
+  <circle cx="308" cy="182" r="12" fill="#FAF7F2"/>
+</svg>
