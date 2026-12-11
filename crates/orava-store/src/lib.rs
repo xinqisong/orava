@@ -1,17 +1,959 @@
-//! Orava 存储与搜索层：SQLite（单写线程 + 读连接池）、Blob 文件目录、迁移与本地搜索（FTS5 + nucleo）。
+//! Orava 存储与搜索层：SQLite（WAL 单写线程 + 4 连接读池）、内容寻址 Blob 目录、迁移与本地搜索。
 //!
 //! 依赖规则：
 //! - 仅依赖 workspace 内的 `orava-core`。
-//! - 直接对外提供具体的 `Store` 类型，不定义多余的存储/搜索端口 trait。
+//! - 直接对外提供具体的 [`Store`] 类型，不定义多余的存储/搜索端口 trait。
 //! - 不包含平台条件编译或 `unsafe` 代码。
 
-// M0 骨架阶段尚未接入领域类型，显式声明依赖以固定 crate 依赖方向
-use orava_core as _;
+mod blobs;
+mod error;
+mod migrate;
+mod pool;
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn smoke() {
-        assert_eq!(env!("CARGO_PKG_NAME"), "orava-store");
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use orava_core::{
+    ClipId, ClipSummary, ContentHash, DeviceId, Format, Hlc, Kind, PreparedClip,
+    RetentionCandidate, RetentionPolicy, select_evictions,
+};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
+
+pub use blobs::INLINE_THRESHOLD_BYTES;
+pub use error::StoreError;
+use pool::{DEFAULT_READ_POOL_SIZE, ReadPool};
+
+const MAX_PAGE_LIMIT: usize = 200;
+
+/// 分页游标，与 `(sort_hlc DESC, id DESC)` 索引严格对齐。
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PageCursor {
+    pub sort_hlc: Hlc,
+    pub id: ClipId,
+}
+
+/// 分页查询参数。
+#[derive(Debug, Clone, Default)]
+pub struct PageQuery {
+    pub cursor: Option<PageCursor>,
+    pub limit: usize,
+    pub kind: Option<Kind>,
+    pub pinned_only: bool,
+}
+
+/// 分页返回结果。
+#[derive(Debug, Clone)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub next_cursor: Option<PageCursor>,
+}
+
+/// 搜索查询参数（M0 使用 LIKE 匹配，M1 升级为 FTS5 trigram + nucleo，保持接口不变）。
+#[derive(Debug, Clone)]
+pub struct SearchQuery {
+    pub query: String,
+    pub kind: Option<Kind>,
+    pub pinned_only: bool,
+    pub limit: usize,
+}
+
+/// 插入结果：区分全新入库与按哈希去重后刷新排序时间。
+#[derive(Debug, Clone)]
+pub struct Inserted {
+    pub summary: ClipSummary,
+    pub deduped: bool,
+}
+
+/// 单个格式的元信息（供前端判断是否走 `orava://blob/{hash}` 流式读取）。
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct FormatMeta {
+    pub mime: String,
+    pub size: u64,
+    pub blob_hash: Option<ContentHash>,
+}
+
+/// 剪贴记录完整详情（摘要 + 全部格式字节 + 格式元信息）。
+#[derive(Clone)]
+pub struct ClipDetail {
+    pub summary: ClipSummary,
+    pub content_hash: ContentHash,
+    pub formats: Vec<Format>,
+    pub formats_meta: Vec<FormatMeta>,
+}
+
+impl fmt::Debug for ClipDetail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClipDetail")
+            .field("summary", &self.summary)
+            .field("content_hash", &self.content_hash)
+            .field("formats", &self.formats)
+            .finish()
     }
+}
+
+enum WriteCmd {
+    Insert {
+        clip: PreparedClip,
+        reply: oneshot::Sender<Result<Inserted, StoreError>>,
+    },
+    Delete {
+        id: ClipId,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    SetPinned {
+        id: ClipId,
+        pinned: bool,
+        hlc: Hlc,
+        device: DeviceId,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    Evict {
+        policy: RetentionPolicy,
+        now_ms: u64,
+        reply: oneshot::Sender<Result<usize, StoreError>>,
+    },
+    ClearHistory {
+        keep_pinned: bool,
+        reply: oneshot::Sender<Result<usize, StoreError>>,
+    },
+    SetSetting {
+        key: String,
+        value: String,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+}
+
+struct StoreInner {
+    db_path: PathBuf,
+    blobs_dir: PathBuf,
+    read_pool: Arc<ReadPool>,
+    writer_tx: Mutex<Option<Sender<WriteCmd>>>,
+    writer_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for StoreInner {
+    fn drop(&mut self) {
+        // 先关闭发送端通知写线程自然退出，再等待落盘结束
+        if let Ok(mut tx) = self.writer_tx.lock() {
+            tx.take();
+        }
+        if let Ok(mut handle) = self.writer_thread.lock()
+            && let Some(jh) = handle.take()
+        {
+            let _ = jh.join();
+        }
+    }
+}
+
+/// Orava 本地存储句柄（内部为 `Arc`，可廉价克隆并在多任务间共享）。
+#[derive(Clone)]
+pub struct Store {
+    inner: Arc<StoreInner>,
+}
+
+impl Store {
+    /// 打开或初始化数据目录：建目录、启用 WAL、跑迁移、启动唯一写线程与读连接池。
+    pub fn open(dir: &Path) -> Result<Self, StoreError> {
+        fs::create_dir_all(dir)?;
+        let blobs_dir = dir.join("blobs");
+        fs::create_dir_all(&blobs_dir)?;
+        let db_path = dir.join("orava.db");
+
+        let mut write_conn = Connection::open(&db_path)?;
+        write_conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
+        write_conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA temp_store = MEMORY;",
+        )?;
+        migrate::run_migrations(&mut write_conn)?;
+
+        let read_pool = Arc::new(ReadPool::open(&db_path, DEFAULT_READ_POOL_SIZE)?);
+        let (tx, rx) = mpsc::channel::<WriteCmd>();
+        let writer_blobs_dir = blobs_dir.clone();
+
+        let writer_thread = thread::Builder::new()
+            .name("orava-store-writer".to_owned())
+            .spawn(move || run_writer_loop(write_conn, writer_blobs_dir, rx))
+            .map_err(StoreError::Io)?;
+
+        Ok(Self {
+            inner: Arc::new(StoreInner {
+                db_path,
+                blobs_dir,
+                read_pool,
+                writer_tx: Mutex::new(Some(tx)),
+                writer_thread: Mutex::new(Some(writer_thread)),
+            }),
+        })
+    }
+
+    /// 插入一条预处理好的记录；若同哈希记录已存在，则刷新 `touched` 与 `sort_hlc` 使其置顶排前。
+    pub async fn insert(&self, clip: PreparedClip) -> Result<Inserted, StoreError> {
+        self.send_write(|reply| WriteCmd::Insert { clip, reply })
+            .await
+    }
+
+    /// 游标分页读取剪贴记录摘要（按 `sort_hlc DESC, id DESC` 倒序）。
+    pub async fn page(&self, q: PageQuery) -> Result<Page<ClipSummary>, StoreError> {
+        let pool = Arc::clone(&self.inner.read_pool);
+        spawn_read(move || pool.with_conn(|conn| query_page(conn, &q))).await
+    }
+
+    /// 按关键词与可选类型/置顶条件搜索剪贴记录摘要。
+    pub async fn search(&self, q: SearchQuery) -> Result<Vec<ClipSummary>, StoreError> {
+        let pool = Arc::clone(&self.inner.read_pool);
+        spawn_read(move || pool.with_conn(|conn| query_search(conn, &q))).await
+    }
+
+    /// 获取单条剪贴记录的完整格式内容（内联或从 Blob 目录读取）。
+    pub async fn get(&self, id: ClipId) -> Result<ClipDetail, StoreError> {
+        let pool = Arc::clone(&self.inner.read_pool);
+        let blobs_dir = self.inner.blobs_dir.clone();
+        spawn_read(move || pool.with_conn(|conn| query_get(conn, &blobs_dir, id))).await
+    }
+
+    /// 永久删除单条记录并回收不再被引用的 Blob 文件。
+    pub async fn delete(&self, id: ClipId) -> Result<(), StoreError> {
+        self.send_write(|reply| WriteCmd::Delete { id, reply })
+            .await
+    }
+
+    /// 置顶或取消置顶某条记录。
+    pub async fn set_pinned(
+        &self,
+        id: ClipId,
+        pinned: bool,
+        hlc: Hlc,
+        device: DeviceId,
+    ) -> Result<(), StoreError> {
+        self.send_write(|reply| WriteCmd::SetPinned {
+            id,
+            pinned,
+            hlc,
+            device,
+            reply,
+        })
+        .await
+    }
+
+    /// 按保留策略淘汰超期或超量的非置顶记录，返回淘汰条数。
+    pub async fn evict(&self, policy: &RetentionPolicy, now_ms: u64) -> Result<usize, StoreError> {
+        let policy = *policy;
+        self.send_write(|reply| WriteCmd::Evict {
+            policy,
+            now_ms,
+            reply,
+        })
+        .await
+    }
+
+    /// 清空历史记录（`keep_pinned = true` 时保留置顶记录），返回删除条数。
+    pub async fn clear_history(&self, keep_pinned: bool) -> Result<usize, StoreError> {
+        self.send_write(|reply| WriteCmd::ClearHistory { keep_pinned, reply })
+            .await
+    }
+
+    /// 读取数据库中当前最大的 HLC，用于应用重启后初始化本地时钟。
+    pub async fn latest_hlc(&self) -> Result<Hlc, StoreError> {
+        let pool = Arc::clone(&self.inner.read_pool);
+        spawn_read(move || pool.with_conn(query_latest_hlc)).await
+    }
+
+    /// 返回当前未删除记录总数。
+    pub async fn count(&self) -> Result<u64, StoreError> {
+        let pool = Arc::clone(&self.inner.read_pool);
+        spawn_read(move || pool.with_conn(query_count)).await
+    }
+
+    /// 估算数据库文件与 Blob 目录占用的总磁盘字节数。
+    pub async fn storage_bytes(&self) -> Result<u64, StoreError> {
+        let db_path = self.inner.db_path.clone();
+        let blobs_dir = self.inner.blobs_dir.clone();
+        spawn_read(move || {
+            let db_size = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+            let blobs_size = dir_size(&blobs_dir);
+            Ok(db_size.saturating_add(blobs_size))
+        })
+        .await
+    }
+
+    /// 读取设置项。
+    pub async fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let pool = Arc::clone(&self.inner.read_pool);
+        let key = key.to_owned();
+        spawn_read(move || {
+            pool.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(StoreError::Sqlite)
+            })
+        })
+        .await
+    }
+
+    /// 写入或更新设置项。
+    pub async fn set_setting(
+        &self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Result<(), StoreError> {
+        let key = key.into();
+        let value = value.into();
+        self.send_write(|reply| WriteCmd::SetSetting { key, value, reply })
+            .await
+    }
+
+    /// 返回已落盘 Blob 的文件路径，供 `orava://blob/{hash}` 协议流式读取。
+    pub fn blob_path(&self, hash: &ContentHash) -> Option<PathBuf> {
+        let path = blobs::blob_file_path(&self.inner.blobs_dir, hash);
+        path.is_file().then_some(path)
+    }
+
+    async fn send_write<T>(
+        &self,
+        make_cmd: impl FnOnce(oneshot::Sender<Result<T, StoreError>>) -> WriteCmd,
+    ) -> Result<T, StoreError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let cmd = make_cmd(reply_tx);
+        {
+            let guard = self
+                .inner
+                .writer_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let tx = guard.as_ref().ok_or(StoreError::WriterClosed)?;
+            tx.send(cmd).map_err(|_| StoreError::WriterClosed)?;
+        }
+        reply_rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+}
+
+async fn spawn_read<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
+) -> Result<T, StoreError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| StoreError::TaskJoin(e.to_string()))?
+}
+
+fn run_writer_loop(mut conn: Connection, blobs_dir: PathBuf, rx: mpsc::Receiver<WriteCmd>) {
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            WriteCmd::Insert { clip, reply } => {
+                let _ = reply.send(exec_insert(&mut conn, &blobs_dir, clip));
+            }
+            WriteCmd::Delete { id, reply } => {
+                let _ = reply.send(exec_delete_ids(&mut conn, &blobs_dir, &[id], true).map(|_| ()));
+            }
+            WriteCmd::SetPinned {
+                id,
+                pinned,
+                hlc,
+                device,
+                reply,
+            } => {
+                let _ = reply.send(exec_set_pinned(&mut conn, id, pinned, hlc, device));
+            }
+            WriteCmd::Evict {
+                policy,
+                now_ms,
+                reply,
+            } => {
+                let _ = reply.send(exec_evict(&mut conn, &blobs_dir, &policy, now_ms));
+            }
+            WriteCmd::ClearHistory { keep_pinned, reply } => {
+                let _ = reply.send(exec_clear_history(&mut conn, &blobs_dir, keep_pinned));
+            }
+            WriteCmd::SetSetting { key, value, reply } => {
+                let _ = reply.send(exec_set_setting(&conn, &key, &value));
+            }
+        }
+    }
+}
+
+struct PreparedFormatPayload {
+    mime: String,
+    inline: Option<Vec<u8>>,
+    blob_hash: Option<ContentHash>,
+    size: u64,
+}
+
+fn exec_insert(
+    conn: &mut Connection,
+    blobs_dir: &Path,
+    clip: PreparedClip,
+) -> Result<Inserted, StoreError> {
+    // 1. 先检查是否已有同 content_hash 的活跃记录（去重仅更新 touched 与 sort_hlc）
+    let existing: Option<ClipSummary> = conn
+        .query_row(
+            "SELECT c.id, c.kind, c.preview_text, c.source_app, c.created_hlc, c.sort_hlc, c.total_size,
+                    CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned
+             FROM clips c
+             LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
+             LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
+             WHERE c.content_hash = ?1 AND (dm.value IS NULL OR dm.value != X'01')
+             ORDER BY c.sort_hlc DESC
+             LIMIT 1",
+            params![clip.content_hash.as_bytes().as_slice()],
+            row_to_summary,
+        )
+        .optional()?;
+
+    if let Some(mut summary) = existing {
+        let new_sort_hlc = summary.sort_hlc.max(clip.created_hlc);
+        let touched_bytes = clip.created_hlc.to_i64().to_be_bytes();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO clip_meta (clip_id, field, value, hlc, device)
+             VALUES (?1, 'touched', ?2, ?3, ?4)
+             ON CONFLICT(clip_id, field) DO UPDATE SET
+               value = excluded.value,
+               hlc = excluded.hlc,
+               device = excluded.device",
+            params![
+                summary.id.as_bytes().as_slice(),
+                touched_bytes.as_slice(),
+                clip.created_hlc.to_i64(),
+                clip.origin_device.as_bytes().as_slice(),
+            ],
+        )?;
+        tx.execute(
+            "UPDATE clips SET sort_hlc = ?1 WHERE id = ?2",
+            params![new_sort_hlc.to_i64(), summary.id.as_bytes().as_slice()],
+        )?;
+        tx.commit()?;
+
+        summary.sort_hlc = new_sort_hlc;
+        return Ok(Inserted {
+            summary,
+            deduped: true,
+        });
+    }
+
+    // 2. 新记录：大于等于 64KB 的格式先原子落盘为 Blob
+    let mut payloads = Vec::with_capacity(clip.formats.len());
+    for fmt in &clip.formats {
+        let size = fmt.bytes.len() as u64;
+        if fmt.bytes.len() < INLINE_THRESHOLD_BYTES {
+            payloads.push(PreparedFormatPayload {
+                mime: fmt.mime.clone(),
+                inline: Some(fmt.bytes.clone()),
+                blob_hash: None,
+                size,
+            });
+        } else {
+            let blob_hash = ContentHash::compute(&fmt.bytes);
+            blobs::write_blob_atomic(blobs_dir, &blob_hash, &fmt.bytes)?;
+            payloads.push(PreparedFormatPayload {
+                mime: fmt.mime.clone(),
+                inline: None,
+                blob_hash: Some(blob_hash),
+                size,
+            });
+        }
+    }
+
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO clips (
+            id, content_hash, origin_device, created_hlc, kind,
+            preview_text, source_app, total_size, sort_hlc
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            clip.id.as_bytes().as_slice(),
+            clip.content_hash.as_bytes().as_slice(),
+            clip.origin_device.as_bytes().as_slice(),
+            clip.created_hlc.to_i64(),
+            clip.kind.as_str(),
+            clip.preview_text,
+            clip.source_app,
+            i64::try_from(clip.total_size).unwrap_or(i64::MAX),
+            clip.created_hlc.to_i64(),
+        ],
+    )?;
+
+    for payload in &payloads {
+        if let Some(hash) = payload.blob_hash {
+            tx.execute(
+                "INSERT INTO blobs (hash, size, present, refcount)
+                 VALUES (?1, ?2, 1, 1)
+                 ON CONFLICT(hash) DO UPDATE SET
+                   present = 1,
+                   refcount = refcount + 1",
+                params![
+                    hash.as_bytes().as_slice(),
+                    i64::try_from(payload.size).unwrap_or(i64::MAX),
+                ],
+            )?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO clip_formats (clip_id, mime, inline, blob_hash, size)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                clip.id.as_bytes().as_slice(),
+                payload.mime,
+                payload.inline.as_deref(),
+                payload.blob_hash.as_ref().map(|h| h.as_bytes().as_slice()),
+                i64::try_from(payload.size).unwrap_or(i64::MAX),
+            ],
+        )?;
+    }
+
+    tx.commit()?;
+
+    Ok(Inserted {
+        summary: ClipSummary {
+            id: clip.id,
+            kind: clip.kind,
+            preview_text: clip.preview_text,
+            source_app: clip.source_app,
+            created_hlc: clip.created_hlc,
+            sort_hlc: clip.created_hlc,
+            total_size: clip.total_size,
+            pinned: false,
+        },
+        deduped: false,
+    })
+}
+
+fn exec_delete_ids(
+    conn: &mut Connection,
+    blobs_dir: &Path,
+    ids: &[ClipId],
+    require_found: bool,
+) -> Result<usize, StoreError> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+
+    let mut unreferenced_blobs: Vec<ContentHash> = Vec::new();
+    let mut deleted_count = 0usize;
+
+    {
+        let tx = conn.transaction()?;
+        for id in ids {
+            let mut stmt = tx.prepare(
+                "SELECT blob_hash FROM clip_formats WHERE clip_id = ?1 AND blob_hash IS NOT NULL",
+            )?;
+            let blob_hashes: Vec<ContentHash> = stmt
+                .query_map(params![id.as_bytes().as_slice()], |row| {
+                    let raw: Vec<u8> = row.get(0)?;
+                    Ok(raw)
+                })?
+                .filter_map(|r| r.ok())
+                .filter_map(|raw| <[u8; 32]>::try_from(raw.as_slice()).ok())
+                .map(ContentHash::from_bytes)
+                .collect();
+            drop(stmt);
+
+            let affected = tx.execute(
+                "DELETE FROM clips WHERE id = ?1",
+                params![id.as_bytes().as_slice()],
+            )?;
+            if affected == 0 && require_found {
+                return Err(StoreError::NotFound);
+            }
+            deleted_count += affected;
+
+            for hash in blob_hashes {
+                tx.execute(
+                    "UPDATE blobs SET refcount = refcount - 1 WHERE hash = ?1",
+                    params![hash.as_bytes().as_slice()],
+                )?;
+                let remaining: Option<i64> = tx
+                    .query_row(
+                        "SELECT refcount FROM blobs WHERE hash = ?1",
+                        params![hash.as_bytes().as_slice()],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if remaining.is_some_and(|rc| rc <= 0) {
+                    tx.execute(
+                        "DELETE FROM blobs WHERE hash = ?1 AND refcount <= 0",
+                        params![hash.as_bytes().as_slice()],
+                    )?;
+                    unreferenced_blobs.push(hash);
+                }
+            }
+        }
+        tx.commit()?;
+    }
+
+    for hash in unreferenced_blobs {
+        blobs::remove_blob_if_exists(blobs_dir, &hash);
+    }
+
+    Ok(deleted_count)
+}
+
+fn exec_set_pinned(
+    conn: &mut Connection,
+    id: ClipId,
+    pinned: bool,
+    hlc: Hlc,
+    device: DeviceId,
+) -> Result<(), StoreError> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT 1 FROM clips WHERE id = ?1",
+            params![id.as_bytes().as_slice()],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !exists {
+        return Err(StoreError::NotFound);
+    }
+
+    let val: [u8; 1] = [u8::from(pinned)];
+    conn.execute(
+        "INSERT INTO clip_meta (clip_id, field, value, hlc, device)
+         VALUES (?1, 'pinned', ?2, ?3, ?4)
+         ON CONFLICT(clip_id, field) DO UPDATE SET
+           value = excluded.value,
+           hlc = excluded.hlc,
+           device = excluded.device",
+        params![
+            id.as_bytes().as_slice(),
+            val.as_slice(),
+            hlc.to_i64(),
+            device.as_bytes().as_slice(),
+        ],
+    )?;
+    Ok(())
+}
+
+fn exec_evict(
+    conn: &mut Connection,
+    blobs_dir: &Path,
+    policy: &RetentionPolicy,
+    now_ms: u64,
+) -> Result<usize, StoreError> {
+    let candidates = {
+        let mut stmt = conn.prepare(
+            "SELECT c.id, c.sort_hlc, CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned
+             FROM clips c
+             LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
+             LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
+             WHERE dm.value IS NULL OR dm.value != X'01'",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id_raw: Vec<u8> = row.get(0)?;
+            let hlc_raw: i64 = row.get(1)?;
+            let pinned: i64 = row.get(2)?;
+            Ok((id_raw, hlc_raw, pinned != 0))
+        })?;
+
+        let mut list = Vec::new();
+        for item in rows {
+            let (id_raw, hlc_raw, pinned) = item?;
+            let id = parse_clip_id(&id_raw)?;
+            let sort_hlc = Hlc::from_i64(hlc_raw)
+                .map_err(|e| StoreError::Corrupted(format!("invalid sort_hlc: {e}")))?;
+            list.push(RetentionCandidate {
+                id,
+                sort_hlc,
+                pinned,
+            });
+        }
+        list
+    };
+
+    let to_evict = select_evictions(&candidates, policy, now_ms);
+    exec_delete_ids(conn, blobs_dir, &to_evict, false)
+}
+
+fn exec_clear_history(
+    conn: &mut Connection,
+    blobs_dir: &Path,
+    keep_pinned: bool,
+) -> Result<usize, StoreError> {
+    let ids = {
+        let sql = if keep_pinned {
+            "SELECT c.id FROM clips c
+             LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
+             WHERE pm.value IS NULL OR pm.value != X'01'"
+        } else {
+            "SELECT id FROM clips"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for raw in rows {
+            out.push(parse_clip_id(&raw?)?);
+        }
+        out
+    };
+
+    exec_delete_ids(conn, blobs_dir, &ids, false)
+}
+
+fn exec_set_setting(conn: &Connection, key: &str, value: &str) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+fn query_page(conn: &Connection, q: &PageQuery) -> Result<Page<ClipSummary>, StoreError> {
+    let limit = q.limit.clamp(1, MAX_PAGE_LIMIT);
+    let fetch_limit = i64::try_from(limit + 1).unwrap_or(201);
+    let kind_str = q.kind.map(Kind::as_str);
+    let pinned_flag = i64::from(q.pinned_only);
+
+    let (cursor_hlc, cursor_id) = match q.cursor {
+        Some(c) => (Some(c.sort_hlc.to_i64()), Some(c.id.as_bytes().to_vec())),
+        None => (None, None),
+    };
+
+    let mut stmt = conn.prepare(
+        "SELECT c.id, c.kind, c.preview_text, c.source_app, c.created_hlc, c.sort_hlc, c.total_size,
+                CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned
+         FROM clips c
+         LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
+         LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
+         WHERE (dm.value IS NULL OR dm.value != X'01')
+           AND (?1 IS NULL OR c.kind = ?1)
+           AND (?2 = 0 OR pm.value = X'01')
+           AND (?3 IS NULL OR c.sort_hlc < ?3 OR (c.sort_hlc = ?3 AND c.id < ?4))
+         ORDER BY c.sort_hlc DESC, c.id DESC
+         LIMIT ?5",
+    )?;
+
+    let mut items: Vec<ClipSummary> = stmt
+        .query_map(
+            params![kind_str, pinned_flag, cursor_hlc, cursor_id, fetch_limit],
+            row_to_summary,
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let next_cursor = if items.len() > limit {
+        items.truncate(limit);
+        items.last().map(|last| PageCursor {
+            sort_hlc: last.sort_hlc,
+            id: last.id,
+        })
+    } else {
+        None
+    };
+
+    Ok(Page { items, next_cursor })
+}
+
+fn query_search(conn: &Connection, q: &SearchQuery) -> Result<Vec<ClipSummary>, StoreError> {
+    let limit = i64::try_from(q.limit.clamp(1, MAX_PAGE_LIMIT)).unwrap_or(50);
+    let trimmed = q.query.trim();
+    if trimmed.is_empty() {
+        return query_page(
+            conn,
+            &PageQuery {
+                cursor: None,
+                limit: q.limit.clamp(1, MAX_PAGE_LIMIT),
+                kind: q.kind,
+                pinned_only: q.pinned_only,
+            },
+        )
+        .map(|p| p.items);
+    }
+
+    let pattern = format!("%{}%", escape_like(trimmed));
+    let kind_str = q.kind.map(Kind::as_str);
+    let pinned_flag = i64::from(q.pinned_only);
+
+    let mut stmt = conn.prepare(
+        "SELECT c.id, c.kind, c.preview_text, c.source_app, c.created_hlc, c.sort_hlc, c.total_size,
+                CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned
+         FROM clips c
+         LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
+         LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
+         WHERE (dm.value IS NULL OR dm.value != X'01')
+           AND (?1 IS NULL OR c.kind = ?1)
+           AND (?2 = 0 OR pm.value = X'01')
+           AND (c.preview_text LIKE ?3 ESCAPE '\\' OR COALESCE(c.source_app, '') LIKE ?3 ESCAPE '\\')
+         ORDER BY c.sort_hlc DESC, c.id DESC
+         LIMIT ?4",
+    )?;
+
+    let items = stmt
+        .query_map(
+            params![kind_str, pinned_flag, pattern, limit],
+            row_to_summary,
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(items)
+}
+
+fn query_get(conn: &Connection, blobs_dir: &Path, id: ClipId) -> Result<ClipDetail, StoreError> {
+    let (summary, hash_raw): (ClipSummary, Vec<u8>) = conn
+        .query_row(
+            "SELECT c.id, c.kind, c.preview_text, c.source_app, c.created_hlc, c.sort_hlc, c.total_size,
+                    CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned,
+                    c.content_hash
+             FROM clips c
+             LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
+             LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
+             WHERE c.id = ?1 AND (dm.value IS NULL OR dm.value != X'01')",
+            params![id.as_bytes().as_slice()],
+            |row| Ok((row_to_summary(row)?, row.get(8)?)),
+        )
+        .optional()?
+        .ok_or(StoreError::NotFound)?;
+
+    let content_hash = parse_hash(&hash_raw)?;
+
+    let mut stmt = conn.prepare(
+        "SELECT mime, inline, blob_hash, size FROM clip_formats WHERE clip_id = ?1 ORDER BY mime ASC",
+    )?;
+    let rows = stmt.query_map(params![id.as_bytes().as_slice()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<Vec<u8>>>(1)?,
+            row.get::<_, Option<Vec<u8>>>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+
+    let mut formats = Vec::new();
+    let mut formats_meta = Vec::new();
+    for entry in rows {
+        let (mime, inline, blob_hash_raw, size) = entry?;
+        let blob_hash = match blob_hash_raw {
+            Some(raw) => Some(parse_hash(&raw)?),
+            None => None,
+        };
+        let bytes = match (inline, blob_hash) {
+            (Some(data), _) => data,
+            (None, Some(hash)) => blobs::read_blob(blobs_dir, &hash)?,
+            (None, None) => Vec::new(),
+        };
+        formats_meta.push(FormatMeta {
+            mime: mime.clone(),
+            size: u64::try_from(size).unwrap_or(0),
+            blob_hash,
+        });
+        formats.push(Format { mime, bytes });
+    }
+
+    Ok(ClipDetail {
+        summary,
+        content_hash,
+        formats,
+        formats_meta,
+    })
+}
+
+fn query_latest_hlc(conn: &Connection) -> Result<Hlc, StoreError> {
+    let max_clip: Option<i64> =
+        conn.query_row("SELECT MAX(sort_hlc) FROM clips", [], |row| row.get(0))?;
+    let max_meta: Option<i64> =
+        conn.query_row("SELECT MAX(hlc) FROM clip_meta", [], |row| row.get(0))?;
+    let max_raw = max_clip.unwrap_or(0).max(max_meta.unwrap_or(0));
+    Hlc::from_i64(max_raw).map_err(|e| StoreError::Corrupted(format!("invalid max hlc: {e}")))
+}
+
+fn query_count(conn: &Connection) -> Result<u64, StoreError> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM clips c
+         LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
+         WHERE dm.value IS NULL OR dm.value != X'01'",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(u64::try_from(count).unwrap_or(0))
+}
+
+fn row_to_summary(row: &Row<'_>) -> rusqlite::Result<ClipSummary> {
+    let id_raw: Vec<u8> = row.get(0)?;
+    let kind_str: String = row.get(1)?;
+    let preview_text: String = row.get(2)?;
+    let source_app: Option<String> = row.get(3)?;
+    let created_raw: i64 = row.get(4)?;
+    let sort_raw: i64 = row.get(5)?;
+    let total_size: i64 = row.get(6)?;
+    let pinned: i64 = row.get(7)?;
+
+    let id_bytes = <[u8; 16]>::try_from(id_raw.as_slice()).map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Blob,
+            Box::new(StoreError::Corrupted("invalid ClipId length".to_owned())),
+        )
+    })?;
+    let kind = Kind::from_str(&kind_str).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let created_hlc = Hlc::from_i64(created_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Integer, Box::new(e))
+    })?;
+    let sort_hlc = Hlc::from_i64(sort_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Integer, Box::new(e))
+    })?;
+
+    Ok(ClipSummary {
+        id: ClipId::from_bytes(id_bytes),
+        kind,
+        preview_text,
+        source_app,
+        created_hlc,
+        sort_hlc,
+        total_size: u64::try_from(total_size).unwrap_or(0),
+        pinned: pinned != 0,
+    })
+}
+
+fn parse_clip_id(raw: &[u8]) -> Result<ClipId, StoreError> {
+    let arr = <[u8; 16]>::try_from(raw)
+        .map_err(|_| StoreError::Corrupted("invalid ClipId byte length".to_owned()))?;
+    Ok(ClipId::from_bytes(arr))
+}
+
+fn parse_hash(raw: &[u8]) -> Result<ContentHash, StoreError> {
+    let arr = <[u8; 32]>::try_from(raw)
+        .map_err(|_| StoreError::Corrupted("invalid ContentHash byte length".to_owned()))?;
+    Ok(ContentHash::from_bytes(arr))
+}
+
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn dir_size(path: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            total = total.saturating_add(dir_size(&p));
+        } else if let Ok(meta) = entry.metadata() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
 }
