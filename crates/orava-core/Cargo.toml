@@ -5,7 +5,19 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# 提供内存模拟的 FakeClipboard，供 app 集成测试使用
+fake = []
+
 [dependencies]
+blake3 = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+orava-core = { path = ".", features = ["fake"] }
+proptest = { workspace = true }
 
 [lints]
 workspace = true

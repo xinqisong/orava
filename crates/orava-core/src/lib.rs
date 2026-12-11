@@ -4,10 +4,29 @@
 //! - 不依赖 workspace 内的其他 crate。
 //! - 不做任何 IO，不读取系统时钟，也不出现平台条件编译或 `unsafe` 代码。
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn smoke() {
-        assert_eq!(env!("CARGO_PKG_NAME"), "orava-core");
-    }
-}
+pub mod capture;
+pub mod echo;
+#[cfg(any(test, feature = "fake"))]
+pub mod fake;
+pub mod hlc;
+pub mod model;
+pub mod port;
+pub mod retention;
+
+pub use capture::{
+    CaptureContext, CaptureOutcome, CapturePolicy, DEFAULT_MAX_CLIP_BYTES,
+    DEFAULT_MAX_PREVIEW_CHARS, SkipReason, compute_primary_hash, prepare,
+};
+pub use echo::{DEFAULT_ECHO_CAPACITY, DEFAULT_ECHO_TTL_MS, EchoGuard};
+#[cfg(any(test, feature = "fake"))]
+pub use fake::FakeClipboard;
+pub use hlc::{
+    DEFAULT_MAX_DRIFT_MS, Hlc, HlcClock, HlcError, MAX_LOGICAL, MAX_PHYSICAL_MS, compare_lww,
+};
+pub use model::{
+    ClipId, ClipSummary, ContentHash, DeviceId, Format, Kind, ParseKindError, PreparedClip, RawClip,
+};
+pub use port::{ClipboardSink, ClipboardSource, Paster, PlatformError, WatchHandle};
+pub use retention::{
+    DEFAULT_MAX_AGE_MS, DEFAULT_MAX_ITEMS, RetentionCandidate, RetentionPolicy, select_evictions,
+};
