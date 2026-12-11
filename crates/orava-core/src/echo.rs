@@ -89,8 +89,9 @@ impl EchoGuard {
     }
 
     fn prune_expired(&mut self, now_ms: u64) {
+        // 仅清理确实超过 TTL 的历史项；若因异步排队出现 now_ms < recorded_at_ms，不得误删刚登记的回声
         self.entries
-            .retain(|e| is_within_ttl(e.recorded_at_ms, now_ms, self.ttl_ms));
+            .retain(|e| now_ms.saturating_sub(e.recorded_at_ms) <= self.ttl_ms);
     }
 }
 
