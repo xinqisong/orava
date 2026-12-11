@@ -4,22 +4,116 @@
     "tagline": "随处复制，处处可用。",
     "devBadge": "开发版",
     "versionLabel": "版本 v{{version}}",
-    "loading": "正在读取应用信息…",
-    "errorPrefix": "读取应用信息失败",
+    "loading": "正在加载…",
     "retry": "重试",
-    "refresh": "刷新信息"
+    "close": "关闭"
   },
-  "panel": {
-    "placeholderTitle": "剪贴板面板骨架已就绪",
-    "placeholderHint": "复制历史与搜索功能将在后续步骤接入。"
+  "search": {
+    "placeholder": "搜索剪贴历史",
+    "clear": "清空搜索",
+    "clearFilters": "清除筛选"
+  },
+  "kind": {
+    "all": "全部",
+    "pinned": "已置顶",
+    "text": "文本",
+    "rich_text": "富文本",
+    "link": "链接",
+    "image": "图片",
+    "files": "文件",
+    "code": "代码",
+    "color": "颜色"
+  },
+  "card": {
+    "unknownApp": "系统剪贴板",
+    "chars": "{{count}} 字",
+    "imagePlaceholder": "图片内容",
+    "filesCount": "{{count}} 个文件",
+    "pin": "置顶",
+    "unpin": "取消置顶",
+    "copy": "仅复制",
+    "paste": "粘贴",
+    "pastePlain": "纯文本粘贴",
+    "delete": "删除"
+  },
+  "state": {
+    "emptyTitle": "复制点什么，Orava 会帮你收好",
+    "emptyHint": "按下 {{shortcut}} 随时呼出或隐藏面板",
+    "noResults": "没找到「{{query}}」相关的内容",
+    "pausedBadge": "已暂停",
+    "pausedCardTitle": "已暂停记录",
+    "pausedCardDesc": "新复制的内容不会被保存，已有历史仍可正常浏览与粘贴。",
+    "resume": "恢复记录",
+    "errorTitle": "加载剪贴历史失败",
+    "shortcutConflict": "全局快捷键注册失败：{{message}}，请前往设置修改。"
+  },
+  "toast": {
+    "pasted": "已粘贴",
+    "copied": "已复制",
+    "copiedFallback": "已复制，请按 {{shortcut}} 粘贴",
+    "deleted": "已删除",
+    "pinned": "已置顶",
+    "unpinned": "已取消置顶",
+    "saved": "设置已保存"
   },
   "settings": {
     "title": "Orava 设置",
-    "placeholder": "设置页面将在后续步骤实现。"
-  },
-  "theme": {
-    "system": "主题：跟随系统",
-    "light": "主题：亮色",
-    "dark": "主题：暗色"
+    "nav": {
+      "general": "通用",
+      "shortcuts": "快捷键",
+      "privacy": "隐私与存储",
+      "about": "关于"
+    },
+    "general": {
+      "theme": "外观主题",
+      "themeDesc": "跟随系统自动切换亮色与暗色，或手动固定。",
+      "themeSystem": "跟随系统",
+      "themeLight": "亮色",
+      "themeDark": "暗色",
+      "language": "界面语言",
+      "languageDesc": "切换应用显示语言。",
+      "langSystem": "跟随系统",
+      "density": "卡片密度",
+      "densityDesc": "屏幕逻辑高度低于 800 px 时自动切换紧凑密度。",
+      "densityAuto": "自动",
+      "densityStandard": "标准",
+      "densityCompact": "紧凑"
+    },
+    "shortcuts": {
+      "togglePanel": "呼出 / 隐藏面板",
+      "togglePanelDesc": "输入 Tauri 快捷键组合（如 Alt+V、Ctrl+Shift+V）并点击保存。",
+      "save": "应用快捷键",
+      "panelKeysTitle": "面板内常用快捷键",
+      "keyNavigate": "切换卡片",
+      "keyPaste": "粘贴 / 纯文本粘贴",
+      "keyQuick": "快速粘贴前 9 项",
+      "keyCopy": "仅复制到剪贴板",
+      "keyPin": "置顶 / 取消置顶",
+      "keyDelete": "删除选中项"
+    },
+    "privacy": {
+      "paused": "暂停记录剪贴板",
+      "pausedDesc": "开启后新复制的内容不会入库。",
+      "maxItems": "最大保留条数",
+      "maxItemsDesc": "超出上限时自动淘汰最旧的非置顶记录（0 表示不限）。",
+      "maxAgeDays": "最大保留天数",
+      "maxAgeDaysDesc": "超过天数后自动清理非置顶记录（0 表示不限）。",
+      "ignoredApps": "忽略的应用",
+      "ignoredAppsDesc": "每行填写一个进程名或应用名（如 1Password、KeePassXC），不区分大小写。",
+      "save": "保存策略",
+      "storageTitle": "本地存储",
+      "recordCount": "当前记录数",
+      "diskUsage": "占用空间",
+      "dataDir": "数据目录",
+      "clearHistory": "清空非置顶历史",
+      "clearConfirm": "再次点击确认清空",
+      "clearedCount": "已清空 {{count}} 条记录"
+    },
+    "about": {
+      "license": "开源许可证",
+      "licenseValue": "AGPL-3.0-only",
+      "repository": "项目主页",
+      "tagline": "一款跨平台、低占用、高性能、高颜值的剪贴板管理器。"
+    }
   }
 }

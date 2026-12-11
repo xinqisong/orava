@@ -1,185 +1,311 @@
-import { useCallback, useEffect, useState } from 'react'
+import { AlertCircleIcon, PauseIcon, Settings01Icon } from '@hugeicons/core-free-icons'
+import { HugeiconsIcon } from '@hugeicons/react'
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import logoDarkUrl from '@/assets/logo-dark.svg'
-import logoLightUrl from '@/assets/logo.svg'
-import { Button } from '@/components/ui/button'
-import { type AppInfo, commands, type IpcError } from '@/lib/ipc'
-
-type ThemePreference = 'system' | 'light' | 'dark'
-
-type LoadState =
-  { status: 'loading' } | { status: 'ready'; info: AppInfo } | { status: 'error'; message: string }
-
-const THEME_CYCLE: readonly ThemePreference[] = ['system', 'light', 'dark']
-
-function isIpcError(err: unknown): err is IpcError {
-  return (
-    typeof err === 'object' &&
-    err !== null &&
-    'kind' in err &&
-    'message' in err &&
-    typeof err.message === 'string'
-  )
-}
-
-function formatError(err: unknown): string {
-  if (isIpcError(err)) {
-    return err.message
-  }
-  return err instanceof Error ? err.message : String(err)
-}
+import { ClipStrip } from '@/features/clips/ClipStrip'
+import { useClipKeyboard } from '@/features/clips/useClipKeyboard'
+import { KindFilter } from '@/features/search/KindFilter'
+import { SearchBox } from '@/features/search/SearchBox'
+import {
+  onClipsChanged,
+  onClipsCleared,
+  onClipsRemoved,
+  onClipsUpdated,
+  onPanelShown,
+  onSettingsChanged,
+} from '@/lib/events'
+import { commands } from '@/lib/ipc'
+import { modKeyLabel } from '@/lib/time'
+import { useClipsStore } from '@/stores/clips'
+import { filterToQueryParams, useQueryStore } from '@/stores/query'
+import { useSelectionStore } from '@/stores/selection'
+import { useSettingsStore } from '@/stores/settings'
 
 export function Panel() {
   const { t } = useTranslation()
-  const [state, setState] = useState<LoadState>({ status: 'loading' })
-  const [theme, setTheme] = useState<ThemePreference>('system')
+  const prefersReducedMotion = useReducedMotion()
+  const searchInputRef = useRef<HTMLInputElement | null>(null)
+  const [shortcutError, setShortcutError] = useState<string | null>(null)
+  const [animKey, setAnimKey] = useState(0)
 
-  const refreshAppInfo = useCallback(async () => {
-    setState({ status: 'loading' })
-    try {
-      const info = await commands.appInfo()
-      setState({ status: 'ready', info })
-    } catch (err) {
-      setState({ status: 'error', message: formatError(err) })
-    }
+  const searchText = useQueryStore((s) => s.searchText)
+  const filter = useQueryStore((s) => s.filter)
+  const idsLength = useClipsStore((s) => s.ids.length)
+  const paused = useSettingsStore((s) => s.settings.paused)
+  const toast = useSelectionStore((s) => s.toast)
+
+  const refreshClips = useCallback(async () => {
+    const { searchText: q, filter: f } = useQueryStore.getState()
+    const { kind, pinnedOnly } = filterToQueryParams(f)
+    await useClipsStore.getState().refresh({ query: q, kind, pinnedOnly })
   }, [])
 
+  // 初始加载设置、应用元信息与第一屏剪贴历史
   useEffect(() => {
-    let active = true
+    void useSettingsStore.getState().load()
     void commands
       .appInfo()
       .then((info) => {
-        if (active) {
-          setState({ status: 'ready', info })
-        }
+        setShortcutError(info.shortcutError)
       })
-      .catch((err: unknown) => {
-        if (active) {
-          setState({ status: 'error', message: formatError(err) })
-        }
-      })
-    return () => {
-      active = false
-    }
+      .catch(() => {})
   }, [])
 
+  // 搜索或筛选变化时立即刷新（0 ms 防抖，Rust 端查询 < 16 ms）
   useEffect(() => {
-    const root = document.documentElement
-    if (theme === 'system') {
-      root.removeAttribute('data-theme')
-    } else {
-      root.setAttribute('data-theme', theme)
-    }
-  }, [theme])
+    const { kind, pinnedOnly } = filterToQueryParams(filter)
+    useSelectionStore.getState().setActiveIndex(0)
+    void useClipsStore.getState().refresh({ query: searchText, kind, pinnedOnly })
+  }, [filter, searchText])
 
-  const handleCycleTheme = () => {
-    setTheme((prev) => {
-      const idx = THEME_CYCLE.indexOf(prev)
-      return THEME_CYCLE[(idx + 1) % THEME_CYCLE.length] ?? 'system'
-    })
-  }
+  // 列表长度变化时把选中索引收紧到合法范围
+  useEffect(() => {
+    useSelectionStore.getState().clampIndex(idsLength)
+  }, [idsLength])
+
+  // 订阅后端实时推送事件：新剪贴入库、置顶变更、删除、面板呼出、设置更新
+  useEffect(() => {
+    const unlisteners: (() => void)[] = []
+    let active = true
+
+    const subscribe = async () => {
+      const fns = await Promise.all([
+        onClipsChanged(({ summary }) => {
+          const { searchText: q, filter: f } = useQueryStore.getState()
+          const { kind, pinnedOnly } = filterToQueryParams(f)
+          useClipsStore.getState().applyChanged(summary, { query: q, kind, pinnedOnly })
+        }),
+        onClipsUpdated(({ id, pinned }) => {
+          const { pinnedOnly } = filterToQueryParams(useQueryStore.getState().filter)
+          useClipsStore.getState().applyUpdated(id, pinned, pinnedOnly)
+        }),
+        onClipsRemoved(({ id }) => {
+          useClipsStore.getState().applyRemoved(id)
+        }),
+        onClipsCleared(() => {
+          void refreshClips()
+        }),
+        onPanelShown(() => {
+          useSelectionStore.getState().setActiveIndex(0)
+          setAnimKey((n) => n + 1)
+          void refreshClips()
+        }),
+        onSettingsChanged((next) => {
+          useSettingsStore.getState().applyExternal(next)
+          void commands
+            .appInfo()
+            .then((info) => {
+              setShortcutError(info.shortcutError)
+            })
+            .catch(() => {})
+        }),
+      ])
+      if (active) {
+        unlisteners.push(...fns)
+      } else {
+        for (const fn of fns) {
+          fn()
+        }
+      }
+    }
+
+    void subscribe()
+    return () => {
+      active = false
+      for (const fn of unlisteners) {
+        fn()
+      }
+    }
+  }, [refreshClips])
+
+  const handlePaste = useCallback(
+    (id: string, plainTextOnly: boolean) => {
+      void commands
+        .clipsPaste(id, plainTextOnly)
+        .then((res) => {
+          useSelectionStore
+            .getState()
+            .showToast(
+              res.pasted
+                ? t('toast.pasted')
+                : t('toast.copiedFallback', { shortcut: `${modKeyLabel()}V` }),
+            )
+        })
+        .catch(() => {})
+    },
+    [t],
+  )
+
+  const handleCopy = useCallback(
+    (id: string) => {
+      void commands
+        .clipsCopy(id, false)
+        .then(() => {
+          useSelectionStore.getState().showToast(t('toast.copied'))
+        })
+        .catch(() => {})
+    },
+    [t],
+  )
+
+  const handleTogglePin = useCallback(
+    (id: string) => {
+      const existing = useClipsStore.getState().byId[id]
+      if (!existing) {
+        return
+      }
+      const nextPinned = !existing.pinned
+      void commands
+        .clipsSetPinned(id, nextPinned)
+        .then(() => {
+          const { pinnedOnly } = filterToQueryParams(useQueryStore.getState().filter)
+          useClipsStore.getState().applyUpdated(id, nextPinned, pinnedOnly)
+          useSelectionStore
+            .getState()
+            .showToast(nextPinned ? t('toast.pinned') : t('toast.unpinned'))
+        })
+        .catch(() => {})
+    },
+    [t],
+  )
+
+  const handleDelete = useCallback(
+    (id: string) => {
+      void commands
+        .clipsDelete(id)
+        .then(() => {
+          useClipsStore.getState().applyRemoved(id)
+          useSelectionStore.getState().showToast(t('toast.deleted'))
+        })
+        .catch(() => {})
+    },
+    [t],
+  )
+
+  const handleHidePanel = useCallback(() => {
+    void commands.panelHide().catch(() => {})
+  }, [])
+
+  const handleResumeRecording = useCallback(() => {
+    const current = useSettingsStore.getState().settings
+    void useSettingsStore
+      .getState()
+      .save({ ...current, paused: false })
+      .catch(() => {})
+  }, [])
+
+  useClipKeyboard({
+    searchInputRef,
+    onPaste: handlePaste,
+    onCopy: handleCopy,
+    onTogglePin: handleTogglePin,
+    onDelete: handleDelete,
+    onHidePanel: handleHidePanel,
+  })
 
   return (
-    <div className="flex h-screen w-screen items-center justify-center p-[var(--space-6)]">
-      <main className="flex h-full w-full flex-col justify-between rounded-[var(--radius-panel)] border border-border-subtle bg-bg-app-solid p-[var(--panel-pad)] shadow-elevation-panel">
+    <div className="flex h-screen w-screen flex-col justify-end p-[var(--space-3)]">
+      <motion.main
+        key={animKey}
+        initial={prefersReducedMotion ? { opacity: 0.6 } : { opacity: 0.6, y: 16 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{
+          duration: prefersReducedMotion ? 0.08 : 0.18,
+          ease: [0.2, 0, 0, 1],
+        }}
+        className="relative flex w-full flex-col gap-[var(--space-2)] rounded-[var(--radius-panel)] border border-border-subtle bg-bg-app-solid px-[var(--panel-pad)] pt-[var(--space-3)] pb-[var(--space-3)] shadow-elevation-panel"
+      >
+        {shortcutError ? (
+          <div className="flex items-center justify-between gap-[var(--space-2)] rounded-[var(--radius-control)] border border-danger/30 bg-surface-control px-[var(--space-3)] py-1.5 text-[length:var(--text-sm)] text-danger">
+            <div className="flex items-center gap-1.5">
+              <HugeiconsIcon icon={AlertCircleIcon} size={14} strokeWidth={1.9} />
+              <span>{t('state.shortcutConflict', { message: shortcutError })}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                void commands.settingsOpen()
+              }}
+              className="shrink-0 cursor-pointer font-medium text-accent underline-offset-2 hover:underline"
+            >
+              {t('settings.nav.shortcuts')}
+            </button>
+          </div>
+        ) : null}
+
+        {/* 顶栏（48 px）：搜索框 · 类型筛选 · 状态区 · 设置按钮 */}
         <header
           data-tauri-drag-region
-          className="flex items-center justify-between gap-[var(--space-4)] border-b border-border-subtle pb-[var(--space-3)]"
+          className="flex h-[var(--topbar-h)] shrink-0 items-center gap-[var(--space-3)]"
         >
-          <div data-tauri-drag-region className="flex items-center gap-[var(--space-3)]">
-            <img
-              src={logoLightUrl}
-              alt={t('app.name')}
-              className="orava-logo-light size-9 shrink-0"
-              draggable={false}
-            />
-            <img
-              src={logoDarkUrl}
-              alt={t('app.name')}
-              className="orava-logo-dark size-9 shrink-0"
-              draggable={false}
-            />
-            <div data-tauri-drag-region className="flex flex-col">
-              <div className="flex items-center gap-[var(--space-2)]">
-                <h1 className="text-[length:var(--text-lg)] leading-[var(--leading-lg)] font-semibold tracking-[-0.01em] text-text-primary">
-                  {state.status === 'ready' ? state.info.name : t('app.name')}
-                </h1>
-                {state.status === 'ready' && state.info.isDev ? (
-                  <span className="rounded-[var(--radius-pill)] bg-accent-soft px-[var(--space-2)] py-[2px] text-[length:var(--text-xs)] leading-[var(--leading-xs)] font-medium text-accent">
-                    {t('app.devBadge')}
-                  </span>
-                ) : null}
-              </div>
-              <p className="text-[length:var(--text-sm)] leading-[var(--leading-sm)] text-text-secondary">
-                {t('app.tagline')}
-              </p>
-            </div>
-          </div>
+          <SearchBox
+            inputRef={searchInputRef}
+            onMoveToStrip={() => {
+              searchInputRef.current?.blur()
+            }}
+            onEdgeArrow={(dir) => {
+              const len = useClipsStore.getState().ids.length
+              useSelectionStore.getState().moveBy(dir, len)
+            }}
+          />
 
-          <div className="flex items-center gap-[var(--space-2)]">
-            <Button variant="secondary" size="sm" onClick={handleCycleTheme}>
-              {t(`theme.${theme}`)}
-            </Button>
-            <Button
-              variant="default"
-              size="sm"
-              disabled={state.status === 'loading'}
+          <KindFilter />
+
+          <div className="flex shrink-0 items-center gap-[var(--space-2)]">
+            {paused ? (
+              <button
+                type="button"
+                onClick={handleResumeRecording}
+                className="flex cursor-pointer items-center gap-1 rounded-[var(--radius-pill)] bg-surface-control px-2.5 py-1 text-[length:var(--text-xs)] font-medium text-warning transition-colors duration-[var(--duration-instant)] hover:bg-accent-soft"
+              >
+                <HugeiconsIcon icon={PauseIcon} size={12} strokeWidth={1.9} />
+                <span>{t('state.pausedBadge')}</span>
+              </button>
+            ) : null}
+
+            <button
+              type="button"
+              title={t('settings.title')}
+              aria-label={t('settings.title')}
               onClick={() => {
-                void refreshAppInfo()
+                void commands.settingsOpen().catch(() => {})
               }}
+              className="flex size-8 cursor-pointer items-center justify-center rounded-[var(--radius-control)] text-text-secondary transition-colors duration-[var(--duration-instant)] hover:bg-surface-control hover:text-text-primary"
             >
-              {t('app.refresh')}
-            </Button>
+              <HugeiconsIcon icon={Settings01Icon} size={17} strokeWidth={1.9} />
+            </button>
           </div>
         </header>
 
-        <section className="flex flex-1 items-center justify-between gap-[var(--space-4)] py-[var(--space-4)]">
-          <div className="flex flex-col gap-[var(--space-1)]">
-            <p className="text-[length:var(--text-md)] leading-[var(--leading-md)] font-medium text-text-primary">
-              {t('panel.placeholderTitle')}
-            </p>
-            <p className="text-[length:var(--text-base)] leading-[var(--leading-base)] text-text-secondary">
-              {t('panel.placeholderHint')}
-            </p>
-          </div>
+        {/* 横向虚拟化卡片条 */}
+        <ClipStrip
+          onPaste={handlePaste}
+          onCopy={handleCopy}
+          onTogglePin={handleTogglePin}
+          onDelete={handleDelete}
+          onResumeRecording={handleResumeRecording}
+          onRetry={() => {
+            void refreshClips()
+          }}
+        />
 
-          <div className="rounded-[var(--radius-card)] border border-border-subtle bg-surface-card px-[var(--space-4)] py-[var(--space-3)] shadow-elevation-card">
-            {state.status === 'loading' ? (
-              <div aria-busy="true" className="flex flex-col gap-[var(--space-2)]">
-                <div className="h-4 w-28 animate-pulse rounded-[var(--radius-control)] bg-surface-control" />
-                <span className="text-[length:var(--text-xs)] text-text-tertiary">
-                  {t('app.loading')}
-                </span>
-              </div>
-            ) : state.status === 'error' ? (
-              <div className="flex items-center gap-[var(--space-3)]">
-                <span className="text-[length:var(--text-sm)] font-medium text-danger">
-                  {t('app.errorPrefix')}: {state.message}
-                </span>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => {
-                    void refreshAppInfo()
-                  }}
-                >
-                  {t('app.retry')}
-                </Button>
-              </div>
-            ) : (
-              <div className="flex flex-col items-end gap-[var(--space-1)]">
-                <span className="font-mono text-[length:var(--text-md)] leading-[var(--leading-md)] font-medium text-text-primary">
-                  {t('app.versionLabel', { version: state.info.version })}
-                </span>
-                <span className="text-[length:var(--text-xs)] leading-[var(--leading-xs)] text-text-tertiary">
-                  {state.info.name}
-                </span>
-              </div>
-            )}
-          </div>
-        </section>
-      </main>
+        {/* 轻提示气泡 */}
+        <AnimatePresence>
+          {toast ? (
+            <motion.div
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 4 }}
+              transition={{ duration: 0.12 }}
+              className="pointer-events-none absolute right-[var(--panel-pad)] bottom-[var(--space-3)] rounded-[var(--radius-pill)] border border-border-subtle bg-surface-card px-3 py-1 text-[length:var(--text-xs)] font-medium text-text-primary shadow-elevation-card-hover"
+            >
+              {toast}
+            </motion.div>
+          ) : null}
+        </AnimatePresence>
+      </motion.main>
     </div>
   )
 }

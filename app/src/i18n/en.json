@@ -4,22 +4,116 @@
     "tagline": "Copy anywhere. Use everywhere.",
     "devBadge": "Dev",
     "versionLabel": "Version v{{version}}",
-    "loading": "Loading app info…",
-    "errorPrefix": "Failed to load app info",
+    "loading": "Loading…",
     "retry": "Retry",
-    "refresh": "Refresh"
+    "close": "Close"
   },
-  "panel": {
-    "placeholderTitle": "Clipboard panel skeleton ready",
-    "placeholderHint": "Clipboard history and search will be wired in upcoming steps."
+  "search": {
+    "placeholder": "Search clipboard history",
+    "clear": "Clear search",
+    "clearFilters": "Clear filters"
+  },
+  "kind": {
+    "all": "All",
+    "pinned": "Pinned",
+    "text": "Text",
+    "rich_text": "Rich Text",
+    "link": "Link",
+    "image": "Image",
+    "files": "Files",
+    "code": "Code",
+    "color": "Color"
+  },
+  "card": {
+    "unknownApp": "Clipboard",
+    "chars": "{{count}} chars",
+    "imagePlaceholder": "Image clip",
+    "filesCount": "{{count}} files",
+    "pin": "Pin",
+    "unpin": "Unpin",
+    "copy": "Copy only",
+    "paste": "Paste",
+    "pastePlain": "Paste as plain text",
+    "delete": "Delete"
+  },
+  "state": {
+    "emptyTitle": "Copy something and Orava will keep it safe",
+    "emptyHint": "Press {{shortcut}} anytime to toggle the panel",
+    "noResults": "Nothing matches \"{{query}}\"",
+    "pausedBadge": "Paused",
+    "pausedCardTitle": "Recording paused",
+    "pausedCardDesc": "New copies won't be saved. Existing history remains searchable.",
+    "resume": "Resume recording",
+    "errorTitle": "Failed to load clipboard history",
+    "shortcutConflict": "Global shortcut failed: {{message}}. Open Settings to change it."
+  },
+  "toast": {
+    "pasted": "Pasted",
+    "copied": "Copied",
+    "copiedFallback": "Copied, press {{shortcut}} to paste",
+    "deleted": "Deleted",
+    "pinned": "Pinned",
+    "unpinned": "Unpinned",
+    "saved": "Settings saved"
   },
   "settings": {
     "title": "Orava Settings",
-    "placeholder": "Settings screens will be implemented in upcoming steps."
-  },
-  "theme": {
-    "system": "Theme: System",
-    "light": "Theme: Light",
-    "dark": "Theme: Dark"
+    "nav": {
+      "general": "General",
+      "shortcuts": "Shortcuts",
+      "privacy": "Privacy & Storage",
+      "about": "About"
+    },
+    "general": {
+      "theme": "Theme",
+      "themeDesc": "Follow system light/dark mode or pick one manually.",
+      "themeSystem": "System",
+      "themeLight": "Light",
+      "themeDark": "Dark",
+      "language": "Language",
+      "languageDesc": "Choose the interface language.",
+      "langSystem": "System",
+      "density": "Card density",
+      "densityDesc": "Automatically uses compact cards on displays shorter than 800 px.",
+      "densityAuto": "Auto",
+      "densityStandard": "Standard",
+      "densityCompact": "Compact"
+    },
+    "shortcuts": {
+      "togglePanel": "Toggle panel",
+      "togglePanelDesc": "Enter a Tauri shortcut (e.g. Alt+V, Ctrl+Shift+V) and save.",
+      "save": "Apply shortcut",
+      "panelKeysTitle": "Panel keyboard shortcuts",
+      "keyNavigate": "Select card",
+      "keyPaste": "Paste / Paste plain text",
+      "keyQuick": "Quick-paste first 9 clips",
+      "keyCopy": "Copy to clipboard only",
+      "keyPin": "Pin / Unpin",
+      "keyDelete": "Delete selected clip"
+    },
+    "privacy": {
+      "paused": "Pause recording",
+      "pausedDesc": "When enabled, new copies will not be saved.",
+      "maxItems": "Max items",
+      "maxItemsDesc": "Oldest unpinned items are evicted beyond this limit (0 = unlimited).",
+      "maxAgeDays": "Retention days",
+      "maxAgeDaysDesc": "Unpinned items older than this are evicted (0 = unlimited).",
+      "ignoredApps": "Ignored applications",
+      "ignoredAppsDesc": "One process or app name per line (e.g. 1Password, KeePassXC), case-insensitive.",
+      "save": "Save policy",
+      "storageTitle": "Local storage",
+      "recordCount": "Saved items",
+      "diskUsage": "Disk usage",
+      "dataDir": "Data directory",
+      "clearHistory": "Clear unpinned history",
+      "clearConfirm": "Click again to confirm",
+      "clearedCount": "Cleared {{count}} items"
+    },
+    "about": {
+      "license": "License",
+      "licenseValue": "AGPL-3.0-only",
+      "repository": "Repository",
+      "tagline": "A fast, beautiful, cross-device clipboard manager."
+    }
   }
 }

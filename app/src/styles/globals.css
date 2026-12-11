@@ -114,6 +114,20 @@
   display: block;
 }
 
+/* 卡片正文底部 32 px 渐隐（使用 var(--text-primary) 仅取不透明 alpha 通道，避免颜色字面量） */
+.orava-card-fade {
+  mask-image: linear-gradient(to bottom, var(--text-primary) 72%, transparent 100%);
+}
+
+/* 横向卡片条隐藏原生滚动条并保留平滑滚动 */
+.orava-no-scrollbar {
+  scrollbar-width: none;
+}
+
+.orava-no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

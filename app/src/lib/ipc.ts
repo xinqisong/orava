@@ -6,8 +6,69 @@ import * as __TAURI_EVENT from '@tauri-apps/api/event'
 
 /** Commands */
 export const commands = {
-  /** 返回当前应用名称、版本号以及是否为开发构建。 */
-  appInfo: (options?: InvokeOptions) => __TAURI_INVOKE<AppInfo>('app_info', undefined, options),
+  /** 返回当前应用名称、版本号、开发态标识、数据目录与热键冲突状态。 */
+  appInfo: (options?: InvokeOptions) =>
+    __TAURI_INVOKE<AppInfo_Serialize>('app_info', undefined, options),
+  /** 分页读取剪贴历史摘要。 */
+  clipsPage: (
+    cursor: PageCursorDto | null,
+    limit: number | null,
+    kind: ClipKindDto | null,
+    pinnedOnly: boolean | null,
+    options?: InvokeOptions,
+  ) =>
+    __TAURI_INVOKE<ClipsPageDto_Serialize>(
+      'clips_page',
+      { cursor, limit, kind, pinnedOnly },
+      options,
+    ),
+  /** 按关键词与可选筛选条件搜索剪贴历史摘要。 */
+  clipsSearch: (
+    query: string,
+    kind: ClipKindDto | null,
+    pinnedOnly: boolean | null,
+    limit: number | null,
+    options?: InvokeOptions,
+  ) =>
+    __TAURI_INVOKE<ClipSummaryDto_Serialize[]>(
+      'clips_search',
+      { query, kind, pinnedOnly, limit },
+      options,
+    ),
+  /** 获取单条剪贴记录的详情（大对象返回 Blob 哈希，由 `orava://blob/{hash}` 读取）。 */
+  clipsGet: (id: string, options?: InvokeOptions) =>
+    __TAURI_INVOKE<ClipDetailDto_Serialize>('clips_get', { id }, options),
+  /** 仅将选中条目写回系统剪贴板（先登记防回环守卫），并隐藏面板。 */
+  clipsCopy: (id: string, plainTextOnly: boolean | null, options?: InvokeOptions) =>
+    __TAURI_INVOKE<null>('clips_copy', { id, plainTextOnly }, options),
+  /** 将选中条目写回系统剪贴板、隐藏面板并尝试自动粘贴到先前的前台窗口。 */
+  clipsPaste: (id: string, plainTextOnly: boolean | null, options?: InvokeOptions) =>
+    __TAURI_INVOKE<PasteResultDto>('clips_paste', { id, plainTextOnly }, options),
+  /** 永久删除一条剪贴记录。 */
+  clipsDelete: (id: string, options?: InvokeOptions) =>
+    __TAURI_INVOKE<null>('clips_delete', { id }, options),
+  /** 置顶或取消置顶一条剪贴记录。 */
+  clipsSetPinned: (id: string, pinned: boolean, options?: InvokeOptions) =>
+    __TAURI_INVOKE<null>('clips_set_pinned', { id, pinned }, options),
+  /** 清空历史记录（`keep_pinned = true` 时保留已置顶条目）。 */
+  clipsClearHistory: (keepPinned: boolean, options?: InvokeOptions) =>
+    __TAURI_INVOKE<number>('clips_clear_history', { keepPinned }, options),
+  /** 隐藏主面板窗口。 */
+  panelHide: (options?: InvokeOptions) => __TAURI_INVOKE<null>('panel_hide', undefined, options),
+  /** 将主面板定位到鼠标所在屏幕底部并显示。 */
+  panelShow: (options?: InvokeOptions) => __TAURI_INVOKE<null>('panel_show', undefined, options),
+  /** 按需打开或聚焦设置窗口。 */
+  settingsOpen: (options?: InvokeOptions) =>
+    __TAURI_INVOKE<null>('settings_open', undefined, options),
+  /** 读取当前应用设置。 */
+  settingsGet: (options?: InvokeOptions) =>
+    __TAURI_INVOKE<AppSettings>('settings_get', undefined, options),
+  /** 更新并持久化应用设置，同时同步热键与捕获策略。 */
+  settingsSet: (next: AppSettings, options?: InvokeOptions) =>
+    __TAURI_INVOKE<AppSettings>('settings_set', { next }, options),
+  /** 查询当前本地存储条数、磁盘占用与数据目录位置。 */
+  storageStats: (options?: InvokeOptions) =>
+    __TAURI_INVOKE<StorageStatsDto>('storage_stats', undefined, options),
 }
 
 /** Built-in Tauri events */
@@ -53,11 +114,105 @@ export const tauriEvents = {
 
 /* Types */
 /**  返回给前端的应用基础信息。 */
-export type AppInfo = {
+export type AppInfo = AppInfo_Serialize | AppInfo_Deserialize
+
+/**  返回给前端的应用基础信息。 */
+export type AppInfo_Deserialize = {
   name: string
   version: string
   isDev: boolean
+  dataDir: string
+  shortcutError?: string | null
 }
+
+/**  返回给前端的应用基础信息。 */
+export type AppInfo_Serialize = {
+  name: string
+  version: string
+  isDev: boolean
+  dataDir: string
+  shortcutError: string | null
+}
+
+/**  持久化在 SQLite `settings` 表中的应用配置。 */
+export type AppSettings = {
+  theme: ThemeMode
+  /**  `"system"` | `"zh-CN"` | `"en"` */
+  language: string
+  density: DensityMode
+  shortcut: string
+  paused: boolean
+  maxItems: number
+  maxAgeDays: number
+  ignoredApps: string[]
+}
+
+/**  单条记录的详情 DTO：图片等大对象只传 Blob 哈希（前端通过 `orava://blob/{hash}` 流式加载，禁止 base64 走 IPC）。 */
+export type ClipDetailDto = ClipDetailDto_Serialize | ClipDetailDto_Deserialize
+
+/**  单条记录的详情 DTO：图片等大对象只传 Blob 哈希（前端通过 `orava://blob/{hash}` 流式加载，禁止 base64 走 IPC）。 */
+export type ClipDetailDto_Deserialize = {
+  summary: ClipSummaryDto_Deserialize
+  plainText?: string | null
+  imageBlobHash?: string | null
+  imageMime?: string | null
+  formats: string[]
+}
+
+/**  单条记录的详情 DTO：图片等大对象只传 Blob 哈希（前端通过 `orava://blob/{hash}` 流式加载，禁止 base64 走 IPC）。 */
+export type ClipDetailDto_Serialize = {
+  summary: ClipSummaryDto_Serialize
+  plainText: string | null
+  imageBlobHash: string | null
+  imageMime: string | null
+  formats: string[]
+}
+
+/**  跨 IPC 的剪贴内容类型枚举。 */
+export type ClipKindDto = 'text' | 'rich_text' | 'link' | 'image' | 'files' | 'color' | 'code'
+
+/**  卡片列表摘要 DTO（HLC 用字符串传递以保留完整 63 位精度，时间毫秒用 f64 供前端格式化）。 */
+export type ClipSummaryDto = ClipSummaryDto_Serialize | ClipSummaryDto_Deserialize
+
+/**  卡片列表摘要 DTO（HLC 用字符串传递以保留完整 63 位精度，时间毫秒用 f64 供前端格式化）。 */
+export type ClipSummaryDto_Deserialize = {
+  id: string
+  kind: ClipKindDto
+  previewText: string
+  sourceApp?: string | null
+  createdAtMs: number | null
+  sortAtMs: number | null
+  sortHlc: string
+  totalSize: number | null
+  pinned: boolean
+}
+
+/**  卡片列表摘要 DTO（HLC 用字符串传递以保留完整 63 位精度，时间毫秒用 f64 供前端格式化）。 */
+export type ClipSummaryDto_Serialize = {
+  id: string
+  kind: ClipKindDto
+  previewText: string
+  sourceApp: string | null
+  createdAtMs: number | null
+  sortAtMs: number | null
+  sortHlc: string
+  totalSize: number | null
+  pinned: boolean
+}
+
+export type ClipsPageDto = ClipsPageDto_Serialize | ClipsPageDto_Deserialize
+
+export type ClipsPageDto_Deserialize = {
+  items: ClipSummaryDto_Deserialize[]
+  nextCursor?: PageCursorDto | null
+}
+
+export type ClipsPageDto_Serialize = {
+  items: ClipSummaryDto_Serialize[]
+  nextCursor: PageCursorDto | null
+}
+
+export type DensityMode = 'auto' | 'standard' | 'compact'
 
 export type IpcError =
   | { kind: 'notFound'; message: string }
@@ -65,6 +220,25 @@ export type IpcError =
   | { kind: 'storage'; message: string }
   | { kind: 'platform'; message: string }
   | { kind: 'internal'; message: string }
+
+export type PageCursorDto = {
+  sortHlc: string
+  id: string
+}
+
+/**  粘贴操作结果：当平台不支持或缺少辅助功能权限时降级为仅复制，由前端明确提示。 */
+export type PasteResultDto = {
+  copied: boolean
+  pasted: boolean
+}
+
+export type StorageStatsDto = {
+  count: number
+  totalBytes: number | null
+  dataDir: string
+}
+
+export type ThemeMode = 'system' | 'light' | 'dark'
 
 /* Tauri Specta runtime */
 type EventEmit<T> = [T] extends [null] ? () => Promise<void> : (payload: T) => Promise<void>
