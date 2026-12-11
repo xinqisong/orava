@@ -15,9 +15,12 @@ tauri-build = { workspace = true }
 
 [dependencies]
 anyhow = { workspace = true }
+keyring = { workspace = true }
 orava-core = { workspace = true }
+orava-net = { workspace = true }
 orava-platform = { workspace = true }
 orava-store = { workspace = true }
+orava-sync = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 specta = { workspace = true }

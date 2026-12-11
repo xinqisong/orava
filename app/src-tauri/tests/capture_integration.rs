@@ -68,7 +68,7 @@ async fn capture_pipeline_integrates_fake_clipboard_with_store_and_echo_guard() 
     drop(async_tx);
 
     let mut events = Vec::new();
-    run_capture_pipeline(store.clone(), ctx, settings, async_rx, |ins| {
+    run_capture_pipeline(store.clone(), ctx, settings, None, async_rx, |ins| {
         events.push((ins.summary.preview_text, ins.deduped));
     })
     .await;

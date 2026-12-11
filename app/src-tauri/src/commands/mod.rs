@@ -4,3 +4,4 @@ pub mod app;
 pub mod clips;
 pub mod panel;
 pub mod settings;
+pub mod sync;

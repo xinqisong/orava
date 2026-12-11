@@ -6,6 +6,7 @@ use std::thread;
 
 use orava_core::{CaptureContext, CaptureOutcome, RawClip, prepare};
 use orava_store::{Inserted, Store};
+use orava_sync::{MetaField, SyncEngine};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc;
 
@@ -18,6 +19,7 @@ pub async fn run_capture_pipeline<F>(
     store: Store,
     capture_ctx: Arc<Mutex<CaptureContext>>,
     settings: Arc<RwLock<AppSettings>>,
+    sync_engine: Option<SyncEngine>,
     mut rx: mpsc::UnboundedReceiver<RawClip>,
     mut on_inserted: F,
 ) where
@@ -50,6 +52,9 @@ pub async fn run_capture_pipeline<F>(
             CaptureOutcome::New(prepared) => {
                 let kind = prepared.kind;
                 let total_size = prepared.total_size;
+                let created_hlc = prepared.created_hlc;
+                let prepared_for_sync = sync_engine.is_some().then(|| prepared.clone());
+
                 match store.insert(prepared).await {
                     Ok(inserted) => {
                         tracing::debug!(
@@ -59,6 +64,28 @@ pub async fn run_capture_pipeline<F>(
                             deduped = inserted.deduped,
                             "captured clipboard item"
                         );
+
+                        if let Some(engine) = &sync_engine {
+                            if inserted.deduped {
+                                let touched = created_hlc.to_i64().to_be_bytes().to_vec();
+                                if let Err(err) = engine
+                                    .record_local_meta(
+                                        inserted.summary.id,
+                                        MetaField::Touched,
+                                        touched,
+                                        created_hlc,
+                                    )
+                                    .await
+                                {
+                                    tracing::warn!(error = %err, "failed to append touched sync op");
+                                }
+                            } else if let Some(clip) = prepared_for_sync
+                                && let Err(err) = engine.record_local_clip(&clip).await
+                            {
+                                tracing::warn!(error = %err, "failed to append clip sync op");
+                            }
+                        }
+
                         on_inserted(inserted);
 
                         // 每新增 20 条执行一次轻量保留淘汰，避免每次复制多查全表
@@ -88,6 +115,7 @@ pub fn spawn_capture_loop(
     store: Store,
     capture_ctx: Arc<Mutex<CaptureContext>>,
     settings: Arc<RwLock<AppSettings>>,
+    sync_engine: SyncEngine,
     platform_rx: Receiver<RawClip>,
 ) {
     let (async_tx, async_rx) = mpsc::unbounded_channel();
@@ -104,15 +132,22 @@ pub fn spawn_capture_loop(
         });
 
     tauri::async_runtime::spawn(async move {
-        run_capture_pipeline(store, capture_ctx, settings, async_rx, move |inserted| {
-            let payload = ClipsChangedEvent {
-                summary: inserted.summary.into(),
-                deduped: inserted.deduped,
-            };
-            if let Err(err) = app.emit("clips_changed", payload) {
-                tracing::warn!(error = %err, "failed to emit clips_changed event");
-            }
-        })
+        run_capture_pipeline(
+            store,
+            capture_ctx,
+            settings,
+            Some(sync_engine),
+            async_rx,
+            move |inserted| {
+                let payload = ClipsChangedEvent {
+                    summary: inserted.summary.into(),
+                    deduped: inserted.deduped,
+                };
+                if let Err(err) = app.emit("clips_changed", payload) {
+                    tracing::warn!(error = %err, "failed to emit clips_changed event");
+                }
+            },
+        )
         .await;
     });
 }

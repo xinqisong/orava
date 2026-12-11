@@ -1,4 +1,4 @@
-//! Orava Tauri 应用组装层：注册插件、自定义协议、Command、托盘、全局热键与后台剪贴板捕获。
+//! Orava Tauri 应用组装层：注册插件、自定义协议、Command、托盘、全局热键、后台捕获与 P2P 同步。
 
 pub mod capture;
 mod commands;
@@ -8,18 +8,21 @@ mod logging;
 mod panel;
 mod paths;
 mod protocol;
+mod secrets;
 pub mod state;
+pub mod sync_runtime;
 mod tray;
 
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 
 use anyhow::{Context, Result};
-use orava_core::{CaptureContext, ClipboardSource, DeviceId, HlcClock};
+use orava_core::{CaptureContext, ClipboardSource, HlcClock};
 use orava_store::Store;
 use tauri::{Manager, WindowEvent};
 use tauri_specta::{Builder, collect_commands};
 
 use crate::state::{AppSettings, AppState, SETTINGS_KEY};
+use crate::sync_runtime::SyncRuntime;
 
 /// 判断当前进程是否为开发构建（`tauri dev` 或 debug 编译）。
 pub fn is_dev_build() -> bool {
@@ -44,6 +47,12 @@ fn specta_builder() -> Builder<tauri::Wry> {
         commands::settings::settings_get,
         commands::settings::settings_set,
         commands::settings::storage_stats,
+        commands::sync::sync_status,
+        commands::sync::sync_create_invite,
+        commands::sync::sync_pair_with_token,
+        commands::sync::sync_set_device_mode,
+        commands::sync::sync_remove_device,
+        commands::sync::sync_now,
     ])
 }
 
@@ -83,8 +92,14 @@ pub fn run() -> Result<()> {
                 (hlc, settings)
             });
 
+            // 设备身份与组密钥均存放在系统钥匙串中，不落盘明文
+            let identity = secrets::load_or_create_identity(is_dev);
+            let group_key = secrets::load_or_create_group_key(is_dev);
+            let local_device_id = identity.device_id();
+
+            let shared_clock = Arc::new(Mutex::new(HlcClock::new(initial_hlc)));
             let capture_ctx = Arc::new(Mutex::new(
-                CaptureContext::new(DeviceId::LOCAL_PLACEHOLDER)
+                CaptureContext::new(local_device_id)
                     .with_policy(loaded_settings.to_capture_policy())
                     .with_clock(HlcClock::new(initial_hlc)),
             ));
@@ -101,15 +116,29 @@ pub fn run() -> Result<()> {
                 }
             };
 
-            let clipboard_sink = Arc::new(sys_clipboard);
+            let clipboard_sink: Arc<dyn orava_core::ClipboardSink> = Arc::new(sys_clipboard);
             let paster = Arc::new(orava_platform::paster());
 
+            let sync_runtime = SyncRuntime::start(
+                app.handle().clone(),
+                store.clone(),
+                shared_clock,
+                Arc::clone(&capture_ctx),
+                Arc::clone(&clipboard_sink),
+                identity,
+                group_key,
+                loaded_settings.to_sync_config(),
+                is_dev,
+            );
+
+            let sync_engine = sync_runtime.engine.clone();
             let app_state = AppState::new(
                 store.clone(),
                 clipboard_sink,
                 paster,
                 Arc::clone(&capture_ctx),
                 Arc::clone(&settings_lock),
+                sync_runtime,
                 data_dir.clone(),
                 watch_handle,
             );
@@ -120,6 +149,7 @@ pub fn run() -> Result<()> {
                 store,
                 capture_ctx,
                 settings_lock,
+                sync_engine,
                 raw_rx,
             );
 
@@ -152,6 +182,7 @@ pub fn run() -> Result<()> {
                     .unwrap_or(env!("CARGO_PKG_NAME")),
                 version = env!("CARGO_PKG_VERSION"),
                 is_dev,
+                device_id = %local_device_id,
                 data_dir = %data_dir.display(),
                 shortcut = %loaded_settings.shortcut,
                 "Orava initialized"

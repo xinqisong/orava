@@ -6,6 +6,7 @@ use std::str::FromStr;
 
 use orava_core::{ClipId, Format, Hlc, compute_primary_hash};
 use orava_store::{PageCursor, PageQuery, SearchQuery, StoreError};
+use orava_sync::MetaField;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::error::IpcError;
@@ -143,7 +144,7 @@ pub async fn clips_paste(
     }
 }
 
-/// 永久删除一条剪贴记录。
+/// 删除一条剪贴记录（写墓碑并记录同步 Op，使其同步到组内其他设备）。
 #[tauri::command]
 pub async fn clips_delete(
     app: AppHandle,
@@ -151,7 +152,33 @@ pub async fn clips_delete(
     id: String,
 ) -> Result<(), IpcError> {
     let clip_id = parse_clip_id(&id)?;
-    state.store.delete(clip_id).await.map_err(map_store_err)?;
+    let (hlc, device) = {
+        let mut ctx = state
+            .capture_ctx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let hlc = ctx
+            .clock
+            .tick(current_unix_ms())
+            .map_err(|e| IpcError::Internal(e.to_string()))?;
+        (hlc, ctx.device_id)
+    };
+
+    state
+        .store
+        .tombstone_delete(clip_id, hlc, device)
+        .await
+        .map_err(map_store_err)?;
+
+    if let Err(err) = state
+        .sync
+        .engine
+        .record_local_meta(clip_id, MetaField::Deleted, vec![1], hlc)
+        .await
+    {
+        tracing::warn!(error = %err, "failed to append delete sync op");
+    }
+
     let _ = app.emit(
         "clips_removed",
         ClipsRemovedEvent {
@@ -161,7 +188,7 @@ pub async fn clips_delete(
     Ok(())
 }
 
-/// 置顶或取消置顶一条剪贴记录。
+/// 置顶或取消置顶一条剪贴记录（并写入同步 Op）。
 #[tauri::command]
 pub async fn clips_set_pinned(
     app: AppHandle,
@@ -187,6 +214,15 @@ pub async fn clips_set_pinned(
         .set_pinned(clip_id, pinned, hlc, device)
         .await
         .map_err(map_store_err)?;
+
+    if let Err(err) = state
+        .sync
+        .engine
+        .record_local_meta(clip_id, MetaField::Pinned, vec![u8::from(pinned)], hlc)
+        .await
+    {
+        tracing::warn!(error = %err, "failed to append pin sync op");
+    }
 
     let _ = app.emit(
         "clips_updated",

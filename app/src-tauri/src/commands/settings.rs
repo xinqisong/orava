@@ -79,8 +79,10 @@ pub async fn settings_set(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         ctx.policy = next.to_capture_policy();
     }
+    state.sync.engine.set_config(next.to_sync_config());
 
     let _ = app.emit("settings_changed", &next);
+    let _ = app.emit("sync_changed", ());
     Ok(next)
 }
 

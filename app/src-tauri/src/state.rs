@@ -10,8 +10,11 @@ use orava_core::{
     WatchHandle,
 };
 use orava_store::{ClipDetail, Page, PageCursor, Store};
+use orava_sync::SyncConfig;
 use serde::{Deserialize, Serialize};
 use specta::Type;
+
+use crate::sync_runtime::SyncRuntime;
 
 pub const SETTINGS_KEY: &str = "app_settings_v1";
 
@@ -42,6 +45,10 @@ pub enum DensityMode {
     Compact,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// 持久化在 SQLite `settings` 表中的应用配置。
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -55,6 +62,10 @@ pub struct AppSettings {
     pub max_items: u32,
     pub max_age_days: u32,
     pub ignored_apps: Vec<String>,
+    #[serde(default = "default_true")]
+    pub sync_enabled: bool,
+    #[serde(default)]
+    pub universal_clipboard: bool,
 }
 
 impl Default for AppSettings {
@@ -68,6 +79,8 @@ impl Default for AppSettings {
             max_items: 1_000,
             max_age_days: 30,
             ignored_apps: Vec::new(),
+            sync_enabled: true,
+            universal_clipboard: false,
         }
     }
 }
@@ -85,6 +98,14 @@ impl AppSettings {
             max_items: (self.max_items > 0).then_some(self.max_items as usize),
             max_age_ms: (self.max_age_days > 0)
                 .then_some(u64::from(self.max_age_days) * 24 * 60 * 60 * 1_000),
+        }
+    }
+
+    pub fn to_sync_config(&self) -> SyncConfig {
+        SyncConfig {
+            enabled: self.sync_enabled,
+            universal_clipboard: self.universal_clipboard,
+            ..SyncConfig::default()
         }
     }
 }
@@ -272,6 +293,7 @@ pub struct AppState {
     pub paster: Arc<dyn Paster>,
     pub capture_ctx: Arc<Mutex<CaptureContext>>,
     pub settings: Arc<RwLock<AppSettings>>,
+    pub sync: SyncRuntime,
     pub data_dir: PathBuf,
     pub shortcut_error: Arc<RwLock<Option<String>>>,
     pub last_panel_shown_ms: AtomicU64,
@@ -286,6 +308,7 @@ impl AppState {
         paster: Arc<dyn Paster>,
         capture_ctx: Arc<Mutex<CaptureContext>>,
         settings: Arc<RwLock<AppSettings>>,
+        sync: SyncRuntime,
         data_dir: PathBuf,
         watch_handle: Option<WatchHandle>,
     ) -> Self {
@@ -295,6 +318,7 @@ impl AppState {
             paster,
             capture_ctx,
             settings,
+            sync,
             data_dir,
             shortcut_error: Arc::new(RwLock::new(None)),
             last_panel_shown_ms: AtomicU64::new(0),

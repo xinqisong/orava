@@ -44,10 +44,10 @@ export const commands = {
   /** 将选中条目写回系统剪贴板、隐藏面板并尝试自动粘贴到先前的前台窗口。 */
   clipsPaste: (id: string, plainTextOnly: boolean | null, options?: InvokeOptions) =>
     __TAURI_INVOKE<PasteResultDto>('clips_paste', { id, plainTextOnly }, options),
-  /** 永久删除一条剪贴记录。 */
+  /** 删除一条剪贴记录（写墓碑并记录同步 Op，使其同步到组内其他设备）。 */
   clipsDelete: (id: string, options?: InvokeOptions) =>
     __TAURI_INVOKE<null>('clips_delete', { id }, options),
-  /** 置顶或取消置顶一条剪贴记录。 */
+  /** 置顶或取消置顶一条剪贴记录（并写入同步 Op）。 */
   clipsSetPinned: (id: string, pinned: boolean, options?: InvokeOptions) =>
     __TAURI_INVOKE<null>('clips_set_pinned', { id, pinned }, options),
   /** 清空历史记录（`keep_pinned = true` 时保留已置顶条目）。 */
@@ -62,13 +62,30 @@ export const commands = {
     __TAURI_INVOKE<null>('settings_open', undefined, options),
   /** 读取当前应用设置。 */
   settingsGet: (options?: InvokeOptions) =>
-    __TAURI_INVOKE<AppSettings>('settings_get', undefined, options),
+    __TAURI_INVOKE<AppSettings_Serialize>('settings_get', undefined, options),
   /** 更新并持久化应用设置，同时同步热键与捕获策略。 */
-  settingsSet: (next: AppSettings, options?: InvokeOptions) =>
-    __TAURI_INVOKE<AppSettings>('settings_set', { next }, options),
+  settingsSet: (next: AppSettings_Deserialize, options?: InvokeOptions) =>
+    __TAURI_INVOKE<AppSettings_Serialize>('settings_set', { next }, options),
   /** 查询当前本地存储条数、磁盘占用与数据目录位置。 */
   storageStats: (options?: InvokeOptions) =>
     __TAURI_INVOKE<StorageStatsDto>('storage_stats', undefined, options),
+  /** 查询当前同步状态、本机设备 ID 与已配对设备列表。 */
+  syncStatus: (options?: InvokeOptions) =>
+    __TAURI_INVOKE<SyncStatusDto_Serialize>('sync_status', undefined, options),
+  /** 生成一次性 5 分钟有效配对邀请码（含本机公钥、直连地址、中继 URL 与 128-bit 随机秘钥）。 */
+  syncCreateInvite: (options?: InvokeOptions) =>
+    __TAURI_INVOKE<PairingInviteDto>('sync_create_invite', undefined, options),
+  /** 使用另一台设备生成的配对邀请码完成 QUIC HMAC 认证并加入设备组。 */
+  syncPairWithToken: (token: string, options?: InvokeOptions) =>
+    __TAURI_INVOKE<SyncDeviceDto_Serialize>('sync_pair_with_token', { token }, options),
+  /** 修改某台已配对设备的同步方向（both / send / recv / off）。 */
+  syncSetDeviceMode: (deviceId: string, mode: SyncModeDto, options?: InvokeOptions) =>
+    __TAURI_INVOKE<null>('sync_set_device_mode', { deviceId, mode }, options),
+  /** 移除一台已配对设备，广播签名的 `DeviceRemoved` Op 并轮换本机设备组密钥（sync-design.md §3.3）。 */
+  syncRemoveDevice: (deviceId: string, options?: InvokeOptions) =>
+    __TAURI_INVOKE<null>('sync_remove_device', { deviceId }, options),
+  /** 立即向所有已信任设备触发一次差量同步，返回本次成功同步的对端数量。 */
+  syncNow: (options?: InvokeOptions) => __TAURI_INVOKE<number>('sync_now', undefined, options),
 }
 
 /** Built-in Tauri events */
@@ -135,7 +152,10 @@ export type AppInfo_Serialize = {
 }
 
 /**  持久化在 SQLite `settings` 表中的应用配置。 */
-export type AppSettings = {
+export type AppSettings = AppSettings_Serialize | AppSettings_Deserialize
+
+/**  持久化在 SQLite `settings` 表中的应用配置。 */
+export type AppSettings_Deserialize = {
   theme: ThemeMode
   /**  `"system"` | `"zh-CN"` | `"en"` */
   language: string
@@ -145,6 +165,23 @@ export type AppSettings = {
   maxItems: number
   maxAgeDays: number
   ignoredApps: string[]
+  syncEnabled?: boolean
+  universalClipboard?: boolean
+}
+
+/**  持久化在 SQLite `settings` 表中的应用配置。 */
+export type AppSettings_Serialize = {
+  theme: ThemeMode
+  /**  `"system"` | `"zh-CN"` | `"en"` */
+  language: string
+  density: DensityMode
+  shortcut: string
+  paused: boolean
+  maxItems: number
+  maxAgeDays: number
+  ignoredApps: string[]
+  syncEnabled: boolean
+  universalClipboard: boolean
 }
 
 /**  单条记录的详情 DTO：图片等大对象只传 Blob 哈希（前端通过 `orava://blob/{hash}` 流式加载，禁止 base64 走 IPC）。 */
@@ -226,16 +263,70 @@ export type PageCursorDto = {
   id: string
 }
 
+export type PairingInviteDto = {
+  token: string
+  expiresAtMs: number | null
+}
+
 /**  粘贴操作结果：当平台不支持或缺少辅助功能权限时降级为仅复制，由前端明确提示。 */
 export type PasteResultDto = {
   copied: boolean
   pasted: boolean
 }
 
+export type PeerStateDto =
+  'idle' | 'connecting' | 'handshaking' | 'catching_up' | 'live' | 'backoff'
+
 export type StorageStatsDto = {
   count: number
   totalBytes: number | null
   dataDir: string
+}
+
+export type SyncDeviceDto = SyncDeviceDto_Serialize | SyncDeviceDto_Deserialize
+
+export type SyncDeviceDto_Deserialize = {
+  deviceId: string
+  name: string
+  platform: string
+  trusted: boolean
+  syncMode: SyncModeDto
+  state: PeerStateDto
+  lastSeenMs?: number | null
+}
+
+export type SyncDeviceDto_Serialize = {
+  deviceId: string
+  name: string
+  platform: string
+  trusted: boolean
+  syncMode: SyncModeDto
+  state: PeerStateDto
+  lastSeenMs: number | null
+}
+
+export type SyncModeDto = 'both' | 'send' | 'recv' | 'off'
+
+export type SyncStatusDto = SyncStatusDto_Serialize | SyncStatusDto_Deserialize
+
+export type SyncStatusDto_Deserialize = {
+  enabled: boolean
+  universalClipboard: boolean
+  transportReady: boolean
+  localDeviceId: string
+  deviceName: string
+  onlineCount: number
+  devices: SyncDeviceDto_Deserialize[]
+}
+
+export type SyncStatusDto_Serialize = {
+  enabled: boolean
+  universalClipboard: boolean
+  transportReady: boolean
+  localDeviceId: string
+  deviceName: string
+  onlineCount: number
+  devices: SyncDeviceDto_Serialize[]
 }
 
 export type ThemeMode = 'system' | 'light' | 'dark'
