@@ -1,6 +1,7 @@
 import {
   InformationCircleIcon,
   KeyboardIcon,
+  Link01Icon,
   Shield01Icon,
   SlidersHorizontalIcon,
 } from '@hugeicons/core-free-icons'
@@ -11,6 +12,7 @@ import { useTranslation } from 'react-i18next'
 import logoDarkUrl from '@/assets/logo-dark.svg'
 import logoLightUrl from '@/assets/logo.svg'
 import { Button } from '@/components/ui/button'
+import { SyncSettings } from '@/features/settings/SyncSettings'
 import { cn } from '@/lib/cn'
 import { onSettingsChanged } from '@/lib/events'
 import {
@@ -24,12 +26,13 @@ import {
 import { formatBytes, modKeyLabel } from '@/lib/time'
 import { useSettingsStore } from '@/stores/settings'
 
-type NavTab = 'general' | 'shortcuts' | 'privacy' | 'about'
+type NavTab = 'general' | 'shortcuts' | 'privacy' | 'sync' | 'about'
 
 const NAV_ITEMS: readonly { key: NavTab; icon: IconSvgElement }[] = [
   { key: 'general', icon: SlidersHorizontalIcon },
   { key: 'shortcuts', icon: KeyboardIcon },
   { key: 'privacy', icon: Shield01Icon },
+  { key: 'sync', icon: Link01Icon },
   { key: 'about', icon: InformationCircleIcon },
 ]
 
@@ -438,6 +441,10 @@ export function Settings() {
                 </div>
               </div>
             </div>
+          ) : null}
+
+          {tab === 'sync' ? (
+            <SyncSettings onApplySettings={applyPartial} onFeedback={setFeedback} />
           ) : null}
 
           {tab === 'about' ? (

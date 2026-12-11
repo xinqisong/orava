@@ -81,3 +81,12 @@ export function onSettingsChanged(handler: (settings: AppSettings) => void): Pro
     handler(ev.payload)
   })
 }
+
+export function onSyncChanged(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return Promise.resolve(noopUnlisten)
+  }
+  return listen<null>('sync_changed', () => {
+    handler()
+  })
+}

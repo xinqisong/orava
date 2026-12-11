@@ -12,6 +12,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   maxItems: 1_000,
   maxAgeDays: 30,
   ignoredApps: [],
+  syncEnabled: true,
+  universalClipboard: false,
 }
 
 interface SettingsState {
