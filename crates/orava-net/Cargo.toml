@@ -1,0 +1,23 @@
+[package]
+name = "orava-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+iroh = { workspace = true }
+orava-core = { workspace = true }
+orava-sync = { workspace = true }
+postcard = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+orava-store = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,1169 @@
+//! 同步引擎核心（`SyncEngine`）：
+//! - 本地事件写入 `oplog` 并向在线会话实时推送
+//! - 远端 Op 验权（信任列表 / 已信任设备签名的成员 Op）、按 `(origin, seq)` 严格顺序应用 + 乱序缓冲
+//! - 握手交换版本向量 → 批量差量补发（≤256 条 / ≤1 MiB）→ 按需自动拉取 <5 MiB Blob → 实时 Push + 30s Ping 保活
+//! - 连接退避状态机（1s → 2s → … → 5min；本地新 Op 或发现对端时立即唤醒重连）
+//! - 可选“通用剪贴板”模式（到达时间窗口内通知上层写回系统剪贴板，上层写回前登记 `EchoGuard` 防回环）
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use orava_core::{ClipId, ClipSummary, ContentHash, DeviceId, Format, Hlc, HlcClock, PreparedClip};
+use orava_store::{
+    AppliedRemoteOp, DeviceRecord, INLINE_THRESHOLD_BYTES, RemoteFormat, RemoteOpMutation, Store,
+    SyncMode,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Notify, broadcast};
+
+use crate::crypto::{DeviceIdentity, verify_device_added, verify_device_removed};
+use crate::error::SyncError;
+use crate::protocol::{
+    AUTO_FETCH_BLOB_MAX_BYTES, DeviceInfo, FormatManifest, MAX_OPS_BATCH_BYTES,
+    MAX_OPS_BATCH_COUNT, MetaField, Op, OpEnvelope, SYNC_PROTO_VERSION, SyncMsg, VersionVector,
+};
+use crate::transport::{Session, Transport};
+
+/// 通用剪贴板默认自动写回窗口（30 秒，见 sync-design.md §6）。
+pub const DEFAULT_UNIVERSAL_CLIPBOARD_WINDOW_MS: u64 = 30_000;
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const LIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const BACKOFF_INITIAL_SECS: u64 = 1;
+const BACKOFF_MAX_SECS: u64 = 300;
+
+/// 同步引擎运行配置。
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncConfig {
+    pub enabled: bool,
+    /// 可选“通用剪贴板”模式：近期远端内容到达后自动写回本机系统剪贴板。
+    pub universal_clipboard: bool,
+    pub universal_clipboard_window_ms: u64,
+}
+
+impl Default for SyncConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            universal_clipboard: false,
+            universal_clipboard_window_ms: DEFAULT_UNIVERSAL_CLIPBOARD_WINDOW_MS,
+        }
+    }
+}
+
+/// 单个对端的连接状态机（见 sync-design.md §8）。
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerConnectionState {
+    Idle,
+    Connecting,
+    Handshaking,
+    CatchingUp,
+    Live,
+    Backoff,
+}
+
+/// 同步引擎对外发出的领域事件（供 `app` 刷新 UI 与执行通用剪贴板防回环写回）。
+#[derive(Debug, Clone)]
+pub enum SyncEvent {
+    RemoteClipArrived {
+        summary: ClipSummary,
+        merged: bool,
+    },
+    RemoteMetaApplied {
+        clip_id: ClipId,
+        field: MetaField,
+        value: Vec<u8>,
+    },
+    /// 通用剪贴板模式触发：调用方写回系统剪贴板前必须先用 `content_hash` 登记 `EchoGuard`！
+    UniversalClipboardWrite {
+        content_hash: ContentHash,
+        formats: Vec<Format>,
+    },
+    DeviceListChanged,
+    PeerStateChanged {
+        peer: DeviceId,
+        state: PeerConnectionState,
+    },
+}
+
+/// 单条远端 Op 的应用结果。
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum ApplyOutcome {
+    Applied,
+    AlreadyApplied,
+    Buffered,
+}
+
+/// 同步引擎句柄（内部使用 `Arc`，可在后台任务与 IPC Command 间自由共享）。
+#[derive(Clone)]
+pub struct SyncEngine {
+    inner: Arc<EngineInner>,
+}
+
+struct EngineInner {
+    identity: DeviceIdentity,
+    device_name: String,
+    platform: String,
+    store: Store,
+    clock: Arc<Mutex<HlcClock>>,
+    config: Arc<RwLock<SyncConfig>>,
+    out_of_order: Mutex<BTreeMap<DeviceId, BTreeMap<u64, OpEnvelope>>>,
+    local_append_lock: tokio::sync::Mutex<()>,
+    peer_states: RwLock<BTreeMap<DeviceId, PeerConnectionState>>,
+    local_op_tx: broadcast::Sender<OpEnvelope>,
+    event_tx: broadcast::Sender<SyncEvent>,
+    wake_notify: Notify,
+}
+
+impl SyncEngine {
+    pub fn new(
+        identity: DeviceIdentity,
+        device_name: impl Into<String>,
+        platform: impl Into<String>,
+        store: Store,
+        clock: Arc<Mutex<HlcClock>>,
+        config: SyncConfig,
+    ) -> Self {
+        let (local_op_tx, _) = broadcast::channel(256);
+        let (event_tx, _) = broadcast::channel(256);
+        Self {
+            inner: Arc::new(EngineInner {
+                identity,
+                device_name: device_name.into(),
+                platform: platform.into(),
+                store,
+                clock,
+                config: Arc::new(RwLock::new(config)),
+                out_of_order: Mutex::new(BTreeMap::new()),
+                local_append_lock: tokio::sync::Mutex::new(()),
+                peer_states: RwLock::new(BTreeMap::new()),
+                local_op_tx,
+                event_tx,
+                wake_notify: Notify::new(),
+            }),
+        }
+    }
+
+    pub fn local_id(&self) -> DeviceId {
+        self.inner.identity.device_id()
+    }
+
+    pub fn local_device_info(&self) -> DeviceInfo {
+        DeviceInfo {
+            device_id: self.local_id(),
+            name: self.inner.device_name.clone(),
+            platform: self.inner.platform.clone(),
+        }
+    }
+
+    pub fn identity(&self) -> &DeviceIdentity {
+        &self.inner.identity
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.inner.store
+    }
+
+    pub fn config(&self) -> SyncConfig {
+        self.inner
+            .config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn set_config(&self, config: SyncConfig) {
+        let mut guard = self
+            .inner
+            .config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = config;
+        self.inner.wake_notify.notify_waiters();
+    }
+
+    /// 订阅引擎对外推送的同步事件（远端剪贴板到达、设备变更、状态切换、通用剪贴板写回）。
+    pub fn subscribe_events(&self) -> broadcast::Receiver<SyncEvent> {
+        self.inner.event_tx.subscribe()
+    }
+
+    /// 立即唤醒退避中的后台连接任务（例如局域网 mDNS 发现了对端或刚完成配对）。
+    pub fn notify_peer_discovered(&self) {
+        self.inner.wake_notify.notify_waiters();
+    }
+
+    /// 返回当前所有对端的连接状态快照。
+    pub fn peer_states(&self) -> BTreeMap<DeviceId, PeerConnectionState> {
+        self.inner
+            .peer_states
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// 将一条本机新入库的剪贴记录写入 `oplog` 并广播给在线对端。
+    pub async fn record_local_clip(&self, clip: &PreparedClip) -> Result<OpEnvelope, SyncError> {
+        let formats = clip
+            .formats
+            .iter()
+            .map(|f| {
+                if f.bytes.len() < INLINE_THRESHOLD_BYTES {
+                    FormatManifest::Inline {
+                        mime: f.mime.clone(),
+                        bytes: f.bytes.clone(),
+                    }
+                } else {
+                    FormatManifest::Blob {
+                        mime: f.mime.clone(),
+                        hash: ContentHash::compute(&f.bytes),
+                        size: f.bytes.len() as u64,
+                    }
+                }
+            })
+            .collect();
+
+        let op = Op::ClipAdded {
+            id: clip.id,
+            content_hash: clip.content_hash,
+            origin_device: self.local_id(),
+            created_hlc: clip.created_hlc,
+            kind: clip.kind,
+            preview_text: clip.preview_text.clone(),
+            source_app: clip.source_app.clone(),
+            total_size: clip.total_size,
+            formats,
+        };
+        self.append_and_broadcast_local_op(clip.created_hlc, op)
+            .await
+    }
+
+    /// 记录本地元数据变更（置顶 / 删除墓碑 / 再次复制 `touched`）并广播。
+    pub async fn record_local_meta(
+        &self,
+        clip_id: ClipId,
+        field: MetaField,
+        value: Vec<u8>,
+        hlc: Hlc,
+    ) -> Result<OpEnvelope, SyncError> {
+        let op = Op::MetaSet {
+            clip_id,
+            field,
+            value,
+        };
+        self.append_and_broadcast_local_op(hlc, op).await
+    }
+
+    /// 配对成功后，由已信任本机签名并写入一条 `DeviceAdded` 成员 Op（随同步传播给组内其他设备）。
+    pub async fn record_device_added(
+        &self,
+        device: DeviceInfo,
+        now_ms: u64,
+    ) -> Result<OpEnvelope, SyncError> {
+        let hlc = self.tick_clock(now_ms)?;
+        self.inner
+            .store
+            .upsert_device(DeviceRecord {
+                device_id: device.device_id,
+                name: device.name.clone(),
+                platform: device.platform.clone(),
+                trusted: true,
+                sync_mode: SyncMode::Both,
+                added_by: Some(self.local_id()),
+                added_hlc: Some(hlc),
+                last_seen_ms: Some(now_ms),
+            })
+            .await?;
+
+        let signature = self.inner.identity.sign_device_added(&device, hlc);
+        let op = Op::DeviceAdded {
+            device,
+            signer: self.local_id(),
+            signature,
+        };
+        let env = self.append_and_broadcast_local_op(hlc, op).await?;
+        let _ = self.inner.event_tx.send(SyncEvent::DeviceListChanged);
+        Ok(env)
+    }
+
+    /// 移除设备并签名广播 `DeviceRemoved` 成员 Op。
+    pub async fn record_device_removed(
+        &self,
+        target: DeviceId,
+        now_ms: u64,
+    ) -> Result<OpEnvelope, SyncError> {
+        let hlc = self.tick_clock(now_ms)?;
+        self.inner.store.remove_device(target).await?;
+
+        let signature = self.inner.identity.sign_device_removed(target, hlc);
+        let op = Op::DeviceRemoved {
+            device_id: target,
+            signer: self.local_id(),
+            signature,
+        };
+        let env = self.append_and_broadcast_local_op(hlc, op).await?;
+        let _ = self.inner.event_tx.send(SyncEvent::DeviceListChanged);
+        Ok(env)
+    }
+
+    /// 校验、按序缓存并幂等应用一条远端 Op 信封（见 sync-design.md §4.3）。
+    pub async fn apply_envelope(
+        &self,
+        env: OpEnvelope,
+        now_ms: u64,
+    ) -> Result<ApplyOutcome, SyncError> {
+        // 1. 信任与签名校验：来源设备必须已在可信列表，或是由已信任设备签名的成员变更 Op
+        self.verify_envelope_trust(&env).await?;
+
+        // 2. 保证同一 origin 按 seq 严格连续应用，防止版本向量出现空洞
+        let current_vv = self.inner.store.version_vector().await?;
+        let expected_seq = current_vv.get(&env.origin).copied().unwrap_or(0) + 1;
+
+        if env.seq < expected_seq {
+            return Ok(ApplyOutcome::AlreadyApplied);
+        }
+        if env.seq > expected_seq {
+            let mut buf = self
+                .inner
+                .out_of_order
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let slot = buf.entry(env.origin).or_default();
+            // 防止恶意或故障节点撑爆乱序缓存
+            if slot.len() < 1_024 {
+                slot.insert(env.seq, env);
+            }
+            return Ok(ApplyOutcome::Buffered);
+        }
+
+        // 3. 顺序应用当前 Op，并连带排空后续已经连续到齐的缓存 Op
+        let origin = env.origin;
+        self.apply_in_order(env, now_ms).await?;
+
+        let mut next_seq = expected_seq + 1;
+        loop {
+            let next_env = {
+                let mut buf = self
+                    .inner
+                    .out_of_order
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let found = buf.get_mut(&origin).and_then(|m| m.remove(&next_seq));
+                if buf.get(&origin).is_some_and(BTreeMap::is_empty) {
+                    buf.remove(&origin);
+                }
+                found
+            };
+            let Some(queued) = next_env else {
+                break;
+            };
+            if let Err(err) = self.verify_envelope_trust(&queued).await {
+                tracing::warn!(origin = %origin, seq = next_seq, error = %err, "dropped buffered untrusted op");
+                break;
+            }
+            self.apply_in_order(queued, now_ms).await?;
+            next_seq += 1;
+        }
+
+        Ok(ApplyOutcome::Applied)
+    }
+
+    /// 运行一次完整的双向差量同步（握手 + 补发所有缺失 Op + 拉取缺失小 Blob），结束后返回。
+    ///
+    /// 适用于主动触发同步按钮以及确定性的网络分区收敛测试。
+    pub async fn sync_once_with_peer(
+        &self,
+        transport: Arc<dyn Transport>,
+        peer: DeviceId,
+    ) -> Result<usize, SyncError> {
+        if !self.is_peer_trusted(peer).await? {
+            return Err(SyncError::UntrustedDevice(peer));
+        }
+
+        self.set_peer_state(peer, PeerConnectionState::Connecting);
+        let mut session = match transport.connect(peer).await {
+            Ok(s) => s,
+            Err(err) => {
+                self.set_peer_state(peer, PeerConnectionState::Backoff);
+                return Err(SyncError::Transport(err));
+            }
+        };
+
+        let applied = self
+            .run_catchup_handshake(&mut *session, &transport, peer, true)
+            .await;
+        self.set_peer_state(peer, PeerConnectionState::Idle);
+        applied
+    }
+
+    /// 处理一条已建立的同步会话：握手 → 差量追赶 → 自动拉取 Blob → 实时 `Push` + `Ping`/`Pong`。
+    pub async fn handle_session(
+        &self,
+        mut session: Box<dyn Session>,
+        transport: Arc<dyn Transport>,
+        is_initiator: bool,
+    ) -> Result<(), SyncError> {
+        let peer = session.peer_id();
+        if !self.is_peer_trusted(peer).await? {
+            tracing::warn!(peer = %peer, "rejected sync session from untrusted peer");
+            return Err(SyncError::UntrustedDevice(peer));
+        }
+
+        let _ = self
+            .run_catchup_handshake(&mut *session, &transport, peer, is_initiator)
+            .await?;
+        let _ = self
+            .inner
+            .store
+            .touch_device_seen(peer, current_unix_ms())
+            .await;
+
+        self.set_peer_state(peer, PeerConnectionState::Live);
+        let mut local_rx = self.inner.local_op_tx.subscribe();
+        let mut ping_interval = tokio::time::interval(KEEPALIVE_INTERVAL);
+        ping_interval.tick().await;
+        let idle_deadline = tokio::time::sleep(LIVE_IDLE_TIMEOUT);
+        tokio::pin!(idle_deadline);
+
+        loop {
+            tokio::select! {
+                _ = &mut idle_deadline => {
+                    tracing::debug!(peer = %peer, "closing idle live sync session after 10m");
+                    self.set_peer_state(peer, PeerConnectionState::Idle);
+                    return Ok(());
+                }
+                _ = ping_interval.tick() => {
+                    session.send(SyncMsg::Ping).await?;
+                }
+                local = local_rx.recv() => {
+                    match local {
+                        Ok(op) => {
+                            if self.peer_allows_send(peer).await? {
+                                session.send(SyncMsg::Push { op }).await?;
+                                idle_deadline.as_mut().reset(tokio::time::Instant::now() + LIVE_IDLE_TIMEOUT);
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            // 滞后时补发一轮版本向量差量即可恢复
+                            let local_vv = VersionVector::from_map(self.inner.store.version_vector().await?);
+                            session.send(SyncMsg::Ack { vv: local_vv }).await?;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                incoming = session.recv() => {
+                    let Some(msg) = incoming? else {
+                        self.set_peer_state(peer, PeerConnectionState::Idle);
+                        return Ok(());
+                    };
+                    idle_deadline.as_mut().reset(tokio::time::Instant::now() + LIVE_IDLE_TIMEOUT);
+                    match msg {
+                        SyncMsg::Push { op } => {
+                            if self.peer_allows_recv(peer).await? {
+                                if let Err(err) = self.apply_envelope(op, current_unix_ms()).await {
+                                    tracing::warn!(peer = %peer, error = %err, "failed to apply pushed op");
+                                }
+                                let _ = self.fetch_missing_blobs_from(&transport, peer).await;
+                            }
+                        }
+                        SyncMsg::Ops { ops, .. } => {
+                            if self.peer_allows_recv(peer).await? {
+                                for op in ops {
+                                    if let Err(err) = self.apply_envelope(op, current_unix_ms()).await {
+                                        tracing::warn!(peer = %peer, error = %err, "failed to apply op in live mode");
+                                    }
+                                }
+                                let vv = VersionVector::from_map(self.inner.store.version_vector().await?);
+                                session.send(SyncMsg::Ack { vv }).await?;
+                                let _ = self.fetch_missing_blobs_from(&transport, peer).await;
+                            }
+                        }
+                        SyncMsg::Ack { vv } => {
+                            if self.peer_allows_send(peer).await? {
+                                self.send_missing_ops(&mut *session, &vv).await?;
+                            }
+                        }
+                        SyncMsg::Ping => {
+                            session.send(SyncMsg::Pong).await?;
+                        }
+                        SyncMsg::Pong | SyncMsg::Hello { .. } => {}
+                    }
+                }
+            }
+        }
+
+        self.set_peer_state(peer, PeerConnectionState::Idle);
+        Ok(())
+    }
+
+    /// 启动后台常驻同步任务：接收远端入站会话，并对已信任设备维护退避重连循环。
+    pub fn spawn_background(
+        self,
+        transport: Arc<dyn Transport>,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        let accept_engine = self.clone();
+        let accept_transport = Arc::clone(&transport);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                match accept_transport.accept().await {
+                    Ok(session) => {
+                        let eng = accept_engine.clone();
+                        let tr = Arc::clone(&accept_transport);
+                        tokio::spawn(async move {
+                            let peer = session.peer_id();
+                            if let Err(err) = eng.handle_session(session, tr, false).await {
+                                tracing::debug!(peer = %peer, error = %err, "inbound sync session ended");
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "sync transport accept loop ended");
+                        break;
+                    }
+                }
+            }
+        });
+
+        let dial_engine = self;
+        let dial_task = tokio::spawn(async move {
+            let mut backoff_secs = BACKOFF_INITIAL_SECS;
+            let mut local_rx = dial_engine.inner.local_op_tx.subscribe();
+
+            loop {
+                if !dial_engine.config().enabled {
+                    dial_engine.inner.wake_notify.notified().await;
+                    continue;
+                }
+
+                let devices = dial_engine
+                    .inner
+                    .store
+                    .list_devices()
+                    .await
+                    .unwrap_or_default();
+                let mut any_attempted = false;
+                let mut any_succeeded = false;
+
+                for dev in devices {
+                    if !dev.trusted
+                        || dev.sync_mode == SyncMode::Off
+                        || dev.device_id == dial_engine.local_id()
+                    {
+                        continue;
+                    }
+                    let current_state = dial_engine
+                        .peer_states()
+                        .get(&dev.device_id)
+                        .copied()
+                        .unwrap_or(PeerConnectionState::Idle);
+                    if current_state == PeerConnectionState::Live {
+                        continue;
+                    }
+
+                    any_attempted = true;
+                    dial_engine.set_peer_state(dev.device_id, PeerConnectionState::Connecting);
+                    match transport.connect(dev.device_id).await {
+                        Ok(session) => {
+                            any_succeeded = true;
+                            let eng = dial_engine.clone();
+                            let tr = Arc::clone(&transport);
+                            tokio::spawn(async move {
+                                let peer = session.peer_id();
+                                if let Err(err) = eng.handle_session(session, tr, true).await {
+                                    tracing::debug!(peer = %peer, error = %err, "outbound sync session ended");
+                                    eng.set_peer_state(peer, PeerConnectionState::Backoff);
+                                }
+                                eng.inner.wake_notify.notify_waiters();
+                            });
+                        }
+                        Err(err) => {
+                            tracing::debug!(peer = %dev.device_id, error = %err, "failed to connect to peer");
+                            dial_engine.set_peer_state(dev.device_id, PeerConnectionState::Backoff);
+                        }
+                    }
+                }
+
+                if any_attempted {
+                    if any_succeeded {
+                        backoff_secs = BACKOFF_INITIAL_SECS;
+                    } else {
+                        backoff_secs = (backoff_secs * 2).min(BACKOFF_MAX_SECS);
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        _ = dial_engine.inner.wake_notify.notified() => {
+                            backoff_secs = BACKOFF_INITIAL_SECS;
+                        }
+                        _ = local_rx.recv() => {
+                            backoff_secs = BACKOFF_INITIAL_SECS;
+                        }
+                    }
+                } else {
+                    // 无待连接设备或所有已信任设备均已在线时纯事件驱动等待，保持 0% 空闲 CPU
+                    backoff_secs = BACKOFF_INITIAL_SECS;
+                    tokio::select! {
+                        _ = dial_engine.inner.wake_notify.notified() => {}
+                        _ = local_rx.recv() => {}
+                    }
+                }
+            }
+        });
+
+        vec![accept_task, dial_task]
+    }
+
+    /// 供 `sync_once_with_peer` 对应的响应端单轮处理（主要供确定性测试使用）。
+    pub async fn accept_once(&self, transport: Arc<dyn Transport>) -> Result<usize, SyncError> {
+        let mut session = transport.accept().await?;
+        let peer = session.peer_id();
+        if !self.is_peer_trusted(peer).await? {
+            return Err(SyncError::UntrustedDevice(peer));
+        }
+        let applied = self
+            .run_catchup_handshake(&mut *session, &transport, peer, false)
+            .await;
+        self.set_peer_state(peer, PeerConnectionState::Idle);
+        applied
+    }
+
+    async fn run_catchup_handshake(
+        &self,
+        session: &mut dyn Session,
+        transport: &Arc<dyn Transport>,
+        peer: DeviceId,
+        is_initiator: bool,
+    ) -> Result<usize, SyncError> {
+        self.set_peer_state(peer, PeerConnectionState::Handshaking);
+        let local_vv = VersionVector::from_map(self.inner.store.version_vector().await?);
+        let hello = SyncMsg::Hello {
+            device_id: self.local_id(),
+            proto_ver: SYNC_PROTO_VERSION,
+            vv: local_vv,
+            device_name: self.inner.device_name.clone(),
+            platform: self.inner.platform.clone(),
+        };
+
+        let remote_vv = if is_initiator {
+            session.send(hello).await?;
+            self.expect_hello(session).await?
+        } else {
+            let rv = self.expect_hello(session).await?;
+            session.send(hello).await?;
+            rv
+        };
+
+        self.set_peer_state(peer, PeerConnectionState::CatchingUp);
+        let allow_send = self.peer_allows_send(peer).await?;
+        let allow_recv = self.peer_allows_recv(peer).await?;
+
+        // 发起方先推自己多出的 Op，响应方接收并回推；避免双方同时写满缓冲区死锁
+        let mut applied_count = 0usize;
+        if is_initiator {
+            if allow_send {
+                self.send_missing_ops(session, &remote_vv).await?;
+            } else {
+                session
+                    .send(SyncMsg::Ops {
+                        ops: Vec::new(),
+                        has_more: false,
+                    })
+                    .await?;
+            }
+            applied_count += self.recv_ops_batches(session, allow_recv).await?;
+        } else {
+            applied_count += self.recv_ops_batches(session, allow_recv).await?;
+            if allow_send {
+                self.send_missing_ops(session, &remote_vv).await?;
+            } else {
+                session
+                    .send(SyncMsg::Ops {
+                        ops: Vec::new(),
+                        has_more: false,
+                    })
+                    .await?;
+            }
+        }
+
+        let final_vv = VersionVector::from_map(self.inner.store.version_vector().await?);
+        session.send(SyncMsg::Ack { vv: final_vv }).await?;
+        let _ = session.recv().await?;
+
+        if allow_recv {
+            let _ = self.fetch_missing_blobs_from(transport, peer).await;
+        }
+
+        Ok(applied_count)
+    }
+
+    async fn expect_hello(&self, session: &mut dyn Session) -> Result<VersionVector, SyncError> {
+        let Some(msg) = session.recv().await? else {
+            return Err(SyncError::Transport(crate::error::TransportError::Closed));
+        };
+        match msg {
+            SyncMsg::Hello { proto_ver, vv, .. } => {
+                if proto_ver != SYNC_PROTO_VERSION {
+                    return Err(SyncError::ProtocolMismatch {
+                        local: SYNC_PROTO_VERSION,
+                        remote: proto_ver,
+                    });
+                }
+                Ok(vv)
+            }
+            _ => Err(SyncError::Codec(
+                "expected Hello during handshake".to_owned(),
+            )),
+        }
+    }
+
+    async fn send_missing_ops(
+        &self,
+        session: &mut dyn Session,
+        remote_vv: &VersionVector,
+    ) -> Result<(), SyncError> {
+        let mut cursor_vv = remote_vv.entries.clone();
+        loop {
+            let batch = self
+                .inner
+                .store
+                .ops_since(&cursor_vv, MAX_OPS_BATCH_COUNT, MAX_OPS_BATCH_BYTES)
+                .await?;
+
+            if batch.is_empty() {
+                session
+                    .send(SyncMsg::Ops {
+                        ops: Vec::new(),
+                        has_more: false,
+                    })
+                    .await?;
+                break;
+            }
+
+            let mut envelopes = Vec::with_capacity(batch.len());
+            for stored in &batch {
+                let slot = cursor_vv.entry(stored.origin).or_insert(0);
+                if stored.seq > *slot {
+                    *slot = stored.seq;
+                }
+                match OpEnvelope::decode(&stored.payload) {
+                    Ok(env) => envelopes.push(env),
+                    Err(err) => {
+                        tracing::warn!(origin = %stored.origin, seq = stored.seq, error = %err, "failed to decode stored op");
+                    }
+                }
+            }
+
+            let probe = self
+                .inner
+                .store
+                .ops_since(&cursor_vv, 1, MAX_OPS_BATCH_BYTES)
+                .await?;
+            let has_more = !probe.is_empty();
+            session
+                .send(SyncMsg::Ops {
+                    ops: envelopes,
+                    has_more,
+                })
+                .await?;
+            if !has_more {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    async fn recv_ops_batches(
+        &self,
+        session: &mut dyn Session,
+        allow_recv: bool,
+    ) -> Result<usize, SyncError> {
+        const MAX_DEFERRED_UNTRUSTED: usize = 4096;
+
+        let mut applied = 0usize;
+        // 同一轮 catchup 中，新加入设备 C 的 Op 可能按 origin_device 字典序排在
+        // A 签发的 `DeviceAdded(C)` 之前到达；暂存待本轮结束后做不动点重试。
+        let mut deferred_untrusted: Vec<OpEnvelope> = Vec::new();
+        loop {
+            let Some(msg) = session.recv().await? else {
+                return Err(SyncError::Transport(crate::error::TransportError::Closed));
+            };
+            match msg {
+                SyncMsg::Ops { ops, has_more } => {
+                    if allow_recv {
+                        for env in ops {
+                            match self.apply_envelope(env.clone(), current_unix_ms()).await {
+                                Ok(ApplyOutcome::Applied) => applied += 1,
+                                Ok(ApplyOutcome::AlreadyApplied | ApplyOutcome::Buffered) => {}
+                                Err(SyncError::UntrustedDevice(_))
+                                    if deferred_untrusted.len() < MAX_DEFERRED_UNTRUSTED =>
+                                {
+                                    deferred_untrusted.push(env);
+                                }
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "rejected remote op during catchup");
+                                }
+                            }
+                        }
+                    }
+                    if !has_more {
+                        break;
+                    }
+                }
+                _ => {
+                    return Err(SyncError::Codec(
+                        "expected Ops message during catchup".to_owned(),
+                    ));
+                }
+            }
+        }
+
+        // 不动点重试：若本轮新接收的签名 `DeviceAdded` 信任了新成员（含多层传递），
+        // 立即重放先前因尚未信任而被延后的 Op；仍不可信的 Op 在循环结束后丢弃。
+        while !deferred_untrusted.is_empty() {
+            let mut next_deferred = Vec::new();
+            let mut progressed = false;
+            for env in deferred_untrusted {
+                match self.apply_envelope(env.clone(), current_unix_ms()).await {
+                    Ok(ApplyOutcome::Applied) => {
+                        applied += 1;
+                        progressed = true;
+                    }
+                    Ok(ApplyOutcome::AlreadyApplied | ApplyOutcome::Buffered) => {
+                        progressed = true;
+                    }
+                    Err(SyncError::UntrustedDevice(_)) => {
+                        next_deferred.push(env);
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "rejected deferred remote op during catchup");
+                    }
+                }
+            }
+            if !progressed {
+                if !next_deferred.is_empty() {
+                    tracing::warn!(
+                        count = next_deferred.len(),
+                        "dropped untrusted remote ops after catchup"
+                    );
+                }
+                break;
+            }
+            deferred_untrusted = next_deferred;
+        }
+
+        Ok(applied)
+    }
+
+    async fn fetch_missing_blobs_from(
+        &self,
+        transport: &Arc<dyn Transport>,
+        peer: DeviceId,
+    ) -> Result<(), SyncError> {
+        let missing = self.inner.store.missing_blobs(32).await?;
+        for (hash, size) in missing {
+            if size > AUTO_FETCH_BLOB_MAX_BYTES {
+                continue;
+            }
+            match transport.fetch_blob(peer, hash).await {
+                Ok(bytes) => {
+                    if let Err(err) = self.inner.store.put_blob(hash, bytes).await {
+                        tracing::warn!(hash = %hash, error = %err, "fetched blob failed verification or write");
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(peer = %peer, hash = %hash, error = %err, "peer did not have missing blob");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn append_and_broadcast_local_op(
+        &self,
+        hlc: Hlc,
+        op: Op,
+    ) -> Result<OpEnvelope, SyncError> {
+        let _guard = self.inner.local_append_lock.lock().await;
+        let origin = self.local_id();
+        let current_vv = self.inner.store.version_vector().await?;
+        let expected_seq = current_vv.get(&origin).copied().unwrap_or(0) + 1;
+        let env = OpEnvelope {
+            origin,
+            seq: expected_seq,
+            hlc,
+            op,
+        };
+        let encoded = env.encode()?;
+        let _actual_seq = self
+            .inner
+            .store
+            .append_local_op(origin, hlc, encoded)
+            .await?;
+        let _ = self.inner.local_op_tx.send(env.clone());
+        self.inner.wake_notify.notify_waiters();
+        Ok(env)
+    }
+
+    async fn verify_envelope_trust(&self, env: &OpEnvelope) -> Result<(), SyncError> {
+        if env.origin == self.local_id() {
+            return Ok(());
+        }
+
+        match &env.op {
+            Op::DeviceAdded {
+                device,
+                signer,
+                signature,
+            } => {
+                if !self.is_peer_trusted(*signer).await? {
+                    return Err(SyncError::UntrustedDevice(*signer));
+                }
+                if !verify_device_added(*signer, device, env.hlc, signature) {
+                    return Err(SyncError::InvalidSignature(*signer));
+                }
+                Ok(())
+            }
+            Op::DeviceRemoved {
+                device_id,
+                signer,
+                signature,
+            } => {
+                if !self.is_peer_trusted(*signer).await? {
+                    return Err(SyncError::UntrustedDevice(*signer));
+                }
+                if !verify_device_removed(*signer, *device_id, env.hlc, signature) {
+                    return Err(SyncError::InvalidSignature(*signer));
+                }
+                Ok(())
+            }
+            Op::ClipAdded { .. } | Op::MetaSet { .. } => {
+                if !self.is_peer_trusted(env.origin).await? {
+                    return Err(SyncError::UntrustedDevice(env.origin));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    async fn apply_in_order(&self, env: OpEnvelope, now_ms: u64) -> Result<(), SyncError> {
+        let raw_bytes = env.encode()?;
+        let mut universal_payload: Option<(ContentHash, Vec<Format>, Hlc)> = None;
+
+        let mutation = match &env.op {
+            Op::ClipAdded {
+                id,
+                content_hash,
+                origin_device,
+                created_hlc,
+                kind,
+                preview_text,
+                source_app,
+                total_size,
+                formats,
+            } => {
+                let mut remote_formats = Vec::with_capacity(formats.len());
+                let mut inline_formats = Vec::new();
+                for f in formats {
+                    match f {
+                        FormatManifest::Inline { mime, bytes } => {
+                            inline_formats.push(Format::new(mime.clone(), bytes.clone()));
+                            remote_formats.push(RemoteFormat::Inline {
+                                mime: mime.clone(),
+                                bytes: bytes.clone(),
+                            });
+                        }
+                        FormatManifest::Blob { mime, hash, size } => {
+                            remote_formats.push(RemoteFormat::BlobRef {
+                                mime: mime.clone(),
+                                hash: *hash,
+                                size: *size,
+                            });
+                        }
+                    }
+                }
+                if !inline_formats.is_empty() {
+                    universal_payload = Some((*content_hash, inline_formats, *created_hlc));
+                }
+                RemoteOpMutation::ClipAdded {
+                    id: *id,
+                    content_hash: *content_hash,
+                    origin_device: *origin_device,
+                    created_hlc: *created_hlc,
+                    kind: *kind,
+                    preview_text: preview_text.clone(),
+                    source_app: source_app.clone(),
+                    total_size: *total_size,
+                    formats: remote_formats,
+                }
+            }
+            Op::MetaSet {
+                clip_id,
+                field,
+                value,
+            } => RemoteOpMutation::MetaSet {
+                clip_id: *clip_id,
+                field: field.as_str().to_owned(),
+                value: value.clone(),
+                hlc: env.hlc,
+                device: env.origin,
+            },
+            Op::DeviceAdded { device, signer, .. } => RemoteOpMutation::DeviceAdded {
+                device: DeviceRecord {
+                    device_id: device.device_id,
+                    name: device.name.clone(),
+                    platform: device.platform.clone(),
+                    trusted: true,
+                    sync_mode: SyncMode::Both,
+                    added_by: Some(*signer),
+                    added_hlc: Some(env.hlc),
+                    last_seen_ms: Some(now_ms),
+                },
+            },
+            Op::DeviceRemoved { device_id, .. } => RemoteOpMutation::DeviceRemoved {
+                device_id: *device_id,
+            },
+        };
+
+        let applied = self
+            .inner
+            .store
+            .apply_remote_op(env.origin, env.seq, env.hlc, raw_bytes, mutation)
+            .await?;
+
+        // 推进本地混合逻辑时钟（即使时钟漂移超出默认窗口也不阻塞数据应用）
+        {
+            let mut clock = self
+                .inner
+                .clock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = clock.observe(env.hlc, now_ms);
+        }
+
+        match applied {
+            AppliedRemoteOp::AlreadyApplied => {}
+            AppliedRemoteOp::ClipInserted { summary, .. } => {
+                let _ = self.inner.event_tx.send(SyncEvent::RemoteClipArrived {
+                    summary,
+                    merged: false,
+                });
+                self.maybe_emit_universal_clipboard(universal_payload, now_ms);
+            }
+            AppliedRemoteOp::ClipMerged { summary } => {
+                let _ = self.inner.event_tx.send(SyncEvent::RemoteClipArrived {
+                    summary,
+                    merged: true,
+                });
+            }
+            AppliedRemoteOp::MetaApplied {
+                clip_id, won: true, ..
+            } => {
+                if let Op::MetaSet { field, value, .. } = env.op {
+                    let _ = self.inner.event_tx.send(SyncEvent::RemoteMetaApplied {
+                        clip_id,
+                        field,
+                        value,
+                    });
+                }
+            }
+            AppliedRemoteOp::MetaApplied { won: false, .. } => {}
+            AppliedRemoteOp::DeviceAdded(_) | AppliedRemoteOp::DeviceRemoved(_) => {
+                let _ = self.inner.event_tx.send(SyncEvent::DeviceListChanged);
+                self.inner.wake_notify.notify_waiters();
+            }
+        }
+
+        Ok(())
+    }
+
+    fn maybe_emit_universal_clipboard(
+        &self,
+        payload: Option<(ContentHash, Vec<Format>, Hlc)>,
+        now_ms: u64,
+    ) {
+        let cfg = self.config();
+        if !cfg.universal_clipboard {
+            return;
+        }
+        let Some((content_hash, formats, created_hlc)) = payload else {
+            return;
+        };
+        let age_ms = now_ms.saturating_sub(created_hlc.physical_ms());
+        if age_ms <= cfg.universal_clipboard_window_ms {
+            let _ = self
+                .inner
+                .event_tx
+                .send(SyncEvent::UniversalClipboardWrite {
+                    content_hash,
+                    formats,
+                });
+        }
+    }
+
+    async fn is_peer_trusted(&self, peer: DeviceId) -> Result<bool, SyncError> {
+        if peer == self.local_id() {
+            return Ok(true);
+        }
+        Ok(self
+            .inner
+            .store
+            .get_device(peer)
+            .await?
+            .is_some_and(|d| d.trusted))
+    }
+
+    async fn peer_allows_send(&self, peer: DeviceId) -> Result<bool, SyncError> {
+        Ok(self
+            .inner
+            .store
+            .get_device(peer)
+            .await?
+            .is_some_and(|d| d.trusted && d.sync_mode.allows_send()))
+    }
+
+    async fn peer_allows_recv(&self, peer: DeviceId) -> Result<bool, SyncError> {
+        Ok(self
+            .inner
+            .store
+            .get_device(peer)
+            .await?
+            .is_some_and(|d| d.trusted && d.sync_mode.allows_recv()))
+    }
+
+    fn tick_clock(&self, now_ms: u64) -> Result<Hlc, SyncError> {
+        let mut clock = self
+            .inner
+            .clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        clock
+            .tick(now_ms)
+            .map_err(|e| SyncError::Clock(e.to_string()))
+    }
+
+    fn set_peer_state(&self, peer: DeviceId, state: PeerConnectionState) {
+        let changed = {
+            let mut map = self
+                .inner
+                .peer_states
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let prev = map.insert(peer, state);
+            prev != Some(state)
+        };
+        if changed {
+            let _ = self
+                .inner
+                .event_tx
+                .send(SyncEvent::PeerStateChanged { peer, state });
+        }
+    }
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}

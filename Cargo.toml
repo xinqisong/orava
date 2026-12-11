@@ -4,6 +4,8 @@ members = [
     "crates/orava-core",
     "crates/orava-store",
     "crates/orava-platform",
+    "crates/orava-sync",
+    "crates/orava-net",
     "app/src-tauri",
 ]
 
@@ -15,16 +17,25 @@ rust-version = "1.100"
 
 [workspace.dependencies]
 orava-core = { path = "crates/orava-core" }
-orava-store = { path = "crates/orava-store" }
+orava-net = { path = "crates/orava-net" }
 orava-platform = { path = "crates/orava-platform" }
+orava-store = { path = "crates/orava-store" }
+orava-sync = { path = "crates/orava-sync" }
 
 anyhow = "1.0"
 blake3 = "1.8"
 clipboard-rs = "0.3"
+ed25519-dalek = { version = "3.0", features = ["rand_core"] }
+hmac = "0.13"
+iroh = "1.7"
+keyring = "4.2"
+postcard = { version = "1.2", features = ["alloc"] }
 proptest = "1.12"
+rand = "0.10"
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.11"
 specta = { version = "=2.0.0-rc.29", features = ["derive"] }
 specta-typescript = "0.0.16"
 tauri = { version = "2.13", features = ["macos-private-api", "tray-icon"] }
