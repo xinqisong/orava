@@ -23,8 +23,8 @@ flowchart LR
 | crate | 职责 | 依赖 |
 | --- | --- | --- |
 | `orava-core` | 领域模型：Clip / Format / Device / Op、HLC 时钟、ID 生成；纯逻辑，无 IO | — |
-| `orava-store` | SQLite schema、迁移、操作日志、版本向量查询、内容寻址的 Blob 目录、FTS5 | core |
-| `orava-sync` | 同步引擎：握手、差量计算、批量发送、实时推送、应用远端 Op、防回环；**只依赖 `Transport` trait** | core, store |
+| `orava-store` | SQLite schema、迁移、操作日志、版本向量查询、内容寻址的 Blob 目录、搜索（FTS5 + nucleo） | core |
+| `orava-sync` | 同步引擎：握手、差量计算、批量发送、实时推送、应用远端 Op、防回环；**定义 `Transport` trait，网络只通过它访问** | core, store |
 | `orava-net` | `Transport` 的 iroh 实现：Endpoint、局域网发现、中继、配对协议、blob 传输 | sync（trait） |
 | `orava-mailbox` | `Transport` 的 WebDAV/S3 实现（第三阶段） | sync（trait） |
 | `orava-platform` | 各平台的剪贴板监听、写回、回贴 | core |
@@ -52,6 +52,7 @@ trait Session {
 - 本机拥有的进度 = 每个来源设备的最大 seq，也就是**版本向量**，例如 `{A:120, B:87, C:5}`。
 - 两台设备交换版本向量，就能精确知道彼此缺哪些 Op。Op 会被**转发传递**：A 和 C 从没直连过，也能通过 B 最终收敛。
 - 剪贴记录本体不可变，可变字段用 **LWW 寄存器**（HLC 时间戳大的胜出，相同时比较 device_id），不需要上完整的 CRDT。
+- 再次复制已有内容时，不新增记录，而是写一条 `MetaSet{touched}`，让它在所有设备上都排到最前面（decisions.md 第 11 条）。
 
 ### 2.2 表结构
 
@@ -75,9 +76,11 @@ CREATE TABLE clips (
   kind          TEXT NOT NULL,         -- text | html | rtf | image | files | color | link
   preview_text  TEXT,                  -- 截断的纯文本，用于列表和搜索
   source_app    TEXT,
-  total_size    INTEGER
+  total_size    INTEGER,
+  sort_hlc      INTEGER NOT NULL       -- 本地派生列，不同步：= max(created_hlc, touched 的 hlc)，列表按它倒序
 );
 CREATE INDEX clips_hash ON clips(content_hash);
+CREATE INDEX clips_sort ON clips(sort_hlc DESC);
 
 -- 一条记录的多种格式（text/plain、text/html、image/png ...）
 CREATE TABLE clip_formats (
@@ -97,7 +100,7 @@ CREATE TABLE blobs (
 
 -- 可变元数据：LWW 寄存器
 CREATE TABLE clip_meta (
-  clip_id BLOB, field TEXT,            -- pinned | deleted | tags | title | board
+  clip_id BLOB, field TEXT,            -- pinned | deleted | touched | tags | title | board
   value   BLOB, hlc INTEGER, device BLOB,
   PRIMARY KEY (clip_id, field)
 );
@@ -118,7 +121,7 @@ CREATE VIRTUAL TABLE clips_fts USING fts5(preview_text, content='clips', tokeniz
 ```rust
 enum Op {
     ClipAdded     { header: ClipHeader, formats: Vec<FormatManifest> }, // 小内容内联，大内容只带哈希
-    MetaSet       { clip_id: Uuid, field: MetaField, value: Bytes },  // 置顶 / 删除 / 标签 ...
+    MetaSet       { clip_id: Uuid, field: MetaField, value: Bytes },  // 置顶 / 删除 / 最后使用时间 / 标签 ...
     DeviceAdded   { device: DeviceInfo, sig: Signature },             // 成员变更，由已信任设备签名
     DeviceRemoved { device_id: DeviceId, sig: Signature },
 }

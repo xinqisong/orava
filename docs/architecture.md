@@ -10,7 +10,7 @@
 | 高性能 | 热键到窗口可见 < 100 ms；1 万条中搜索 < 16 ms；文本从捕获到入库 < 50 ms | 面板预先创建好并隐藏；搜索在 Rust 端做；图片走自定义协议，不走 IPC |
 | 富文本 | HTML / RTF 原样预览 | 预览放在 WebView 的沙箱 iframe 里；入库前在 Rust 端清洗 |
 | 跨平台 | Win / macOS / Linux（X11 + Wayland） | 平台差异限定在适配层里，核心代码不出现 `#[cfg(target_os)]` |
-| 可演进 | 后续加同步、CLI、MCP、移动端 | 六边形架构：领域层只依赖端口（trait），外部能力做成可替换的适配器 |
+| 可演进 | 后续加同步、CLI、MCP、移动端 | 六边形架构：领域层是纯逻辑；会变的外部能力（平台、传输）定义成端口（trait），做成可替换的适配器 |
 
 ## 2. 分层架构
 
@@ -27,17 +27,16 @@ flowchart TB
   subgraph APP["应用层 · app crate"]
     UC["用例：捕获 / 搜索 / 回贴 / 置顶 / 配对"]
   end
-  subgraph CORE["领域层 · orava-core（纯逻辑，只定义接口）"]
+  subgraph CORE["领域层 · orava-core（纯逻辑 + 平台端口）"]
     D["Clip / Op / 去重 / 敏感策略 / HLC"]
   end
-  subgraph AD["适配层（接口的具体实现）"]
+  subgraph AD["适配层"]
     PL["orava-platform：Win / Mac / X11 / Wayland"]
-    ST["orava-store：SQLite + Blob"]
-    SE["orava-search：FTS5 + nucleo"]
+    ST["orava-store：SQLite + Blob + 搜索"]
     SY["orava-sync + orava-net：iroh"]
   end
   UI --> IPC --> APP --> CORE
-  AD -. "实现接口" .-> CORE
+  AD -. "依赖" .-> CORE
 ```
 
 | 层 | 内容 |
@@ -45,20 +44,20 @@ flowchart TB
 | 表现层（React 19，WebView） | 主面板（搜索 / 筛选 / 卡片列表）、富文本预览（沙箱 iframe）、设置窗口、设备与配对；zustand 状态；shadcn + Tailwind v4 + tokens |
 | 接口层（Tauri IPC） | Commands（请求 / 响应）、Events（Rust 向前端推送）、`orava://` 自定义协议（图片、缩略图、HTML）、tauri-specta 生成 TS 类型 |
 | 应用层（app crate） | 用例编排：CaptureClip、SearchClips、PasteClip、UpdateMeta、PairDevice；事件总线；窗口与热键管理 |
-| 领域层（orava-core） | Clip / Format / Device / Op、规范化与去重、敏感内容策略、保留策略、HLC、端口（trait）定义；纯逻辑，不做 IO |
-| 适配层 | orava-platform、orava-store、orava-search、orava-sync / orava-net、orava-mailbox |
+| 领域层（orava-core） | Clip / Format / Device / Op、规范化与去重、敏感内容策略、保留策略、HLC、平台端口（trait）定义；纯逻辑，不做 IO |
+| 适配层 | orava-platform、orava-store（含搜索）、orava-sync / orava-net、orava-mailbox |
 
-依赖方向只允许从上往下、从外往里。适配层依赖领域层定义的 trait，领域层不依赖任何适配层。只有 `app` crate 知道所有具体实现，并负责把它们组装起来。
+依赖方向只允许从上往下、从外往里：适配层依赖领域层，领域层不依赖任何适配层。只有 `app` crate 知道所有具体实现，并负责把它们组装起来。各模块的具体接口见 [code-architecture.md](./code-architecture.md)。
 
-### 端口（领域层定义的 trait）
+### 端口
+
+只在有两个以上实现（含测试替身）的地方定义 trait。存储和搜索只有 SQLite 一个实现，`orava-store` 直接提供具体的 `Store` 类型，不定义端口（见 decisions.md 第 11 条）。
 
 ```rust
-trait ClipboardWatcher { fn start(&self, tx: Sender<RawClip>) -> Result<WatchHandle>; }   // 监听剪贴板变化
-trait ClipboardWriter  { fn write(&self, formats: &[Format]) -> Result<()>; }            // 写入系统剪贴板
-trait Paster           { fn remember_target(&self); fn paste_into_target(&self) -> Result<()>; } // 记住目标窗口并回贴
-trait ClipRepo         { fn insert(..); fn get(..); fn page(..); fn set_meta(..); }       // 剪贴记录存取
-trait BlobStore        { fn put(&self, bytes) -> Hash; fn open(&self, Hash) -> Reader; } // 大对象存取
-trait SearchIndex      { fn query(&self, q: &Query) -> Vec<ClipId>; }                    // 搜索
+// 平台端口：定义在 orava-core，由 orava-platform 的各平台实现和测试用的 FakeClipboard 实现
+trait ClipboardSource { fn watch(&self, tx: Sender<RawClip>) -> Result<WatchHandle>; }      // 监听剪贴板变化
+trait ClipboardSink   { fn write(&self, formats: &[Format]) -> Result<()>; }               // 写入系统剪贴板
+trait Paster          { fn remember_target(&self); fn paste_into_target(&self) -> Result<()>; } // 记住目标窗口并回贴
 ```
 
 `Transport` 不是领域层的端口：只有同步引擎用到它，core 不应该知道网络。它定义在 `orava-sync` 里，由 `orava-net`（iroh）和 `orava-mailbox`（WebDAV / S3）实现，见 [sync-design.md](./sync-design.md)。
@@ -151,11 +150,10 @@ Wayland 下"记住目标窗口并自动回贴"受合成器限制。兜底方案�
 orava/
 ├─ Cargo.toml                 # workspace
 ├─ crates/
-│  ├─ orava-core/             # 领域模型 + 端口 trait（无 IO）
-│  ├─ orava-store/            # SQLite + Blob
-│  ├─ orava-search/           # FTS5 + nucleo
+│  ├─ orava-core/             # 领域模型 + 纯逻辑 + 平台端口 trait（无 IO）
+│  ├─ orava-store/            # SQLite + Blob + 搜索（FTS5 + nucleo）
 │  ├─ orava-platform/         # windows/ macos/ x11/ wayland/
-│  ├─ orava-sync/             # 同步引擎（只依赖 Transport）
+│  ├─ orava-sync/             # 同步引擎（网络只通过 Transport）
 │  ├─ orava-net/              # iroh 传输
 │  ├─ orava-mailbox/          # 离线信箱：WebDAV / S3 传输（P3）
 │  └─ orava-cli/              # 命令行工具（后续）

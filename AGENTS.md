@@ -10,6 +10,8 @@
 
 - 架构总览：[docs/architecture.md](./docs/architecture.md)
 - 同步设计：[docs/sync-design.md](./docs/sync-design.md)
+- 代码架构与模块接口：[docs/code-architecture.md](./docs/code-architecture.md)
+- 界面设计：[docs/ui-design.md](./docs/ui-design.md)
 - 关键决策与理由：[docs/decisions.md](./docs/decisions.md)（含市场调研结论、技术选型取舍）
 
 ## 一、工程原则
@@ -97,11 +99,10 @@ Tauri 2、Rust（stable，edition 2024）、React 19、TypeScript（strict）、
 
 ```text
 crates/
-├── orava-core/      领域模型 + 端口 trait；纯逻辑，不做 IO，不依赖其他 crate
-├── orava-store/     SQLite + Blob 目录
-├── orava-search/    FTS5 + nucleo
+├── orava-core/      领域模型 + 纯逻辑规则 + 平台端口 trait；不做 IO，不依赖其他 workspace crate
+├── orava-store/     SQLite + Blob 目录 + 搜索（FTS5 + nucleo）
 ├── orava-platform/  windows/ macos/ x11/ wayland/
-├── orava-sync/      同步引擎；定义 Transport trait，并且只依赖它
+├── orava-sync/      同步引擎；定义 Transport trait，网络只通过它访问
 ├── orava-net/       iroh 实现的 Transport
 └── orava-mailbox/   WebDAV / S3 实现的 Transport（离线信箱，P3）
 app/
@@ -115,7 +116,8 @@ app/
     └── styles/      globals.css、tokens.css
 ```
 
-- **依赖方向**：`orava-core` 不依赖任何 crate；适配层只依赖 `orava-core` 的 trait；只有 `app` 知道全部具体实现，并负责组装。
+- **依赖方向**：`orava-core` 不依赖其他 workspace crate；`orava-store`、`orava-platform` 只依赖 `orava-core`；`orava-sync` 依赖 core 和 store；只有 `app` 知道全部具体实现，并负责组装。
+- **只在真的会变的地方抽 trait**：一个接口有两个以上实现（含测试替身）才定义 trait，目前只有平台端口和 `Transport`。只有一个实现时直接用具体类型，测试也直接测真实实现（例如临时目录里的 SQLite）。
 - **平台差异只放在 `orava-platform`**，其他 crate 中不出现 `#[cfg(target_os = ...)]`。
 - **`unsafe` 只允许出现在 `orava-platform`**，每处都要写 `// SAFETY:` 注释说明为什么安全。
 - **SQLite 只有一个写连接**（单写线程），读走连接池。表结构变更必须写迁移脚本，不允许修改已发布的迁移。

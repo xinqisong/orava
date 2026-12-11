@@ -72,3 +72,12 @@ Kopio 是芬兰语的"复制"，和 Kettu（芬兰语"狐狸"）是同一种命�
 - **已知风险，接受**：ORAVA 是斯洛伐克的一个消费电子和家电品牌，在中东欧经营，注册的商标类别包括第 9 类（含计算机软件）。以后在欧洲正式发行、上架应用商店或注册商标前，要先查 EUIPO / WIPO 商标库，必要时咨询律师。另外，搜索"Orava"时排在前面的是斯洛伐克的奥拉瓦地区和这个电器品牌，推广时用"Orava clipboard"这样的组合词。
 - 改动范围：crate 前缀 `kopio-*` → `orava-*`，自定义协议 `kopio://` → `orava://`，开发版数据目录 `Kopio Dev` → `Orava Dev`，GitHub 仓库改为 `xinqisong/orava`。
 - 第 1–9 条正文按规定保留原文，其中的 Kopio / `kopio-*` 一律对应现在的 Orava / `orava-*`。
+
+## 11. 模块边界调整（2026-12-11）
+
+详见 [code-architecture.md](./code-architecture.md)。
+
+- **只在真的会变的地方抽 trait**：一个接口有两个以上实现（含测试替身）才定义 trait。目前只有平台端口（`ClipboardSource` / `ClipboardSink` / `Paster`，四个平台 + 测试替身）和 `Transport`（iroh、离线信箱、内存实现）。
+- **存储和搜索不定义端口**：取消 architecture.md 初稿里的 `ClipRepo` / `BlobStore` / `SearchIndex`，`orava-store` 直接提供具体的 `Store` 类型；测试用临时目录里的真实 SQLite。
+- **`orava-search` 并入 `orava-store`**：FTS5 索引和剪贴记录在同一个数据库、同一个事务里更新，共用读连接池；拆开反而要跨 crate 传递连接和事务。以后搜索逻辑变重再拆。
+- **"最后使用时间"作为可同步的可变字段**：再次复制已有内容时写 `clip_meta` 的 `touched` 字段（LWW，产生 `MetaSet` Op），多台设备上的排序一致；`clips` 表加本地派生列 `sort_hlc` 供分页查询走索引，不同步。
