@@ -1,0 +1,18 @@
+[package]
+name = "orava-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+orava-core = { workspace = true }
+
+# 仅允许在 orava-platform 内按需启用 unsafe：覆盖 workspace 的 forbid 为 deny，
+# 具体用到的模块再显式 #[allow(unsafe_code)] 并附 // SAFETY: 说明。
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
