@@ -6,10 +6,23 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+clipboard-rs = { workspace = true }
 orava-core = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 # 仅允许在 orava-platform 内按需启用 unsafe：覆盖 workspace 的 forbid 为 deny，
-# 具体用到的模块再显式 #[allow(unsafe_code)] 并附 // SAFETY: 说明。
+# 具体用到的平台模块再显式 #[allow(unsafe_code)] 并附 // SAFETY: 说明。
 [lints.rust]
 unsafe_code = "deny"
 
