@@ -23,15 +23,15 @@
   --text-tertiary: oklch(0.52 0.01 60);
 
   /* 3.2 品牌色：栗红橙 */
-  --accent: oklch(0.6 0.16 45);
-  --accent-hover: oklch(0.55 0.16 45);
+  --accent: oklch(0.58 0.16 45);
+  --accent-hover: oklch(0.53 0.16 45);
   --accent-fg: oklch(1 0 0);
   --accent-soft: oklch(0.6 0.16 45 / 0.12);
   --focus-ring: var(--accent);
 
   /* 3.3 语义色 */
   --success: oklch(0.58 0.13 150);
-  --warning: oklch(0.7 0.15 80);
+  --warning: oklch(0.65 0.15 80);
   --danger: oklch(0.56 0.2 22);
 
   /* 3.4 内容类型色（仅用于卡片左上角类型图标） */
@@ -119,7 +119,7 @@
     --border-strong: oklch(1 0 0 / 0.16);
     --text-primary: oklch(0.95 0.005 70);
     --text-secondary: oklch(0.76 0.008 70);
-    --text-tertiary: oklch(0.64 0.008 70);
+    --text-tertiary: oklch(0.67 0.008 70);
 
     /* 3.2 品牌色：栗红橙 */
     --accent: oklch(0.72 0.14 50);
@@ -163,7 +163,7 @@
   --border-strong: oklch(1 0 0 / 0.16);
   --text-primary: oklch(0.95 0.005 70);
   --text-secondary: oklch(0.76 0.008 70);
-  --text-tertiary: oklch(0.64 0.008 70);
+  --text-tertiary: oklch(0.67 0.008 70);
 
   /* 3.2 品牌色：栗红橙 */
   --accent: oklch(0.72 0.14 50);
