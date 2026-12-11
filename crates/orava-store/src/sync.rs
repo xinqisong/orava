@@ -1,0 +1,721 @@
+//! 同步所需的持久化原语：操作日志（`oplog`）、版本向量、可信设备表、远端 Op 幂等事务与按需 Blob 写入。
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::str::FromStr;
+
+use orava_core::{ClipId, ClipSummary, ContentHash, DeviceId, Hlc, Kind, compare_lww};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
+
+use crate::blobs;
+use crate::error::StoreError;
+use crate::{parse_hash, row_to_summary};
+
+/// 单台设备的同步方向模式（见 sync-design.md §2.2）。
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SyncMode {
+    #[default]
+    Both,
+    Send,
+    Recv,
+    Off,
+}
+
+impl SyncMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Both => "both",
+            Self::Send => "send",
+            Self::Recv => "recv",
+            Self::Off => "off",
+        }
+    }
+
+    pub const fn allows_send(self) -> bool {
+        matches!(self, Self::Both | Self::Send)
+    }
+
+    pub const fn allows_recv(self) -> bool {
+        matches!(self, Self::Both | Self::Recv)
+    }
+}
+
+impl FromStr for SyncMode {
+    type Err = StoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "both" => Ok(Self::Both),
+            "send" => Ok(Self::Send),
+            "recv" => Ok(Self::Recv),
+            "off" => Ok(Self::Off),
+            other => Err(StoreError::Corrupted(format!("unknown sync_mode: {other}"))),
+        }
+    }
+}
+
+/// 持久化在 `devices` 表中的设备记录。
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DeviceRecord {
+    pub device_id: DeviceId,
+    pub name: String,
+    pub platform: String,
+    pub trusted: bool,
+    pub sync_mode: SyncMode,
+    pub added_by: Option<DeviceId>,
+    pub added_hlc: Option<Hlc>,
+    pub last_seen_ms: Option<u64>,
+}
+
+/// `oplog` 表中的单条持久化操作日志。
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct StoredOp {
+    pub origin: DeviceId,
+    pub seq: u64,
+    pub hlc: Hlc,
+    pub payload: Vec<u8>,
+}
+
+/// 远端同步到达的单个格式清单项（小内容内联，大内容仅带哈希等待按需拉取）。
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum RemoteFormat {
+    Inline {
+        mime: String,
+        bytes: Vec<u8>,
+    },
+    BlobRef {
+        mime: String,
+        hash: ContentHash,
+        size: u64,
+    },
+}
+
+/// 远端 Op 对本地数据库施加的领域变更，由 `Store::apply_remote_op` 在同一事务中连同 `oplog` 原子落库。
+#[derive(Debug, Clone)]
+pub enum RemoteOpMutation {
+    ClipAdded {
+        id: ClipId,
+        content_hash: ContentHash,
+        origin_device: DeviceId,
+        created_hlc: Hlc,
+        kind: Kind,
+        preview_text: String,
+        source_app: Option<String>,
+        total_size: u64,
+        formats: Vec<RemoteFormat>,
+    },
+    MetaSet {
+        clip_id: ClipId,
+        field: String,
+        value: Vec<u8>,
+        hlc: Hlc,
+        device: DeviceId,
+    },
+    DeviceAdded {
+        device: DeviceRecord,
+    },
+    DeviceRemoved {
+        device_id: DeviceId,
+    },
+}
+
+/// 远端 Op 应用结果。
+#[derive(Debug, Clone)]
+pub enum AppliedRemoteOp {
+    AlreadyApplied,
+    ClipInserted {
+        summary: ClipSummary,
+        missing_blobs: Vec<ContentHash>,
+    },
+    ClipMerged {
+        summary: ClipSummary,
+    },
+    MetaApplied {
+        clip_id: ClipId,
+        field: String,
+        won: bool,
+    },
+    DeviceAdded(DeviceId),
+    DeviceRemoved(DeviceId),
+}
+
+pub(crate) fn exec_append_local_op(
+    conn: &mut Connection,
+    origin: DeviceId,
+    hlc: Hlc,
+    payload: &[u8],
+) -> Result<u64, StoreError> {
+    let tx = conn.transaction()?;
+    let max_seq: Option<i64> = tx.query_row(
+        "SELECT MAX(seq) FROM oplog WHERE origin_device = ?1",
+        params![origin.as_bytes().as_slice()],
+        |row| row.get(0),
+    )?;
+    let next_seq = u64::try_from(max_seq.unwrap_or(0))
+        .unwrap_or(0)
+        .saturating_add(1);
+    tx.execute(
+        "INSERT INTO oplog (origin_device, seq, hlc, op) VALUES (?1, ?2, ?3, ?4)",
+        params![
+            origin.as_bytes().as_slice(),
+            i64::try_from(next_seq).unwrap_or(i64::MAX),
+            hlc.to_i64(),
+            payload,
+        ],
+    )?;
+    tx.commit()?;
+    Ok(next_seq)
+}
+
+pub(crate) fn exec_apply_remote_op(
+    conn: &mut Connection,
+    blobs_dir: &Path,
+    origin: DeviceId,
+    seq: u64,
+    hlc: Hlc,
+    raw_op: &[u8],
+    mutation: RemoteOpMutation,
+) -> Result<AppliedRemoteOp, StoreError> {
+    let tx = conn.transaction()?;
+
+    // 幂等检查：若 (origin, seq) 已存在直接跳过
+    let exists: bool = tx
+        .query_row(
+            "SELECT 1 FROM oplog WHERE origin_device = ?1 AND seq = ?2",
+            params![
+                origin.as_bytes().as_slice(),
+                i64::try_from(seq).unwrap_or(i64::MAX),
+            ],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if exists {
+        return Ok(AppliedRemoteOp::AlreadyApplied);
+    }
+
+    tx.execute(
+        "INSERT INTO oplog (origin_device, seq, hlc, op) VALUES (?1, ?2, ?3, ?4)",
+        params![
+            origin.as_bytes().as_slice(),
+            i64::try_from(seq).unwrap_or(i64::MAX),
+            hlc.to_i64(),
+            raw_op,
+        ],
+    )?;
+
+    let outcome = match mutation {
+        RemoteOpMutation::ClipAdded {
+            id,
+            content_hash,
+            origin_device,
+            created_hlc,
+            kind,
+            preview_text,
+            source_app,
+            total_size,
+            formats,
+        } => {
+            // 按 content_hash 查重（若同内容活跃记录已存在则合并并推进 sort_hlc）
+            let existing: Option<ClipSummary> = tx
+                .query_row(
+                    "SELECT c.id, c.kind, c.preview_text, c.source_app, c.created_hlc, c.sort_hlc, c.total_size,
+                            CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned
+                     FROM clips c
+                     LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
+                     LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
+                     WHERE c.content_hash = ?1 AND (dm.value IS NULL OR dm.value != X'01')
+                     ORDER BY c.sort_hlc DESC
+                     LIMIT 1",
+                    params![content_hash.as_bytes().as_slice()],
+                    row_to_summary,
+                )
+                .optional()?;
+
+            if let Some(mut summary) = existing {
+                let new_sort = summary.sort_hlc.max(created_hlc);
+                if new_sort > summary.sort_hlc {
+                    tx.execute(
+                        "UPDATE clips SET sort_hlc = ?1 WHERE id = ?2",
+                        params![new_sort.to_i64(), summary.id.as_bytes().as_slice()],
+                    )?;
+                    summary.sort_hlc = new_sort;
+                }
+                AppliedRemoteOp::ClipMerged { summary }
+            } else {
+                // 若此前已先到达过同一 clip_id 的 touched 元数据，sort_hlc 取较大值
+                let existing_touched: Option<i64> = tx
+                    .query_row(
+                        "SELECT hlc FROM clip_meta WHERE clip_id = ?1 AND field = 'touched'",
+                        params![id.as_bytes().as_slice()],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let sort_hlc = existing_touched
+                    .and_then(|raw| Hlc::from_i64(raw).ok())
+                    .map_or(created_hlc, |t| t.max(created_hlc));
+
+                tx.execute(
+                    "INSERT OR IGNORE INTO clips (
+                        id, content_hash, origin_device, created_hlc, kind,
+                        preview_text, source_app, total_size, sort_hlc
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        id.as_bytes().as_slice(),
+                        content_hash.as_bytes().as_slice(),
+                        origin_device.as_bytes().as_slice(),
+                        created_hlc.to_i64(),
+                        kind.as_str(),
+                        preview_text,
+                        source_app,
+                        i64::try_from(total_size).unwrap_or(i64::MAX),
+                        sort_hlc.to_i64(),
+                    ],
+                )?;
+
+                let mut missing_blobs = Vec::new();
+                for fmt in formats {
+                    match fmt {
+                        RemoteFormat::Inline { mime, bytes } => {
+                            let size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
+                            tx.execute(
+                                "INSERT OR REPLACE INTO clip_formats (clip_id, mime, inline, blob_hash, size)
+                                 VALUES (?1, ?2, ?3, NULL, ?4)",
+                                params![id.as_bytes().as_slice(), mime, bytes, size],
+                            )?;
+                        }
+                        RemoteFormat::BlobRef { mime, hash, size } => {
+                            let present_on_disk = blobs::blob_file_path(blobs_dir, &hash).is_file();
+                            let present_int = i64::from(present_on_disk);
+                            tx.execute(
+                                "INSERT INTO blobs (hash, size, present, refcount)
+                                 VALUES (?1, ?2, ?3, 1)
+                                 ON CONFLICT(hash) DO UPDATE SET
+                                   present = MAX(present, excluded.present),
+                                   refcount = refcount + 1",
+                                params![
+                                    hash.as_bytes().as_slice(),
+                                    i64::try_from(size).unwrap_or(i64::MAX),
+                                    present_int,
+                                ],
+                            )?;
+                            tx.execute(
+                                "INSERT OR REPLACE INTO clip_formats (clip_id, mime, inline, blob_hash, size)
+                                 VALUES (?1, ?2, NULL, ?3, ?4)",
+                                params![
+                                    id.as_bytes().as_slice(),
+                                    mime,
+                                    hash.as_bytes().as_slice(),
+                                    i64::try_from(size).unwrap_or(i64::MAX),
+                                ],
+                            )?;
+                            if !present_on_disk {
+                                missing_blobs.push(hash);
+                            }
+                        }
+                    }
+                }
+
+                let pinned = tx
+                    .query_row(
+                        "SELECT value FROM clip_meta WHERE clip_id = ?1 AND field = 'pinned'",
+                        params![id.as_bytes().as_slice()],
+                        |row| row.get::<_, Vec<u8>>(0),
+                    )
+                    .optional()?
+                    .is_some_and(|v| v.as_slice() == [1u8]);
+
+                AppliedRemoteOp::ClipInserted {
+                    summary: ClipSummary {
+                        id,
+                        kind,
+                        preview_text,
+                        source_app,
+                        created_hlc,
+                        sort_hlc,
+                        total_size,
+                        pinned,
+                    },
+                    missing_blobs,
+                }
+            }
+        }
+        RemoteOpMutation::MetaSet {
+            clip_id,
+            field,
+            value,
+            hlc: meta_hlc,
+            device,
+        } => {
+            // 不要求 clips 行已存在：多设备并发同步时 MetaSet 可能先于 ClipAdded 到达，
+            // 先写入 LWW 寄存器才能保证任意消息到达顺序下最终收敛一致。
+            let current: Option<(i64, Vec<u8>)> = tx
+                .query_row(
+                    "SELECT hlc, device FROM clip_meta WHERE clip_id = ?1 AND field = ?2",
+                    params![clip_id.as_bytes().as_slice(), field],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+
+            let won = match current {
+                None => true,
+                Some((cur_hlc_raw, cur_dev_raw)) => {
+                    let cur_hlc = Hlc::from_i64(cur_hlc_raw)
+                        .map_err(|e| StoreError::Corrupted(format!("invalid meta hlc: {e}")))?;
+                    let cur_dev = parse_device_id(&cur_dev_raw)?;
+                    compare_lww(meta_hlc, device, cur_hlc, cur_dev) == Ordering::Greater
+                }
+            };
+
+            if won {
+                tx.execute(
+                    "INSERT INTO clip_meta (clip_id, field, value, hlc, device)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(clip_id, field) DO UPDATE SET
+                       value = excluded.value,
+                       hlc = excluded.hlc,
+                       device = excluded.device",
+                    params![
+                        clip_id.as_bytes().as_slice(),
+                        field,
+                        value,
+                        meta_hlc.to_i64(),
+                        device.as_bytes().as_slice(),
+                    ],
+                )?;
+
+                if field == "touched" {
+                    tx.execute(
+                        "UPDATE clips SET sort_hlc = MAX(sort_hlc, ?1) WHERE id = ?2",
+                        params![meta_hlc.to_i64(), clip_id.as_bytes().as_slice()],
+                    )?;
+                }
+            }
+
+            AppliedRemoteOp::MetaApplied {
+                clip_id,
+                field,
+                won,
+            }
+        }
+        RemoteOpMutation::DeviceAdded { device } => {
+            upsert_device_in_tx(&tx, &device)?;
+            AppliedRemoteOp::DeviceAdded(device.device_id)
+        }
+        RemoteOpMutation::DeviceRemoved { device_id } => {
+            tx.execute(
+                "UPDATE devices SET trusted = 0, sync_mode = 'off' WHERE device_id = ?1",
+                params![device_id.as_bytes().as_slice()],
+            )?;
+            AppliedRemoteOp::DeviceRemoved(device_id)
+        }
+    };
+
+    tx.commit()?;
+    Ok(outcome)
+}
+
+pub(crate) fn exec_tombstone_delete(
+    conn: &mut Connection,
+    id: ClipId,
+    hlc: Hlc,
+    device: DeviceId,
+) -> Result<(), StoreError> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT 1 FROM clips WHERE id = ?1",
+            params![id.as_bytes().as_slice()],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !exists {
+        return Err(StoreError::NotFound);
+    }
+
+    let val: [u8; 1] = [1u8];
+    conn.execute(
+        "INSERT INTO clip_meta (clip_id, field, value, hlc, device)
+         VALUES (?1, 'deleted', ?2, ?3, ?4)
+         ON CONFLICT(clip_id, field) DO UPDATE SET
+           value = excluded.value,
+           hlc = excluded.hlc,
+           device = excluded.device",
+        params![
+            id.as_bytes().as_slice(),
+            val.as_slice(),
+            hlc.to_i64(),
+            device.as_bytes().as_slice(),
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn exec_put_blob(
+    conn: &mut Connection,
+    blobs_dir: &Path,
+    hash: ContentHash,
+    bytes: &[u8],
+) -> Result<(), StoreError> {
+    let actual = ContentHash::compute(bytes);
+    if actual != hash {
+        return Err(StoreError::Corrupted(format!(
+            "blob hash mismatch: expected {hash}, got {actual}"
+        )));
+    }
+    blobs::write_blob_atomic(blobs_dir, &hash, bytes)?;
+    conn.execute(
+        "INSERT INTO blobs (hash, size, present, refcount)
+         VALUES (?1, ?2, 1, 0)
+         ON CONFLICT(hash) DO UPDATE SET
+           present = 1,
+           size = excluded.size",
+        params![
+            hash.as_bytes().as_slice(),
+            i64::try_from(bytes.len()).unwrap_or(i64::MAX),
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn exec_upsert_device(
+    conn: &mut Connection,
+    device: &DeviceRecord,
+) -> Result<(), StoreError> {
+    let tx = conn.transaction()?;
+    upsert_device_in_tx(&tx, device)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn upsert_device_in_tx(conn: &Connection, device: &DeviceRecord) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO devices (device_id, name, platform, trusted, sync_mode, added_by, added_hlc, last_seen)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(device_id) DO UPDATE SET
+           name = excluded.name,
+           platform = excluded.platform,
+           trusted = excluded.trusted,
+           sync_mode = excluded.sync_mode,
+           added_by = COALESCE(excluded.added_by, devices.added_by),
+           added_hlc = COALESCE(excluded.added_hlc, devices.added_hlc),
+           last_seen = COALESCE(excluded.last_seen, devices.last_seen)",
+        params![
+            device.device_id.as_bytes().as_slice(),
+            device.name,
+            device.platform,
+            i64::from(device.trusted),
+            device.sync_mode.as_str(),
+            device.added_by.as_ref().map(|d| d.as_bytes().as_slice()),
+            device.added_hlc.map(Hlc::to_i64),
+            device
+                .last_seen_ms
+                .map(|ms| i64::try_from(ms).unwrap_or(i64::MAX)),
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn exec_set_device_sync_mode(
+    conn: &Connection,
+    id: DeviceId,
+    mode: SyncMode,
+) -> Result<(), StoreError> {
+    let affected = conn.execute(
+        "UPDATE devices SET sync_mode = ?1 WHERE device_id = ?2",
+        params![mode.as_str(), id.as_bytes().as_slice()],
+    )?;
+    if affected == 0 {
+        return Err(StoreError::NotFound);
+    }
+    Ok(())
+}
+
+pub(crate) fn exec_remove_device(conn: &Connection, id: DeviceId) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE devices SET trusted = 0, sync_mode = 'off' WHERE device_id = ?1",
+        params![id.as_bytes().as_slice()],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn exec_touch_device_seen(
+    conn: &Connection,
+    id: DeviceId,
+    now_ms: u64,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE devices SET last_seen = ?1 WHERE device_id = ?2",
+        params![
+            i64::try_from(now_ms).unwrap_or(i64::MAX),
+            id.as_bytes().as_slice(),
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn query_version_vector(
+    conn: &Connection,
+) -> Result<BTreeMap<DeviceId, u64>, StoreError> {
+    let mut stmt =
+        conn.prepare("SELECT origin_device, MAX(seq) FROM oplog GROUP BY origin_device")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    let mut vv = BTreeMap::new();
+    for entry in rows {
+        let (dev_raw, seq_raw) = entry?;
+        let dev = parse_device_id(&dev_raw)?;
+        let seq = u64::try_from(seq_raw).unwrap_or(0);
+        if seq > 0 {
+            vv.insert(dev, seq);
+        }
+    }
+    Ok(vv)
+}
+
+pub(crate) fn query_ops_since(
+    conn: &Connection,
+    vv: &BTreeMap<DeviceId, u64>,
+    max_count: usize,
+    max_bytes: usize,
+) -> Result<Vec<StoredOp>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT origin_device, seq, hlc, op FROM oplog ORDER BY origin_device ASC, seq ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, Vec<u8>>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, Vec<u8>>(3)?,
+        ))
+    })?;
+
+    let mut out = Vec::new();
+    let mut total_bytes = 0usize;
+    for entry in rows {
+        let (dev_raw, seq_raw, hlc_raw, payload) = entry?;
+        let origin = parse_device_id(&dev_raw)?;
+        let seq = u64::try_from(seq_raw).unwrap_or(0);
+        let peer_seq = vv.get(&origin).copied().unwrap_or(0);
+        if seq <= peer_seq {
+            continue;
+        }
+        let hlc = Hlc::from_i64(hlc_raw)
+            .map_err(|e| StoreError::Corrupted(format!("invalid oplog hlc: {e}")))?;
+        let next_bytes = total_bytes.saturating_add(payload.len());
+        if !out.is_empty() && (out.len() >= max_count || next_bytes > max_bytes) {
+            break;
+        }
+        total_bytes = next_bytes;
+        out.push(StoredOp {
+            origin,
+            seq,
+            hlc,
+            payload,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn query_list_devices(conn: &Connection) -> Result<Vec<DeviceRecord>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT device_id, name, platform, trusted, sync_mode, added_by, added_hlc, last_seen
+         FROM devices
+         ORDER BY trusted DESC, last_seen DESC",
+    )?;
+    let rows = stmt.query_map([], row_to_device)?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn query_get_device(
+    conn: &Connection,
+    id: DeviceId,
+) -> Result<Option<DeviceRecord>, StoreError> {
+    conn.query_row(
+        "SELECT device_id, name, platform, trusted, sync_mode, added_by, added_hlc, last_seen
+         FROM devices WHERE device_id = ?1",
+        params![id.as_bytes().as_slice()],
+        row_to_device,
+    )
+    .optional()
+    .map_err(StoreError::Sqlite)
+}
+
+pub(crate) fn query_missing_blobs(
+    conn: &Connection,
+    limit: usize,
+) -> Result<Vec<(ContentHash, u64)>, StoreError> {
+    let mut stmt =
+        conn.prepare("SELECT hash, size FROM blobs WHERE present = 0 AND refcount > 0 LIMIT ?1")?;
+    let rows = stmt.query_map(params![i64::try_from(limit.max(1)).unwrap_or(64)], |row| {
+        Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for item in rows {
+        let (raw, size) = item?;
+        let hash = parse_hash(&raw)?;
+        out.push((hash, u64::try_from(size).unwrap_or(0)));
+    }
+    Ok(out)
+}
+
+fn row_to_device(row: &Row<'_>) -> rusqlite::Result<DeviceRecord> {
+    let id_raw: Vec<u8> = row.get(0)?;
+    let name: Option<String> = row.get(1)?;
+    let platform: Option<String> = row.get(2)?;
+    let trusted: i64 = row.get(3)?;
+    let sync_mode_str: Option<String> = row.get(4)?;
+    let added_by_raw: Option<Vec<u8>> = row.get(5)?;
+    let added_hlc_raw: Option<i64> = row.get(6)?;
+    let last_seen_raw: Option<i64> = row.get(7)?;
+
+    let device_id = parse_device_id(&id_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Blob, Box::new(e))
+    })?;
+    let sync_mode =
+        SyncMode::from_str(sync_mode_str.as_deref().unwrap_or("both")).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+    let added_by = match added_by_raw {
+        Some(raw) => Some(parse_device_id(&raw).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Blob, Box::new(e))
+        })?),
+        None => None,
+    };
+    let added_hlc = match added_hlc_raw {
+        Some(raw) => Some(Hlc::from_i64(raw).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                6,
+                rusqlite::types::Type::Integer,
+                Box::new(e),
+            )
+        })?),
+        None => None,
+    };
+
+    Ok(DeviceRecord {
+        device_id,
+        name: name.unwrap_or_default(),
+        platform: platform.unwrap_or_default(),
+        trusted: trusted != 0,
+        sync_mode,
+        added_by,
+        added_hlc,
+        last_seen_ms: last_seen_raw.and_then(|v| u64::try_from(v).ok()),
+    })
+}
+
+fn parse_device_id(raw: &[u8]) -> Result<DeviceId, StoreError> {
+    let arr = <[u8; 32]>::try_from(raw)
+        .map_err(|_| StoreError::Corrupted("invalid DeviceId byte length".to_owned()))?;
+    Ok(DeviceId::from_bytes(arr))
+}

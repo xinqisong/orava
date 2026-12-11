@@ -51,14 +51,15 @@ CREATE TABLE IF NOT EXISTS blobs (
 );
 
 -- 可变元数据：LWW 寄存器（pinned | deleted | touched | tags | title | board）
+-- 不加 clips(id) 外键：多设备同步时来自设备 A 的 MetaSet 可能早于设备 B 的 ClipAdded 到达，
+-- 必须先落地 LWW 寄存器，待 ClipAdded 到达后自然收敛一致。
 CREATE TABLE IF NOT EXISTS clip_meta (
     clip_id BLOB NOT NULL,
     field   TEXT NOT NULL,
     value   BLOB NOT NULL,
     hlc     INTEGER NOT NULL,
     device  BLOB NOT NULL,
-    PRIMARY KEY (clip_id, field),
-    FOREIGN KEY (clip_id) REFERENCES clips(id) ON DELETE CASCADE
+    PRIMARY KEY (clip_id, field)
 );
 
 CREATE INDEX IF NOT EXISTS clip_meta_field ON clip_meta(field, clip_id);

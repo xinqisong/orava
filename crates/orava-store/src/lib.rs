@@ -9,7 +9,9 @@ mod blobs;
 mod error;
 mod migrate;
 mod pool;
+mod sync;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,6 +31,7 @@ use tokio::sync::oneshot;
 pub use blobs::INLINE_THRESHOLD_BYTES;
 pub use error::StoreError;
 use pool::{DEFAULT_READ_POOL_SIZE, ReadPool};
+pub use sync::{AppliedRemoteOp, DeviceRecord, RemoteFormat, RemoteOpMutation, StoredOp, SyncMode};
 
 const MAX_PAGE_LIMIT: usize = 200;
 
@@ -126,6 +129,49 @@ enum WriteCmd {
     SetSetting {
         key: String,
         value: String,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    AppendLocalOp {
+        origin: DeviceId,
+        hlc: Hlc,
+        payload: Vec<u8>,
+        reply: oneshot::Sender<Result<u64, StoreError>>,
+    },
+    ApplyRemoteOp {
+        origin: DeviceId,
+        seq: u64,
+        hlc: Hlc,
+        raw_op: Vec<u8>,
+        mutation: RemoteOpMutation,
+        reply: oneshot::Sender<Result<AppliedRemoteOp, StoreError>>,
+    },
+    TombstoneDelete {
+        id: ClipId,
+        hlc: Hlc,
+        device: DeviceId,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    PutBlob {
+        hash: ContentHash,
+        bytes: Vec<u8>,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    UpsertDevice {
+        device: DeviceRecord,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    SetDeviceSyncMode {
+        id: DeviceId,
+        mode: SyncMode,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    RemoveDevice {
+        id: DeviceId,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    TouchDeviceSeen {
+        id: DeviceId,
+        now_ms: u64,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
 }
@@ -322,6 +368,144 @@ impl Store {
         path.is_file().then_some(path)
     }
 
+    /// 读取已落盘的 Blob 字节内容（若尚未在磁盘上返回 `Ok(None)`）。
+    pub async fn read_blob(&self, hash: ContentHash) -> Result<Option<Vec<u8>>, StoreError> {
+        let blobs_dir = self.inner.blobs_dir.clone();
+        spawn_read(move || {
+            let path = blobs::blob_file_path(&blobs_dir, &hash);
+            if !path.is_file() {
+                return Ok(None);
+            }
+            blobs::read_blob(&blobs_dir, &hash).map(Some)
+        })
+        .await
+    }
+
+    /// 校验哈希并原子写入拉取到的远端 Blob，同时将 `blobs.present` 置为 1。
+    pub async fn put_blob(&self, hash: ContentHash, bytes: Vec<u8>) -> Result<(), StoreError> {
+        self.send_write(|reply| WriteCmd::PutBlob { hash, bytes, reply })
+            .await
+    }
+
+    /// 查询尚未拉取（`present = 0` 且 `refcount > 0`）的 Blob 列表。
+    pub async fn missing_blobs(&self, limit: usize) -> Result<Vec<(ContentHash, u64)>, StoreError> {
+        let pool = Arc::clone(&self.inner.read_pool);
+        spawn_read(move || pool.with_conn(|conn| sync::query_missing_blobs(conn, limit))).await
+    }
+
+    /// 追加一条本机产生的同步 Op 并分配单调递增的 `seq`。
+    pub async fn append_local_op(
+        &self,
+        origin: DeviceId,
+        hlc: Hlc,
+        payload: Vec<u8>,
+    ) -> Result<u64, StoreError> {
+        self.send_write(|reply| WriteCmd::AppendLocalOp {
+            origin,
+            hlc,
+            payload,
+            reply,
+        })
+        .await
+    }
+
+    /// 在单个事务内幂等应用远端 Op（记录 `oplog` 并执行对应的数据变更）。
+    pub async fn apply_remote_op(
+        &self,
+        origin: DeviceId,
+        seq: u64,
+        hlc: Hlc,
+        raw_op: Vec<u8>,
+        mutation: RemoteOpMutation,
+    ) -> Result<AppliedRemoteOp, StoreError> {
+        self.send_write(|reply| WriteCmd::ApplyRemoteOp {
+            origin,
+            seq,
+            hlc,
+            raw_op,
+            mutation,
+            reply,
+        })
+        .await
+    }
+
+    /// 用户墓碑删除（写 `deleted = 1` 到 `clip_meta`，供同步广播删除；区别于本地淘汰）。
+    pub async fn tombstone_delete(
+        &self,
+        id: ClipId,
+        hlc: Hlc,
+        device: DeviceId,
+    ) -> Result<(), StoreError> {
+        self.send_write(|reply| WriteCmd::TombstoneDelete {
+            id,
+            hlc,
+            device,
+            reply,
+        })
+        .await
+    }
+
+    /// 计算当前数据库的版本向量（每个来源设备的最大 `seq`）。
+    pub async fn version_vector(&self) -> Result<BTreeMap<DeviceId, u64>, StoreError> {
+        let pool = Arc::clone(&self.inner.read_pool);
+        spawn_read(move || pool.with_conn(sync::query_version_vector)).await
+    }
+
+    /// 按对端版本向量查询本机多出的 Op（受批大小与字节上限约束）。
+    pub async fn ops_since(
+        &self,
+        vv: &BTreeMap<DeviceId, u64>,
+        max_count: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<StoredOp>, StoreError> {
+        let pool = Arc::clone(&self.inner.read_pool);
+        let vv = vv.clone();
+        spawn_read(move || {
+            pool.with_conn(|conn| sync::query_ops_since(conn, &vv, max_count, max_bytes))
+        })
+        .await
+    }
+
+    /// 新增或更新设备记录。
+    pub async fn upsert_device(&self, device: DeviceRecord) -> Result<(), StoreError> {
+        self.send_write(|reply| WriteCmd::UpsertDevice { device, reply })
+            .await
+    }
+
+    /// 列出所有设备记录（已信任设备排前）。
+    pub async fn list_devices(&self) -> Result<Vec<DeviceRecord>, StoreError> {
+        let pool = Arc::clone(&self.inner.read_pool);
+        spawn_read(move || pool.with_conn(sync::query_list_devices)).await
+    }
+
+    /// 查询单台设备记录。
+    pub async fn get_device(&self, id: DeviceId) -> Result<Option<DeviceRecord>, StoreError> {
+        let pool = Arc::clone(&self.inner.read_pool);
+        spawn_read(move || pool.with_conn(|conn| sync::query_get_device(conn, id))).await
+    }
+
+    /// 修改某台设备的同步方向模式。
+    pub async fn set_device_sync_mode(
+        &self,
+        id: DeviceId,
+        mode: SyncMode,
+    ) -> Result<(), StoreError> {
+        self.send_write(|reply| WriteCmd::SetDeviceSyncMode { id, mode, reply })
+            .await
+    }
+
+    /// 撤销某台设备的信任并关闭其同步。
+    pub async fn remove_device(&self, id: DeviceId) -> Result<(), StoreError> {
+        self.send_write(|reply| WriteCmd::RemoveDevice { id, reply })
+            .await
+    }
+
+    /// 更新设备最近在线时间。
+    pub async fn touch_device_seen(&self, id: DeviceId, now_ms: u64) -> Result<(), StoreError> {
+        self.send_write(|reply| WriteCmd::TouchDeviceSeen { id, now_ms, reply })
+            .await
+    }
+
     async fn send_write<T>(
         &self,
         make_cmd: impl FnOnce(oneshot::Sender<Result<T, StoreError>>) -> WriteCmd,
@@ -379,6 +563,49 @@ fn run_writer_loop(mut conn: Connection, blobs_dir: PathBuf, rx: mpsc::Receiver<
             }
             WriteCmd::SetSetting { key, value, reply } => {
                 let _ = reply.send(exec_set_setting(&conn, &key, &value));
+            }
+            WriteCmd::AppendLocalOp {
+                origin,
+                hlc,
+                payload,
+                reply,
+            } => {
+                let _ = reply.send(sync::exec_append_local_op(&mut conn, origin, hlc, &payload));
+            }
+            WriteCmd::ApplyRemoteOp {
+                origin,
+                seq,
+                hlc,
+                raw_op,
+                mutation,
+                reply,
+            } => {
+                let _ = reply.send(sync::exec_apply_remote_op(
+                    &mut conn, &blobs_dir, origin, seq, hlc, &raw_op, mutation,
+                ));
+            }
+            WriteCmd::TombstoneDelete {
+                id,
+                hlc,
+                device,
+                reply,
+            } => {
+                let _ = reply.send(sync::exec_tombstone_delete(&mut conn, id, hlc, device));
+            }
+            WriteCmd::PutBlob { hash, bytes, reply } => {
+                let _ = reply.send(sync::exec_put_blob(&mut conn, &blobs_dir, hash, &bytes));
+            }
+            WriteCmd::UpsertDevice { device, reply } => {
+                let _ = reply.send(sync::exec_upsert_device(&mut conn, &device));
+            }
+            WriteCmd::SetDeviceSyncMode { id, mode, reply } => {
+                let _ = reply.send(sync::exec_set_device_sync_mode(&conn, id, mode));
+            }
+            WriteCmd::RemoveDevice { id, reply } => {
+                let _ = reply.send(sync::exec_remove_device(&conn, id));
+            }
+            WriteCmd::TouchDeviceSeen { id, now_ms, reply } => {
+                let _ = reply.send(sync::exec_touch_device_seen(&conn, id, now_ms));
             }
         }
     }
@@ -565,6 +792,12 @@ fn exec_delete_ids(
             )?;
             if affected == 0 && require_found {
                 return Err(StoreError::NotFound);
+            }
+            if affected > 0 {
+                tx.execute(
+                    "DELETE FROM clip_meta WHERE clip_id = ?1",
+                    params![id.as_bytes().as_slice()],
+                )?;
             }
             deleted_count += affected;
 

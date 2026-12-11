@@ -88,6 +88,12 @@ impl DeviceId {
     pub fn to_hex(&self) -> String {
         encode_hex(&self.0)
     }
+
+    /// 从 64 字符十六进制字符串解析设备标识。
+    pub fn from_hex(hex: &str) -> Option<Self> {
+        let bytes = decode_hex_32(hex)?;
+        Some(Self(bytes))
+    }
 }
 
 impl fmt::Debug for DeviceId {

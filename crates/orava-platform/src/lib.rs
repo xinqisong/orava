@@ -22,6 +22,26 @@ use orava_core::{
 #[derive(Debug, Default, Clone)]
 pub struct SystemClipboard;
 
+/// 返回当前运行平台的规范名称（用于跨设备同步中展示来源设备平台）。
+pub const fn platform_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "windows"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "macos"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "linux"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        "unknown"
+    }
+}
+
 /// 返回当前平台的默认面板呼出全局热键（macOS 为 `CommandOrControl+Shift+V`，Windows / Linux 为 `Alt+V`）。
 pub const fn default_toggle_shortcut() -> &'static str {
     #[cfg(target_os = "macos")]
