@@ -1,0 +1,25 @@
+{
+  "app": {
+    "name": "Orava",
+    "tagline": "随处复制，处处可用。",
+    "devBadge": "开发版",
+    "versionLabel": "版本 v{{version}}",
+    "loading": "正在读取应用信息…",
+    "errorPrefix": "读取应用信息失败",
+    "retry": "重试",
+    "refresh": "刷新信息"
+  },
+  "panel": {
+    "placeholderTitle": "剪贴板面板骨架已就绪",
+    "placeholderHint": "复制历史与搜索功能将在后续步骤接入。"
+  },
+  "settings": {
+    "title": "Orava 设置",
+    "placeholder": "设置页面将在后续步骤实现。"
+  },
+  "theme": {
+    "system": "主题：跟随系统",
+    "light": "主题：亮色",
+    "dark": "主题：暗色"
+  }
+}

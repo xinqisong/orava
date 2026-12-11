@@ -1,0 +1,203 @@
+/*
+ * Orava 设计变量唯一来源（严格对应 docs/ui-design.md §3–§5、§9.1）。
+ * 默认跟随系统 prefers-color-scheme，支持在 <html> 上通过 data-theme="light|dark" 手动覆盖，
+ * 以及通过 data-density="compact" 切换紧凑密度。
+ *
+ * 其他任何 CSS / TSX 文件禁止出现颜色字面量，全部通过本文件定义的变量引用。
+ */
+
+:root,
+:root[data-theme='light'] {
+  color-scheme: light;
+
+  /* 3.1 中性色：暖灰 */
+  --bg-app: oklch(0.97 0.006 70 / 0.72);
+  --bg-app-solid: oklch(0.97 0.006 70);
+  --surface-card: oklch(0.995 0.003 70);
+  --surface-card-hover: oklch(1 0 0);
+  --surface-control: oklch(0.22 0.01 60 / 0.06);
+  --border-subtle: oklch(0.22 0.01 60 / 0.1);
+  --border-strong: oklch(0.22 0.01 60 / 0.18);
+  --text-primary: oklch(0.22 0.01 60);
+  --text-secondary: oklch(0.45 0.01 60);
+  --text-tertiary: oklch(0.52 0.01 60);
+
+  /* 3.2 品牌色：栗红橙 */
+  --accent: oklch(0.6 0.16 45);
+  --accent-hover: oklch(0.55 0.16 45);
+  --accent-fg: oklch(1 0 0);
+  --accent-soft: oklch(0.6 0.16 45 / 0.12);
+  --focus-ring: var(--accent);
+
+  /* 3.3 语义色 */
+  --success: oklch(0.58 0.13 150);
+  --warning: oklch(0.7 0.15 80);
+  --danger: oklch(0.56 0.2 22);
+
+  /* 3.4 内容类型色（仅用于卡片左上角类型图标） */
+  --kind-text: var(--text-secondary);
+  --kind-rich: oklch(0.58 0.11 275);
+  --kind-link: oklch(0.58 0.11 250);
+  --kind-code: oklch(0.58 0.11 300);
+  --kind-image: oklch(0.58 0.11 190);
+  --kind-file: oklch(0.58 0.11 130);
+
+  /* 4. 字体与字号（Inter 可变字体随包，CJK 回退至各平台系统字体） */
+  --font-ui:
+    'Inter Variable', 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans CJK SC', system-ui,
+    -apple-system, sans-serif;
+  --font-code:
+    'JetBrains Mono Variable', 'JetBrains Mono', ui-monospace, sfmono-regular, menlo, consolas,
+    monospace;
+
+  --text-xs: 11px;
+  --leading-xs: 14px;
+  --weight-xs: 500;
+  --text-sm: 12px;
+  --leading-sm: 16px;
+  --weight-sm: 450;
+  --text-base: 13px;
+  --leading-base: 19px;
+  --weight-base: 400;
+  --text-md: 15px;
+  --leading-md: 22px;
+  --weight-md: 500;
+  --text-lg: 20px;
+  --leading-lg: 28px;
+  --weight-lg: 600;
+
+  /* 5.1 间距（4 px 基准） */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* 5.2 圆角 */
+  --radius-panel: 20px;
+  --radius-card: 14px;
+  --radius-control: 8px;
+  --radius-pill: 999px;
+
+  /* 5.3 阴影 */
+  --shadow-card: 0 1px 2px oklch(0.2 0.01 60 / 0.06);
+  --shadow-card-hover: 0 4px 12px oklch(0.2 0.01 60 / 0.1);
+  --shadow-card-selected: 0 8px 24px oklch(0.45 0.12 45 / 0.18);
+  --shadow-panel: 0 16px 48px oklch(0.2 0.01 60 / 0.18);
+
+  /* 5.4 面板与卡片尺寸（标准密度） */
+  --card-w: 208px;
+  --card-h: 232px;
+  --card-gap: 12px;
+  --panel-pad: 16px;
+  --topbar-h: 48px;
+  --panel-h: 328px;
+
+  /* 9.1 动效时长与缓动 */
+  --duration-instant: 80ms;
+  --duration-fast: 120ms;
+  --duration-base: 180ms;
+  --duration-slow: 240ms;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-exit: cubic-bezier(0.3, 0, 1, 1);
+}
+
+/* 暗色主题：跟随系统且未被 data-theme="light" 覆盖 */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    color-scheme: dark;
+
+    /* 3.1 中性色：暖灰 */
+    --bg-app: oklch(0.2 0.006 60 / 0.72);
+    --bg-app-solid: oklch(0.2 0.006 60);
+    --surface-card: oklch(0.26 0.006 60);
+    --surface-card-hover: oklch(0.29 0.006 60);
+    --surface-control: oklch(1 0 0 / 0.08);
+    --border-subtle: oklch(1 0 0 / 0.08);
+    --border-strong: oklch(1 0 0 / 0.16);
+    --text-primary: oklch(0.95 0.005 70);
+    --text-secondary: oklch(0.76 0.008 70);
+    --text-tertiary: oklch(0.64 0.008 70);
+
+    /* 3.2 品牌色：栗红橙 */
+    --accent: oklch(0.72 0.14 50);
+    --accent-hover: oklch(0.77 0.13 50);
+    --accent-fg: oklch(0.2 0.02 45);
+    --accent-soft: oklch(0.72 0.14 50 / 0.16);
+    --focus-ring: var(--accent);
+
+    /* 3.3 语义色 */
+    --success: oklch(0.72 0.13 150);
+    --warning: oklch(0.8 0.14 80);
+    --danger: oklch(0.68 0.18 22);
+
+    /* 3.4 内容类型色 */
+    --kind-text: var(--text-secondary);
+    --kind-rich: oklch(0.74 0.1 275);
+    --kind-link: oklch(0.74 0.1 250);
+    --kind-code: oklch(0.74 0.1 300);
+    --kind-image: oklch(0.74 0.1 190);
+    --kind-file: oklch(0.74 0.1 130);
+
+    /* 5.3 阴影 */
+    --shadow-card: none;
+    --shadow-card-hover: 0 4px 12px oklch(0 0 0 / 0.3);
+    --shadow-card-selected: 0 8px 24px oklch(0 0 0 / 0.4);
+    --shadow-panel: 0 16px 48px oklch(0 0 0 / 0.5);
+  }
+}
+
+/* 暗色主题：手动覆盖 */
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* 3.1 中性色：暖灰 */
+  --bg-app: oklch(0.2 0.006 60 / 0.72);
+  --bg-app-solid: oklch(0.2 0.006 60);
+  --surface-card: oklch(0.26 0.006 60);
+  --surface-card-hover: oklch(0.29 0.006 60);
+  --surface-control: oklch(1 0 0 / 0.08);
+  --border-subtle: oklch(1 0 0 / 0.08);
+  --border-strong: oklch(1 0 0 / 0.16);
+  --text-primary: oklch(0.95 0.005 70);
+  --text-secondary: oklch(0.76 0.008 70);
+  --text-tertiary: oklch(0.64 0.008 70);
+
+  /* 3.2 品牌色：栗红橙 */
+  --accent: oklch(0.72 0.14 50);
+  --accent-hover: oklch(0.77 0.13 50);
+  --accent-fg: oklch(0.2 0.02 45);
+  --accent-soft: oklch(0.72 0.14 50 / 0.16);
+  --focus-ring: var(--accent);
+
+  /* 3.3 语义色 */
+  --success: oklch(0.72 0.13 150);
+  --warning: oklch(0.8 0.14 80);
+  --danger: oklch(0.68 0.18 22);
+
+  /* 3.4 内容类型色 */
+  --kind-text: var(--text-secondary);
+  --kind-rich: oklch(0.74 0.1 275);
+  --kind-link: oklch(0.74 0.1 250);
+  --kind-code: oklch(0.74 0.1 300);
+  --kind-image: oklch(0.74 0.1 190);
+  --kind-file: oklch(0.74 0.1 130);
+
+  /* 5.3 阴影 */
+  --shadow-card: none;
+  --shadow-card-hover: 0 4px 12px oklch(0 0 0 / 0.3);
+  --shadow-card-selected: 0 8px 24px oklch(0 0 0 / 0.4);
+  --shadow-panel: 0 16px 48px oklch(0 0 0 / 0.5);
+}
+
+/* 5.4 紧凑密度（逻辑高度 < 800 px 或用户手动切换） */
+:root[data-density='compact'] {
+  --card-w: 184px;
+  --card-h: 204px;
+  --card-gap: 10px;
+  --panel-pad: 12px;
+  --topbar-h: 44px;
+  --panel-h: 286px;
+}

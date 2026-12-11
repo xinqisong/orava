@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="72 44 380 380" width="512" height="512">
+  <title>Orava logo（草稿 v0.1，基于概念图 refine-c）</title>
+  <defs>
+    <!-- 前卡片：边长 200、圆角 36 的正方形，旋转 45° -->
+    <rect id="front" x="190" y="170" width="200" height="200" rx="36" transform="rotate(45 290 270)"/>
+    <clipPath id="front-clip"><use href="#front"/></clipPath>
+    <!-- 尾巴的卷曲：大圆减去偏下方的小圆，再切开一道口子 -->
+    <mask id="tail-curl">
+      <rect x="0" y="0" width="512" height="512" fill="#fff"/>
+      <circle cx="178" cy="142" r="19" fill="#000"/>
+      <path d="M178 142 L126 150 L134 178 Z" fill="#000"/>
+    </mask>
+  </defs>
+
+  <!-- 后卡片 + 尾巴（深栗色） -->
+  <g fill="#8A3E1C">
+    <rect x="135" y="170" width="200" height="200" rx="36" transform="rotate(45 235 270)"/>
+    <circle cx="196" cy="118" r="62" mask="url(#tail-curl)"/>
+    <path d="M150 160 Q190 190 236 132 L262 196 L196 224 Z"/>
+    <!-- 后耳 -->
+    <path d="M298 134 Q304 112 316 104 Q324 120 320 142 Z"/>
+  </g>
+
+  <!-- 前卡片（栗红橙） -->
+  <use href="#front" fill="#C25A2B"/>
+  <!-- 前耳 -->
+  <path d="M270 146 Q272 116 282 100 Q298 112 304 138 Z" fill="#C25A2B"/>
+
+  <!-- 胸口：米白圆，裁切在前卡片内（32 px 以下的版本去掉） -->
+  <circle cx="378" cy="356" r="80" fill="#FAF7F2" clip-path="url(#front-clip)"/>
+
+  <!-- 眼睛 -->
+  <circle cx="306" cy="178" r="8" fill="#FAF7F2"/>
+</svg>

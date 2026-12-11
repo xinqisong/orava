@@ -1,0 +1,25 @@
+{
+  "app": {
+    "name": "Orava",
+    "tagline": "Copy anywhere. Use everywhere.",
+    "devBadge": "Dev",
+    "versionLabel": "Version v{{version}}",
+    "loading": "Loading app info…",
+    "errorPrefix": "Failed to load app info",
+    "retry": "Retry",
+    "refresh": "Refresh"
+  },
+  "panel": {
+    "placeholderTitle": "Clipboard panel skeleton ready",
+    "placeholderHint": "Clipboard history and search will be wired in upcoming steps."
+  },
+  "settings": {
+    "title": "Orava Settings",
+    "placeholder": "Settings screens will be implemented in upcoming steps."
+  },
+  "theme": {
+    "system": "Theme: System",
+    "light": "Theme: Light",
+    "dark": "Theme: Dark"
+  }
+}

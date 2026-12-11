@@ -1,0 +1,126 @@
+@import '@fontsource-variable/inter';
+@import 'tailwindcss';
+@import 'tw-animate-css';
+@import './tokens.css';
+
+/* 将 Tailwind v4 主题变量映射到 tokens.css，避免出现独立颜色或尺寸字面量 */
+@theme inline {
+  --font-sans: var(--font-ui);
+  --font-mono: var(--font-code);
+
+  --color-bg-app: var(--bg-app);
+  --color-bg-app-solid: var(--bg-app-solid);
+  --color-surface-card: var(--surface-card);
+  --color-surface-card-hover: var(--surface-card-hover);
+  --color-surface-control: var(--surface-control);
+  --color-border-subtle: var(--border-subtle);
+  --color-border-strong: var(--border-strong);
+  --color-text-primary: var(--text-primary);
+  --color-text-secondary: var(--text-secondary);
+  --color-text-tertiary: var(--text-tertiary);
+
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-fg: var(--accent-fg);
+  --color-accent-soft: var(--accent-soft);
+  --color-focus-ring: var(--focus-ring);
+
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-danger: var(--danger);
+
+  --color-kind-text: var(--kind-text);
+  --color-kind-rich: var(--kind-rich);
+  --color-kind-link: var(--kind-link);
+  --color-kind-code: var(--kind-code);
+  --color-kind-image: var(--kind-image);
+  --color-kind-file: var(--kind-file);
+
+  /* shadcn/ui 语义别名，统一指向 Orava tokens */
+  --color-background: var(--bg-app-solid);
+  --color-foreground: var(--text-primary);
+  --color-card: var(--surface-card);
+  --color-card-foreground: var(--text-primary);
+  --color-primary: var(--accent);
+  --color-primary-foreground: var(--accent-fg);
+  --color-secondary: var(--surface-control);
+  --color-secondary-foreground: var(--text-primary);
+  --color-muted: var(--surface-control);
+  --color-muted-foreground: var(--text-secondary);
+  --color-destructive: var(--danger);
+  --color-border: var(--border-subtle);
+  --color-input: var(--border-strong);
+  --color-ring: var(--focus-ring);
+
+  --radius-sm: var(--radius-control);
+  --radius-md: var(--radius-card);
+  --radius-lg: var(--radius-panel);
+  --radius-full: var(--radius-pill);
+
+  --shadow-elevation-card: var(--shadow-card);
+  --shadow-elevation-card-hover: var(--shadow-card-hover);
+  --shadow-elevation-card-selected: var(--shadow-card-selected);
+  --shadow-elevation-panel: var(--shadow-panel);
+}
+
+@layer base {
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-ui);
+    font-size: var(--text-base);
+    line-height: var(--leading-base);
+    color: var(--text-primary);
+    background-color: transparent;
+    font-feature-settings: 'cv11', 'ss01';
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    user-select: none;
+  }
+
+  * {
+    box-sizing: border-box;
+    border-color: var(--border-subtle);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+  }
+}
+
+/* 根据当前主题自动切换亮/暗版 logo，无需 JS 轮询 */
+.orava-logo-dark {
+  display: none;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .orava-logo-light {
+    display: none;
+  }
+
+  :root:not([data-theme='light']) .orava-logo-dark {
+    display: block;
+  }
+}
+
+:root[data-theme='dark'] .orava-logo-light {
+  display: none;
+}
+
+:root[data-theme='dark'] .orava-logo-dark {
+  display: block;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "orava-workspace",
+  "private": true,
+  "packageManager": "pnpm@12.8.1",
+  "scripts": {
+    "dev": "pnpm --dir app dev",
+    "build": "pnpm --dir app build",
+    "tauri": "pnpm --dir app tauri",
+    "gen:ipc": "pnpm --dir app gen:ipc",
+    "format": "pnpm --dir app format",
+    "format:check": "pnpm --dir app format:check",
+    "lint": "pnpm --dir app lint",
+    "typecheck": "pnpm --dir app typecheck"
+  }
+}
