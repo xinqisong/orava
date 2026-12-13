@@ -1,41 +1,42 @@
 import { useTranslation } from 'react-i18next'
 
-import { cn } from '@/lib/cn'
-import { FILTER_ORDER, type FilterKey, useQueryStore } from '@/stores/query'
+import { GlassSelect, GlassTabs } from '@/components/glass'
+import {
+  FILTER_ORDER,
+  MORE_FILTERS,
+  PRIMARY_FILTERS,
+  type FilterKey,
+  useQueryStore,
+} from '@/stores/query'
 
-export function KindFilter() {
+export function KindFilter({ slim }: { slim: boolean }) {
   const { t } = useTranslation()
-  const activeFilter = useQueryStore((s) => s.filter)
+  const active = useQueryStore((s) => s.filter)
   const setFilter = useQueryStore((s) => s.setFilter)
+  const item = (value: FilterKey) => ({ value, label: t(`kind.${value}`) })
+  const choose = (value: string) => {
+    const key = FILTER_ORDER.find((name) => name === value)
+    if (key) setFilter(key)
+  }
 
   return (
-    <div
-      role="tablist"
-      aria-label={t('kind.all')}
-      className="orava-no-scrollbar flex min-w-0 flex-1 items-center gap-[var(--space-1)] overflow-x-auto"
-    >
-      {FILTER_ORDER.map((key: FilterKey) => {
-        const selected = activeFilter === key
-        return (
-          <button
-            key={key}
-            type="button"
-            role="tab"
-            aria-selected={selected}
-            onClick={() => {
-              setFilter(key)
-            }}
-            className={cn(
-              'shrink-0 cursor-pointer rounded-[var(--radius-pill)] px-[var(--space-3)] py-1 text-[length:var(--text-sm)] leading-[var(--leading-sm)] font-medium whitespace-nowrap transition-colors duration-[var(--duration-instant)] ease-[var(--ease-standard)]',
-              selected
-                ? 'bg-accent-soft text-accent'
-                : 'bg-surface-control text-text-secondary hover:text-text-primary',
-            )}
-          >
-            {t(`kind.${key}`)}
-          </button>
-        )
-      })}
+    <div role="group" aria-label={t('search.filter')} className="panel-filters">
+      {!slim && (
+        <GlassTabs
+          className="panel-tabs"
+          label={t('search.filter')}
+          items={PRIMARY_FILTERS.map(item)}
+          value={PRIMARY_FILTERS.includes(active) ? active : null}
+          onChange={choose}
+        />
+      )}
+      <GlassSelect
+        className="panel-more"
+        label={slim ? t('search.filter') : t('search.more')}
+        items={(slim ? FILTER_ORDER : MORE_FILTERS).map(item)}
+        value={slim || MORE_FILTERS.includes(active) ? active : null}
+        onChange={choose}
+      />
     </div>
   )
 }

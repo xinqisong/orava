@@ -24,12 +24,39 @@ export function useClipKeyboard({
   onHidePanel,
 }: UseClipKeyboardOptions) {
   useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (isImeComposing(event)) {
-        return
+    // 组件可在冒泡到 window 前已经收起弹层；以按键开始时的状态分层处理。
+    const popupKeys = new WeakSet<KeyboardEvent>()
+    const rememberPopup = (event: KeyboardEvent) => {
+      if (
+        document.querySelector('.panel-filters [aria-expanded="true"]') ||
+        (event.target instanceof Element &&
+          event.target.closest('[data-glass-popup] [role="listbox"], [role="menu"]'))
+      ) {
+        popupKeys.add(event)
       }
+    }
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event) || event.defaultPrevented || popupKeys.has(event)) return
 
       const mod = isMacPlatform() ? event.metaKey : event.ctrlKey
+      const target = event.target instanceof Element ? event.target : null
+      if (target instanceof HTMLSelectElement && !mod) {
+        // 原生下拉菜单自行处理方向键、回车和搜索，不能触发粘贴或删除。
+        if (
+          event.key !== 'Escape' ||
+          (CSS.supports('selector(select:open)') && target.matches(':open'))
+        )
+          return
+      }
+      if (
+        (target?.closest('button, [role="button"], .lg-select [role="combobox"]') &&
+          (event.key === 'Enter' || event.key === ' ')) ||
+        (target?.closest('.panel-filters') &&
+          (event.key.startsWith('Arrow') || event.key === 'Home' || event.key === 'End'))
+      )
+        return
+
       const inSearch = document.activeElement === searchInputRef.current
       const ids = useClipsStore.getState().ids
       const activeIndex = useSelectionStore.getState().activeIndex
@@ -124,8 +151,10 @@ export function useClipKeyboard({
       }
     }
 
+    window.addEventListener('keydown', rememberPopup, true)
     window.addEventListener('keydown', handleKeyDown)
     return () => {
+      window.removeEventListener('keydown', rememberPopup, true)
       window.removeEventListener('keydown', handleKeyDown)
     }
   }, [onCopy, onDelete, onHidePanel, onPaste, onTogglePin, searchInputRef])

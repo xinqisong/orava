@@ -1,4 +1,5 @@
 import {
+  Delete02Icon,
   InformationCircleIcon,
   KeyboardIcon,
   Link01Icon,
@@ -6,12 +7,13 @@ import {
   SlidersHorizontalIcon,
 } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon, type IconSvgElement } from '@hugeicons/react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import logoDarkUrl from '@/assets/logo-dark.svg'
 import logoLightUrl from '@/assets/logo.svg'
-import { Button } from '@/components/ui/button'
+import { GlassButton, GlassCard, GlassSwitch, GlassTabs } from '@/components/glass'
+import { GlassMaterialPicker } from '@/features/settings/GlassMaterialPicker'
 import { SyncSettings } from '@/features/settings/SyncSettings'
 import { cn } from '@/lib/cn'
 import { onSettingsChanged } from '@/lib/events'
@@ -25,6 +27,10 @@ import {
 } from '@/lib/ipc'
 import { formatBytes, modKeyLabel } from '@/lib/time'
 import { useSettingsStore } from '@/stores/settings'
+
+import { SettingsTitleBar } from './SettingsTitleBar'
+
+import '@/styles/settings.css'
 
 type NavTab = 'general' | 'shortcuts' | 'privacy' | 'sync' | 'about'
 
@@ -52,6 +58,7 @@ export function Settings() {
   const { t } = useTranslation()
   const settings = useSettingsStore((s) => s.settings)
   const saveSettings = useSettingsStore((s) => s.save)
+  const loaded = useSettingsStore((s) => s.loaded)
 
   const [tab, setTab] = useState<NavTab>('general')
   const [appInfo, setAppInfo] = useState<AppInfo_Serialize | null>(null)
@@ -60,6 +67,11 @@ export function Settings() {
   const [maxItemsDraft, setMaxItemsDraft] = useState(String(settings.maxItems))
   const [maxAgeDraft, setMaxAgeDraft] = useState(String(settings.maxAgeDays))
   const [ignoredDraft, setIgnoredDraft] = useState(settings.ignoredApps.join('\n'))
+  const saves = useRef(Promise.resolve())
+  const [pendingSaves, setPendingSaves] = useState(0)
+  const [appInfoFailed, setAppInfoFailed] = useState(false)
+  const [statsFailed, setStatsFailed] = useState(false)
+  const [clearing, setClearing] = useState(false)
   const [confirmClear, setConfirmClear] = useState(false)
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
 
@@ -77,42 +89,61 @@ export function Settings() {
     void commands
       .appInfo()
       .then(setAppInfo)
-      .catch(() => {})
+      .catch(() => {
+        setAppInfoFailed(true)
+      })
     void commands
       .storageStats()
       .then(setStats)
-      .catch(() => {})
+      .catch(() => {
+        setStatsFailed(true)
+      })
 
+    let disposed = false
     let unlisten: (() => void) | null = null
     void onSettingsChanged((next) => {
+      if (disposed) return
+      const previous = useSettingsStore.getState().settings
       useSettingsStore.getState().applyExternal(next)
-      setShortcutDraft(next.shortcut)
-      setMaxItemsDraft(String(next.maxItems))
-      setMaxAgeDraft(String(next.maxAgeDays))
-      setIgnoredDraft(next.ignoredApps.join('\n'))
+      // 改动外观、暂停记录等无关设置时，不覆盖仍在输入中的策略草稿。
+      if (previous.shortcut !== next.shortcut) setShortcutDraft(next.shortcut)
+      if (previous.maxItems !== next.maxItems) setMaxItemsDraft(String(next.maxItems))
+      if (previous.maxAgeDays !== next.maxAgeDays) setMaxAgeDraft(String(next.maxAgeDays))
+      if (previous.ignoredApps.join('\n') !== next.ignoredApps.join('\n')) {
+        setIgnoredDraft(next.ignoredApps.join('\n'))
+      }
     }).then((fn) => {
-      unlisten = fn
+      if (disposed) fn()
+      else unlisten = fn
     })
     return () => {
+      disposed = true
       unlisten?.()
     }
   }, [])
 
-  const applyPartial = async (patch: Partial<AppSettings>) => {
+  const applyPartial = (patch: Partial<AppSettings>) => {
     setFeedback(null)
-    try {
-      await saveSettings({ ...settings, ...patch })
-      setFeedback({ kind: 'ok', text: t('toast.saved') })
-    } catch (err) {
-      const msg =
-        typeof err === 'object' &&
-        err !== null &&
-        'message' in err &&
-        typeof err.message === 'string'
-          ? err.message
-          : String(err)
-      setFeedback({ kind: 'err', text: msg })
-    }
+    setPendingSaves((n) => n + 1)
+    // 实际写入时取最新设置，连续切换不同控件不能串回旧值。
+    saves.current = saves.current.then(async () => {
+      try {
+        await saveSettings({ ...useSettingsStore.getState().settings, ...patch })
+        setFeedback({ kind: 'ok', text: t('toast.saved') })
+      } catch (err) {
+        const msg =
+          typeof err === 'object' &&
+          err !== null &&
+          'message' in err &&
+          typeof err.message === 'string'
+            ? err.message
+            : String(err)
+        setFeedback({ kind: 'err', text: msg })
+      } finally {
+        setPendingSaves((n) => n - 1)
+      }
+    })
+    return saves.current
   }
 
   const handleSavePrivacy = () => {
@@ -131,181 +162,183 @@ export function Settings() {
       return
     }
     setConfirmClear(false)
+    setClearing(true)
     void commands
       .clipsClearHistory(true)
       .then((count) => {
         setFeedback({ kind: 'ok', text: t('settings.privacy.clearedCount', { count }) })
         return commands.storageStats()
       })
-      .then(setStats)
+      .then((value) => {
+        setStats(value)
+        setStatsFailed(false)
+      })
       .catch((err: unknown) => {
         setFeedback({ kind: 'err', text: String(err) })
+      })
+      .finally(() => {
+        setClearing(false)
       })
   }
 
   const mod = modKeyLabel()
 
+  const saving = pendingSaves > 0
+  const integrated = '__ORAVA_SETTINGS_FRAME__' in window
   return (
-    <div className="flex h-screen w-screen bg-bg-app-solid text-text-primary">
-      {/* 左侧导航（200 px） */}
-      <aside className="flex w-[200px] shrink-0 flex-col gap-[var(--space-1)] border-r border-border-subtle p-[var(--space-3)]">
-        <div className="mb-[var(--space-3)] flex items-center gap-2 px-2 py-1">
-          <img src={logoLightUrl} alt={t('app.name')} className="orava-logo-light size-6" />
-          <img src={logoDarkUrl} alt={t('app.name')} className="orava-logo-dark size-6" />
-          <span className="text-[length:var(--text-md)] font-semibold tracking-[-0.01em]">
-            {t('settings.title')}
-          </span>
-        </div>
-
-        {NAV_ITEMS.map(({ key, icon }) => {
-          const active = tab === key
-          return (
-            <button
-              key={key}
-              type="button"
-              onClick={() => {
-                setTab(key)
+    <GlassCard
+      className={cn('settings-window', integrated && 'settings-integrated')}
+      surface="shell"
+    >
+      {integrated ? <SettingsTitleBar /> : null}
+      <GlassCard className="settings-sidebar" surface="sidebar">
+        <div className="settings-sidebar-body">
+          {!integrated ? (
+            <div className="settings-brand">
+              <img src={logoLightUrl} alt="" className="orava-logo-light" />
+              <img src={logoDarkUrl} alt="" className="orava-logo-dark" />
+              <span>{t('settings.title')}</span>
+            </div>
+          ) : null}
+          <nav aria-label={t('settings.title')}>
+            <GlassTabs
+              className="settings-nav"
+              orientation="vertical"
+              label={t('settings.title')}
+              items={NAV_ITEMS.map(({ key, icon }) => ({
+                value: key,
+                label: t(`settings.nav.${key}`),
+                icon: <HugeiconsIcon icon={icon} strokeWidth={1.9} aria-hidden="true" />,
+              }))}
+              value={tab}
+              onChange={(next) => {
+                const item = NAV_ITEMS.find(({ key }) => key === next)
+                if (!item) return
+                setTab(item.key)
+                setConfirmClear(false)
                 setFeedback(null)
               }}
-              className={cn(
-                'flex cursor-pointer items-center gap-2.5 rounded-[var(--radius-control)] px-2.5 py-2 text-left text-[length:var(--text-base)] font-medium transition-colors duration-[var(--duration-instant)]',
-                active
-                  ? 'bg-accent-soft text-accent'
-                  : 'text-text-secondary hover:bg-surface-control hover:text-text-primary',
-              )}
+            />
+          </nav>
+          {appInfo?.version ? (
+            <div className="settings-version">
+              {t('app.versionLabel', { version: appInfo.version })}
+            </div>
+          ) : null}
+        </div>
+      </GlassCard>
+      <main className="settings-main" key={tab}>
+        <div className="settings-content">
+          <div className="settings-heading">
+            <h1>{t(`settings.nav.${tab}`)}</h1>
+            <span
+              data-glass-skip=""
+              role="status"
+              className={cn('settings-feedback', feedback?.kind === 'err' && 'settings-error')}
             >
-              <HugeiconsIcon icon={icon} size={16} strokeWidth={1.9} />
-              <span>{t(`settings.nav.${key}`)}</span>
-            </button>
-          )
-        })}
-      </aside>
-
-      {/* 右侧分组卡片内容区 */}
-      <main className="flex-1 overflow-y-auto p-[var(--space-6)]">
-        <div className="mx-auto flex max-w-[600px] flex-col gap-[var(--space-4)]">
-          <div className="flex items-center justify-between">
-            <h1 className="text-[length:var(--text-lg)] leading-[var(--leading-lg)] font-semibold">
-              {t(`settings.nav.${tab}`)}
-            </h1>
-            {feedback ? (
-              <span
-                className={cn(
-                  'text-[length:var(--text-sm)] font-medium',
-                  feedback.kind === 'ok' ? 'text-success' : 'text-danger',
-                )}
-              >
-                {feedback.text}
-              </span>
-            ) : null}
+              {!loaded ? t('app.loading') : saving ? t('settings.saving') : feedback?.text}
+            </span>
           </div>
-
           {tab === 'general' ? (
-            <div className="flex flex-col divide-y divide-border-subtle rounded-[var(--radius-card)] border border-border-subtle bg-surface-card">
+            <GlassCard surface="group" className="settings-surface">
               <SettingRow
                 title={t('settings.general.theme')}
                 desc={t('settings.general.themeDesc')}
               >
-                <div className="flex items-center gap-1">
-                  {THEME_OPTIONS.map((opt) => (
-                    <Button
-                      key={opt.value}
-                      size="sm"
-                      variant={settings.theme === opt.value ? 'default' : 'secondary'}
-                      onClick={() => {
-                        void applyPartial({ theme: opt.value })
-                      }}
-                    >
-                      {t(opt.labelKey)}
-                    </Button>
-                  ))}
-                </div>
+                <GlassTabs
+                  label={t('settings.general.theme')}
+                  items={THEME_OPTIONS.map(({ value, labelKey }) => ({
+                    value,
+                    label: t(labelKey),
+                  }))}
+                  value={settings.theme}
+                  disabled={!loaded}
+                  onChange={(value) => {
+                    const option = THEME_OPTIONS.find((opt) => opt.value === value)
+                    if (option) void applyPartial({ theme: option.value })
+                  }}
+                />
               </SettingRow>
-
-              <SettingRow
-                title={t('settings.general.language')}
-                desc={t('settings.general.languageDesc')}
-              >
-                <div className="flex items-center gap-1">
-                  {[
-                    { value: 'system', label: t('settings.general.langSystem') },
-                    { value: 'zh-CN', label: '简体中文' },
-                    { value: 'en', label: 'English' },
-                  ].map((opt) => (
-                    <Button
-                      key={opt.value}
-                      size="sm"
-                      variant={settings.language === opt.value ? 'default' : 'secondary'}
-                      onClick={() => {
-                        void applyPartial({ language: opt.value })
-                      }}
-                    >
-                      {opt.label}
-                    </Button>
-                  ))}
-                </div>
-              </SettingRow>
-
+              <GlassMaterialPicker
+                value={settings.glassMaterial ?? 'frosted'}
+                disabled={!loaded}
+                onChange={(glassMaterial) => {
+                  void applyPartial({ glassMaterial })
+                }}
+              />
               <SettingRow
                 title={t('settings.general.density')}
                 desc={t('settings.general.densityDesc')}
               >
-                <div className="flex items-center gap-1">
-                  {DENSITY_OPTIONS.map((opt) => (
-                    <Button
-                      key={opt.value}
-                      size="sm"
-                      variant={settings.density === opt.value ? 'default' : 'secondary'}
-                      onClick={() => {
-                        void applyPartial({ density: opt.value })
-                      }}
-                    >
-                      {t(opt.labelKey)}
-                    </Button>
-                  ))}
-                </div>
+                <GlassTabs
+                  label={t('settings.general.density')}
+                  items={DENSITY_OPTIONS.map(({ value, labelKey }) => ({
+                    value,
+                    label: t(labelKey),
+                  }))}
+                  value={settings.density}
+                  disabled={!loaded}
+                  onChange={(value) => {
+                    const option = DENSITY_OPTIONS.find((opt) => opt.value === value)
+                    if (option) void applyPartial({ density: option.value })
+                  }}
+                />
               </SettingRow>
-            </div>
+              <SettingRow
+                title={t('settings.general.language')}
+                desc={t('settings.general.languageDesc')}
+              >
+                <GlassTabs
+                  label={t('settings.general.language')}
+                  items={[
+                    { value: 'system', label: t('settings.general.langSystem') },
+                    { value: 'zh-CN', label: '简体中文' },
+                    { value: 'en', label: 'English' },
+                  ]}
+                  value={settings.language}
+                  disabled={!loaded}
+                  onChange={(language) => {
+                    void applyPartial({ language })
+                  }}
+                />
+              </SettingRow>
+            </GlassCard>
           ) : null}
 
           {tab === 'shortcuts' ? (
-            <div className="flex flex-col gap-[var(--space-4)]">
-              <div className="rounded-[var(--radius-card)] border border-border-subtle bg-surface-card p-[var(--space-4)]">
-                <div className="flex items-center justify-between gap-[var(--space-4)]">
-                  <div>
-                    <p className="text-[length:var(--text-md)] font-medium">
-                      {t('settings.shortcuts.togglePanel')}
-                    </p>
-                    <p className="text-[length:var(--text-sm)] text-text-secondary">
-                      {t('settings.shortcuts.togglePanelDesc')}
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2">
+            <>
+              <GlassCard surface="group" className="settings-surface">
+                <SettingRow
+                  title={t('settings.shortcuts.togglePanel')}
+                  desc={t('settings.shortcuts.togglePanelDesc')}
+                >
+                  <div className="settings-actions">
                     <input
                       type="text"
+                      className="settings-field settings-shortcut"
+                      data-glass-skip=""
+                      aria-label={t('settings.shortcuts.togglePanel')}
                       value={shortcutDraft}
+                      disabled={!loaded}
                       onChange={(e) => {
                         setShortcutDraft(e.target.value)
                       }}
-                      className="h-8 w-36 rounded-[var(--radius-control)] border border-border-strong bg-surface-control px-2.5 font-mono text-[length:var(--text-sm)] text-text-primary focus:border-accent focus:outline-none"
                     />
-                    <Button
+                    <GlassButton
                       size="sm"
+                      disabled={!loaded || saving}
                       onClick={() => {
                         void applyPartial({ shortcut: shortcutDraft.trim() })
                       }}
                     >
                       {t('settings.shortcuts.save')}
-                    </Button>
+                    </GlassButton>
                   </div>
-                </div>
-              </div>
-
-              <div className="rounded-[var(--radius-card)] border border-border-subtle bg-surface-card p-[var(--space-4)]">
-                <p className="mb-3 text-[length:var(--text-md)] font-medium">
-                  {t('settings.shortcuts.panelKeysTitle')}
-                </p>
-                <div className="flex flex-col gap-2 text-[length:var(--text-sm)]">
+                </SettingRow>
+              </GlassCard>
+              <GlassCard surface="group" className="settings-surface settings-block">
+                <h2>{t('settings.shortcuts.panelKeysTitle')}</h2>
+                <dl className="settings-key-list">
                   {[
                     [t('settings.shortcuts.keyNavigate'), '← / → / Home / End'],
                     [t('settings.shortcuts.keyPaste'), 'Enter / Shift+Enter'],
@@ -314,36 +347,34 @@ export function Settings() {
                     [t('settings.shortcuts.keyPin'), `${mod}P`],
                     [t('settings.shortcuts.keyDelete'), `Delete / ${mod}Backspace`],
                   ].map(([label, keys]) => (
-                    <div key={label} className="flex items-center justify-between">
-                      <span className="text-text-secondary">{label}</span>
-                      <kbd className="rounded bg-surface-control px-2 py-0.5 font-mono text-[length:var(--text-xs)] text-text-primary">
-                        {keys}
-                      </kbd>
+                    <div key={label}>
+                      <dt>{label}</dt>
+                      <dd>
+                        <kbd>{keys}</kbd>
+                      </dd>
                     </div>
                   ))}
-                </div>
-              </div>
-            </div>
+                </dl>
+              </GlassCard>
+            </>
           ) : null}
 
           {tab === 'privacy' ? (
-            <div className="flex flex-col gap-[var(--space-4)]">
-              <div className="flex flex-col divide-y divide-border-subtle rounded-[var(--radius-card)] border border-border-subtle bg-surface-card">
+            <>
+              <GlassCard surface="group" className="settings-surface">
                 <SettingRow
                   title={t('settings.privacy.paused')}
                   desc={t('settings.privacy.pausedDesc')}
                 >
-                  <Button
-                    size="sm"
-                    variant={settings.paused ? 'default' : 'secondary'}
-                    onClick={() => {
-                      void applyPartial({ paused: !settings.paused })
+                  <GlassSwitch
+                    label={t('settings.privacy.paused')}
+                    checked={settings.paused}
+                    disabled={!loaded}
+                    onChange={(paused) => {
+                      void applyPartial({ paused })
                     }}
-                  >
-                    {settings.paused ? t('state.resume') : t('state.pausedBadge')}
-                  </Button>
+                  />
                 </SettingRow>
-
                 <SettingRow
                   title={t('settings.privacy.maxItems')}
                   desc={t('settings.privacy.maxItemsDesc')}
@@ -352,14 +383,15 @@ export function Settings() {
                     type="number"
                     min={0}
                     max={100000}
+                    className="settings-field settings-number"
+                    disabled={!loaded}
+                    aria-label={t('settings.privacy.maxItems')}
                     value={maxItemsDraft}
                     onChange={(e) => {
                       setMaxItemsDraft(e.target.value)
                     }}
-                    className="h-8 w-24 rounded-[var(--radius-control)] border border-border-strong bg-surface-control px-2.5 font-mono text-[length:var(--text-sm)] text-text-primary focus:border-accent focus:outline-none"
                   />
                 </SettingRow>
-
                 <SettingRow
                   title={t('settings.privacy.maxAgeDays')}
                   desc={t('settings.privacy.maxAgeDaysDesc')}
@@ -368,120 +400,127 @@ export function Settings() {
                     type="number"
                     min={0}
                     max={3650}
+                    className="settings-field settings-number"
+                    disabled={!loaded}
+                    aria-label={t('settings.privacy.maxAgeDays')}
                     value={maxAgeDraft}
                     onChange={(e) => {
                       setMaxAgeDraft(e.target.value)
                     }}
-                    className="h-8 w-24 rounded-[var(--radius-control)] border border-border-strong bg-surface-control px-2.5 font-mono text-[length:var(--text-sm)] text-text-primary focus:border-accent focus:outline-none"
                   />
                 </SettingRow>
-
-                <div className="flex flex-col gap-2 p-[var(--space-4)]">
-                  <div>
-                    <p className="text-[length:var(--text-md)] font-medium">
-                      {t('settings.privacy.ignoredApps')}
-                    </p>
-                    <p className="text-[length:var(--text-sm)] text-text-secondary">
-                      {t('settings.privacy.ignoredAppsDesc')}
-                    </p>
+                <div className="settings-block">
+                  <div className="settings-label">
+                    <label htmlFor="ignored-apps">{t('settings.privacy.ignoredApps')}</label>
+                    <p className="settings-note">{t('settings.privacy.ignoredAppsDesc')}</p>
                   </div>
                   <textarea
+                    id="ignored-apps"
+                    data-glass-skip=""
                     rows={3}
                     value={ignoredDraft}
+                    className="settings-field"
+                    disabled={!loaded}
                     onChange={(e) => {
                       setIgnoredDraft(e.target.value)
                     }}
-                    className="w-full rounded-[var(--radius-control)] border border-border-strong bg-surface-control p-2.5 font-mono text-[length:var(--text-sm)] text-text-primary focus:border-accent focus:outline-none"
                   />
-                  <div className="flex justify-end">
-                    <Button size="sm" onClick={handleSavePrivacy}>
+                  <div className="settings-actions">
+                    <GlassButton size="sm" onClick={handleSavePrivacy} disabled={!loaded || saving}>
                       {t('settings.privacy.save')}
-                    </Button>
+                    </GlassButton>
                   </div>
                 </div>
-              </div>
+              </GlassCard>
 
-              <div className="flex flex-col gap-3 rounded-[var(--radius-card)] border border-border-subtle bg-surface-card p-[var(--space-4)]">
-                <p className="text-[length:var(--text-md)] font-medium">
-                  {t('settings.privacy.storageTitle')}
-                </p>
+              <GlassCard surface="group" className="settings-surface settings-block">
+                <h2>{t('settings.privacy.storageTitle')}</h2>
                 {stats ? (
-                  <div className="flex flex-col gap-1.5 text-[length:var(--text-sm)]">
-                    <div className="flex justify-between">
-                      <span className="text-text-secondary">
-                        {t('settings.privacy.recordCount')}
-                      </span>
-                      <span className="font-mono">{stats.count}</span>
+                  <dl className="settings-details">
+                    <div>
+                      <dt>{t('settings.privacy.recordCount')}</dt>
+                      <dd>{stats.count}</dd>
                     </div>
-                    <div className="flex justify-between">
-                      <span className="text-text-secondary">{t('settings.privacy.diskUsage')}</span>
-                      <span className="font-mono">{formatBytes(stats.totalBytes)}</span>
+                    <div>
+                      <dt>{t('settings.privacy.diskUsage')}</dt>
+                      <dd>{formatBytes(stats.totalBytes)}</dd>
                     </div>
-                    <div className="flex justify-between gap-4">
-                      <span className="shrink-0 text-text-secondary">
-                        {t('settings.privacy.dataDir')}
-                      </span>
-                      <span className="truncate font-mono text-[length:var(--text-xs)] text-text-tertiary">
-                        {stats.dataDir}
-                      </span>
+                    <div>
+                      <dt>{t('settings.privacy.dataDir')}</dt>
+                      <dd data-glass-skip="">{stats.dataDir}</dd>
                     </div>
-                  </div>
-                ) : null}
+                  </dl>
+                ) : (
+                  <p className="settings-note">
+                    {statsFailed ? t('settings.privacy.readingError') : t('app.loading')}
+                  </p>
+                )}
 
-                <div className="flex justify-end pt-1">
-                  <Button
+                <div className="settings-actions">
+                  {confirmClear ? (
+                    <GlassButton
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => {
+                        setConfirmClear(false)
+                      }}
+                    >
+                      {t('settings.privacy.cancelClear')}
+                    </GlassButton>
+                  ) : null}
+                  <GlassButton
                     size="sm"
                     variant={confirmClear ? 'destructive' : 'secondary'}
+                    disabled={clearing || !loaded}
                     onClick={handleClearHistory}
                   >
-                    {confirmClear
-                      ? t('settings.privacy.clearConfirm')
-                      : t('settings.privacy.clearHistory')}
-                  </Button>
+                    <HugeiconsIcon icon={Delete02Icon} strokeWidth={1.9} aria-hidden="true" />
+                    {clearing
+                      ? t('settings.privacy.clearing')
+                      : confirmClear
+                        ? t('settings.privacy.clearConfirm')
+                        : t('settings.privacy.clearHistory')}
+                  </GlassButton>
                 </div>
-              </div>
-            </div>
+              </GlassCard>
+            </>
           ) : null}
-
           {tab === 'sync' ? (
             <SyncSettings onApplySettings={applyPartial} onFeedback={setFeedback} />
           ) : null}
-
           {tab === 'about' ? (
-            <div className="flex flex-col items-center gap-[var(--space-3)] rounded-[var(--radius-card)] border border-border-subtle bg-surface-card p-[var(--space-6)] text-center">
-              <img src={logoLightUrl} alt={t('app.name')} className="orava-logo-light size-16" />
-              <img src={logoDarkUrl} alt={t('app.name')} className="orava-logo-dark size-16" />
-              <div className="flex items-center gap-2">
-                <h2 className="text-[length:var(--text-lg)] font-semibold">
-                  {appInfo?.name ?? t('app.name')}
-                </h2>
+            <GlassCard surface="group" className="settings-surface settings-block settings-about">
+              <img src={logoLightUrl} alt="" className="orava-logo-light" />
+              <img src={logoDarkUrl} alt="" className="orava-logo-dark" />
+              <h2>
+                {appInfo?.name ?? t('app.name')}
                 {appInfo?.isDev ? (
-                  <span className="rounded-[var(--radius-pill)] bg-accent-soft px-2 py-0.5 text-[length:var(--text-xs)] font-medium text-accent">
-                    {t('app.devBadge')}
-                  </span>
+                  <span className="settings-badge">{t('app.devBadge')}</span>
                 ) : null}
-              </div>
-              <p className="font-mono text-[length:var(--text-sm)] text-text-secondary">
-                {t('app.versionLabel', { version: appInfo?.version ?? '0.0.0' })}
+              </h2>
+              <p className="settings-note">
+                {appInfo
+                  ? t('app.versionLabel', { version: appInfo.version })
+                  : appInfoFailed
+                    ? null
+                    : t('app.loading')}
               </p>
-              <p className="max-w-sm text-[length:var(--text-base)] text-text-secondary">
-                {t('settings.about.tagline')}
-              </p>
-              <div className="mt-2 flex w-full flex-col gap-1.5 border-t border-border-subtle pt-3 text-[length:var(--text-sm)]">
-                <div className="flex justify-between">
-                  <span className="text-text-secondary">{t('settings.about.license')}</span>
-                  <span className="font-mono">{t('settings.about.licenseValue')}</span>
+              <p>{t('settings.about.tagline')}</p>
+              <dl className="settings-details">
+                <div>
+                  <dt>{t('settings.about.license')}</dt>
+                  <dd>{t('settings.about.licenseValue')}</dd>
                 </div>
-                <div className="flex justify-between">
-                  <span className="text-text-secondary">{t('settings.about.repository')}</span>
-                  <span className="font-mono text-text-tertiary">github.com/xinqisong/orava</span>
+                <div>
+                  <dt>{t('settings.about.repository')}</dt>
+                  <dd>github.com/xinqisong/orava</dd>
                 </div>
-              </div>
-            </div>
+              </dl>
+            </GlassCard>
           ) : null}
         </div>
       </main>
-    </div>
+    </GlassCard>
   )
 }
 
@@ -495,12 +534,12 @@ function SettingRow({
   children: React.ReactNode
 }) {
   return (
-    <div className="flex items-center justify-between gap-[var(--space-4)] p-[var(--space-4)]">
-      <div className="min-w-0">
-        <p className="text-[length:var(--text-md)] font-medium text-text-primary">{title}</p>
-        <p className="text-[length:var(--text-sm)] text-text-secondary">{desc}</p>
+    <div className="settings-row">
+      <div className="settings-label">
+        <p>{title}</p>
+        <p className="settings-note">{desc}</p>
       </div>
-      <div className="shrink-0">{children}</div>
+      {children}
     </div>
   )
 }

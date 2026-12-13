@@ -1,8 +1,9 @@
-import { Cancel01Icon, Search01Icon } from '@hugeicons/core-free-icons'
+import { Cancel01Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import type { RefObject } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { GlassButton, GlassSearch } from '@/components/glass'
 import { isImeComposing, modKeyLabel } from '@/lib/time'
 import { useQueryStore } from '@/stores/query'
 
@@ -43,41 +44,31 @@ export function SearchBox({ inputRef, onMoveToStrip, onEdgeArrow }: SearchBoxPro
   }
 
   return (
-    <div className="relative flex w-[260px] shrink-0 items-center">
-      <HugeiconsIcon
-        icon={Search01Icon}
-        size={15}
-        strokeWidth={1.9}
-        className="pointer-events-none absolute left-[var(--space-2)] text-text-tertiary"
-      />
-      <input
-        ref={inputRef}
-        type="text"
+    <div className="panel-search" data-glass-skip="">
+      <GlassSearch
+        inputRef={inputRef}
+        label={t('search.placeholder')}
         value={searchText}
-        onChange={(e) => {
-          setSearchText(e.target.value)
-        }}
+        onChange={setSearchText}
         onKeyDown={handleKeyDown}
-        placeholder={t('search.placeholder')}
-        aria-label={t('search.placeholder')}
-        className="h-8 w-full rounded-[var(--radius-control)] border border-border-subtle bg-surface-control pr-12 pl-8 text-[length:var(--text-base)] text-text-primary transition-[border-color,background-color] duration-[var(--duration-instant)] placeholder:text-text-tertiary hover:border-border-strong focus:border-accent focus:outline-none"
+        className="panel-input"
       />
       {searchText.length > 0 ? (
-        <button
+        <GlassButton
+          size="icon"
+          variant="ghost"
           type="button"
           onClick={() => {
             setSearchText('')
             inputRef.current?.focus()
           }}
           aria-label={t('search.clear')}
-          className="absolute right-[var(--space-2)] flex size-5 cursor-pointer items-center justify-center rounded-[var(--radius-pill)] text-text-tertiary transition-colors duration-[var(--duration-instant)] hover:bg-surface-control hover:text-text-primary"
+          className="panel-clear"
         >
           <HugeiconsIcon icon={Cancel01Icon} size={13} strokeWidth={1.9} />
-        </button>
+        </GlassButton>
       ) : (
-        <kbd className="pointer-events-none absolute right-[var(--space-2)] rounded-[4px] border border-border-subtle px-1.5 py-0.5 font-mono text-[length:var(--text-xs)] leading-none text-text-tertiary">
-          {modKeyLabel()}F
-        </kbd>
+        <kbd className="panel-key">{modKeyLabel()}F</kbd>
       )}
     </div>
   )

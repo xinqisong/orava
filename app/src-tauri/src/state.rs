@@ -45,6 +45,14 @@ pub enum DensityMode {
     Compact,
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize, Type, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum GlassMaterial {
+    #[default]
+    Frosted,
+    Clear,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -54,6 +62,8 @@ fn default_true() -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub theme: ThemeMode,
+    #[serde(default)]
+    pub glass_material: GlassMaterial,
     /// `"system"` | `"zh-CN"` | `"en"`
     pub language: String,
     pub density: DensityMode,
@@ -72,6 +82,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: ThemeMode::System,
+            glass_material: GlassMaterial::Frosted,
             language: "system".to_owned(),
             density: DensityMode::Auto,
             shortcut: orava_platform::default_toggle_shortcut().to_owned(),
@@ -323,6 +334,45 @@ impl AppState {
             shortcut_error: Arc::new(RwLock::new(None)),
             last_panel_shown_ms: AtomicU64::new(0),
             _watch_handle: Mutex::new(watch_handle),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_preferences_keep_theme_and_default_to_frosted() {
+        let mut legacy = serde_json::to_value(AppSettings::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("glassMaterial");
+        legacy["theme"] = serde_json::json!("dark");
+        legacy["density"] = serde_json::json!("compact");
+        let loaded: AppSettings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(loaded.glass_material, GlassMaterial::Frosted);
+        assert_eq!(loaded.theme, ThemeMode::Dark);
+        assert_eq!(loaded.density, DensityMode::Compact);
+    }
+
+    #[tokio::test]
+    async fn material_survives_reopening_the_settings_store() {
+        let dir = tempfile::tempdir().unwrap();
+        for material in [GlassMaterial::Clear, GlassMaterial::Frosted] {
+            let settings = AppSettings {
+                glass_material: material,
+                theme: ThemeMode::Dark,
+                ..AppSettings::default()
+            };
+            {
+                let store = Store::open(dir.path()).unwrap();
+                store
+                    .set_setting(SETTINGS_KEY, serde_json::to_string(&settings).unwrap())
+                    .await
+                    .unwrap();
+            }
+            let store = Store::open(dir.path()).unwrap();
+            let raw = store.get_setting(SETTINGS_KEY).await.unwrap().unwrap();
+            assert_eq!(serde_json::from_str::<AppSettings>(&raw).unwrap(), settings);
         }
     }
 }

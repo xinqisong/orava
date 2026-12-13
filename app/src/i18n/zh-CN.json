@@ -9,6 +9,9 @@
     "close": "关闭"
   },
   "search": {
+    "filter": "按类型筛选",
+    "more": "更多",
+    "results": "{{count}}{{more}} 条",
     "placeholder": "搜索剪贴历史",
     "clear": "清空搜索",
     "clearFilters": "清除筛选"
@@ -57,6 +60,13 @@
     "saved": "设置已保存"
   },
   "settings": {
+    "frame": {
+      "minimize": "最小化",
+      "maximize": "最大化",
+      "restore": "还原",
+      "windowError": "无法操作窗口，请重试"
+    },
+    "saving": "正在保存…",
     "title": "Orava 设置",
     "nav": {
       "general": "通用",
@@ -66,8 +76,15 @@
       "about": "关于"
     },
     "general": {
+      "glassTitle": "玻璃材质",
+      "glassNote": "同时应用到主面板和设置窗口",
+      "glassReduced": "系统已减少透明度，当前使用实底显示。",
+      "glassFrosted": "薄磨砂",
+      "glassClear": "清透",
+      "glassFrostedHint": "背景更柔和",
+      "glassClearHint": "透出更多背景",
       "theme": "外观主题",
-      "themeDesc": "跟随系统自动切换亮色与暗色，或手动固定。",
+      "themeDesc": "可跟随系统或手动选择。",
       "themeSystem": "跟随系统",
       "themeLight": "亮色",
       "themeDark": "暗色",
@@ -75,7 +92,7 @@
       "languageDesc": "切换应用显示语言。",
       "langSystem": "跟随系统",
       "density": "卡片密度",
-      "densityDesc": "屏幕逻辑高度低于 800 px 时自动切换紧凑密度。",
+      "densityDesc": "自动模式适配小屏幕。",
       "densityAuto": "自动",
       "densityStandard": "标准",
       "densityCompact": "紧凑"
@@ -102,6 +119,9 @@
       "ignoredApps": "忽略的应用",
       "ignoredAppsDesc": "每行填写一个进程名或应用名（如 1Password、KeePassXC），不区分大小写。",
       "save": "保存策略",
+      "readingError": "暂时无法读取存储信息。",
+      "cancelClear": "取消清空",
+      "clearing": "正在清空…",
       "storageTitle": "本地存储",
       "recordCount": "当前记录数",
       "diskUsage": "占用空间",
@@ -111,6 +131,9 @@
       "clearedCount": "已清空 {{count}} 条记录"
     },
     "sync": {
+      "statusError": "无法读取同步状态。",
+      "copyError": "复制失败，请稍后重试。",
+      "syncMode": "同步方向",
       "enabled": "启用跨设备同步",
       "enabledDesc": "通过 iroh P2P QUIC 端到端加密同步剪贴历史。",
       "universalClipboard": "通用剪贴板模式",

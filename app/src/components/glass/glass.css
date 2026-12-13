@@ -1,0 +1,369 @@
+.lg-dom.lg-shell {
+  background: var(--lg-solid);
+  border: var(--panel-stroke) solid var(--lg-solid-rim);
+  box-shadow: var(--lg-surface-shadow);
+}
+
+.lg-clip,
+.lg-group {
+  border-radius: var(--radius-card);
+}
+
+.lg-dom:is(.lg-group, .lg-clip, .lg-sidebar) {
+  background: var(--lg-card);
+}
+
+.lg-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1);
+  border-radius: var(--radius-pill);
+}
+
+.lg-dom.lg-tabs {
+  background: var(--lg-track);
+  touch-action: pan-y;
+}
+
+.lg-tabs [role='radio'] {
+  transition: none;
+  height: var(--lg-tab-h);
+  padding-inline: var(--lg-tab-pad);
+  font-size: var(--text-base);
+  border-radius: var(--radius-pill);
+  color: var(--lg-muted);
+  font-weight: var(--weight-lg);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.lg-dom.lg-tabs [aria-checked='true'] {
+  box-shadow:
+    inset 0 0 0 var(--lg-hairline) var(--lg-divider),
+    var(--lg-control-shadow);
+  background: var(--lg-card);
+  color: var(--lg-selected);
+}
+
+.lg-select {
+  gap: 0;
+  width: var(--panel-menu-w);
+}
+
+.lg-select :is(select, [role='combobox']) {
+  height: var(--lg-field-h);
+  width: 100%;
+  padding-inline: var(--space-3);
+  border-radius: var(--radius-pill);
+  font-size: var(--text-base);
+}
+
+.lg-search {
+  min-width: 0;
+  width: 100%;
+  height: var(--lg-search-h);
+  position: relative;
+  border-radius: var(--lg-search-radius);
+}
+
+.lg-search.lg-dom {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding-inline: var(--space-3) var(--lg-placeholder-space);
+}
+
+.lg-search input {
+  min-width: 0;
+  width: 100%;
+  color: var(--lg-ink);
+  font-size: var(--text-base);
+  user-select: text;
+}
+
+.lg-button {
+  height: var(--lg-button-h);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  padding-inline: var(--space-3);
+  font-size: var(--text-base);
+  font-weight: var(--weight-md);
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+}
+
+.lg-button[data-size='icon'] {
+  width: var(--lg-button-h);
+  padding: 0;
+}
+
+.lg-dom:is(.lg-button, .lg-search),
+.lg-dom.lg-select select {
+  background: var(--lg-card);
+  color: var(--lg-ink);
+  border: var(--lg-hairline) solid var(--lg-line);
+}
+
+.lg-dom.lg-switch {
+  width: var(--lg-switch-w);
+  height: var(--lg-switch-h);
+  padding: var(--lg-switch-pad);
+  background: var(--lg-edge);
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+}
+
+.lg-dom.lg-switch::before {
+  content: '';
+  display: block;
+  width: var(--lg-switch-knob);
+  height: var(--lg-switch-knob);
+  background: var(--lg-switch-fg);
+  border-radius: var(--radius-pill);
+}
+
+.lg-dom.lg-switch[aria-checked='true'] {
+  background: var(--lg-switch-bg);
+}
+
+.lg-dom.lg-switch[aria-checked='true']::before {
+  margin-inline-start: auto;
+}
+
+.lg-shell {
+  border: var(--lg-hairline) solid var(--lg-solid-rim);
+  border-radius: var(--radius-panel);
+}
+
+.lg-group,
+.lg-sidebar {
+  border: var(--lg-hairline) solid var(--lg-line);
+}
+
+.lg-clip {
+  border: 0;
+}
+
+.lg-card {
+  font-family: var(--font-ui);
+  min-width: 0;
+  color: var(--lg-ink);
+}
+
+.lg-card.lg-dom.lg-sidebar {
+  background: var(--lg-solid);
+}
+
+.lg-card.lg-dom.lg-group {
+  box-shadow: var(--lg-control-shadow);
+}
+
+.lg-button.lg-dom {
+  position: relative;
+}
+
+.lg-search-control input {
+  padding-inline-end: calc(var(--lg-placeholder-space) - var(--space-3));
+}
+
+.lg-tabs [role='radio']:focus-visible {
+  outline: var(--panel-focus) solid var(--lg-focus);
+  outline-offset: calc(-1 * var(--panel-focus));
+}
+
+.lg-tabs [role='radio']:hover {
+  color: var(--lg-ink);
+}
+
+.lg-tabs:not([data-glass-moving]) [role='radio'][aria-checked='true'] {
+  color: var(--lg-selected);
+}
+
+.lg-tabs:not([data-glass-moving]) [role='radio'][aria-checked='false']:hover {
+  box-shadow: inset 0 0 0 var(--lg-hairline) var(--lg-edge);
+}
+
+.lg-tabs:not([data-glass-moving]) [role='radio']:active,
+.lg-button:active,
+.lg-select :is(select, [role='combobox']):active {
+  color: var(--lg-on-state);
+}
+
+.lg-tabs.lg-dom [role='radio']:active,
+.lg-button.lg-dom:active,
+.lg-select.lg-dom select:active {
+  background: var(--lg-pressed);
+  color: var(--lg-on-state);
+  box-shadow: var(--choice-inset);
+}
+
+.lg-tabs.lg-dom [role='radio'][aria-checked='false']:hover:not(:active),
+.lg-button.lg-dom:hover:not(:active),
+.lg-select.lg-dom select:hover:not(:active) {
+  background: var(--lg-hover);
+  color: var(--lg-ink);
+}
+
+.lg-button[data-variant='destructive'] {
+  color: var(--danger);
+}
+
+.lg-button[data-size='sm'] {
+  padding-inline: var(--space-2);
+  font-size: var(--text-sm);
+}
+
+.lg-button[data-size='lg'] {
+  height: var(--lg-field-h);
+  font-size: var(--text-md);
+}
+
+.lg-button[aria-current='page']::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  border: var(--panel-stroke) solid var(--lg-selected);
+}
+
+.lg-button.lg-dom[data-variant='ghost']:not([aria-current], :active, :hover) {
+  background: transparent;
+  border-color: transparent;
+}
+
+.lg-button.lg-dom[data-variant='destructive'] {
+  color: var(--danger);
+}
+
+.lg-button.lg-dom[data-variant='default'] {
+  color: var(--lg-selected);
+  font-weight: var(--weight-lg);
+}
+
+.lg-search input::placeholder {
+  color: var(--lg-muted);
+}
+
+.lg-search input:focus-visible {
+  outline: none;
+}
+
+.lg-search-control {
+  width: 100%;
+  height: var(--lg-search-h);
+}
+
+.lg-search-control input::placeholder {
+  color: transparent;
+}
+
+.lg-search-control input + span[aria-hidden] {
+  color: var(--lg-muted);
+  font-size: var(--text-base);
+  right: calc(var(--lg-placeholder-space) - var(--space-3));
+}
+
+.lg-search-control [data-glass-marquee] {
+  animation: none;
+}
+
+.lg-search-control [data-glass-marquee] > span + span {
+  display: none;
+}
+
+/* 命中项只由 Rust 查询和卡片条呈现，隐藏上游第二份空命令列表。 */
+.lg-search-control [data-glass-host] > div:last-child > div + div {
+  display: none;
+}
+
+.lg-switch:not(.lg-dom) {
+  display: inline-flex;
+  flex: none;
+}
+
+.lg-switch label {
+  position: absolute;
+  width: var(--panel-stroke);
+  height: var(--panel-stroke);
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.lg-select [data-slot='select-value'] {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+[data-glass-popup] {
+  border-radius: var(--lg-menu-radius);
+  padding: var(--lg-menu-gap);
+  font-family: var(--font-ui);
+  font-size: var(--text-base);
+  color: var(--lg-ink);
+}
+
+[data-glass-popup] [role='listbox'] {
+  max-height: var(--lg-menu-max-h);
+
+  /* 经典 Windows 滚动条不占用内缘距离；滚轮、触控与方向键仍可滚动。 */
+  scrollbar-width: none;
+  border-radius: var(--lg-menu-inner-radius);
+}
+
+[data-glass-popup] [role='option'] {
+  height: var(--lg-menu-row);
+  padding-inline: var(--space-3);
+  border-radius: var(--space-4);
+  color: inherit;
+}
+
+[data-glass-popup] [role='option'][aria-selected='true'] {
+  font-weight: var(--weight-lg);
+}
+
+[data-glass-popup] [role='option']:first-child {
+  border-start-start-radius: var(--lg-menu-inner-radius);
+  border-start-end-radius: var(--lg-menu-inner-radius);
+}
+
+[data-glass-popup] [role='option']:last-child {
+  border-end-start-radius: var(--lg-menu-inner-radius);
+  border-end-end-radius: var(--lg-menu-inner-radius);
+}
+
+.lg-button:focus-visible,
+.lg-select :is([role='combobox'], select):focus-visible,
+.lg-search:focus-within,
+.lg-switch:focus-visible,
+.lg-switch [role='switch']:focus-visible {
+  outline: var(--panel-focus) solid var(--lg-focus);
+  outline-offset: var(--panel-focus);
+}
+
+.lg-button:disabled,
+.lg-tabs button:disabled,
+.lg-switch:disabled,
+.lg-switch [role='switch']:disabled,
+.lg-select :disabled {
+  opacity: var(--lg-disabled);
+  cursor: not-allowed;
+}
+
+@media (forced-colors: active) {
+  .lg-dom.lg-tabs [aria-checked='true'],
+  .lg-dom.lg-switch[aria-checked='true'],
+  .lg-dom.lg-button[aria-current='page'] {
+    border: var(--panel-focus) solid Highlight;
+  }
+
+  .lg-dom.lg-switch::before {
+    background: ButtonText;
+  }
+}

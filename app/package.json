@@ -3,13 +3,16 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "imports": {
+    "#orava-glass/*": "./vendor/orava-glass/src/*"
+  },
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
     "tauri": "node scripts/tauri.mjs",
     "gen:ipc": "cargo test --manifest-path src-tauri/Cargo.toml --lib tests::export_ipc_bindings -- --ignored --exact && prettier --write src/lib/ipc.ts",
-    "format": "prettier --write .",
-    "format:check": "prettier --check .",
+    "format": "prettier --write . \"!vendor/orava-glass/src/**\"",
+    "format:check": "prettier --check . \"!vendor/orava-glass/src/**\"",
     "lint": "eslint . && stylelint \"src/**/*.css\" && node scripts/check-contrast.mjs",
     "typecheck": "tsc -b --noEmit"
   },
@@ -20,6 +23,8 @@
     "@hugeicons/react": "^1.1.10",
     "@tanstack/react-virtual": "^3.14.33",
     "@tauri-apps/api": "^2.13.0",
+    "@ui-sdk/core": "0.1.0-beta.13",
+    "@ui-sdk/react": "0.1.0-beta.13",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "i18next": "^27.2.11",

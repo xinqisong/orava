@@ -1,7 +1,9 @@
+import { Delete02Icon } from '@hugeicons/core-free-icons'
+import { HugeiconsIcon } from '@hugeicons/react'
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { Button } from '@/components/ui/button'
+import { GlassButton, GlassCard, GlassSelect, GlassSwitch } from '@/components/glass'
 import { cn } from '@/lib/cn'
 import { onSyncChanged } from '@/lib/events'
 import {
@@ -42,29 +44,35 @@ function peerStateBadge(
   t: (key: string) => string,
 ): { label: string; className: string } {
   if (state === 'live') {
-    return { label: t('settings.sync.stateLive'), className: 'text-success' }
+    return { label: t('settings.sync.stateLive'), className: 'settings-active' }
   }
   if (state === 'connecting' || state === 'handshaking' || state === 'catching_up') {
-    return { label: t('settings.sync.stateSyncing'), className: 'text-accent' }
+    return { label: t('settings.sync.stateSyncing'), className: 'settings-active' }
   }
-  return { label: t('settings.sync.stateOffline'), className: 'text-text-tertiary' }
+  return { label: t('settings.sync.stateOffline'), className: 'settings-note' }
 }
 
 export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps) {
   const { t } = useTranslation()
   const settings = useSettingsStore((s) => s.settings)
 
+  const loaded = useSettingsStore((s) => s.loaded)
+  const [statusError, setStatusError] = useState(false)
   const [status, setStatus] = useState<SyncStatusDto_Serialize | null>(null)
   const [inviteToken, setInviteToken] = useState<string | null>(null)
   const [joinToken, setJoinToken] = useState('')
-  const [busy, setBusy] = useState(false)
+  const [operation, setOperation] = useState<'invite' | 'pair' | 'sync' | 'mode' | 'remove' | null>(
+    null,
+  )
+  const busy = operation !== null
 
   const refreshStatus = useCallback(async () => {
     try {
       const next = await commands.syncStatus()
       setStatus(next)
+      setStatusError(false)
     } catch {
-      // 在非 Tauri 预览环境忽略
+      setStatusError(true)
     }
   }, [])
 
@@ -76,10 +84,13 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
       void commands
         .syncStatus()
         .then((next) => {
-          if (active) setStatus(next)
+          if (active) {
+            setStatus(next)
+            setStatusError(false)
+          }
         })
         .catch(() => {
-          // 在非 Tauri 预览环境忽略
+          if (active) setStatusError(true)
         })
     }
 
@@ -101,7 +112,7 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
   }, [])
 
   const handleCreateInvite = () => {
-    setBusy(true)
+    setOperation('invite')
     onFeedback(null)
     void commands
       .syncCreateInvite()
@@ -112,17 +123,17 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
         onFeedback({ kind: 'err', text: errorMessage(err) })
       })
       .finally(() => {
-        setBusy(false)
+        setOperation(null)
       })
   }
 
-  const handleCopyInvite = () => {
-    if (!inviteToken) {
-      return
+  const copyValue = async (value: string, message: string) => {
+    try {
+      await navigator.clipboard.writeText(value)
+      onFeedback({ kind: 'ok', text: message })
+    } catch {
+      onFeedback({ kind: 'err', text: t('settings.sync.copyError') })
     }
-    void navigator.clipboard.writeText(inviteToken).then(() => {
-      onFeedback({ kind: 'ok', text: t('settings.sync.inviteCopied') })
-    })
   }
 
   const handlePair = () => {
@@ -130,7 +141,7 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
     if (!trimmed) {
       return
     }
-    setBusy(true)
+    setOperation('pair')
     onFeedback(null)
     void commands
       .syncPairWithToken(trimmed)
@@ -143,12 +154,12 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
         onFeedback({ kind: 'err', text: errorMessage(err) })
       })
       .finally(() => {
-        setBusy(false)
+        setOperation(null)
       })
   }
 
   const handleSyncNow = () => {
-    setBusy(true)
+    setOperation('sync')
     onFeedback(null)
     void commands
       .syncNow()
@@ -160,224 +171,207 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
         onFeedback({ kind: 'err', text: errorMessage(err) })
       })
       .finally(() => {
-        setBusy(false)
+        setOperation(null)
       })
   }
 
   const handleChangeMode = (deviceId: string, mode: SyncModeDto) => {
+    setOperation('mode')
     void commands
       .syncSetDeviceMode(deviceId, mode)
       .then(() => refreshStatus())
       .catch((err: unknown) => {
         onFeedback({ kind: 'err', text: errorMessage(err) })
       })
+      .finally(() => {
+        setOperation(null)
+      })
   }
 
   const handleRemoveDevice = (deviceId: string) => {
+    setOperation('remove')
     void commands
       .syncRemoveDevice(deviceId)
       .then(() => refreshStatus())
       .catch((err: unknown) => {
         onFeedback({ kind: 'err', text: errorMessage(err) })
       })
+      .finally(() => {
+        setOperation(null)
+      })
   }
 
   return (
-    <div className="flex flex-col gap-[var(--space-4)]">
-      {/* 开关与本机身份 */}
-      <div className="flex flex-col divide-y divide-border-subtle rounded-[var(--radius-card)] border border-border-subtle bg-surface-card">
-        <div className="flex items-center justify-between gap-[var(--space-4)] p-[var(--space-4)]">
-          <div>
-            <p className="text-[length:var(--text-md)] font-medium text-text-primary">
-              {t('settings.sync.enabled')}
-            </p>
-            <p className="text-[length:var(--text-sm)] text-text-secondary">
-              {t('settings.sync.enabledDesc')}
-            </p>
+    <>
+      <GlassCard className="settings-surface" surface="group">
+        <div className="settings-row">
+          <div className="settings-label">
+            <p>{t('settings.sync.enabled')}</p>
+            <p className="settings-note">{t('settings.sync.enabledDesc')}</p>
           </div>
-          <Button
-            size="sm"
-            variant={settings.syncEnabled ? 'default' : 'secondary'}
-            onClick={() => {
-              void onApplySettings({ syncEnabled: !settings.syncEnabled })
+          <GlassSwitch
+            label={t('settings.sync.enabled')}
+            checked={settings.syncEnabled ?? true}
+            disabled={!loaded}
+            onChange={(syncEnabled) => {
+              void onApplySettings({ syncEnabled })
             }}
-          >
-            {settings.syncEnabled ? t('settings.sync.on') : t('settings.sync.off')}
-          </Button>
+          />
         </div>
-
-        <div className="flex items-center justify-between gap-[var(--space-4)] p-[var(--space-4)]">
-          <div>
-            <p className="text-[length:var(--text-md)] font-medium text-text-primary">
-              {t('settings.sync.universalClipboard')}
-            </p>
-            <p className="text-[length:var(--text-sm)] text-text-secondary">
-              {t('settings.sync.universalClipboardDesc')}
-            </p>
+        <div className="settings-row">
+          <div className="settings-label">
+            <p>{t('settings.sync.universalClipboard')}</p>
+            <p className="settings-note">{t('settings.sync.universalClipboardDesc')}</p>
           </div>
-          <Button
-            size="sm"
-            variant={settings.universalClipboard ? 'default' : 'secondary'}
-            onClick={() => {
-              void onApplySettings({ universalClipboard: !settings.universalClipboard })
+          <GlassSwitch
+            label={t('settings.sync.universalClipboard')}
+            checked={settings.universalClipboard ?? false}
+            disabled={!loaded}
+            onChange={(universalClipboard) => {
+              void onApplySettings({ universalClipboard })
             }}
-          >
-            {settings.universalClipboard ? t('settings.sync.on') : t('settings.sync.off')}
-          </Button>
+          />
         </div>
-
         {status ? (
-          <div className="flex items-center justify-between gap-[var(--space-4)] p-[var(--space-4)]">
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <p className="text-[length:var(--text-md)] font-medium text-text-primary">
-                  {t('settings.sync.thisDevice')}: {status.deviceName}
-                </p>
-                <span
-                  className={cn(
-                    'rounded-[var(--radius-pill)] bg-surface-control px-2 py-0.5 text-[length:var(--text-xs)] font-medium',
-                    status.transportReady ? 'text-success' : 'text-text-tertiary',
-                  )}
-                >
+          <div className="settings-row">
+            <div className="settings-label" data-glass-skip="">
+              <p>
+                {t('settings.sync.thisDevice')}: {status.deviceName}
+                <span className={cn('settings-badge', status.transportReady && 'settings-active')}>
                   {status.transportReady ? t('settings.sync.ready') : t('settings.sync.starting')}
                 </span>
-              </div>
-              <p className="truncate font-mono text-[length:var(--text-xs)] text-text-tertiary">
-                {status.localDeviceId}
               </p>
+              <p className="settings-note settings-id">{status.localDeviceId}</p>
             </div>
-            <Button
+            <GlassButton
               size="sm"
               variant="secondary"
               onClick={() => {
-                void navigator.clipboard.writeText(status.localDeviceId)
+                void copyValue(status.localDeviceId, t('toast.copied'))
               }}
             >
               {t('settings.sync.copyId')}
-            </Button>
+            </GlassButton>
           </div>
         ) : null}
-      </div>
-
-      {/* 设备配对 */}
-      <div className="flex flex-col gap-3 rounded-[var(--radius-card)] border border-border-subtle bg-surface-card p-[var(--space-4)]">
-        <div>
-          <p className="text-[length:var(--text-md)] font-medium text-text-primary">
-            {t('settings.sync.pairTitle')}
-          </p>
-          <p className="text-[length:var(--text-sm)] text-text-secondary">
-            {t('settings.sync.pairDesc')}
-          </p>
+        {statusError ? (
+          <div className="settings-row">
+            <p role="alert" className="settings-error">
+              {t('settings.sync.statusError')}
+            </p>
+            <GlassButton
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                void refreshStatus()
+              }}
+            >
+              {t('app.retry')}
+            </GlassButton>
+          </div>
+        ) : null}
+      </GlassCard>
+      <GlassCard surface="group" className="settings-surface settings-block">
+        <div className="settings-label">
+          <h2>{t('settings.sync.pairTitle')}</h2>
+          <p className="settings-note">{t('settings.sync.pairDesc')}</p>
         </div>
-
-        <div className="flex items-center gap-2">
-          <Button size="sm" disabled={busy} onClick={handleCreateInvite}>
-            {t('settings.sync.createInvite')}
-          </Button>
+        <div className="settings-actions settings-leading">
+          <GlassButton size="sm" disabled={busy} onClick={handleCreateInvite}>
+            {operation === 'invite' ? t('app.loading') : t('settings.sync.createInvite')}
+          </GlassButton>
           {inviteToken ? (
-            <Button size="sm" variant="secondary" onClick={handleCopyInvite}>
+            <GlassButton
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                void copyValue(inviteToken, t('settings.sync.inviteCopied'))
+              }}
+            >
               {t('settings.sync.copyInvite')}
-            </Button>
+            </GlassButton>
           ) : null}
         </div>
-
         {inviteToken ? (
           <textarea
             readOnly
+            data-glass-skip=""
+            aria-label={t('settings.sync.createInvite')}
             rows={2}
             value={inviteToken}
-            className="w-full rounded-[var(--radius-control)] border border-border-subtle bg-surface-control p-2 font-mono text-[length:var(--text-xs)] text-text-secondary focus:outline-none"
+            className="settings-field"
           />
         ) : null}
-
-        <div className="flex items-center gap-2 pt-1">
+        <div className="settings-pair">
           <input
             type="text"
+            data-glass-skip=""
+            className="settings-field settings-pair-input"
+            aria-label={t('settings.sync.tokenPlaceholder')}
+            placeholder={t('settings.sync.tokenPlaceholder')}
+            spellCheck={false}
+            autoComplete="off"
             value={joinToken}
             onChange={(e) => {
               setJoinToken(e.target.value)
             }}
-            placeholder={t('settings.sync.tokenPlaceholder')}
-            className="h-8 flex-1 rounded-[var(--radius-control)] border border-border-strong bg-surface-control px-2.5 font-mono text-[length:var(--text-xs)] text-text-primary placeholder:text-text-tertiary focus:border-accent focus:outline-none"
           />
-          <Button size="sm" disabled={busy || joinToken.trim().length === 0} onClick={handlePair}>
-            {busy ? t('settings.sync.pairing') : t('settings.sync.pairAction')}
-          </Button>
+          <GlassButton size="sm" disabled={busy || !joinToken.trim()} onClick={handlePair}>
+            {operation === 'pair' ? t('settings.sync.pairing') : t('settings.sync.pairAction')}
+          </GlassButton>
         </div>
-      </div>
-
-      {/* 已配对设备列表 */}
-      <div className="flex flex-col gap-3 rounded-[var(--radius-card)] border border-border-subtle bg-surface-card p-[var(--space-4)]">
-        <div className="flex items-center justify-between">
-          <p className="text-[length:var(--text-md)] font-medium text-text-primary">
-            {t('settings.sync.devicesTitle')}
-          </p>
-          <Button size="sm" variant="secondary" disabled={busy} onClick={handleSyncNow}>
-            {t('settings.sync.syncNow')}
-          </Button>
+      </GlassCard>
+      <GlassCard surface="group" className="settings-surface settings-block">
+        <div className="settings-heading">
+          <h2>{t('settings.sync.devicesTitle')}</h2>
+          <GlassButton size="sm" variant="secondary" disabled={busy} onClick={handleSyncNow}>
+            {operation === 'sync' ? t('app.loading') : t('settings.sync.syncNow')}
+          </GlassButton>
         </div>
-
-        {!status || status.devices.length === 0 ? (
-          <p className="py-3 text-center text-[length:var(--text-sm)] text-text-tertiary">
-            {t('settings.sync.noDevices')}
-          </p>
-        ) : (
-          <div className="flex flex-col divide-y divide-border-subtle">
-            {status.devices.map((dev) => {
-              const badge = peerStateBadge(dev.state, t)
-              return (
-                <div
-                  key={dev.deviceId}
-                  className="flex items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0"
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="truncate text-[length:var(--text-base)] font-medium text-text-primary">
-                        {dev.name}
-                      </span>
-                      <span className="text-[length:var(--text-xs)] text-text-tertiary">
-                        {dev.platform}
-                      </span>
-                      <span
-                        className={cn('text-[length:var(--text-xs)] font-medium', badge.className)}
-                      >
-                        {badge.label}
-                      </span>
-                    </div>
-                    <p className="truncate font-mono text-[length:var(--text-xs)] text-text-tertiary">
-                      {dev.deviceId.slice(0, 16)}…
-                    </p>
-                  </div>
-
-                  <div className="flex shrink-0 items-center gap-1">
-                    {SYNC_MODES.map((m) => (
-                      <Button
-                        key={m.value}
-                        size="sm"
-                        variant={dev.syncMode === m.value ? 'default' : 'secondary'}
-                        onClick={() => {
-                          handleChangeMode(dev.deviceId, m.value)
-                        }}
-                      >
-                        {t(m.labelKey)}
-                      </Button>
-                    ))}
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => {
-                        handleRemoveDevice(dev.deviceId)
-                      }}
-                    >
-                      {t('settings.sync.remove')}
-                    </Button>
-                  </div>
+        {status?.devices.length ? (
+          status.devices.map((dev) => {
+            const badge = peerStateBadge(dev.state, t)
+            return (
+              <div key={dev.deviceId} className="settings-device">
+                <div className="settings-label" data-glass-skip="">
+                  <p>
+                    {dev.name} <span className="settings-note">{dev.platform}</span>
+                    <span className={cn('settings-badge', badge.className)}>{badge.label}</span>
+                  </p>
+                  <p className="settings-id settings-note">{dev.deviceId.slice(0, 16)}…</p>
                 </div>
-              )
-            })}
-          </div>
-        )}
-      </div>
-    </div>
+                <div className="settings-actions">
+                  <GlassSelect
+                    label={t('settings.sync.syncMode')}
+                    items={SYNC_MODES.map(({ value, labelKey }) => ({ value, label: t(labelKey) }))}
+                    value={dev.syncMode}
+                    disabled={busy}
+                    onChange={(value) => {
+                      const mode = SYNC_MODES.find((m) => m.value === value)
+                      if (mode) handleChangeMode(dev.deviceId, mode.value)
+                    }}
+                  />
+                  <GlassButton
+                    variant="destructive"
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => {
+                      handleRemoveDevice(dev.deviceId)
+                    }}
+                  >
+                    <HugeiconsIcon icon={Delete02Icon} strokeWidth={1.9} aria-hidden="true" />
+                    {t('settings.sync.remove')}
+                  </GlassButton>
+                </div>
+              </div>
+            )
+          })
+        ) : !statusError ? (
+          <p className="settings-note settings-empty">
+            {status ? t('settings.sync.noDevices') : t('app.loading')}
+          </p>
+        ) : null}
+      </GlassCard>
+    </>
   )
 }

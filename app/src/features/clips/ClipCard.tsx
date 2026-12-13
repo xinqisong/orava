@@ -4,18 +4,19 @@ import {
   File01Icon,
   Image01Icon,
   Link01Icon,
-  PaintBoardIcon,
+  ColorPickerIcon,
+  Tick02Icon,
   PinIcon,
   SourceCodeIcon,
   TextFontIcon,
   TextIcon,
 } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon, type IconSvgElement } from '@hugeicons/react'
-import type { TFunction } from 'i18next'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { cn } from '@/lib/cn'
-import type { ClipKindDto, ClipSummaryDto_Serialize } from '@/lib/ipc'
+import { GlassButton, GlassCard } from '@/components/glass'
+import { commands, type ClipKindDto, type ClipSummaryDto_Serialize } from '@/lib/ipc'
 import {
   formatAppLabel,
   formatBytes,
@@ -31,7 +32,7 @@ const KIND_META: Record<ClipKindDto, { icon: IconSvgElement; colorClass: string 
   code: { icon: SourceCodeIcon, colorClass: 'text-kind-code' },
   image: { icon: Image01Icon, colorClass: 'text-kind-image' },
   files: { icon: File01Icon, colorClass: 'text-kind-file' },
-  color: { icon: PaintBoardIcon, colorClass: 'text-accent' },
+  color: { icon: ColorPickerIcon, colorClass: 'text-accent' },
 }
 
 interface ClipCardProps {
@@ -56,133 +57,138 @@ export function ClipCard({
   onDelete,
 }: ClipCardProps) {
   const { t, i18n } = useTranslation()
+  const [hovered, setHovered] = useState(false)
   const meta = KIND_META[clip.kind]
-  const appLabel = formatAppLabel(clip.sourceApp) ?? t('card.unknownApp')
+  const appLabel =
+    formatAppLabel(clip.sourceApp?.split(/[\\/]/).pop() ?? null) ?? t('card.unknownApp')
   const relTime = formatRelativeTime(clip.sortAtMs, i18n.language)
-  const shortcutNum = index < 9 ? `${modKeyLabel()}${String(index + 1)}` : null
+  const kind = t(`kind.${clip.kind}`)
+  const shortcut = index < 9 ? `${modKeyLabel()}${String(index + 1)}` : null
 
   return (
-    <div
-      role="option"
-      aria-selected={selected}
-      tabIndex={selected ? 0 : -1}
-      onClick={onSelect}
-      onDoubleClick={() => {
-        onPaste(false)
-      }}
-      className={cn(
-        'group relative flex h-[var(--card-h)] w-[var(--card-w)] shrink-0 cursor-pointer flex-col overflow-hidden rounded-[var(--radius-card)] border bg-surface-card p-[var(--space-3)] transition-[transform,box-shadow,background-color,border-color] duration-[var(--duration-instant)] ease-[var(--ease-standard)] select-none',
-        selected
-          ? '-translate-y-1 border-accent shadow-elevation-card-selected ring-2 ring-accent/80'
-          : 'border-border-subtle shadow-elevation-card hover:-translate-y-0.5 hover:border-border-strong hover:bg-surface-card-hover hover:shadow-elevation-card-hover',
-      )}
-    >
-      {/* 卡片头部 28px：类型图标 + 来源应用 + 悬浮快捷操作 */}
-      <div className="mb-[var(--space-2)] flex h-6 shrink-0 items-center justify-between gap-[var(--space-1)]">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <HugeiconsIcon
-            icon={meta.icon}
-            size={14}
-            strokeWidth={1.9}
-            className={cn('shrink-0', meta.colorClass)}
-          />
-          <span className="truncate text-[length:var(--text-sm)] leading-[var(--leading-sm)] font-medium text-text-secondary">
-            {appLabel}
-          </span>
+    <GlassCard surface="clip" className="clip-glass" selected={selected}>
+      <div
+        className="clip-front"
+        data-glass-skip=""
+        onPointerEnter={() => {
+          setHovered(true)
+        }}
+        onPointerLeave={() => {
+          setHovered(false)
+        }}
+      >
+        <div
+          role="option"
+          id={`clip-option-${String(index)}`}
+          aria-selected={selected}
+          aria-label={[kind, appLabel, relTime, clip.previewText.slice(0, 100)]
+            .filter(Boolean)
+            .join(', ')}
+          onClick={(event) => {
+            event.currentTarget
+              .closest<HTMLElement>('[role="listbox"]')
+              ?.focus({ preventScroll: true })
+            onSelect()
+          }}
+          onDoubleClick={() => {
+            onPaste(false)
+          }}
+          className="clip-card"
+        >
+          <div className="clip-head">
+            <HugeiconsIcon
+              icon={meta.icon}
+              size={14}
+              strokeWidth={1.9}
+              className={meta.colorClass}
+            />
+            {clip.sourceApp ? <SourceBadge name={appLabel} /> : null}
+            <span className="clip-app">{appLabel}</span>
+            <span className="clip-badges">
+              {clip.pinned ? <HugeiconsIcon icon={PinIcon} size={14} strokeWidth={1.9} /> : null}
+              {selected ? (
+                <span className="clip-check">
+                  <HugeiconsIcon icon={Tick02Icon} size={12} strokeWidth={1.9} />
+                </span>
+              ) : null}
+            </span>
+          </div>
+          <div className="clip-body">
+            <CardBody clip={clip} />
+          </div>
+          <div className="clip-foot">
+            <span className="truncate">
+              {kind}
+              {relTime ? ` · ${relTime}` : ''}
+            </span>
+            {shortcut ? <kbd className="panel-key">{shortcut}</kbd> : null}
+          </div>
         </div>
-
-        <div className="flex shrink-0 items-center gap-0.5">
-          <button
-            type="button"
-            title={clip.pinned ? t('card.unpin') : t('card.pin')}
-            aria-label={clip.pinned ? t('card.unpin') : t('card.pin')}
-            onClick={(e) => {
-              e.stopPropagation()
-              onTogglePin()
-            }}
-            className={cn(
-              'flex size-6 cursor-pointer items-center justify-center rounded-[6px] transition-opacity duration-[var(--duration-instant)] hover:bg-surface-control',
-              clip.pinned
-                ? 'text-accent opacity-100'
-                : 'text-text-tertiary opacity-0 group-hover:opacity-100 focus-visible:opacity-100',
-            )}
-          >
-            <HugeiconsIcon icon={PinIcon} size={13} strokeWidth={1.9} />
-          </button>
-
-          <button
-            type="button"
-            title={t('card.copy')}
-            aria-label={t('card.copy')}
-            onClick={(e) => {
-              e.stopPropagation()
-              onCopy()
-            }}
-            className="flex size-6 cursor-pointer items-center justify-center rounded-[6px] text-text-tertiary opacity-0 transition-opacity duration-[var(--duration-instant)] group-hover:opacity-100 hover:bg-surface-control hover:text-text-primary focus-visible:opacity-100"
-          >
-            <HugeiconsIcon icon={Copy01Icon} size={13} strokeWidth={1.9} />
-          </button>
-
-          <button
-            type="button"
-            title={t('card.delete')}
-            aria-label={t('card.delete')}
-            onClick={(e) => {
-              e.stopPropagation()
-              onDelete()
-            }}
-            className="flex size-6 cursor-pointer items-center justify-center rounded-[6px] text-text-tertiary opacity-0 transition-opacity duration-[var(--duration-instant)] group-hover:opacity-100 hover:bg-surface-control hover:text-danger focus-visible:opacity-100"
-          >
-            <HugeiconsIcon icon={Delete02Icon} size={13} strokeWidth={1.9} />
-          </button>
-        </div>
-      </div>
-
-      {/* 内容预览区：按类型渲染 */}
-      <div className="min-h-0 flex-1 overflow-hidden">
-        <CardBody clip={clip} />
-      </div>
-
-      {/* 卡片底部 22px：元信息 + 相对时间 + 快捷序号 */}
-      <div className="mt-[var(--space-2)] flex h-5 shrink-0 items-center justify-between gap-[var(--space-2)] border-t border-border-subtle pt-1 text-[length:var(--text-xs)] leading-[var(--leading-xs)] text-text-tertiary">
-        <div className="flex min-w-0 items-center gap-1.5 truncate">
-          <span>{formatCardMeta(clip, t)}</span>
-          {relTime ? (
-            <>
-              <span aria-hidden="true">·</span>
-              <span className="truncate">{relTime}</span>
-            </>
-          ) : null}
-        </div>
-        {shortcutNum ? (
-          <kbd
-            className={cn(
-              'shrink-0 rounded-[4px] px-1 py-0.5 font-mono text-[length:var(--text-xs)] leading-none',
-              selected ? 'bg-accent-soft text-accent' : 'bg-surface-control text-text-tertiary',
-            )}
-          >
-            {shortcutNum}
-          </kbd>
+        {/* 动作与 option 同级，不参与整卡粘贴；只为选中或悬停的卡实例化按钮。 */}
+        {hovered || selected ? (
+          <div className="clip-actions" role="group" aria-label={kind}>
+            {[
+              {
+                icon: PinIcon,
+                label: clip.pinned ? t('card.unpin') : t('card.pin'),
+                action: onTogglePin,
+              },
+              { icon: Copy01Icon, label: t('card.copy'), action: onCopy },
+              { icon: Delete02Icon, label: t('card.delete'), action: onDelete },
+            ].map(({ icon, label, action }) => (
+              <GlassButton
+                key={label}
+                type="button"
+                size="icon"
+                variant="ghost"
+                title={label}
+                aria-label={label}
+                tabIndex={selected ? 0 : -1}
+                onClick={action}
+              >
+                <HugeiconsIcon icon={icon} size={14} strokeWidth={1.9} />
+              </GlassButton>
+            ))}
+          </div>
         ) : null}
       </div>
-    </div>
+    </GlassCard>
+  )
+}
+
+function SourceBadge({ name }: { name: string }) {
+  const app = name.toLowerCase()
+  const tone = /edge|chrome|firefox|safari|browser/.test(app)
+    ? 'browser'
+    : /note|记事|备忘/.test(app)
+      ? 'note'
+      : /screenshot|snip|截图/.test(app)
+        ? 'image'
+        : /figma|sketch/.test(app)
+          ? 'design'
+          : /word|office|writer/.test(app)
+            ? 'doc'
+            : 'other'
+  const initial = app === 'winword' ? 'W' : (Array.from(name)[0] ?? '').toUpperCase()
+  return (
+    <span className="clip-source" data-tone={tone} aria-hidden="true">
+      {initial}
+    </span>
   )
 }
 
 function CardBody({ clip }: { clip: ClipSummaryDto_Serialize }) {
   const { t } = useTranslation()
+  if (clip.kind === 'image') {
+    return <ImagePreview clip={clip} />
+  }
 
   if (clip.kind === 'color') {
-    const colorValue = clip.previewText.trim()
+    const color = clip.previewText.trim()
     return (
-      <div className="flex h-full flex-col gap-[var(--space-2)]">
-        <div
-          className="h-24 w-full rounded-[var(--radius-control)] border border-border-subtle"
-          style={{ backgroundColor: colorValue }}
-        />
-        <span className="truncate font-mono text-[length:var(--text-md)] leading-[var(--leading-md)] font-semibold text-text-primary">
-          {colorValue}
-        </span>
+      <div className="clip-media">
+        <div className="clip-swatch" style={{ backgroundColor: color }} />
+        <strong className="clip-value truncate">{color}</strong>
       </div>
     )
   }
@@ -190,74 +196,137 @@ function CardBody({ clip }: { clip: ClipSummaryDto_Serialize }) {
   if (clip.kind === 'link') {
     const { domain, path } = parseLinkParts(clip.previewText)
     return (
-      <div className="flex h-full flex-col justify-center gap-[var(--space-1)]">
-        <span className="truncate text-[length:var(--text-md)] leading-[var(--leading-md)] font-medium text-text-primary">
-          {domain}
-        </span>
-        {path ? (
-          <span className="line-clamp-3 text-[length:var(--text-sm)] leading-[var(--leading-sm)] break-all text-text-secondary">
-            {path}
-          </span>
-        ) : null}
-      </div>
-    )
-  }
-
-  if (clip.kind === 'image') {
-    return (
-      <div className="flex h-full flex-col items-center justify-center gap-[var(--space-2)] rounded-[var(--radius-control)] bg-surface-control text-text-secondary">
-        <HugeiconsIcon icon={Image01Icon} size={28} strokeWidth={1.9} className="text-kind-image" />
-        <span className="text-[length:var(--text-sm)] font-medium text-text-primary">
-          {t('card.imagePlaceholder')}
-        </span>
-        <span className="font-mono text-[length:var(--text-xs)] text-text-tertiary">
-          {formatBytes(clip.totalSize)}
-        </span>
+      <div className="clip-link">
+        <strong className="clip-title truncate">{domain}</strong>
+        {path ? <span className="line-clamp-3 break-all">{path}</span> : null}
       </div>
     )
   }
 
   if (clip.kind === 'files') {
-    const lines = clip.previewText
-      .split('\n')
-      .map((l) => l.trim())
+    const names = clip.previewText
+      .split(/\r?\n/)
       .filter(Boolean)
+      .map((line) => line.split(/[\\/]/).pop())
     return (
-      <div className="flex h-full flex-col justify-center gap-1.5">
-        <div className="flex items-center gap-1.5 text-kind-file">
-          <HugeiconsIcon icon={File01Icon} size={18} strokeWidth={1.9} />
-          <span className="text-[length:var(--text-sm)] font-medium text-text-primary">
-            {t('card.filesCount', { count: lines.length })}
-          </span>
-        </div>
-        <div className="flex flex-col gap-0.5 text-[length:var(--text-xs)] leading-[var(--leading-xs)] text-text-secondary">
-          {lines.slice(0, 4).map((line) => {
-            const name = line.split(/[\\/]/).pop() ?? line
-            return (
-              <span key={line} className="truncate">
-                {name}
-              </span>
-            )
-          })}
-        </div>
-      </div>
+      <>
+        <strong className="clip-title truncate">
+          {t('card.filesCount', { count: names.length })}
+        </strong>
+        {names.slice(0, 3).map((name, index) => (
+          <div className="clip-file" key={index}>
+            <HugeiconsIcon
+              icon={File01Icon}
+              size={14}
+              strokeWidth={1.9}
+              className="text-kind-file"
+            />
+            <span className="truncate">{name}</span>
+          </div>
+        ))}
+      </>
     )
   }
 
-  return (
-    <p className="orava-card-fade h-full overflow-hidden text-[length:var(--text-base)] leading-[var(--leading-base)] break-words whitespace-pre-wrap text-text-primary">
-      {clip.previewText}
-    </p>
-  )
+  if (clip.kind === 'code') {
+    return <pre className="clip-code orava-card-fade">{clip.previewText}</pre>
+  }
+
+  const [first, ...rest] = clip.previewText.split(/\r?\n/)
+  if (first && rest.length > 0 && first.length <= 36) {
+    return (
+      <>
+        <strong className="clip-title truncate">{first}</strong>
+        {rest.slice(0, 4).map((line, index) => {
+          const task = /^\s*(?:[-*]\s+)?\[([ xX])\]\s+(.+)$/.exec(line)
+          return task ? (
+            <div key={index} className="clip-task">
+              <span className="clip-checkbox">
+                {task[1] !== ' ' ? (
+                  <HugeiconsIcon icon={Tick02Icon} size={10} strokeWidth={1.9} />
+                ) : null}
+              </span>
+              <span className="truncate">{task[2]}</span>
+            </div>
+          ) : (
+            <p key={index} className="whitespace-pre-wrap">
+              {line}
+            </p>
+          )
+        })}
+      </>
+    )
+  }
+  return <p className="orava-card-fade h-full whitespace-pre-wrap">{clip.previewText}</p>
 }
 
-function formatCardMeta(clip: ClipSummaryDto_Serialize, t: TFunction): string {
-  if (clip.kind === 'image') {
-    return formatBytes(clip.totalSize)
-  }
-  if (clip.kind === 'files') {
-    const count = clip.previewText.split('\n').filter(Boolean).length
-    return t('card.filesCount', { count })
-  }
-  return t('card.chars', { count: clip.previewText.length })
+function ImagePreview({ clip }: { clip: ClipSummaryDto_Serialize }) {
+  const { t } = useTranslation()
+  const holder = useRef<HTMLDivElement>(null)
+  const [image, setImage] = useState<{ src: string; format: string } | null>(null)
+  const [size, setSize] = useState('')
+
+  // 只为滚入视口的图片请求详情。只接受本机协议的哈希路径，不加载剪贴板中的任意 URL。
+  useEffect(() => {
+    const element = holder.current
+    if (!element) return
+    let active = true
+    const observer = new IntersectionObserver((entries) => {
+      if (!entries.some((entry) => entry.isIntersecting)) return
+      observer.disconnect()
+      void commands
+        .clipsGet(clip.id)
+        .then(({ imageBlobHash: hash, imageMime }) => {
+          if (!active || !hash || !/^[\da-f]{64}$/i.test(hash)) return
+          const base = /Windows/i.test(navigator.userAgent)
+            ? 'http://orava.localhost/blob/'
+            : 'orava://blob/'
+          setImage({ src: base + hash, format: imageMime?.split('/')[1]?.toUpperCase() ?? '' })
+        })
+        .catch(() => {
+          // 已删除或尚未同步的 Blob 仍显示类型和大小。
+        })
+    })
+    observer.observe(element)
+    return () => {
+      active = false
+      observer.disconnect()
+    }
+  }, [clip.id])
+
+  return (
+    <div ref={holder} className="clip-media">
+      {image ? (
+        <img
+          src={image.src}
+          draggable={false}
+          alt={t('card.imagePlaceholder')}
+          decoding="async"
+          onLoad={({ currentTarget }) => {
+            setSize(
+              `${String(currentTarget.naturalWidth)} × ${String(currentTarget.naturalHeight)}`,
+            )
+          }}
+          onError={() => {
+            setImage(null)
+          }}
+        />
+      ) : (
+        <div className="clip-image-placeholder">
+          <HugeiconsIcon
+            icon={Image01Icon}
+            size={24}
+            strokeWidth={1.9}
+            className="text-kind-image"
+          />
+          {t('card.imagePlaceholder')}
+        </div>
+      )}
+      <span className="truncate">
+        {image && size
+          ? [size, image.format].filter(Boolean).join(' · ')
+          : formatBytes(clip.totalSize)}
+      </span>
+    </div>
+  )
 }

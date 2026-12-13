@@ -9,6 +9,9 @@
     "close": "Close"
   },
   "search": {
+    "filter": "Filter by type",
+    "more": "More",
+    "results": "{{count}}{{more}} items",
     "placeholder": "Search clipboard history",
     "clear": "Clear search",
     "clearFilters": "Clear filters"
@@ -57,6 +60,13 @@
     "saved": "Settings saved"
   },
   "settings": {
+    "frame": {
+      "minimize": "Minimize",
+      "maximize": "Maximize",
+      "restore": "Restore",
+      "windowError": "Window action failed. Try again."
+    },
+    "saving": "Saving…",
     "title": "Orava Settings",
     "nav": {
       "general": "General",
@@ -66,8 +76,15 @@
       "about": "About"
     },
     "general": {
+      "glassTitle": "Glass material",
+      "glassNote": "Applies to both the panel and Settings",
+      "glassReduced": "Transparency is reduced. Solid surfaces are in use.",
+      "glassFrosted": "Frosted",
+      "glassClear": "Clear",
+      "glassFrostedHint": "Softer background",
+      "glassClearHint": "Less tint",
       "theme": "Theme",
-      "themeDesc": "Follow system light/dark mode or pick one manually.",
+      "themeDesc": "Match your system or choose a theme.",
       "themeSystem": "System",
       "themeLight": "Light",
       "themeDark": "Dark",
@@ -75,7 +92,7 @@
       "languageDesc": "Choose the interface language.",
       "langSystem": "System",
       "density": "Card density",
-      "densityDesc": "Automatically uses compact cards on displays shorter than 800 px.",
+      "densityDesc": "Auto adapts to smaller screens.",
       "densityAuto": "Auto",
       "densityStandard": "Standard",
       "densityCompact": "Compact"
@@ -102,6 +119,9 @@
       "ignoredApps": "Ignored applications",
       "ignoredAppsDesc": "One process or app name per line (e.g. 1Password, KeePassXC), case-insensitive.",
       "save": "Save policy",
+      "readingError": "Storage information is unavailable.",
+      "cancelClear": "Cancel",
+      "clearing": "Clearing…",
       "storageTitle": "Local storage",
       "recordCount": "Saved items",
       "diskUsage": "Disk usage",
@@ -111,6 +131,9 @@
       "clearedCount": "Cleared {{count}} items"
     },
     "sync": {
+      "statusError": "Sync status is unavailable.",
+      "copyError": "Could not copy. Please try again.",
+      "syncMode": "Sync direction",
       "enabled": "Enable cross-device sync",
       "enabledDesc": "Sync clipboard history end-to-end encrypted over iroh P2P QUIC.",
       "universalClipboard": "Universal Clipboard",

@@ -4,6 +4,7 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { GlassButton, GlassCard } from '@/components/glass'
 import { ClipStrip } from '@/features/clips/ClipStrip'
 import { useClipKeyboard } from '@/features/clips/useClipKeyboard'
 import { KindFilter } from '@/features/search/KindFilter'
@@ -22,6 +23,9 @@ import { useClipsStore } from '@/stores/clips'
 import { filterToQueryParams, useQueryStore } from '@/stores/query'
 import { useSelectionStore } from '@/stores/selection'
 import { useSettingsStore } from '@/stores/settings'
+import { usePanelLayout } from '@/windows/panel/usePanelLayout'
+
+import '@/styles/panel.css'
 
 export function Panel() {
   const { t } = useTranslation()
@@ -33,7 +37,12 @@ export function Panel() {
   const searchText = useQueryStore((s) => s.searchText)
   const filter = useQueryStore((s) => s.filter)
   const idsLength = useClipsStore((s) => s.ids.length)
+  const moreClips = useClipsStore((s) => s.nextCursor !== null)
   const paused = useSettingsStore((s) => s.settings.paused)
+  const { card, compact, collapsed, slim, frameRef } = usePanelLayout(
+    idsLength + Number(paused),
+    prefersReducedMotion,
+  )
   const toast = useSelectionStore((s) => s.toast)
 
   const refreshClips = useCallback(async () => {
@@ -206,105 +215,119 @@ export function Panel() {
   })
 
   return (
-    <div className="flex h-screen w-screen flex-col justify-end p-[var(--space-3)]">
+    <div className="orava-panel-window" ref={frameRef}>
       <motion.main
         key={animKey}
-        initial={prefersReducedMotion ? { opacity: 0.6 } : { opacity: 0.6, y: 16 }}
-        animate={{ opacity: 1, y: 0 }}
+        initial={prefersReducedMotion ? { opacity: 0.6 } : { opacity: 0.6, y: 24, scaleX: 0.96 }}
+        animate={{ opacity: 1, y: 0, scaleX: 1 }}
         transition={{
           duration: prefersReducedMotion ? 0.08 : 0.18,
           ease: [0.2, 0, 0, 1],
         }}
-        className="relative flex w-full flex-col gap-[var(--space-2)] rounded-[var(--radius-panel)] border border-border-subtle bg-bg-app-solid px-[var(--panel-pad)] pt-[var(--space-3)] pb-[var(--space-3)] shadow-elevation-panel"
+        className="orava-panel"
+        data-compact={compact}
+        data-slim={slim}
+        data-collapsed={collapsed}
       >
-        {shortcutError ? (
-          <div className="flex items-center justify-between gap-[var(--space-2)] rounded-[var(--radius-control)] border border-danger/30 bg-surface-control px-[var(--space-3)] py-1.5 text-[length:var(--text-sm)] text-danger">
-            <div className="flex items-center gap-1.5">
-              <HugeiconsIcon icon={AlertCircleIcon} size={14} strokeWidth={1.9} />
-              <span>{t('state.shortcutConflict', { message: shortcutError })}</span>
+        <GlassCard surface="shell" className="orava-panel-shell">
+          {shortcutError ? (
+            <div className="flex items-center justify-between gap-[var(--space-2)] rounded-[var(--radius-control)] border border-danger/30 bg-surface-control px-[var(--space-3)] py-1.5 text-[length:var(--text-sm)] text-danger">
+              <div className="flex items-center gap-1.5">
+                <HugeiconsIcon icon={AlertCircleIcon} size={14} strokeWidth={1.9} />
+                <span>{t('state.shortcutConflict', { message: shortcutError })}</span>
+              </div>
+              <GlassButton
+                type="button"
+                onClick={() => {
+                  void commands.settingsOpen()
+                }}
+                variant="ghost"
+                size="sm"
+                className="shrink-0"
+              >
+                {t('settings.nav.shortcuts')}
+              </GlassButton>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                void commands.settingsOpen()
-              }}
-              className="shrink-0 cursor-pointer font-medium text-accent underline-offset-2 hover:underline"
-            >
-              {t('settings.nav.shortcuts')}
-            </button>
-          </div>
-        ) : null}
+          ) : null}
 
-        {/* 顶栏（48 px）：搜索框 · 类型筛选 · 状态区 · 设置按钮 */}
-        <header
-          data-tauri-drag-region
-          className="flex h-[var(--topbar-h)] shrink-0 items-center gap-[var(--space-3)]"
-        >
-          <SearchBox
-            inputRef={searchInputRef}
-            onMoveToStrip={() => {
-              searchInputRef.current?.blur()
-            }}
-            onEdgeArrow={(dir) => {
-              const len = useClipsStore.getState().ids.length
-              useSelectionStore.getState().moveBy(dir, len)
+          <header data-tauri-drag-region className="panel-toolbar">
+            <SearchBox
+              inputRef={searchInputRef}
+              onMoveToStrip={() => {
+                frameRef.current
+                  ?.querySelector<HTMLElement>('[role="listbox"][aria-orientation="horizontal"]')
+                  ?.focus({ preventScroll: true })
+              }}
+              onEdgeArrow={(dir) => {
+                const len = useClipsStore.getState().ids.length
+                useSelectionStore.getState().moveBy(dir, len)
+              }}
+            />
+
+            <KindFilter slim={slim} />
+
+            <div className="panel-status">
+              {!collapsed && idsLength > 0 ? (
+                <span>{t('search.results', { count: idsLength, more: moreClips ? '+' : '' })}</span>
+              ) : null}
+              {paused ? (
+                <GlassButton
+                  type="button"
+                  onClick={handleResumeRecording}
+                  aria-label={t('state.resume')}
+                  size={collapsed ? 'icon' : 'sm'}
+                  variant="ghost"
+                  className="panel-paused"
+                >
+                  <HugeiconsIcon icon={PauseIcon} size={12} strokeWidth={1.9} />
+                  {!collapsed ? <span>{t('state.pausedBadge')}</span> : null}
+                </GlassButton>
+              ) : null}
+
+              <GlassButton
+                type="button"
+                title={t('settings.title')}
+                aria-label={t('settings.title')}
+                onClick={() => {
+                  void commands.settingsOpen().catch(() => {})
+                }}
+                size="icon"
+                className="panel-settings"
+              >
+                <HugeiconsIcon icon={Settings01Icon} size={17} strokeWidth={1.9} />
+              </GlassButton>
+            </div>
+          </header>
+
+          {/* 横向虚拟化卡片条 */}
+          <ClipStrip
+            card={card}
+            onPaste={handlePaste}
+            onCopy={handleCopy}
+            onTogglePin={handleTogglePin}
+            onDelete={handleDelete}
+            onResumeRecording={handleResumeRecording}
+            onRetry={() => {
+              void refreshClips()
             }}
           />
 
-          <KindFilter />
-
-          <div className="flex shrink-0 items-center gap-[var(--space-2)]">
-            {paused ? (
-              <button
-                type="button"
-                onClick={handleResumeRecording}
-                className="flex cursor-pointer items-center gap-1 rounded-[var(--radius-pill)] bg-surface-control px-2.5 py-1 text-[length:var(--text-xs)] font-medium text-warning transition-colors duration-[var(--duration-instant)] hover:bg-accent-soft"
+          {/* 轻提示气泡 */}
+          <AnimatePresence>
+            {toast ? (
+              <motion.div
+                role="status"
+                initial={{ opacity: 0, y: prefersReducedMotion ? 0 : 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: prefersReducedMotion ? 0 : 4 }}
+                transition={{ duration: 0.12 }}
+                className="pointer-events-none absolute right-[var(--panel-pad)] bottom-[var(--space-3)] rounded-[var(--radius-pill)] border border-border-subtle bg-surface-card px-3 py-1 text-[length:var(--text-xs)] font-medium text-text-primary shadow-elevation-card-hover"
               >
-                <HugeiconsIcon icon={PauseIcon} size={12} strokeWidth={1.9} />
-                <span>{t('state.pausedBadge')}</span>
-              </button>
+                {toast}
+              </motion.div>
             ) : null}
-
-            <button
-              type="button"
-              title={t('settings.title')}
-              aria-label={t('settings.title')}
-              onClick={() => {
-                void commands.settingsOpen().catch(() => {})
-              }}
-              className="flex size-8 cursor-pointer items-center justify-center rounded-[var(--radius-control)] text-text-secondary transition-colors duration-[var(--duration-instant)] hover:bg-surface-control hover:text-text-primary"
-            >
-              <HugeiconsIcon icon={Settings01Icon} size={17} strokeWidth={1.9} />
-            </button>
-          </div>
-        </header>
-
-        {/* 横向虚拟化卡片条 */}
-        <ClipStrip
-          onPaste={handlePaste}
-          onCopy={handleCopy}
-          onTogglePin={handleTogglePin}
-          onDelete={handleDelete}
-          onResumeRecording={handleResumeRecording}
-          onRetry={() => {
-            void refreshClips()
-          }}
-        />
-
-        {/* 轻提示气泡 */}
-        <AnimatePresence>
-          {toast ? (
-            <motion.div
-              initial={{ opacity: 0, y: 6 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: 4 }}
-              transition={{ duration: 0.12 }}
-              className="pointer-events-none absolute right-[var(--panel-pad)] bottom-[var(--space-3)] rounded-[var(--radius-pill)] border border-border-subtle bg-surface-card px-3 py-1 text-[length:var(--text-xs)] font-medium text-text-primary shadow-elevation-card-hover"
-            >
-              {toast}
-            </motion.div>
-          ) : null}
-        </AnimatePresence>
+          </AnimatePresence>
+        </GlassCard>
       </motion.main>
     </div>
   )

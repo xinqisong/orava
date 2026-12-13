@@ -5,6 +5,7 @@ import { applyAppearance } from '@/lib/theme'
 
 const DEFAULT_SETTINGS: AppSettings = {
   theme: 'system',
+  glassMaterial: 'frosted',
   language: 'system',
   density: 'auto',
   shortcut: 'Alt+V',

@@ -57,6 +57,9 @@ export const commands = {
   panelHide: (options?: InvokeOptions) => __TAURI_INVOKE<null>('panel_hide', undefined, options),
   /** 将主面板定位到鼠标所在屏幕底部并显示。 */
   panelShow: (options?: InvokeOptions) => __TAURI_INVOKE<null>('panel_show', undefined, options),
+  /** 按当前可见卡片的布局宽度调整主面板，不移动其他窗口。 */
+  panelFit: (width: number, options?: InvokeOptions) =>
+    __TAURI_INVOKE<null>('panel_fit', { width }, options),
   /** 按需打开或聚焦设置窗口。 */
   settingsOpen: (options?: InvokeOptions) =>
     __TAURI_INVOKE<null>('settings_open', undefined, options),
@@ -157,6 +160,7 @@ export type AppSettings = AppSettings_Serialize | AppSettings_Deserialize
 /**  持久化在 SQLite `settings` 表中的应用配置。 */
 export type AppSettings_Deserialize = {
   theme: ThemeMode
+  glassMaterial?: GlassMaterial
   /**  `"system"` | `"zh-CN"` | `"en"` */
   language: string
   density: DensityMode
@@ -172,6 +176,7 @@ export type AppSettings_Deserialize = {
 /**  持久化在 SQLite `settings` 表中的应用配置。 */
 export type AppSettings_Serialize = {
   theme: ThemeMode
+  glassMaterial: GlassMaterial
   /**  `"system"` | `"zh-CN"` | `"en"` */
   language: string
   density: DensityMode
@@ -250,6 +255,8 @@ export type ClipsPageDto_Serialize = {
 }
 
 export type DensityMode = 'auto' | 'standard' | 'compact'
+
+export type GlassMaterial = 'frosted' | 'clear'
 
 export type IpcError =
   | { kind: 'notFound'; message: string }

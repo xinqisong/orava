@@ -1,7 +1,7 @@
 import i18n from '@/i18n'
 import type { AppSettings } from '@/lib/ipc'
 
-/** 根据应用设置同步根节点 theme、density 属性以及界面语言。 */
+/** 根据应用设置同步根节点 theme、material、density 属性以及界面语言。 */
 export function applyAppearance(settings: AppSettings) {
   const root = document.documentElement
 
@@ -10,6 +10,8 @@ export function applyAppearance(settings: AppSettings) {
   } else {
     root.setAttribute('data-theme', settings.theme)
   }
+
+  root.dataset.material = settings.glassMaterial ?? 'frosted'
 
   const useCompact =
     settings.density === 'compact' ||

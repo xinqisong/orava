@@ -1,0 +1,23 @@
+/* Source: https://liquidglass.onemorethink.dev/docs — see vendor/orava-glass/LICENSE. */
+@source '../../../vendor/orava-glass/src';
+
+/* stylelint-disable nesting-selector-no-missing-scoping-root, at-rule-no-unknown -- Tailwind supplies the variant slot and nesting root. */
+@custom-variant dark {
+  &:where(:root[data-theme='dark'], :root[data-theme='dark'] *) {
+    @slot;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    &:where(:root:not([data-theme]), :root:not([data-theme]) *) {
+      @slot;
+    }
+  }
+}
+/* stylelint-enable nesting-selector-no-missing-scoping-root, at-rule-no-unknown */
+
+/* Upstream's lens and search geometry uses fixed logical pixels, not the document's type scale. */
+:where([data-glass-host], [data-glass-popup], [data-slot='command']) {
+  --spacing: var(--space-1);
+
+  font-family: var(--font-ui);
+}

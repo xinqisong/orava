@@ -43,6 +43,7 @@ fn specta_builder() -> Builder<tauri::Wry> {
         commands::clips::clips_clear_history,
         commands::panel::panel_hide,
         commands::panel::panel_show,
+        commands::panel::panel_fit,
         commands::panel::settings_open,
         commands::settings::settings_get,
         commands::settings::settings_set,
@@ -62,6 +63,7 @@ pub fn run() -> Result<()> {
     let is_dev = is_dev_build();
 
     tauri::Builder::default()
+        .manage(panel::PanelWidth::default())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             panel::show_panel(app);
         }))

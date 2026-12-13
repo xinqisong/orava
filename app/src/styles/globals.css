@@ -1,5 +1,6 @@
 @import '@fontsource-variable/inter';
 @import 'tailwindcss';
+@import '../components/glass-upstream/registry.css';
 @import 'tw-animate-css';
 @import './tokens.css';
 
@@ -86,9 +87,35 @@
   }
 
   :focus-visible {
-    outline: 2px solid var(--focus-ring);
-    outline-offset: 2px;
+    outline: var(--panel-focus) solid var(--focus-ring);
+    outline-offset: var(--panel-focus);
   }
+}
+
+/* 独立滑动选择层：即使系统关闭透明效果，也保留实体轮廓与深度。 */
+.selection-lens {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  background: var(--choice-selected);
+  box-shadow:
+    var(--choice-depth),
+    var(--choice-glint),
+    inset 0 0 0 var(--panel-stroke) var(--choice-rim);
+}
+
+:where(.panel-settings, .panel-clear, .clip-actions button):focus-visible {
+  outline: var(--panel-focus) solid var(--focus-ring);
+  outline-offset: var(--panel-focus);
+}
+
+:where(.panel-toolbar, .settings-window, .clip-actions)
+  button:is(:disabled, [data-disabled], [aria-disabled='true']) {
+  opacity: 0.5;
+  pointer-events: none;
+  box-shadow: none;
 }
 
 /* 根据当前主题自动切换亮/暗版 logo，无需 JS 轮询 */

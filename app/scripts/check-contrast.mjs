@@ -98,6 +98,25 @@ const darkVars = new Map([...lightVars, ...extractVars(darkBlock)])
 
 // 按 ui-design.md §3 & §12 校验的关键前景/背景组合
 const CHECKS = [
+  { fg: '--accent', bg: '--lg-pressed', min: 4.5 },
+  // 玻璃控件仅用不透明色对验证；实际透光内容和 WebGL 叠层仍须另行截图验收。
+  ...[
+    '--lg-solid-clear',
+    '--lg-solid-frost',
+    '--lg-paper',
+    '--lg-card',
+    '--lg-track',
+    '--lg-hover',
+    '--lg-pressed',
+  ].flatMap((bg) => [
+    ...['--lg-ink', '--lg-muted', '--lg-on-state', '--lg-selected'].map((fg) => ({
+      fg,
+      bg,
+      min: 4.5,
+    })),
+    ...['--lg-focus', '--lg-edge'].map((fg) => ({ fg, bg, min: 3 })),
+  ]),
+  { fg: '--lg-switch-fg', bg: '--lg-switch-bg', min: 3 },
   // 正文与元信息文字（WCAG AA 4.5:1）
   { fg: '--text-primary', bg: '--bg-app-solid', min: 4.5 },
   { fg: '--text-primary', bg: '--surface-card', min: 4.5 },
