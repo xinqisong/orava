@@ -113,9 +113,14 @@ mod tests {
             for dark in [false, true] {
                 let icon = windows_icon(scale, dark);
                 assert_eq!((icon.width(), icon.height()), (size, size));
-                let mut pixels = icon.rgba().chunks_exact(4);
-                assert!(pixels.clone().any(|rgba| rgba[3] == 0));
-                assert!(pixels.any(|rgba| rgba[3] == 255 && (rgba[0] > 128) == dark));
+                let (pixels, remainder) = icon.rgba().as_chunks::<4>();
+                assert!(remainder.is_empty());
+                assert!(pixels.iter().any(|rgba| rgba[3] == 0));
+                assert!(
+                    pixels
+                        .iter()
+                        .any(|rgba| rgba[3] == 255 && (rgba[0] > 128) == dark)
+                );
             }
         }
     }
