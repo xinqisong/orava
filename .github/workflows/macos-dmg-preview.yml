@@ -1,0 +1,61 @@
+name: macOS arm64 Dev Preview DMG
+
+on:
+  push:
+    branches: [ci/macos-dmg-preview]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: orava-macos-dmg-preview
+  cancel-in-progress: false
+
+jobs:
+  dmgbundle:
+    if: github.repository == 'xinqisong/orava' && github.ref == 'refs/heads/ci/macos-dmg-preview'
+    name: Build and verify Apple Silicon DMG
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1-aarch64-apple-darwin
+
+    steps:
+      - name: Checkout experiment commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the scope and architecture
+        shell: bash
+        run: bash .github/preview/build-macos.sh --validate
+
+      - name: Set up ARM64 Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          architecture: arm64
+
+      - name: Set up the repository-pinned pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+
+      - name: Install pinned toolchain and dependencies
+        shell: bash
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustup target add aarch64-apple-darwin --toolchain "$RUSTUP_TOOLCHAIN"
+          pnpm install --frozen-lockfile
+
+      - name: Build, mount and checksum the DMG without launching Orava
+        shell: bash
+        run: bash .github/preview/build-macos.sh
+
+      - name: Upload the private Actions artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Orava-Dev-Preview-0.0.1-macOS-arm64-DMG
+          path: ${{{ runner.temp }}/orava-macos-preview-artifact
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
