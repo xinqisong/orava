@@ -366,6 +366,7 @@ async fn universal_clipboard_anti_loop_generates_zero_extra_ops() {
         if let SyncEvent::UniversalClipboardWrite {
             content_hash,
             formats,
+            ..
         } = ev
         {
             got_ucb = true;
@@ -540,4 +541,463 @@ proptest! {
             assert_eq!(s1, s2);
         });
     }
+}
+
+async fn qa_has_text(node: &TestNode, text: &str) -> bool {
+    node.engine
+        .store()
+        .page(PageQuery {
+            limit: 20,
+            ..PageQuery::default()
+        })
+        .await
+        .unwrap()
+        .items
+        .iter()
+        .any(|entry| entry.preview_text == text)
+}
+
+#[tokio::test]
+async fn qa_direction_and_repeated_version_vector_sync() {
+    use orava_store::SyncMode;
+    let net = MemoryNetwork::new();
+    let a = TestNode::new("A", &net, SyncConfig::default());
+    let b = TestNode::new("B", &net, SyncConfig::default());
+    pair_bidirectional(&a, &b, 1_000).await;
+    sync_pair(&a, &b).await;
+    a.engine
+        .store()
+        .set_device_sync_mode(b.engine.local_id(), SyncMode::Send)
+        .await
+        .unwrap();
+    b.engine
+        .store()
+        .set_device_sync_mode(a.engine.local_id(), SyncMode::Recv)
+        .await
+        .unwrap();
+    a.copy_text("qa-direction-a", 2_000).await.unwrap();
+    b.copy_text("qa-direction-b", 2_001).await.unwrap();
+    sync_pair(&a, &b).await;
+    assert!(qa_has_text(&b, "qa-direction-a").await);
+    assert!(!qa_has_text(&a, "qa-direction-b").await);
+    a.engine
+        .store()
+        .set_device_sync_mode(b.engine.local_id(), SyncMode::Both)
+        .await
+        .unwrap();
+    b.engine
+        .store()
+        .set_device_sync_mode(a.engine.local_id(), SyncMode::Both)
+        .await
+        .unwrap();
+    sync_pair(&a, &b).await;
+    assert!(qa_has_text(&a, "qa-direction-b").await);
+    let before = a.engine.store().version_vector().await.unwrap();
+    sync_pair(&a, &b).await;
+    assert_eq!(a.engine.store().version_vector().await.unwrap(), before);
+    assert_eq!(b.engine.store().version_vector().await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn qa_unreachable_then_reconnect_catches_up_both_directions() {
+    use orava_sync::PeerConnectionState;
+    let net = MemoryNetwork::new();
+    let a = TestNode::new("A", &net, SyncConfig::default());
+    let b = TestNode::new("B", &net, SyncConfig::default());
+    pair_bidirectional(&a, &b, 1_000).await;
+    sync_pair(&a, &b).await;
+    net.set_partition(a.engine.local_id(), b.engine.local_id(), true);
+    a.copy_text("qa-offline-a", 2_000).await.unwrap();
+    b.copy_text("qa-offline-b", 2_001).await.unwrap();
+    let err = a
+        .engine
+        .sync_once_with_peer(Arc::clone(&a.transport), b.engine.local_id())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SyncError::Transport(_)));
+    assert_eq!(
+        a.engine.peer_states().get(&b.engine.local_id()),
+        Some(&PeerConnectionState::Backoff)
+    );
+    assert!(!qa_has_text(&a, "qa-offline-b").await);
+    assert!(!qa_has_text(&b, "qa-offline-a").await);
+    net.set_partition(a.engine.local_id(), b.engine.local_id(), false);
+    sync_pair(&a, &b).await;
+    assert!(qa_has_text(&a, "qa-offline-b").await);
+    assert!(qa_has_text(&b, "qa-offline-a").await);
+}
+
+#[tokio::test]
+async fn qa_pause_cancels_live_session_and_resumes_with_offline_records() {
+    use orava_sync::PeerConnectionState;
+    use std::time::Duration;
+    let net = MemoryNetwork::new();
+    let a = TestNode::new("A", &net, SyncConfig::default());
+    let b = TestNode::new("B", &net, SyncConfig::default());
+    pair_bidirectional(&a, &b, 1_000).await;
+
+    let a_session = a.transport.connect(b.engine.local_id()).await.unwrap();
+    let b_session = b.transport.accept().await.unwrap();
+    let a_live = {
+        let e = a.engine.clone();
+        let t = Arc::clone(&a.transport);
+        tokio::spawn(async move { e.handle_session(a_session, t, true).await })
+    };
+    let b_live = {
+        let e = b.engine.clone();
+        let t = Arc::clone(&b.transport);
+        tokio::spawn(async move { e.handle_session(b_session, t, false).await })
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while a.engine.peer_states().get(&b.engine.local_id()) != Some(&PeerConnectionState::Live)
+            || b.engine.peer_states().get(&a.engine.local_id()) != Some(&PeerConnectionState::Live)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let stale = a.engine.sync_permit().unwrap();
+    a.engine.set_config(SyncConfig {
+        enabled: false,
+        ..a.engine.config()
+    });
+    assert!(!stale.is_current());
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), a_live)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(SyncError::Paused)
+    ));
+    let _ = tokio::time::timeout(Duration::from_secs(3), b_live)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        a.engine.peer_states().get(&b.engine.local_id()),
+        Some(&PeerConnectionState::Idle)
+    );
+    assert!(matches!(
+        a.engine
+            .sync_once_with_peer(Arc::clone(&a.transport), b.engine.local_id())
+            .await,
+        Err(SyncError::Paused)
+    ));
+    assert!(matches!(
+        a.engine.accept_once(Arc::clone(&a.transport)).await,
+        Err(SyncError::Paused)
+    ));
+
+    a.copy_text("qa-queued-during-pause", 2_000).await.unwrap();
+    b.copy_text("qa-b-while-a-paused", 2_010).await.unwrap();
+    assert!(qa_has_text(&a, "qa-queued-during-pause").await);
+    assert!(!qa_has_text(&b, "qa-queued-during-pause").await);
+    assert!(!qa_has_text(&a, "qa-b-while-a-paused").await);
+
+    a.engine.set_config(SyncConfig {
+        enabled: true,
+        ..a.engine.config()
+    });
+    assert!(matches!(
+        stale.run(std::future::ready(())).await,
+        Err(SyncError::Paused)
+    ));
+    sync_pair(&a, &b).await;
+    assert!(qa_has_text(&b, "qa-queued-during-pause").await);
+    assert!(qa_has_text(&a, "qa-b-while-a-paused").await);
+}
+
+#[tokio::test]
+async fn qa_pause_cancels_mid_handshake_and_rejects_stale_session() {
+    use orava_sync::PeerConnectionState;
+    use std::time::Duration;
+    let net = MemoryNetwork::new();
+    let a = TestNode::new("A", &net, SyncConfig::default());
+    let b = TestNode::new("B", &net, SyncConfig::default());
+    pair_bidirectional(&a, &b, 1_000).await;
+    let pending = {
+        let e = a.engine.clone();
+        let t = Arc::clone(&a.transport);
+        let peer = b.engine.local_id();
+        tokio::spawn(async move { e.sync_once_with_peer(t, peer).await })
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while a.engine.peer_states().get(&b.engine.local_id())
+            != Some(&PeerConnectionState::Handshaking)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    a.engine.set_config(SyncConfig {
+        enabled: false,
+        ..a.engine.config()
+    });
+    a.engine.set_config(SyncConfig {
+        enabled: true,
+        ..a.engine.config()
+    });
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), pending)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(SyncError::Paused)
+    ));
+    let mut old = b.transport.accept().await.unwrap();
+    let next = old.recv().await.unwrap();
+    assert!(matches!(
+        next,
+        None | Some(orava_sync::SyncMsg::Hello { .. })
+    ));
+    assert!(
+        old.recv().await.unwrap().is_none(),
+        "old session must not send clipboard payload"
+    );
+    drop(old);
+    a.copy_text("qa-after-handshake-resume", 3_000)
+        .await
+        .unwrap();
+    sync_pair(&a, &b).await;
+    assert!(qa_has_text(&b, "qa-after-handshake-resume").await);
+}
+
+#[tokio::test]
+async fn qa_chain_three_nodes_converge_without_direct_a_to_c_and_delete_same_id() {
+    let net = MemoryNetwork::new();
+    let a = TestNode::new("A", &net, SyncConfig::default());
+    let b = TestNode::new("B", &net, SyncConfig::default());
+    let c = TestNode::new("C", &net, SyncConfig::default());
+    pair_bidirectional(&a, &b, 1_000).await;
+    pair_bidirectional(&b, &c, 1_100).await;
+    net.set_partition(a.engine.local_id(), c.engine.local_id(), true);
+    net.set_partition(b.engine.local_id(), c.engine.local_id(), true);
+    let shared = a.copy_text("qa-only-a", 2_000).await.unwrap();
+    b.copy_text("qa-only-b", 2_100).await.unwrap();
+    c.copy_text("qa-only-c", 2_200).await.unwrap();
+    sync_pair(&a, &b).await;
+    assert!(!qa_has_text(&c, "qa-only-a").await);
+    assert!(!qa_has_text(&a, "qa-only-c").await);
+
+    net.set_partition(b.engine.local_id(), c.engine.local_id(), false);
+    for _ in 0..3 {
+        sync_pair(&b, &c).await;
+        sync_pair(&a, &b).await;
+    }
+    for n in [&a, &b, &c] {
+        for text in ["qa-only-a", "qa-only-b", "qa-only-c"] {
+            assert!(
+                qa_has_text(n, text).await,
+                "{text} missing on {}",
+                n.engine.local_device_info().name
+            );
+        }
+    }
+    let vv = b.engine.store().version_vector().await.unwrap();
+    assert_eq!(a.engine.store().version_vector().await.unwrap(), vv);
+    assert_eq!(c.engine.store().version_vector().await.unwrap(), vv);
+
+    // 同一 ID 的两个隔离端分别置顶、删除。恢复链路后墓碑不因置顶而复活。
+    net.set_partition(b.engine.local_id(), c.engine.local_id(), true);
+    a.set_pinned(shared, true, 4_000).await;
+    c.delete_clip(shared, 4_000).await;
+    sync_pair(&a, &b).await;
+    net.set_partition(b.engine.local_id(), c.engine.local_id(), false);
+    for _ in 0..2 {
+        sync_pair(&b, &c).await;
+        sync_pair(&a, &b).await;
+    }
+    for n in [&a, &b, &c] {
+        assert!(!qa_has_text(n, "qa-only-a").await);
+        assert!(qa_has_text(n, "qa-only-b").await);
+        assert!(qa_has_text(n, "qa-only-c").await);
+    }
+}
+
+#[tokio::test]
+async fn qa_exchange_status_requires_ack_and_survives_failed_attempt() {
+    use orava_sync::SyncMsg;
+    let net = MemoryNetwork::new();
+    let a = TestNode::new("A", &net, SyncConfig::default());
+    let b = TestNode::new("B", &net, SyncConfig::default());
+    let peer = b.engine.local_id();
+    pair_bidirectional(&a, &b, 1_000).await;
+    assert_eq!(a.engine.peer_exchange(peer), (None, false));
+
+    let t = Arc::clone(&b.transport);
+    let bad_peer = async move {
+        let mut session = t.accept().await.unwrap();
+        let hello = session.recv().await.unwrap().unwrap();
+        session.send(hello).await.unwrap();
+        loop {
+            match session.recv().await.unwrap() {
+                Some(SyncMsg::Ops {
+                    has_more: false, ..
+                }) => break,
+                Some(SyncMsg::Ops { .. }) => {}
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+        session
+            .send(SyncMsg::Ops {
+                ops: vec![],
+                has_more: false,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            session.recv().await.unwrap(),
+            Some(SyncMsg::Ack { .. })
+        ));
+        session.send(SyncMsg::Ping).await.unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        a.engine.sync_once_with_peer(Arc::clone(&a.transport), peer),
+        bad_peer,
+    );
+    assert!(matches!(result, Err(SyncError::Codec(_))));
+    assert_eq!(a.engine.peer_exchange(peer), (None, true));
+
+    sync_pair(&a, &b).await;
+    let first_success = a.engine.peer_exchange(peer);
+    assert!(first_success.0.is_some());
+    assert!(!first_success.1);
+    net.set_partition(a.engine.local_id(), peer, true);
+    assert!(
+        a.engine
+            .sync_once_with_peer(Arc::clone(&a.transport), peer)
+            .await
+            .is_err()
+    );
+    assert_eq!(a.engine.peer_exchange(peer), (first_success.0, true));
+}
+
+#[tokio::test]
+async fn qa_reconnect_ack_cannot_be_overwritten_by_older_failed_dial() {
+    use orava_core::DeviceId;
+    use orava_sync::{BoxFuture, PeerConnectionState, Session, TransportError};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    struct DelayedFailure {
+        id: DeviceId,
+        started: Notify,
+        release: Notify,
+    }
+    impl Transport for DelayedFailure {
+        fn local_id(&self) -> DeviceId {
+            self.id
+        }
+        fn connect(&self, _: DeviceId) -> BoxFuture<'_, Result<Box<dyn Session>, TransportError>> {
+            Box::pin(async {
+                self.started.notify_one();
+                self.release.notified().await;
+                Err(TransportError::Closed)
+            })
+        }
+        fn accept(&self) -> BoxFuture<'_, Result<Box<dyn Session>, TransportError>> {
+            Box::pin(async { Err(TransportError::Closed) })
+        }
+        fn fetch_blob(
+            &self,
+            _: DeviceId,
+            _: ContentHash,
+        ) -> BoxFuture<'_, Result<Vec<u8>, TransportError>> {
+            Box::pin(async { Err(TransportError::Closed) })
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let net = MemoryNetwork::new();
+        let a = TestNode::new("A", &net, SyncConfig::default());
+        let b = TestNode::new("B", &net, SyncConfig::default());
+        let peer = b.engine.local_id();
+        pair_bidirectional(&a, &b, 1_000).await;
+
+        net.set_partition(a.engine.local_id(), peer, true);
+        assert!(
+            a.engine
+                .sync_once_with_peer(a.transport.clone(), peer)
+                .await
+                .is_err()
+        );
+        assert_eq!(a.engine.peer_exchange(peer), (None, true));
+        assert_eq!(
+            a.engine.peer_states().get(&peer),
+            Some(&PeerConnectionState::Backoff)
+        );
+        b.copy_text("reconnect-status-ack", 2_000).await.unwrap();
+
+        let delayed = Arc::new(DelayedFailure {
+            id: a.engine.local_id(),
+            started: Notify::new(),
+            release: Notify::new(),
+        });
+        let old_engine = a.engine.clone();
+        let old_transport: Arc<dyn Transport> = delayed.clone();
+        let old =
+            tokio::spawn(async move { old_engine.sync_once_with_peer(old_transport, peer).await });
+        delayed.started.notified().await;
+
+        net.set_partition(a.engine.local_id(), peer, false);
+        let a_engine = a.engine.clone();
+        let a_transport = a.transport.clone();
+        let live_a = tokio::spawn(async move {
+            let session = a_transport.accept().await.unwrap();
+            a_engine.handle_session(session, a_transport, false).await
+        });
+        let b_engine = b.engine.clone();
+        let b_transport = b.transport.clone();
+        let local = a.engine.local_id();
+        let live_b = tokio::spawn(async move {
+            let session = b_transport.connect(local).await.unwrap();
+            b_engine.handle_session(session, b_transport, true).await
+        });
+        while a.engine.peer_states().get(&peer) != Some(&PeerConnectionState::Live) {
+            tokio::task::yield_now().await;
+        }
+        assert!(qa_has_text(&a, "reconnect-status-ack").await);
+        let confirmed = a.engine.peer_exchange(peer);
+        assert!(confirmed.0.is_some());
+        assert!(!confirmed.1);
+
+        delayed.release.notify_one();
+        assert!(old.await.unwrap().is_err()); // The individual command truthfully failed.
+        assert_eq!(a.engine.peer_exchange(peer), confirmed); // But no stale failure banner.
+        assert_eq!(
+            a.engine.peer_states().get(&peer),
+            Some(&PeerConnectionState::Live)
+        );
+
+        // A separate, genuinely newer manual failure is still recorded, without demoting
+        // the functioning incoming connection, and without forgetting the previous ACK.
+        net.set_partition(local, peer, true);
+        assert!(
+            a.engine
+                .sync_once_with_peer(a.transport.clone(), peer)
+                .await
+                .is_err()
+        );
+        assert_eq!(a.engine.peer_exchange(peer), (confirmed.0, true));
+        assert_eq!(
+            a.engine.peer_states().get(&peer),
+            Some(&PeerConnectionState::Live)
+        );
+        net.set_partition(local, peer, false);
+        sync_pair(&a, &b).await;
+        let recovered = a.engine.peer_exchange(peer);
+        assert!(recovered.0 >= confirmed.0);
+        assert!(!recovered.1);
+        assert_eq!(
+            a.engine.peer_states().get(&peer),
+            Some(&PeerConnectionState::Live)
+        );
+        live_a.abort();
+        live_b.abort();
+    })
+    .await
+    .unwrap();
 }

@@ -21,8 +21,18 @@ function readLayout() {
     return Number.parseFloat(raw) * (raw.endsWith('ms') ? 1 : 1000)
   }
   return {
-    regular: { width: value('--card-w-standard'), gap: value('--card-gap-standard') },
-    compact: { width: value('--card-w-compact'), gap: value('--card-gap-compact') },
+    regular: {
+      width: value('--card-w-standard'),
+      gap: value('--card-gap-standard'),
+      row: value('--list-row-standard'),
+    },
+    compact: {
+      width: value('--card-w-compact'),
+      gap: value('--card-gap-compact'),
+      row: value('--list-row-compact'),
+    },
+    rowGap: value('--list-row-gap'),
+    listWidth: value('--list-window-width'),
     frame: 2 * (value('--panel-gutter') + value('--panel-pad') + value('--panel-stroke')),
     minimumSlots: value('--panel-min-slots'),
     collapseAt: value('--panel-breakpoint'),
@@ -42,6 +52,8 @@ export function usePanelLayout(count: number, reducedMotion: boolean | null) {
     () => window.screen.availHeight < 800 || window.screen.availWidth <= layout.collapseAt,
   )
   const density = useSettingsStore((s) => s.settings.density)
+  const list = useSettingsStore((s) => s.settings.panelLayout === 'centered_list')
+  const lastMode = useRef(list)
   const settingsReady = useSettingsStore((s) => s.loaded)
   const clipsReady = useClipsStore((s) => !s.loading)
   const frameRef = useRef<HTMLDivElement>(null)
@@ -54,9 +66,14 @@ export function usePanelLayout(count: number, reducedMotion: boolean | null) {
   // 最少保留三张卡的空间，不向虚拟列表插入占位数据。实际宽度由原生端按工作区封顶。
   const slots = Math.max(layout.minimumSlots, count)
   const content = slots * card.width + (slots - 1) * card.gap
-  const preferred = Math.min(65_535, layout.frame + content)
+  const preferred = list ? layout.listWidth : Math.min(65_535, layout.frame + content)
 
   useEffect(() => {
+    // 换布局时，即便卡片数相同也重新定位一次；列表固定尺寸，不响应条数变化。
+    if (lastMode.current !== list) {
+      sent.current = null
+      lastMode.current = list
+    }
     if (
       !settingsReady ||
       !clipsReady ||
@@ -118,12 +135,12 @@ export function usePanelLayout(count: number, reducedMotion: boolean | null) {
       stop()
       document.removeEventListener('visibilitychange', onVisibilityChange)
     }
-  }, [preferred, settingsReady, clipsReady, reducedMotion, layout])
+  }, [preferred, settingsReady, clipsReady, reducedMotion, layout, list])
 
   useLayoutEffect(() => {
     const from = previous.current
     previous.current = viewport
-    if (reducedMotion || viewport <= from || document.hidden) return
+    if (list || reducedMotion || viewport <= from || document.hidden) return
     const animation = frameRef.current?.animate(
       [
         { transform: `scaleX(${String(Math.max(from / viewport, 0.92))})` },
@@ -134,10 +151,13 @@ export function usePanelLayout(count: number, reducedMotion: boolean | null) {
     return () => {
       animation?.cancel()
     }
-  }, [viewport, reducedMotion, layout])
+  }, [viewport, reducedMotion, layout, list])
 
   return {
     card,
+    list,
+    rowGap: layout.rowGap,
+    settingsReady,
     compact,
     collapsed: compact || viewport <= layout.collapseAt,
     slim: viewport <= layout.slimAt,

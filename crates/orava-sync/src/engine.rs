@@ -6,6 +6,7 @@
 //! - 可选“通用剪贴板”模式（到达时间窗口内通知上层写回系统剪贴板，上层写回前登记 `EchoGuard` 防回环）
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -15,7 +16,7 @@ use orava_store::{
     SyncMode,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, watch};
 
 use crate::crypto::{DeviceIdentity, verify_device_added, verify_device_removed};
 use crate::error::SyncError;
@@ -23,7 +24,7 @@ use crate::protocol::{
     AUTO_FETCH_BLOB_MAX_BYTES, DeviceInfo, FormatManifest, MAX_OPS_BATCH_BYTES,
     MAX_OPS_BATCH_COUNT, MetaField, Op, OpEnvelope, SYNC_PROTO_VERSION, SyncMsg, VersionVector,
 };
-use crate::transport::{Session, Transport};
+use crate::transport::{RegularPath, Session, Transport};
 
 /// 通用剪贴板默认自动写回窗口（30 秒，见 sync-design.md §6）。
 pub const DEFAULT_UNIVERSAL_CLIPBOARD_WINDOW_MS: u64 = 30_000;
@@ -48,6 +49,58 @@ impl Default for SyncConfig {
             enabled: true,
             universal_clipboard: false,
             universal_clipboard_window_ms: DEFAULT_UNIVERSAL_CLIPBOARD_WINDOW_MS,
+        }
+    }
+}
+
+/// 本机同步开关和代际。开关翻转后，之前取得的许可永久失效。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SyncSwitch {
+    pub enabled: bool,
+    pub allow_relay: bool,
+    generation: u64,
+}
+
+/// 绑定到一次启用周期的同步许可，同时用于取消正在等待网络的任务。
+#[derive(Clone, Debug)]
+pub struct SyncPermit {
+    state: watch::Receiver<SyncSwitch>,
+    allow_relay: bool,
+    generation: u64,
+}
+
+impl SyncPermit {
+    pub fn allow_relay(&self) -> bool {
+        self.allow_relay
+    }
+    pub fn is_current(&self) -> bool {
+        let now = *self.state.borrow();
+        now.enabled && now.generation == self.generation
+    }
+
+    /// 只让仍属于此启用周期的同步副作用开始，并与关闭开关排序。
+    pub fn if_current<R>(&self, call: impl FnOnce() -> R) -> Option<R> {
+        let state = self.state.borrow();
+        if state.enabled && state.generation == self.generation {
+            Some(call())
+        } else {
+            None
+        }
+    }
+
+    pub async fn cancelled(&self) {
+        let mut state = self.state.clone();
+        let _ = state
+            .wait_for(|now| !now.enabled || now.generation != self.generation)
+            .await;
+    }
+
+    /// 关闭分支优先，旧会话不能在快速关开之后继续。
+    pub async fn run<F: Future>(&self, future: F) -> Result<F::Output, SyncError> {
+        tokio::select! {
+            biased;
+            _ = self.cancelled() => Err(SyncError::Paused),
+            result = future => Ok(result),
         }
     }
 }
@@ -80,8 +133,11 @@ pub enum SyncEvent {
     UniversalClipboardWrite {
         content_hash: ContentHash,
         formats: Vec<Format>,
+        permit: SyncPermit,
     },
     DeviceListChanged,
+    ExchangeChanged,
+    RegularPathChanged,
     PeerStateChanged {
         peer: DeviceId,
         state: PeerConnectionState,
@@ -102,6 +158,146 @@ pub struct SyncEngine {
     inner: Arc<EngineInner>,
 }
 
+#[derive(Default)]
+struct PeerStatus {
+    next_id: u64,
+    active: BTreeMap<u64, PeerConnectionState>,
+    paths: BTreeMap<u64, RegularPath>,
+    terminal: Option<(u64, PeerConnectionState)>,
+    exchange: Option<(u64, bool)>,
+    last_ack_ms: Option<u64>,
+}
+
+impl PeerStatus {
+    fn regular_path(&self) -> RegularPath {
+        let mut result = None;
+        for (&id, phase) in &self.active {
+            if *phase != PeerConnectionState::Live {
+                continue;
+            }
+            let path = self.paths.get(&id).copied().unwrap_or_default();
+            if path == RegularPath::Unknown {
+                return path;
+            }
+            result = Some(match result {
+                Some(prev) if prev != path => RegularPath::Mixed,
+                _ => path,
+            });
+        }
+        result.unwrap_or_default()
+    }
+    fn connection(&self) -> PeerConnectionState {
+        let priority = |phase: PeerConnectionState| match phase {
+            PeerConnectionState::Live => 4,
+            PeerConnectionState::CatchingUp => 3,
+            PeerConnectionState::Handshaking => 2,
+            PeerConnectionState::Connecting => 1,
+            _ => 0,
+        };
+        self.active
+            .values()
+            .copied()
+            .max_by_key(|phase| priority(*phase))
+            .or_else(|| self.terminal.map(|(_, phase)| phase))
+            .unwrap_or(PeerConnectionState::Idle)
+    }
+}
+
+/// One dial or accepted session. Connection state and exchange result have
+/// different lifetimes: a short manual exchange must not demote a live stream.
+struct PeerAttempt {
+    engine: SyncEngine,
+    permit: SyncPermit,
+    peer: DeviceId,
+    id: u64,
+}
+
+impl PeerAttempt {
+    fn update(&self, f: impl FnOnce(&mut PeerStatus) -> bool) {
+        let _ = self.permit.if_current(|| {
+            let mut peers = self
+                .engine
+                .inner
+                .peer_status
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(status) = peers.get_mut(&self.peer) else {
+                return;
+            };
+            if !status.active.contains_key(&self.id) {
+                return;
+            }
+            let previous = status.connection();
+            let path = status.regular_path();
+            if f(status) {
+                let _ = self.engine.inner.event_tx.send(SyncEvent::ExchangeChanged);
+            }
+            self.engine
+                .emit_peer_change(self.peer, previous, status.connection());
+            if path != status.regular_path() {
+                let _ = self
+                    .engine
+                    .inner
+                    .event_tx
+                    .send(SyncEvent::RegularPathChanged);
+            }
+        });
+    }
+
+    fn phase(&self, phase: PeerConnectionState) {
+        self.update(|status| {
+            status.active.insert(self.id, phase);
+            false
+        });
+    }
+
+    fn path(&self, path: RegularPath) {
+        self.update(|s| {
+            s.paths.insert(self.id, path);
+            false
+        });
+    }
+
+    fn exchange(&self, success: bool) {
+        self.update(|status| {
+            let previous_ack = status.last_ack_ms;
+            let previous_failed = status.exchange.is_some_and(|(_, failed)| failed);
+            if success {
+                let now = current_unix_ms();
+                status.last_ack_ms = Some(status.last_ack_ms.map_or(now, |last| last.max(now)));
+            }
+            // Closing an ACKed stream does not undo its completed data exchange.
+            // Also, an older attempt cannot supersede a newer published outcome.
+            if status
+                .exchange
+                .is_none_or(|(id, failed)| self.id > id || (self.id == id && (success || failed)))
+            {
+                status.exchange = Some((self.id, !success));
+            }
+            status.last_ack_ms != previous_ack
+                || status.exchange.is_some_and(|(_, failed)| failed) != previous_failed
+        });
+    }
+
+    fn finish(&self, phase: PeerConnectionState) {
+        self.update(|status| {
+            status.active.remove(&self.id);
+            status.paths.remove(&self.id);
+            if status.terminal.is_none_or(|(id, _)| self.id >= id) {
+                status.terminal = Some((self.id, phase));
+            }
+            false
+        });
+        self.engine.inner.wake_notify.notify_waiters();
+    }
+}
+
+impl Drop for PeerAttempt {
+    fn drop(&mut self) {
+        self.finish(PeerConnectionState::Idle);
+    }
+}
+
 struct EngineInner {
     identity: DeviceIdentity,
     device_name: String,
@@ -109,9 +305,10 @@ struct EngineInner {
     store: Store,
     clock: Arc<Mutex<HlcClock>>,
     config: Arc<RwLock<SyncConfig>>,
+    sync_switch: watch::Sender<SyncSwitch>,
     out_of_order: Mutex<BTreeMap<DeviceId, BTreeMap<u64, OpEnvelope>>>,
     local_append_lock: tokio::sync::Mutex<()>,
-    peer_states: RwLock<BTreeMap<DeviceId, PeerConnectionState>>,
+    peer_status: RwLock<BTreeMap<DeviceId, PeerStatus>>,
     local_op_tx: broadcast::Sender<OpEnvelope>,
     event_tx: broadcast::Sender<SyncEvent>,
     wake_notify: Notify,
@@ -128,6 +325,11 @@ impl SyncEngine {
     ) -> Self {
         let (local_op_tx, _) = broadcast::channel(256);
         let (event_tx, _) = broadcast::channel(256);
+        let (sync_switch, _) = watch::channel(SyncSwitch {
+            enabled: config.enabled,
+            allow_relay: true,
+            generation: 0,
+        });
         Self {
             inner: Arc::new(EngineInner {
                 identity,
@@ -136,9 +338,10 @@ impl SyncEngine {
                 store,
                 clock,
                 config: Arc::new(RwLock::new(config)),
+                sync_switch,
                 out_of_order: Mutex::new(BTreeMap::new()),
                 local_append_lock: tokio::sync::Mutex::new(()),
-                peer_states: RwLock::new(BTreeMap::new()),
+                peer_status: RwLock::new(BTreeMap::new()),
                 local_op_tx,
                 event_tx,
                 wake_notify: Notify::new(),
@@ -175,13 +378,61 @@ impl SyncEngine {
     }
 
     pub fn set_config(&self, config: SyncConfig) {
+        self.set_config_and_relay(config, None);
+    }
+
+    pub fn set_config_and_relay(&self, config: SyncConfig, relay: Option<bool>) {
         let mut guard = self
             .inner
             .config
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prior_relay = self.inner.sync_switch.borrow().allow_relay;
+        let new_relay = relay.unwrap_or(prior_relay);
+        let toggled = guard.enabled != config.enabled || prior_relay != new_relay;
+        let enabled = config.enabled;
         *guard = config;
+        if toggled {
+            // Block permit reads while advancing the epoch and clearing the old sessions.
+            // Lock order is also switch then peer_status in PeerAttempt::update.
+            self.inner.sync_switch.send_modify(|state| {
+                state.enabled = enabled;
+                state.allow_relay = new_relay;
+                state.generation = state.generation.wrapping_add(1);
+                let mut peers = self
+                    .inner
+                    .peer_status
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (&peer, status) in peers.iter_mut() {
+                    let previous = status.connection();
+                    status.active.clear();
+                    status.paths.clear();
+                    status.terminal = None;
+                    self.emit_peer_change(peer, previous, status.connection());
+                }
+                let _ = self.inner.event_tx.send(SyncEvent::RegularPathChanged);
+            });
+        }
+        drop(guard);
         self.inner.wake_notify.notify_waiters();
+    }
+
+    pub fn subscribe_sync_switch(&self) -> watch::Receiver<SyncSwitch> {
+        self.inner.sync_switch.subscribe()
+    }
+
+    pub fn sync_permit(&self) -> Result<SyncPermit, SyncError> {
+        let state = self.subscribe_sync_switch();
+        let now = *state.borrow();
+        if !now.enabled {
+            return Err(SyncError::Paused);
+        }
+        Ok(SyncPermit {
+            state,
+            generation: now.generation,
+            allow_relay: now.allow_relay,
+        })
     }
 
     /// 订阅引擎对外推送的同步事件（远端剪贴板到达、设备变更、状态切换、通用剪贴板写回）。
@@ -195,12 +446,79 @@ impl SyncEngine {
     }
 
     /// 返回当前所有对端的连接状态快照。
-    pub fn peer_states(&self) -> BTreeMap<DeviceId, PeerConnectionState> {
+    /// Last acknowledged exchange (process-local), and whether the latest
+    /// completed attempt failed. Acknowledged does not mean full parity.
+    pub fn peer_exchange(&self, peer: DeviceId) -> (Option<u64>, bool) {
         self.inner
-            .peer_states
+            .peer_status
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .get(&peer)
+            .map_or((None, false), |s| {
+                (s.last_ack_ms, s.exchange.is_some_and(|(_, failed)| failed))
+            })
+    }
+
+    pub fn peer_regular_path(&self, peer: DeviceId) -> RegularPath {
+        self.inner
+            .peer_status
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&peer)
+            .map_or(RegularPath::Unknown, PeerStatus::regular_path)
+    }
+
+    pub fn peer_states(&self) -> BTreeMap<DeviceId, PeerConnectionState> {
+        self.inner
+            .peer_status
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(&peer, status)| (peer, status.connection()))
+            .collect()
+    }
+
+    fn begin_attempt(
+        &self,
+        permit: &SyncPermit,
+        peer: DeviceId,
+        phase: PeerConnectionState,
+    ) -> Result<PeerAttempt, SyncError> {
+        permit
+            .if_current(|| {
+                let mut peers = self
+                    .inner
+                    .peer_status
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let status = peers.entry(peer).or_default();
+                let previous = status.connection();
+                status.next_id += 1;
+                let id = status.next_id;
+                status.active.insert(id, phase);
+                self.emit_peer_change(peer, previous, status.connection());
+                PeerAttempt {
+                    engine: self.clone(),
+                    permit: permit.clone(),
+                    peer,
+                    id,
+                }
+            })
+            .ok_or(SyncError::Paused)
+    }
+
+    fn emit_peer_change(
+        &self,
+        peer: DeviceId,
+        previous: PeerConnectionState,
+        state: PeerConnectionState,
+    ) {
+        if previous != state {
+            let _ = self
+                .inner
+                .event_tx
+                .send(SyncEvent::PeerStateChanged { peer, state });
+        }
     }
 
     /// 将一条本机新入库的剪贴记录写入 `oplog` 并广播给在线对端。
@@ -377,41 +695,92 @@ impl SyncEngine {
         transport: Arc<dyn Transport>,
         peer: DeviceId,
     ) -> Result<usize, SyncError> {
-        if !self.is_peer_trusted(peer).await? {
-            return Err(SyncError::UntrustedDevice(peer));
-        }
-
-        self.set_peer_state(peer, PeerConnectionState::Connecting);
-        let mut session = match transport.connect(peer).await {
-            Ok(s) => s,
-            Err(err) => {
-                self.set_peer_state(peer, PeerConnectionState::Backoff);
-                return Err(SyncError::Transport(err));
-            }
-        };
-
-        let applied = self
-            .run_catchup_handshake(&mut *session, &transport, peer, true)
-            .await;
-        self.set_peer_state(peer, PeerConnectionState::Idle);
-        applied
+        let permit = self.sync_permit()?;
+        permit
+            .run(async {
+                if !self.is_peer_trusted(peer).await? {
+                    return Err(SyncError::UntrustedDevice(peer));
+                }
+                let attempt = self.begin_attempt(&permit, peer, PeerConnectionState::Connecting)?;
+                let result = async {
+                    let mut session = transport.connect(peer).await?;
+                    self.run_catchup_handshake(&mut *session, &transport, peer, true, &attempt)
+                        .await
+                }
+                .await;
+                if result.is_err() {
+                    attempt.exchange(false);
+                    attempt.finish(PeerConnectionState::Backoff);
+                }
+                result
+            })
+            .await?
     }
 
     /// 处理一条已建立的同步会话：握手 → 差量追赶 → 自动拉取 Blob → 实时 `Push` + `Ping`/`Pong`。
     pub async fn handle_session(
         &self,
-        mut session: Box<dyn Session>,
+        session: Box<dyn Session>,
         transport: Arc<dyn Transport>,
         is_initiator: bool,
     ) -> Result<(), SyncError> {
+        let permit = self.sync_permit()?;
+        self.handle_session_with_permit(session, transport, is_initiator, &permit)
+            .await
+    }
+
+    async fn handle_session_with_permit(
+        &self,
+        session: Box<dyn Session>,
+        transport: Arc<dyn Transport>,
+        is_initiator: bool,
+        permit: &SyncPermit,
+    ) -> Result<(), SyncError> {
+        let peer = session.peer_id();
+        permit
+            .run(async {
+                if !self.is_peer_trusted(peer).await? {
+                    return Err(SyncError::UntrustedDevice(peer));
+                }
+                let attempt = self.begin_attempt(permit, peer, PeerConnectionState::Handshaking)?;
+                self.run_live_attempt(session, transport, is_initiator, &attempt)
+                    .await
+            })
+            .await?
+    }
+
+    async fn run_live_attempt(
+        &self,
+        session: Box<dyn Session>,
+        transport: Arc<dyn Transport>,
+        is_initiator: bool,
+        attempt: &PeerAttempt,
+    ) -> Result<(), SyncError> {
+        let result = self
+            .handle_active_session(session, transport, is_initiator, attempt)
+            .await;
+        if result
+            .as_ref()
+            .is_err_and(|err| !matches!(err, SyncError::UntrustedDevice(_)))
+        {
+            attempt.exchange(false);
+            attempt.finish(PeerConnectionState::Backoff);
+        }
+        result
+    }
+
+    async fn handle_active_session(
+        &self,
+        mut session: Box<dyn Session>,
+        transport: Arc<dyn Transport>,
+        is_initiator: bool,
+        attempt: &PeerAttempt,
+    ) -> Result<(), SyncError> {
         let peer = session.peer_id();
         if !self.is_peer_trusted(peer).await? {
-            tracing::warn!(peer = %peer, "rejected sync session from untrusted peer");
             return Err(SyncError::UntrustedDevice(peer));
         }
-
-        let _ = self
-            .run_catchup_handshake(&mut *session, &transport, peer, is_initiator)
+        self.run_catchup_handshake(&mut *session, &transport, peer, is_initiator, attempt)
             .await?;
         let _ = self
             .inner
@@ -419,7 +788,11 @@ impl SyncEngine {
             .touch_device_seen(peer, current_unix_ms())
             .await;
 
-        self.set_peer_state(peer, PeerConnectionState::Live);
+        let mut path_rx = session.watch_regular_path();
+        if let Some(rx) = path_rx.as_mut() {
+            attempt.path(*rx.borrow_and_update());
+        }
+        attempt.phase(PeerConnectionState::Live);
         let mut local_rx = self.inner.local_op_tx.subscribe();
         let mut ping_interval = tokio::time::interval(KEEPALIVE_INTERVAL);
         ping_interval.tick().await;
@@ -428,9 +801,16 @@ impl SyncEngine {
 
         loop {
             tokio::select! {
+                path = async {
+                    let Some(rx) = path_rx.as_mut() else { return std::future::pending().await; };
+                    if rx.changed().await.is_err() { return None; }
+                    Some(*rx.borrow_and_update())
+                } => {
+                    attempt.path(path.unwrap_or_default());
+                    if path.is_none() { path_rx = None; }
+                }
                 _ = &mut idle_deadline => {
                     tracing::debug!(peer = %peer, "closing idle live sync session after 10m");
-                    self.set_peer_state(peer, PeerConnectionState::Idle);
                     return Ok(());
                 }
                 _ = ping_interval.tick() => {
@@ -454,7 +834,6 @@ impl SyncEngine {
                 }
                 incoming = session.recv() => {
                     let Some(msg) = incoming? else {
-                        self.set_peer_state(peer, PeerConnectionState::Idle);
                         return Ok(());
                     };
                     idle_deadline.as_mut().reset(tokio::time::Instant::now() + LIVE_IDLE_TIMEOUT);
@@ -493,7 +872,6 @@ impl SyncEngine {
             }
         }
 
-        self.set_peer_state(peer, PeerConnectionState::Idle);
         Ok(())
     }
 
@@ -501,23 +879,30 @@ impl SyncEngine {
     pub fn spawn_background(
         self,
         transport: Arc<dyn Transport>,
+        transport_permit: SyncPermit,
     ) -> Vec<tokio::task::JoinHandle<()>> {
         let accept_engine = self.clone();
         let accept_transport = Arc::clone(&transport);
+        let accept_permit = transport_permit.clone();
         let accept_task = tokio::spawn(async move {
             loop {
-                match accept_transport.accept().await {
-                    Ok(session) => {
+                match accept_permit.run(accept_transport.accept()).await {
+                    Ok(Ok(session)) => {
                         let eng = accept_engine.clone();
                         let tr = Arc::clone(&accept_transport);
+                        let permit = accept_permit.clone();
                         tokio::spawn(async move {
                             let peer = session.peer_id();
-                            if let Err(err) = eng.handle_session(session, tr, false).await {
+                            if let Err(err) = eng
+                                .handle_session_with_permit(session, tr, false, &permit)
+                                .await
+                            {
                                 tracing::debug!(peer = %peer, error = %err, "inbound sync session ended");
                             }
                         });
                     }
-                    Err(err) => {
+                    Err(_) => break,
+                    Ok(Err(err)) => {
                         tracing::warn!(error = %err, "sync transport accept loop ended");
                         break;
                     }
@@ -531,9 +916,8 @@ impl SyncEngine {
             let mut local_rx = dial_engine.inner.local_op_tx.subscribe();
 
             loop {
-                if !dial_engine.config().enabled {
-                    dial_engine.inner.wake_notify.notified().await;
-                    continue;
+                if !transport_permit.is_current() {
+                    break;
                 }
 
                 let devices = dial_engine
@@ -561,26 +945,39 @@ impl SyncEngine {
                         continue;
                     }
 
+                    let permit = transport_permit.clone();
+                    if !permit.is_current() {
+                        break;
+                    }
+                    let Ok(attempt) = dial_engine.begin_attempt(
+                        &permit,
+                        dev.device_id,
+                        PeerConnectionState::Connecting,
+                    ) else {
+                        break;
+                    };
                     any_attempted = true;
-                    dial_engine.set_peer_state(dev.device_id, PeerConnectionState::Connecting);
-                    match transport.connect(dev.device_id).await {
-                        Ok(session) => {
+                    match permit.run(transport.connect(dev.device_id)).await {
+                        Ok(Ok(session)) => {
                             any_succeeded = true;
                             let eng = dial_engine.clone();
                             let tr = Arc::clone(&transport);
                             tokio::spawn(async move {
                                 let peer = session.peer_id();
-                                if let Err(err) = eng.handle_session(session, tr, true).await {
+                                if let Ok(Err(err)) = permit
+                                    .run(eng.run_live_attempt(session, tr, true, &attempt))
+                                    .await
+                                {
                                     tracing::debug!(peer = %peer, error = %err, "outbound sync session ended");
-                                    eng.set_peer_state(peer, PeerConnectionState::Backoff);
                                 }
-                                eng.inner.wake_notify.notify_waiters();
                             });
                         }
-                        Err(err) => {
+                        Ok(Err(err)) => {
                             tracing::debug!(peer = %dev.device_id, error = %err, "failed to connect to peer");
-                            dial_engine.set_peer_state(dev.device_id, PeerConnectionState::Backoff);
+                            attempt.exchange(false);
+                            attempt.finish(PeerConnectionState::Backoff);
                         }
+                        Err(_) => break,
                     }
                 }
 
@@ -615,16 +1012,31 @@ impl SyncEngine {
 
     /// 供 `sync_once_with_peer` 对应的响应端单轮处理（主要供确定性测试使用）。
     pub async fn accept_once(&self, transport: Arc<dyn Transport>) -> Result<usize, SyncError> {
+        let permit = self.sync_permit()?;
+        permit
+            .run(self.accept_once_active(transport, &permit))
+            .await?
+    }
+
+    async fn accept_once_active(
+        &self,
+        transport: Arc<dyn Transport>,
+        permit: &SyncPermit,
+    ) -> Result<usize, SyncError> {
         let mut session = transport.accept().await?;
         let peer = session.peer_id();
         if !self.is_peer_trusted(peer).await? {
             return Err(SyncError::UntrustedDevice(peer));
         }
-        let applied = self
-            .run_catchup_handshake(&mut *session, &transport, peer, false)
+        let attempt = self.begin_attempt(permit, peer, PeerConnectionState::Handshaking)?;
+        let result = self
+            .run_catchup_handshake(&mut *session, &transport, peer, false, &attempt)
             .await;
-        self.set_peer_state(peer, PeerConnectionState::Idle);
-        applied
+        if result.is_err() {
+            attempt.exchange(false);
+            attempt.finish(PeerConnectionState::Backoff);
+        }
+        result
     }
 
     async fn run_catchup_handshake(
@@ -633,8 +1045,9 @@ impl SyncEngine {
         transport: &Arc<dyn Transport>,
         peer: DeviceId,
         is_initiator: bool,
+        attempt: &PeerAttempt,
     ) -> Result<usize, SyncError> {
-        self.set_peer_state(peer, PeerConnectionState::Handshaking);
+        attempt.phase(PeerConnectionState::Handshaking);
         let local_vv = VersionVector::from_map(self.inner.store.version_vector().await?);
         let hello = SyncMsg::Hello {
             device_id: self.local_id(),
@@ -653,7 +1066,7 @@ impl SyncEngine {
             rv
         };
 
-        self.set_peer_state(peer, PeerConnectionState::CatchingUp);
+        attempt.phase(PeerConnectionState::CatchingUp);
         let allow_send = self.peer_allows_send(peer).await?;
         let allow_recv = self.peer_allows_recv(peer).await?;
 
@@ -687,7 +1100,11 @@ impl SyncEngine {
 
         let final_vv = VersionVector::from_map(self.inner.store.version_vector().await?);
         session.send(SyncMsg::Ack { vv: final_vv }).await?;
-        let _ = session.recv().await?;
+        match session.recv().await? {
+            Some(SyncMsg::Ack { .. }) => attempt.exchange(true),
+            None => return Err(SyncError::Transport(crate::error::TransportError::Closed)),
+            Some(_) => return Err(SyncError::Codec("expected Ack during catchup".to_owned())),
+        }
 
         if allow_recv {
             let _ = self.fetch_missing_blobs_from(transport, peer).await;
@@ -1081,6 +1498,9 @@ impl SyncEngine {
         payload: Option<(ContentHash, Vec<Format>, Hlc)>,
         now_ms: u64,
     ) {
+        let Ok(permit) = self.sync_permit() else {
+            return;
+        };
         let cfg = self.config();
         if !cfg.universal_clipboard {
             return;
@@ -1096,6 +1516,7 @@ impl SyncEngine {
                 .send(SyncEvent::UniversalClipboardWrite {
                     content_hash,
                     formats,
+                    permit,
                 });
         }
     }
@@ -1140,24 +1561,6 @@ impl SyncEngine {
             .tick(now_ms)
             .map_err(|e| SyncError::Clock(e.to_string()))
     }
-
-    fn set_peer_state(&self, peer: DeviceId, state: PeerConnectionState) {
-        let changed = {
-            let mut map = self
-                .inner
-                .peer_states
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let prev = map.insert(peer, state);
-            prev != Some(state)
-        };
-        if changed {
-            let _ = self
-                .inner
-                .event_tx
-                .send(SyncEvent::PeerStateChanged { peer, state });
-        }
-    }
 }
 
 fn current_unix_ms() -> u64 {
@@ -1166,4 +1569,29 @@ fn current_unix_ms() -> u64 {
         .ok()
         .and_then(|d| u64::try_from(d.as_millis()).ok())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod regular_path_tests {
+    use super::*;
+
+    #[test]
+    fn peer_path_tracks_selected_migrations_and_concurrent_streams() {
+        let mut peer = PeerStatus::default();
+        peer.active.insert(1, PeerConnectionState::CatchingUp);
+        peer.paths.insert(1, RegularPath::Relay);
+        assert_eq!(peer.regular_path(), RegularPath::Unknown);
+        peer.active.insert(1, PeerConnectionState::Live);
+        assert_eq!(peer.regular_path(), RegularPath::Relay);
+        peer.paths.insert(1, RegularPath::Direct);
+        assert_eq!(peer.regular_path(), RegularPath::Direct);
+        peer.active.insert(2, PeerConnectionState::Live);
+        assert_eq!(peer.regular_path(), RegularPath::Unknown);
+        peer.paths.insert(2, RegularPath::Relay);
+        assert_eq!(peer.regular_path(), RegularPath::Mixed);
+        peer.active.remove(&1);
+        assert_eq!(peer.regular_path(), RegularPath::Relay);
+        peer.paths.insert(2, RegularPath::Unknown);
+        assert_eq!(peer.regular_path(), RegularPath::Unknown);
+    }
 }

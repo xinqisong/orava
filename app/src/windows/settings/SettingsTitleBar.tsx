@@ -4,8 +4,8 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import logoDarkUrl from '@/assets/logo-dark.svg'
-import logoLightUrl from '@/assets/logo.svg'
+import logoDarkUrl from '@/assets/logo-small-dark.svg'
+import logoLightUrl from '@/assets/logo-small.svg'
 
 // 此栏仅由无系统装饰的 Windows 设置宿主启用。所有操作只针对当前窗口。
 export function SettingsTitleBar() {

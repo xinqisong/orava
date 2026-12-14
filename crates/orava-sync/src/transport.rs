@@ -14,7 +14,19 @@ use crate::protocol::SyncMsg;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// 单条双向加密同步会话（对端公钥已在 QUIC/TLS 握手层完成认证）。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RegularPath {
+    #[default]
+    Unknown,
+    Direct,
+    Relay,
+    Mixed,
+}
+
 pub trait Session: Send {
+    fn watch_regular_path(&self) -> Option<tokio::sync::watch::Receiver<RegularPath>> {
+        None
+    }
     fn peer_id(&self) -> DeviceId;
     fn send(&mut self, msg: SyncMsg) -> BoxFuture<'_, Result<(), TransportError>>;
     /// 读取下一条同步消息；对端正常关闭会话时返回 `Ok(None)`。

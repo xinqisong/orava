@@ -7,7 +7,9 @@ import { useTranslation } from 'react-i18next'
 import { GlassButton, GlassCard } from '@/components/glass'
 import { ClipStrip } from '@/features/clips/ClipStrip'
 import { useClipKeyboard } from '@/features/clips/useClipKeyboard'
-import { KindFilter } from '@/features/search/KindFilter'
+import { PrivateInbox, PrivatePanel, PrivatePanelToggle } from '@/features/private/PrivatePanel'
+import { usePrivateTransfer } from '@/features/private/usePrivateTransfer'
+import { KindFilter, KindSelect } from '@/features/search/KindFilter'
 import { SearchBox } from '@/features/search/SearchBox'
 import {
   onClipsChanged,
@@ -39,11 +41,22 @@ export function Panel() {
   const idsLength = useClipsStore((s) => s.ids.length)
   const moreClips = useClipsStore((s) => s.nextCursor !== null)
   const paused = useSettingsStore((s) => s.settings.paused)
-  const { card, compact, collapsed, slim, frameRef } = usePanelLayout(
+  const { card, list, rowGap, settingsReady, compact, collapsed, slim, frameRef } = usePanelLayout(
     idsLength + Number(paused),
     prefersReducedMotion,
   )
   const toast = useSelectionStore((s) => s.toast)
+  const canUsePrivate = useSettingsStore(
+    (s) => s.settings.manualSensitiveEnabled === true && s.settings.syncEnabled !== false,
+  )
+  const transfer = usePrivateTransfer(
+    settingsReady && canUsePrivate && /Windows/i.test(navigator.userAgent),
+  )
+  const newPrivateNotice = transfer.open ? null : transfer.notice
+  useEffect(() => {
+    if (newPrivateNotice)
+      useSelectionStore.getState().showToast(t('settings.private.' + newPrivateNotice.key))
+  }, [newPrivateNotice, t])
 
   const refreshClips = useCallback(async () => {
     const { searchText: q, filter: f } = useQueryStore.getState()
@@ -206,6 +219,10 @@ export function Panel() {
   }, [])
 
   useClipKeyboard({
+    list,
+    privateOpen: transfer.open,
+    onPrivateEscape:
+      transfer.session || transfer.action === 'arming' ? transfer.cancel : transfer.back,
     searchInputRef,
     onPaste: handlePaste,
     onCopy: handleCopy,
@@ -214,20 +231,28 @@ export function Panel() {
     onHidePanel: handleHidePanel,
   })
 
+  // 首屏等到本机偏好确定，避免居中窗口先闪出一行横卡。
+  if (!settingsReady) return null
+
   return (
     <div className="orava-panel-window" ref={frameRef}>
       <motion.main
         key={animKey}
-        initial={prefersReducedMotion ? { opacity: 0.6 } : { opacity: 0.6, y: 24, scaleX: 0.96 }}
+        initial={
+          prefersReducedMotion || list ? { opacity: 0.6 } : { opacity: 0.6, y: 24, scaleX: 0.96 }
+        }
         animate={{ opacity: 1, y: 0, scaleX: 1 }}
         transition={{
           duration: prefersReducedMotion ? 0.08 : 0.18,
           ease: [0.2, 0, 0, 1],
         }}
         className="orava-panel"
+        data-view={list ? 'list' : 'cards'}
         data-compact={compact}
         data-slim={slim}
         data-collapsed={collapsed}
+        data-private-open={transfer.open}
+        data-private-inbox={Boolean(transfer.items?.length) && !transfer.open}
       >
         <GlassCard surface="shell" className="orava-panel-shell">
           {shortcutError ? (
@@ -250,12 +275,13 @@ export function Panel() {
             </div>
           ) : null}
 
-          <header data-tauri-drag-region className="panel-toolbar">
+          <header data-tauri-drag-region className="panel-toolbar" inert={transfer.open}>
             <SearchBox
+              list={list}
               inputRef={searchInputRef}
               onMoveToStrip={() => {
                 frameRef.current
-                  ?.querySelector<HTMLElement>('[role="listbox"][aria-orientation="horizontal"]')
+                  ?.querySelector<HTMLElement>('[role="listbox"][aria-orientation]')
                   ?.focus({ preventScroll: true })
               }}
               onEdgeArrow={(dir) => {
@@ -264,9 +290,12 @@ export function Panel() {
               }}
             />
 
-            <KindFilter slim={slim} />
+            {!list ? <KindFilter /> : null}
 
             <div className="panel-status">
+              {list ? (
+                <KindSelect onPick={() => searchInputRef.current?.focus({ preventScroll: true })} />
+              ) : null}
               {!collapsed && idsLength > 0 ? (
                 <span>{t('search.results', { count: idsLength, more: moreClips ? '+' : '' })}</span>
               ) : null}
@@ -284,6 +313,9 @@ export function Panel() {
                 </GlassButton>
               ) : null}
 
+              {transfer.enabled ? (
+                <PrivatePanelToggle transfer={transfer} compact={list ? slim : collapsed} />
+              ) : null}
               <GlassButton
                 type="button"
                 title={t('settings.title')}
@@ -299,18 +331,27 @@ export function Panel() {
             </div>
           </header>
 
-          {/* 横向虚拟化卡片条 */}
-          <ClipStrip
-            card={card}
-            onPaste={handlePaste}
-            onCopy={handleCopy}
-            onTogglePin={handleTogglePin}
-            onDelete={handleDelete}
-            onResumeRecording={handleResumeRecording}
-            onRetry={() => {
-              void refreshClips()
-            }}
-          />
+          {transfer.open ? (
+            <PrivatePanel transfer={transfer} />
+          ) : (
+            <>
+              {transfer.enabled ? <PrivateInbox transfer={transfer} /> : null}
+              <ClipStrip
+                key={list ? 'list' : 'cards'}
+                list={list}
+                rowGap={rowGap}
+                card={card}
+                onPaste={handlePaste}
+                onCopy={handleCopy}
+                onTogglePin={handleTogglePin}
+                onDelete={handleDelete}
+                onResumeRecording={handleResumeRecording}
+                onRetry={() => {
+                  void refreshClips()
+                }}
+              />
+            </>
+          )}
 
           {/* 轻提示气泡 */}
           <AnimatePresence>

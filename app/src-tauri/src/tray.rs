@@ -1,17 +1,54 @@
 //! 系统托盘菜单：打开 Orava、暂停/恢复记录、设置、退出。
 
-use anyhow::{Context, Result};
+mod brand;
+
+use anyhow::Result;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 use crate::panel;
-use crate::state::{AppState, SETTINGS_KEY};
+use crate::state::{AppSettings, AppState};
 
 const MENU_OPEN: &str = "tray_open";
 const MENU_TOGGLE_PAUSE: &str = "tray_toggle_pause";
 const MENU_SETTINGS: &str = "tray_settings";
 const MENU_QUIT: &str = "tray_quit";
+
+struct TrayLabels {
+    open: MenuItem<tauri::Wry>,
+    pause: MenuItem<tauri::Wry>,
+}
+
+fn open_label(app: &AppHandle, shortcut: &str) -> String {
+    if app
+        .state::<AppState>()
+        .shortcut_error
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some()
+    {
+        "打开 Orava".to_owned()
+    } else {
+        format!("打开 Orava ({shortcut})")
+    }
+}
+
+pub(crate) fn refresh_labels(app: &AppHandle, next: &AppSettings) {
+    let Some(labels) = app.try_state::<TrayLabels>() else {
+        return;
+    };
+    if let Err(error) = labels.open.set_text(open_label(app, &next.shortcut)) {
+        tracing::warn!(%error, "could not refresh tray shortcut");
+    }
+    if let Err(error) = labels.pause.set_text(if next.paused {
+        "恢复记录"
+    } else {
+        "暂停记录"
+    }) {
+        tracing::warn!(%error, "could not refresh tray pause state");
+    }
+}
 
 /// 初始化系统托盘图标与菜单。
 pub fn init_tray(app: &AppHandle) -> Result<()> {
@@ -24,7 +61,7 @@ pub fn init_tray(app: &AppHandle) -> Result<()> {
         (s.shortcut.clone(), s.paused)
     };
 
-    let open_label = format!("打开 Orava ({shortcut})");
+    let open_label = open_label(app, &shortcut);
     let pause_label = if paused {
         "恢复记录"
     } else {
@@ -50,15 +87,18 @@ pub fn init_tray(app: &AppHandle) -> Result<()> {
         ],
     )?;
 
-    let pause_item_clone = pause_item.clone();
-    let mut builder = TrayIconBuilder::with_id("orava-tray")
+    app.manage(TrayLabels {
+        open: open_item,
+        pause: pause_item,
+    });
+    let builder = TrayIconBuilder::with_id("orava-tray")
         .menu(&menu)
         .tooltip("Orava")
         .show_menu_on_left_click(false)
         .on_menu_event(move |app_handle, event| match event.id().as_ref() {
             MENU_OPEN => panel::show_panel(app_handle),
             MENU_TOGGLE_PAUSE => {
-                toggle_pause_from_tray(app_handle, &pause_item_clone);
+                toggle_pause_from_tray(app_handle);
             }
             MENU_SETTINGS => panel::open_settings_window(app_handle),
             MENU_QUIT => app_handle.exit(0),
@@ -75,39 +115,20 @@ pub fn init_tray(app: &AppHandle) -> Result<()> {
             }
         });
 
-    if let Some(icon) = app.default_window_icon().cloned() {
-        builder = builder.icon(icon);
-    }
-
-    builder.build(app).context("failed to build system tray")?;
-    Ok(())
+    brand::install(app, builder)
 }
 
-fn toggle_pause_from_tray(app: &AppHandle, pause_item: &MenuItem<tauri::Wry>) {
-    let state = app.state::<AppState>();
-    let updated = {
-        let mut guard = state
-            .settings
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.paused = !guard.paused;
-        guard.clone()
-    };
-
-    let label = if updated.paused {
-        "恢复记录"
-    } else {
-        "暂停记录"
-    };
-    let _ = pause_item.set_text(label);
-    let _ = app.emit("settings_changed", &updated);
-
-    let store = state.store.clone();
+fn toggle_pause_from_tray(app: &AppHandle) {
+    let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        if let Ok(json) = serde_json::to_string(&updated)
-            && let Err(err) = store.set_setting(SETTINGS_KEY, json).await
+        let state = app.state::<AppState>();
+        if let Err(error) = crate::commands::settings::update(&app, &state, |prev| AppSettings {
+            paused: !prev.paused,
+            ..prev.clone()
+        })
+        .await
         {
-            tracing::warn!(error = %err, "failed to persist paused state from tray");
+            tracing::warn!(%error, "failed to persist paused state from tray");
         }
     });
 }

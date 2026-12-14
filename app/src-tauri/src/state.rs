@@ -53,6 +53,27 @@ pub enum GlassMaterial {
     Clear,
 }
 
+/// 面板呈现是本机偏好，不随剪贴历史或同步策略传播。
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Type, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelLayout {
+    #[default]
+    BottomCards,
+    CenteredList,
+}
+
+// 新版本或损坏的布局值只影响这一项，不应丢失快捷键、主题和同步配置。
+impl<'de> Deserialize<'de> for PanelLayout {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(
+            match serde_json::Value::deserialize(deserializer)?.as_str() {
+                Some("centered_list") => Self::CenteredList,
+                _ => Self::BottomCards,
+            },
+        )
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -67,6 +88,8 @@ pub struct AppSettings {
     /// `"system"` | `"zh-CN"` | `"en"`
     pub language: String,
     pub density: DensityMode,
+    #[serde(default)]
+    pub panel_layout: PanelLayout,
     pub shortcut: String,
     pub paused: bool,
     pub max_items: u32,
@@ -74,8 +97,12 @@ pub struct AppSettings {
     pub ignored_apps: Vec<String>,
     #[serde(default = "default_true")]
     pub sync_enabled: bool,
+    #[serde(default = "default_true")]
+    pub allow_relay: bool,
     #[serde(default)]
     pub universal_clipboard: bool,
+    #[serde(default)]
+    pub manual_sensitive_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -85,13 +112,16 @@ impl Default for AppSettings {
             glass_material: GlassMaterial::Frosted,
             language: "system".to_owned(),
             density: DensityMode::Auto,
+            panel_layout: PanelLayout::default(),
             shortcut: orava_platform::default_toggle_shortcut().to_owned(),
             paused: false,
             max_items: 1_000,
             max_age_days: 30,
             ignored_apps: Vec::new(),
             sync_enabled: true,
+            allow_relay: true,
             universal_clipboard: false,
+            manual_sensitive_enabled: false,
         }
     }
 }
@@ -343,6 +373,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn relay_preference_is_backward_compatible_and_explicit_off_round_trips() {
+        let mut legacy = serde_json::to_value(AppSettings::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("allowRelay");
+        assert!(
+            serde_json::from_value::<AppSettings>(legacy.clone())
+                .unwrap()
+                .allow_relay
+        );
+        legacy["allowRelay"] = serde_json::json!(false);
+        let saved: AppSettings = serde_json::from_value(legacy).unwrap();
+        assert!(!saved.allow_relay);
+        assert_eq!(serde_json::to_value(saved).unwrap()["allowRelay"], false);
+    }
+    #[test]
     fn legacy_preferences_keep_theme_and_default_to_frosted() {
         let mut legacy = serde_json::to_value(AppSettings::default()).unwrap();
         legacy.as_object_mut().unwrap().remove("glassMaterial");
@@ -352,6 +396,59 @@ mod tests {
         assert_eq!(loaded.glass_material, GlassMaterial::Frosted);
         assert_eq!(loaded.theme, ThemeMode::Dark);
         assert_eq!(loaded.density, DensityMode::Compact);
+    }
+
+    #[test]
+    fn old_and_unknown_panel_layout_keep_all_other_preferences() {
+        let expected = AppSettings {
+            density: DensityMode::Compact,
+            shortcut: "Ctrl+Shift+K".into(),
+            sync_enabled: false,
+            ..AppSettings::default()
+        };
+        let mut json = serde_json::to_value(&expected).unwrap();
+        assert_eq!(json["panelLayout"], "bottom_cards");
+        json.as_object_mut().unwrap().remove("panelLayout");
+        assert_eq!(
+            serde_json::from_value::<AppSettings>(json.clone()).unwrap(),
+            expected
+        );
+        for future in [
+            serde_json::json!("other"),
+            serde_json::json!(null),
+            serde_json::json!(59),
+        ] {
+            json["panelLayout"] = future;
+            assert_eq!(
+                serde_json::from_value::<AppSettings>(json.clone()).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn panel_layout_survives_reopen_without_changing_sync_or_history() {
+        let dir = tempfile::tempdir().unwrap();
+        for panel_layout in [PanelLayout::CenteredList, PanelLayout::BottomCards] {
+            let expected = AppSettings {
+                panel_layout,
+                theme: ThemeMode::Dark,
+                sync_enabled: false,
+                ..AppSettings::default()
+            };
+            {
+                let db = Store::open(dir.path()).unwrap();
+                db.set_setting(SETTINGS_KEY, serde_json::to_string(&expected).unwrap())
+                    .await
+                    .unwrap();
+            }
+            let db = Store::open(dir.path()).unwrap();
+            let json = db.get_setting(SETTINGS_KEY).await.unwrap().unwrap();
+            let actual = serde_json::from_str::<AppSettings>(&json).unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(db.count().await.unwrap(), 0);
+            assert!(!actual.to_sync_config().enabled);
+        }
     }
 
     #[tokio::test]

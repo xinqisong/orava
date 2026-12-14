@@ -187,6 +187,10 @@
   --card-gap-standard: 11px;
   --card-w-compact: 166px;
   --card-gap-compact: 11px;
+  --list-window-width: 640px;
+  --list-row-standard: 60px;
+  --list-row-compact: 52px;
+  --list-row-gap: 6px;
   --card-w: var(--card-w-standard);
   --card-h: 180px;
   --card-gap: var(--card-gap-standard);

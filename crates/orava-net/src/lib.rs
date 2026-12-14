@@ -13,11 +13,13 @@ use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayUrl, SecretKey};
 use orava_core::{ContentHash, DeviceId};
 use orava_sync::{
-    BoxFuture, DeviceInfo, GroupKey, PairWireMsg, PairingInvite, Session, SyncError, SyncMsg,
-    Transport, TransportError, compute_pairing_mac, random_challenge_nonce, verify_pairing_mac,
+    BoxFuture, DeviceInfo, GroupKey, PairWireMsg, PairingInvite, RegularPath, Session, SyncError,
+    SyncMsg, Transport, TransportError, compute_pairing_mac, random_challenge_nonce,
+    verify_pairing_mac,
 };
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
+use tokio_stream::StreamExt;
 
 use crate::framing::{
     MAX_BLOB_FRAME_BYTES, MAX_CONTROL_FRAME_BYTES, read_frame, read_raw_frame, write_frame,
@@ -25,12 +27,20 @@ use crate::framing::{
 };
 
 /// 同步控制流 ALPN。
+const PRIVATE_ALPN: &[u8] = b"orava-private-text/1";
+const MAX_PRIVATE_BYTES: usize = 16 * 1024;
+pub type PrivateTextHandler =
+    Arc<dyn Fn(DeviceId, u64, Option<String>) -> BoxFuture<'static, bool> + Send + Sync>;
+
 pub const SYNC_ALPN: &[u8] = b"orava-sync/1";
 /// 按需 Blob 流式拉取 ALPN。
 pub const BLOB_ALPN: &[u8] = b"orava-blob/1";
 /// 一次性邀请码 / 二维码配对 ALPN。
 pub const PAIR_ALPN: &[u8] = b"orava-pair/1";
 
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("private transfer unavailable")]
+pub struct PrivateTransferError;
 #[derive(Debug, Error)]
 pub enum NetError {
     #[error("failed to bind iroh endpoint: {0}")]
@@ -67,6 +77,7 @@ struct PendingInvite {
 /// 基于 `iroh` 1.7 的 P2P QUIC 传输层实现。
 pub struct IrohTransport {
     endpoint: Endpoint,
+    permit: Option<orava_sync::SyncPermit>,
     local_id: DeviceId,
     peer_addrs: Arc<RwLock<BTreeMap<DeviceId, EndpointAddr>>>,
     pending_invite: Arc<Mutex<Option<PendingInvite>>>,
@@ -84,11 +95,99 @@ impl IrohTransport {
         enable_n0_relay: bool,
         blob_reader: BlobReaderFn,
     ) -> Result<Arc<Self>, NetError> {
-        let secret_key = SecretKey::from_bytes(&secret_bytes);
-        let alpns = vec![SYNC_ALPN.to_vec(), BLOB_ALPN.to_vec(), PAIR_ALPN.to_vec()];
+        Self::bind_inner(
+            secret_bytes,
+            enable_n0_relay,
+            blob_reader,
+            None,
+            None,
+            false,
+        )
+        .await
+    }
 
-        let endpoint = if enable_n0_relay {
+    /// 应用运行时只让当前启用周期的端点处理数据或邀请码。
+    pub async fn bind_guarded(
+        secret_bytes: [u8; 32],
+        enable_n0_relay: bool,
+        blob_reader: BlobReaderFn,
+        permit: orava_sync::SyncPermit,
+    ) -> Result<Arc<Self>, NetError> {
+        Self::bind_inner(
+            secret_bytes,
+            enable_n0_relay && permit.allow_relay(),
+            blob_reader,
+            Some(permit),
+            None,
+            false,
+        )
+        .await
+    }
+
+    pub async fn bind_private_guarded(
+        secret_bytes: [u8; 32],
+        blob_reader: BlobReaderFn,
+        permit: orava_sync::SyncPermit,
+        handler: PrivateTextHandler,
+    ) -> Result<Arc<Self>, NetError> {
+        Self::bind_inner(
+            secret_bytes,
+            permit.allow_relay(),
+            blob_reader,
+            Some(permit),
+            Some(handler),
+            false,
+        )
+        .await
+    }
+
+    /// Isolated local-only endpoint for transport tests. No discovery or relay.
+    #[doc(hidden)]
+    pub async fn bind_loopback_for_test(
+        secret_bytes: [u8; 32],
+        blob_reader: BlobReaderFn,
+        private: Option<(orava_sync::SyncPermit, PrivateTextHandler)>,
+    ) -> Result<Arc<Self>, NetError> {
+        let (permit, handler) = private.map_or((None, None), |(permit, handler)| {
+            (Some(permit), Some(handler))
+        });
+        Self::bind_inner(secret_bytes, false, blob_reader, permit, handler, true).await
+    }
+
+    async fn bind_inner(
+        secret_bytes: [u8; 32],
+        enable_n0_relay: bool,
+        blob_reader: BlobReaderFn,
+        permit: Option<orava_sync::SyncPermit>,
+        private_handler: Option<PrivateTextHandler>,
+        loopback_only: bool,
+    ) -> Result<Arc<Self>, NetError> {
+        let secret_key = SecretKey::from_bytes(&secret_bytes);
+        let mut alpns = vec![SYNC_ALPN.to_vec(), BLOB_ALPN.to_vec(), PAIR_ALPN.to_vec()];
+        if private_handler.is_some() {
+            alpns.push(PRIVATE_ALPN.to_vec());
+        }
+
+        let endpoint = if loopback_only {
+            Endpoint::builder(presets::Minimal)
+                .relay_mode(iroh::RelayMode::Disabled)
+                .clear_ip_transports()
+                .bind_addr("127.0.0.1:0")
+                .map_err(|e| NetError::Bind(e.to_string()))?
+                .secret_key(secret_key)
+                .alpns(alpns)
+                .bind()
+                .await
+                .map_err(|e| NetError::Bind(e.to_string()))?
+        } else if enable_n0_relay {
             Endpoint::builder(presets::N0)
+                .secret_key(secret_key)
+                .alpns(alpns)
+                .bind()
+                .await
+                .map_err(|e| NetError::Bind(e.to_string()))?
+        } else if private_handler.is_some() {
+            Endpoint::builder(presets::N0DisableRelay)
                 .secret_key(secret_key)
                 .alpns(alpns)
                 .bind()
@@ -96,6 +195,7 @@ impl IrohTransport {
                 .map_err(|e| NetError::Bind(e.to_string()))?
         } else {
             Endpoint::builder(presets::Minimal)
+                .relay_mode(iroh::RelayMode::Disabled)
                 .secret_key(secret_key)
                 .alpns(alpns)
                 .bind()
@@ -111,6 +211,7 @@ impl IrohTransport {
         let accept_ep = endpoint.clone();
         let accept_addrs = Arc::clone(&peer_addrs);
         let accept_pending = Arc::clone(&pending_invite);
+        let inbound_permit = permit.clone();
         let accept_task = tokio::spawn(async move {
             run_accept_router(
                 accept_ep,
@@ -118,12 +219,15 @@ impl IrohTransport {
                 accept_pending,
                 blob_reader,
                 inbound_sync_tx,
+                inbound_permit,
+                private_handler,
             )
             .await;
         });
 
         Ok(Arc::new(Self {
             endpoint,
+            permit,
             local_id,
             peer_addrs,
             pending_invite,
@@ -138,11 +242,70 @@ impl IrohTransport {
     }
 
     /// 等待端点上线并完成中继地址发现（仅在开启中继模式时有意义）。
+    pub async fn send_private_text<F>(
+        &self,
+        peer: DeviceId,
+        load: impl FnOnce() -> F,
+    ) -> Result<bool, PrivateTransferError>
+    where
+        F: std::future::Future<Output = Option<String>>,
+    {
+        guarded(&self.permit, (), self.send_private_text_inner(peer, load))
+            .await
+            .map_err(|()| PrivateTransferError)
+    }
+
+    async fn send_private_text_inner<F>(
+        &self,
+        peer: DeviceId,
+        load: impl FnOnce() -> F,
+    ) -> Result<bool, ()>
+    where
+        F: std::future::Future<Output = Option<String>>,
+    {
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            let addr = self.resolve_peer_addr(peer).map_err(|_| ())?;
+            let conn = self
+                .endpoint
+                .connect(addr, PRIVATE_ALPN)
+                .await
+                .map_err(|_| ())?;
+            let (mut send, mut recv) = conn.open_bi().await.map_err(|_| ())?;
+            send.write_all(&[1]).await.map_err(|_| ())?;
+            let mut status = [0];
+            recv.read_exact(&mut status).await.map_err(|_| ())?;
+            if status != [1] {
+                return Ok(false);
+            }
+            let text = load().await.ok_or(())?;
+            if text.is_empty() || text.len() > MAX_PRIVATE_BYTES {
+                return Err(());
+            }
+            write_raw_frame(&mut send, text.as_bytes(), MAX_PRIVATE_BYTES)
+                .await
+                .map_err(|_| ())?;
+            send.finish().map_err(|_| ())?;
+            recv.read_exact(&mut status).await.map_err(|_| ())?;
+            Ok(status == [2])
+        })
+        .await
+        .map_err(|_| ())?
+    }
+
     pub async fn wait_online(&self) {
         self.endpoint.online().await;
     }
 
     /// 记录对端可达地址（直连 IP / 中继 URL），供后续 `connect` 与 `fetch_blob` 使用。
+    pub fn known_peer_addrs(&self) -> Vec<EndpointAddr> {
+        self.peer_addrs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
+    }
+
     pub fn remember_peer_addr(&self, addr: EndpointAddr) {
         let peer_id = DeviceId::from_bytes(*addr.id.as_bytes());
         let mut guard = self
@@ -188,6 +351,19 @@ impl IrohTransport {
 
     /// 加入方根据邀请码连接邀请方（ALPN `orava-pair/1`），执行 HMAC 挑战应答并接收 256-bit 组密钥。
     pub async fn pair_with_invite(
+        &self,
+        invite: &PairingInvite,
+        local_info: DeviceInfo,
+    ) -> Result<PairingResult, NetError> {
+        guarded(
+            &self.permit,
+            NetError::Pairing("transport configuration changed".to_owned()),
+            self.pair_with_invite_inner(invite, local_info),
+        )
+        .await
+    }
+
+    async fn pair_with_invite_inner(
         &self,
         invite: &PairingInvite,
         local_info: DeviceInfo,
@@ -271,13 +447,27 @@ impl IrohTransport {
     }
 }
 
+// Even a caller holding an old Arc (or a newly acquired engine permit) may
+// not dial, accept or write on a transport from a revoked configuration.
+async fn guarded<T, E>(
+    permit: &Option<orava_sync::SyncPermit>,
+    closed: E,
+    operation: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    if let Some(permit) = permit {
+        permit.run(operation).await.map_err(|_| closed)?
+    } else {
+        operation.await
+    }
+}
+
 impl Transport for IrohTransport {
     fn local_id(&self) -> DeviceId {
         self.local_id
     }
 
     fn connect(&self, peer: DeviceId) -> BoxFuture<'_, Result<Box<dyn Session>, TransportError>> {
-        Box::pin(async move {
+        Box::pin(guarded(&self.permit, TransportError::Closed, async move {
             let addr = self.resolve_peer_addr(peer)?;
             let conn = self
                 .endpoint
@@ -291,17 +481,18 @@ impl Transport for IrohTransport {
             Ok(Box::new(IrohSession {
                 peer_id: peer,
                 _conn: conn,
+                permit: self.permit.clone(),
                 send,
                 recv,
             }) as Box<dyn Session>)
-        })
+        }))
     }
 
     fn accept(&self) -> BoxFuture<'_, Result<Box<dyn Session>, TransportError>> {
-        Box::pin(async move {
+        Box::pin(guarded(&self.permit, TransportError::Closed, async move {
             let mut rx = self.inbound_sync_rx.lock().await;
             rx.recv().await.ok_or(TransportError::Closed)
-        })
+        }))
     }
 
     fn fetch_blob(
@@ -309,7 +500,7 @@ impl Transport for IrohTransport {
         peer: DeviceId,
         hash: ContentHash,
     ) -> BoxFuture<'_, Result<Vec<u8>, TransportError>> {
-        Box::pin(async move {
+        Box::pin(guarded(&self.permit, TransportError::Closed, async move {
             let addr = self.resolve_peer_addr(peer)?;
             let conn = self
                 .endpoint
@@ -344,29 +535,118 @@ impl Transport for IrohTransport {
                 )));
             }
             Ok(bytes)
-        })
+        }))
     }
 }
 
 struct IrohSession {
     peer_id: DeviceId,
+    permit: Option<orava_sync::SyncPermit>,
     _conn: Connection,
     send: SendStream,
     recv: RecvStream,
 }
 
+fn selected_regular_path(conn: &Connection) -> RegularPath {
+    let paths = conn.paths();
+    let mut selected = paths.iter().filter(|p| p.is_selected());
+    let Some(path) = selected.next() else {
+        return RegularPath::Unknown;
+    };
+    if selected.next().is_some() {
+        return RegularPath::Unknown;
+    }
+    if path.is_ip() {
+        RegularPath::Direct
+    } else if path.is_relay() {
+        RegularPath::Relay
+    } else {
+        RegularPath::Unknown
+    }
+}
+
 impl Session for IrohSession {
+    fn watch_regular_path(&self) -> Option<watch::Receiver<RegularPath>> {
+        let conn = self._conn.clone();
+        let mut events = Box::pin(conn.path_events());
+        // Subscribe before the snapshot; every subsequent event re-reads the live selection,
+        // including lag notifications. Metadata and addresses are never emitted to IPC/logging.
+        let (tx, rx) = watch::channel(selected_regular_path(&conn));
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    _ = conn.closed() => break,
+                    event = events.next() => {
+                        if event.is_none() { break; }
+                        let path = selected_regular_path(&conn);
+                        tx.send_if_modified(|current| {
+                            if *current == path { false } else { *current = path; true }
+                        });
+                    }
+                }
+            }
+        });
+        Some(rx)
+    }
+
     fn peer_id(&self) -> DeviceId {
         self.peer_id
     }
 
     fn send(&mut self, msg: SyncMsg) -> BoxFuture<'_, Result<(), TransportError>> {
-        Box::pin(async move { write_frame(&mut self.send, &msg, MAX_CONTROL_FRAME_BYTES).await })
+        let send = &mut self.send;
+        Box::pin(guarded(&self.permit, TransportError::Closed, async move {
+            write_frame(send, &msg, MAX_CONTROL_FRAME_BYTES).await
+        }))
     }
 
     fn recv(&mut self) -> BoxFuture<'_, Result<Option<SyncMsg>, TransportError>> {
-        Box::pin(async move { read_frame(&mut self.recv, MAX_CONTROL_FRAME_BYTES).await })
+        Box::pin(guarded(
+            &self.permit,
+            TransportError::Closed,
+            read_frame(&mut self.recv, MAX_CONTROL_FRAME_BYTES),
+        ))
     }
+}
+
+async fn recv_private_text(conn: Connection, peer: DeviceId, handler: &PrivateTextHandler) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let offer_id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        let (mut send, mut recv) = conn.accept_bi().await.map_err(|_| ())?;
+        let mut version = [0];
+        recv.read_exact(&mut version).await.map_err(|_| ())?;
+        if version != [1] || !handler(peer, offer_id, None).await {
+            let _ = send.write_all(&[0]).await;
+            let _ = send.finish();
+            let _ = send.stopped().await;
+            return Ok(());
+        }
+        send.write_all(&[1]).await.map_err(|_| ())?;
+        let Some(raw) = read_raw_frame(&mut recv, MAX_PRIVATE_BYTES)
+            .await
+            .map_err(|_| ())?
+        else {
+            return Err(());
+        };
+        if raw.is_empty() {
+            return Err(());
+        }
+        // Read EOF before accepting the one and only frame. No append, stream forwarding or retries.
+        if recv.read_chunk(1).await.map_err(|_| ())?.is_some() {
+            return Err(());
+        }
+        let text = String::from_utf8(raw).map_err(|_| ())?;
+        let accepted = handler(peer, offer_id, Some(text)).await;
+        send.write_all(&[if accepted { 2 } else { 0 }])
+            .await
+            .map_err(|_| ())?;
+        send.finish().map_err(|_| ())?;
+        let _ = send.stopped().await;
+        Ok::<_, ()>(())
+    })
+    .await;
 }
 
 async fn run_accept_router(
@@ -375,15 +655,30 @@ async fn run_accept_router(
     pending_invite: Arc<Mutex<Option<PendingInvite>>>,
     blob_reader: BlobReaderFn,
     inbound_sync_tx: mpsc::UnboundedSender<Box<dyn Session>>,
+    permit: Option<orava_sync::SyncPermit>,
+    private_handler: Option<PrivateTextHandler>,
 ) {
+    let private_slots = Arc::new(tokio::sync::Semaphore::new(4));
     while let Some(incoming) = endpoint.accept().await {
         let peer_addrs = Arc::clone(&peer_addrs);
         let pending_invite = Arc::clone(&pending_invite);
         let blob_reader = Arc::clone(&blob_reader);
         let inbound_sync_tx = inbound_sync_tx.clone();
+        let permit = permit.clone();
+        let private_handler = private_handler.clone();
+        let private_slots = private_slots.clone();
 
         tokio::spawn(async move {
-            let conn = match incoming.await {
+            let handshake = async move { incoming.await };
+            let accepted = if let Some(active) = permit.as_ref() {
+                match active.run(handshake).await {
+                    Ok(result) => result,
+                    Err(_) => return,
+                }
+            } else {
+                handshake.await
+            };
+            let conn = match accepted {
                 Ok(c) => c,
                 Err(err) => {
                     tracing::debug!(error = %err, "failed to accept incoming iroh connection");
@@ -391,29 +686,47 @@ async fn run_accept_router(
                 }
             };
 
-            let remote_ep = conn.remote_id();
-            let peer_id = DeviceId::from_bytes(*remote_ep.as_bytes());
-            let alpn = conn.alpn().to_vec();
+            let close_on_pause = conn.clone();
+            let session_permit = permit.clone();
+            let route = async move {
+                let remote_ep = conn.remote_id();
+                let peer_id = DeviceId::from_bytes(*remote_ep.as_bytes());
+                let alpn = conn.alpn().to_vec();
 
-            if alpn == SYNC_ALPN {
-                match conn.accept_bi().await {
-                    Ok((send, recv)) => {
-                        let session: Box<dyn Session> = Box::new(IrohSession {
-                            peer_id,
-                            _conn: conn,
-                            send,
-                            recv,
-                        });
-                        let _ = inbound_sync_tx.send(session);
+                if alpn == PRIVATE_ALPN {
+                    if let (Some(handler), Ok(_slot)) =
+                        (private_handler, private_slots.try_acquire_owned())
+                    {
+                        recv_private_text(conn, peer_id, &handler).await;
                     }
-                    Err(err) => {
-                        tracing::debug!(peer = %peer_id, error = %err, "failed to accept sync bi stream");
+                } else if alpn == SYNC_ALPN {
+                    match conn.accept_bi().await {
+                        Ok((send, recv)) => {
+                            let session: Box<dyn Session> = Box::new(IrohSession {
+                                peer_id,
+                                _conn: conn,
+                                permit: session_permit,
+                                send,
+                                recv,
+                            });
+                            let _ = inbound_sync_tx.send(session);
+                        }
+                        Err(err) => {
+                            tracing::debug!(peer = %peer_id, error = %err, "failed to accept sync bi stream");
+                        }
                     }
+                } else if alpn == BLOB_ALPN {
+                    handle_inbound_blob(conn, blob_reader).await;
+                } else if alpn == PAIR_ALPN {
+                    handle_inbound_pairing(conn, peer_id, peer_addrs, pending_invite).await;
                 }
-            } else if alpn == BLOB_ALPN {
-                handle_inbound_blob(conn, blob_reader).await;
-            } else if alpn == PAIR_ALPN {
-                handle_inbound_pairing(conn, peer_id, peer_addrs, pending_invite).await;
+            };
+            if let Some(permit) = permit {
+                if permit.run(route).await.is_err() {
+                    close_on_pause.close(0_u32.into(), b"sync paused");
+                }
+            } else {
+                route.await;
             }
         });
     }

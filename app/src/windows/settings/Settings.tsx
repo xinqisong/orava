@@ -14,6 +14,9 @@ import logoDarkUrl from '@/assets/logo-dark.svg'
 import logoLightUrl from '@/assets/logo.svg'
 import { GlassButton, GlassCard, GlassSwitch, GlassTabs } from '@/components/glass'
 import { GlassMaterialPicker } from '@/features/settings/GlassMaterialPicker'
+import { PanelLayoutPicker } from '@/features/settings/PanelLayoutPicker'
+import { saveShortcutError } from '@/features/settings/shortcut'
+import { ShortcutRecorder } from '@/features/settings/ShortcutRecorder'
 import { SyncSettings } from '@/features/settings/SyncSettings'
 import { cn } from '@/lib/cn'
 import { onSettingsChanged } from '@/lib/events'
@@ -63,7 +66,6 @@ export function Settings() {
   const [tab, setTab] = useState<NavTab>('general')
   const [appInfo, setAppInfo] = useState<AppInfo_Serialize | null>(null)
   const [stats, setStats] = useState<StorageStatsDto | null>(null)
-  const [shortcutDraft, setShortcutDraft] = useState(settings.shortcut)
   const [maxItemsDraft, setMaxItemsDraft] = useState(String(settings.maxItems))
   const [maxAgeDraft, setMaxAgeDraft] = useState(String(settings.maxAgeDays))
   const [ignoredDraft, setIgnoredDraft] = useState(settings.ignoredApps.join('\n'))
@@ -81,7 +83,6 @@ export function Settings() {
       .load()
       .then(() => {
         const s = useSettingsStore.getState().settings
-        setShortcutDraft(s.shortcut)
         setMaxItemsDraft(String(s.maxItems))
         setMaxAgeDraft(String(s.maxAgeDays))
         setIgnoredDraft(s.ignoredApps.join('\n'))
@@ -106,7 +107,6 @@ export function Settings() {
       const previous = useSettingsStore.getState().settings
       useSettingsStore.getState().applyExternal(next)
       // 改动外观、暂停记录等无关设置时，不覆盖仍在输入中的策略草稿。
-      if (previous.shortcut !== next.shortcut) setShortcutDraft(next.shortcut)
       if (previous.maxItems !== next.maxItems) setMaxItemsDraft(String(next.maxItems))
       if (previous.maxAgeDays !== next.maxAgeDays) setMaxAgeDraft(String(next.maxAgeDays))
       if (previous.ignoredApps.join('\n') !== next.ignoredApps.join('\n')) {
@@ -129,6 +129,7 @@ export function Settings() {
     saves.current = saves.current.then(async () => {
       try {
         await saveSettings({ ...useSettingsStore.getState().settings, ...patch })
+        if (patch.shortcut) setAppInfo((info) => info && { ...info, shortcutError: null })
         setFeedback({ kind: 'ok', text: t('toast.saved') })
       } catch (err) {
         const msg =
@@ -138,7 +139,14 @@ export function Settings() {
           typeof err.message === 'string'
             ? err.message
             : String(err)
-        setFeedback({ kind: 'err', text: msg })
+        setFeedback({
+          kind: 'err',
+          text: patch.shortcut
+            ? t(saveShortcutError(err))
+            : patch.allowRelay !== undefined
+              ? t('settings.sync.relaySaveError')
+              : msg,
+        })
       } finally {
         setPendingSaves((n) => n - 1)
       }
@@ -259,6 +267,13 @@ export function Settings() {
                   }}
                 />
               </SettingRow>
+              <PanelLayoutPicker
+                value={settings.panelLayout ?? 'bottom_cards'}
+                disabled={!loaded}
+                onChange={(panelLayout) => {
+                  void applyPartial({ panelLayout })
+                }}
+              />
               <GlassMaterialPicker
                 value={settings.glassMaterial ?? 'frosted'}
                 disabled={!loaded}
@@ -308,39 +323,29 @@ export function Settings() {
           {tab === 'shortcuts' ? (
             <>
               <GlassCard surface="group" className="settings-surface">
-                <SettingRow
-                  title={t('settings.shortcuts.togglePanel')}
-                  desc={t('settings.shortcuts.togglePanelDesc')}
-                >
-                  <div className="settings-actions">
-                    <input
-                      type="text"
-                      className="settings-field settings-shortcut"
-                      data-glass-skip=""
-                      aria-label={t('settings.shortcuts.togglePanel')}
-                      value={shortcutDraft}
-                      disabled={!loaded}
-                      onChange={(e) => {
-                        setShortcutDraft(e.target.value)
-                      }}
-                    />
-                    <GlassButton
-                      size="sm"
-                      disabled={!loaded || saving}
-                      onClick={() => {
-                        void applyPartial({ shortcut: shortcutDraft.trim() })
-                      }}
-                    >
-                      {t('settings.shortcuts.save')}
-                    </GlassButton>
-                  </div>
-                </SettingRow>
+                <ShortcutRecorder
+                  key={settings.shortcut}
+                  current={settings.shortcut}
+                  unavailable={Boolean(appInfo?.shortcutError)}
+                  disabled={!loaded || saving}
+                  onEdit={() => {
+                    setFeedback(null)
+                  }}
+                  onApply={(shortcut) => {
+                    void applyPartial({ shortcut })
+                  }}
+                />
               </GlassCard>
               <GlassCard surface="group" className="settings-surface settings-block">
                 <h2>{t('settings.shortcuts.panelKeysTitle')}</h2>
                 <dl className="settings-key-list">
                   {[
-                    [t('settings.shortcuts.keyNavigate'), '← / → / Home / End'],
+                    [
+                      t('settings.shortcuts.keyNavigate'),
+                      settings.panelLayout === 'centered_list'
+                        ? '↑ / ↓ / Home / End'
+                        : '← / → / Home / End',
+                    ],
                     [t('settings.shortcuts.keyPaste'), 'Enter / Shift+Enter'],
                     [t('settings.shortcuts.keyQuick'), `${mod}1 – ${mod}9`],
                     [t('settings.shortcuts.keyCopy'), `${mod}C`],

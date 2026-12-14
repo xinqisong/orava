@@ -4,11 +4,18 @@ import type { ClipKindDto } from '@/lib/ipc'
 
 export type FilterKey = 'all' | 'pinned' | ClipKindDto
 
-export const PRIMARY_FILTERS: readonly FilterKey[] = ['all', 'text', 'link', 'image']
-export const MORE_FILTERS: readonly FilterKey[] = ['code', 'files', 'rich_text', 'color', 'pinned']
-
-// 键盘循环、主标签和「更多」共用同一顺序，收起控件时不改变查询含义。
-export const FILTER_ORDER: readonly FilterKey[] = [...PRIMARY_FILTERS, ...MORE_FILTERS]
+// 唯一的类别顺序：所有窗口密度、标签与 Tab / Shift+Tab 快捷键始终一致。
+export const FILTER_ORDER: readonly FilterKey[] = [
+  'all',
+  'text',
+  'link',
+  'image',
+  'code',
+  'files',
+  'rich_text',
+  'color',
+  'pinned',
+]
 
 interface QueryState {
   searchText: string

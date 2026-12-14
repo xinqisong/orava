@@ -1,16 +1,18 @@
 import { Delete02Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { GlassButton, GlassCard, GlassSelect, GlassSwitch } from '@/components/glass'
+import { ManualSensitive } from '@/features/settings/ManualSensitive'
 import { cn } from '@/lib/cn'
 import { onSyncChanged } from '@/lib/events'
 import {
   type AppSettings,
   commands,
-  type PeerStateDto,
+  type SyncDeviceDto_Serialize,
   type SyncModeDto,
+  type SyncNowDto,
   type SyncStatusDto_Serialize,
 } from '@/lib/ipc'
 import { useSettingsStore } from '@/stores/settings'
@@ -39,40 +41,134 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
-function peerStateBadge(
-  state: PeerStateDto,
-  t: (key: string) => string,
-): { label: string; className: string } {
-  if (state === 'live') {
-    return { label: t('settings.sync.stateLive'), className: 'settings-active' }
+type ServiceState = 'paused' | 'starting' | 'statusStartFailed' | 'statusUnknown' | null
+
+function serviceState(
+  enabled: boolean,
+  status: SyncStatusDto_Serialize | null,
+  error: boolean,
+): ServiceState {
+  if (!enabled || status?.enabled === false) return 'paused'
+  if (error) return 'statusUnknown'
+  if (!status) return 'starting'
+  if (status.transportStartFailed) return 'statusStartFailed'
+  return status.transportReady ? null : 'starting'
+}
+
+function peerStatus(dev: SyncDeviceDto_Serialize, service: ServiceState) {
+  if (dev.syncMode === 'off' || service === 'paused') return { connection: 'paused', data: null }
+  if (service) return { connection: 'statusUnknown', data: 'exchangeWaiting' }
+
+  // 连接阶段和交换结果是两个快照。重连中可能仍带着上次失败标志或更早的确认时间。
+  switch (dev.state) {
+    case 'connecting':
+    case 'handshaking':
+      return {
+        connection: dev.state === 'connecting' ? 'stateConnecting' : 'stateHandshaking',
+        data: dev.exchangeFailed || dev.lastExchangeMs ? 'exchangeRecovering' : 'exchangeWaiting',
+      }
+    case 'backoff':
+      return {
+        connection: 'stateBackoff',
+        data: dev.exchangeFailed ? 'exchangeRetry' : 'exchangeBackoff',
+      }
+    case 'catching_up':
+      return { connection: 'stateLive', data: 'exchangeWorking' }
+    case 'idle':
+    case 'live':
+      return {
+        connection: dev.state === 'live' ? 'stateLive' : 'stateOffline',
+        data: dev.exchangeFailed
+          ? 'exchangeFailed'
+          : dev.state === 'live' && dev.lastExchangeMs
+            ? 'exchangeDone'
+            : 'exchangeWaiting',
+      }
   }
-  if (state === 'connecting' || state === 'handshaking' || state === 'catching_up') {
-    return { label: t('settings.sync.stateSyncing'), className: 'settings-active' }
+}
+
+// The badge describes current ordinary synchronization only, never a historical exchange.
+function currentRoute(dev: SyncDeviceDto_Serialize, service: ServiceState, applying: boolean) {
+  const path: unknown = dev.transportPath
+  if (service || !dev.trusted || dev.syncMode === 'off' || path === undefined) return null
+  if (dev.state === 'idle' || dev.state === 'backoff') return null
+  if (applying || dev.state !== 'live') return 'routePending'
+  switch (path) {
+    case 'direct':
+      return 'routeDirect'
+    case 'relay':
+      return 'routeRelay'
+    case 'mixed':
+      return 'routeMixed'
+    default:
+      return 'routePending'
   }
-  return { label: t('settings.sync.stateOffline'), className: 'settings-note' }
+}
+
+function overview(peers: ReturnType<typeof peerStatus>[], syncing: boolean) {
+  if (peers.some((peer) => peer.data === 'exchangeFailed')) return 'statusFailed'
+  if (syncing || peers.some((peer) => peer.data === 'exchangeWorking')) return 'statusWorking'
+  if (
+    peers.some((peer) => peer.connection === 'stateBackoff' || peer.data === 'exchangeRecovering')
+  )
+    return 'statusRecovering'
+  if (
+    peers.some(
+      (peer) => peer.connection === 'stateConnecting' || peer.connection === 'stateHandshaking',
+    )
+  )
+    return 'statusConnecting'
+  if (peers.some((peer) => peer.connection === 'stateOffline')) return 'statusOffline'
+  return peers.every((peer) => peer.data === 'exchangeDone') ? 'exchangeDone' : 'statusWaiting'
 }
 
 export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const settings = useSettingsStore((s) => s.settings)
 
   const loaded = useSettingsStore((s) => s.loaded)
   const [statusError, setStatusError] = useState(false)
   const [status, setStatus] = useState<SyncStatusDto_Serialize | null>(null)
+  const [manualResult, setManualResult] = useState<SyncNowDto | null>(null)
   const [inviteToken, setInviteToken] = useState<string | null>(null)
   const [joinToken, setJoinToken] = useState('')
   const [operation, setOperation] = useState<'invite' | 'pair' | 'sync' | 'mode' | 'remove' | null>(
     null,
   )
-  const busy = operation !== null
+  const [relaySaving, setRelaySaving] = useState(false)
+  const relayWrite = useRef(false)
+  const relayControl = useRef<HTMLDivElement>(null)
+  const returnRelayFocus = useRef(false)
+  useLayoutEffect(() => {
+    if (relaySaving || !returnRelayFocus.current) return
+    returnRelayFocus.current = false
+    if (document.activeElement === document.body) {
+      relayControl.current
+        ?.querySelector<HTMLElement>('[role="switch"]')
+        ?.focus({ preventScroll: true })
+    }
+  }, [relaySaving])
+  const busy = operation !== null || relaySaving
+  const syncEnabled = settings.syncEnabled ?? true
+  const networkDisabled = !loaded || !syncEnabled
 
+  const [previousSyncEnabled, setPreviousSyncEnabled] = useState(syncEnabled)
+  if (previousSyncEnabled !== syncEnabled) {
+    setPreviousSyncEnabled(syncEnabled)
+    setManualResult(null)
+    if (!syncEnabled) setInviteToken(null)
+  }
+
+  const requestSeq = useRef(0)
   const refreshStatus = useCallback(async () => {
+    const seq = ++requestSeq.current
     try {
       const next = await commands.syncStatus()
+      if (seq !== requestSeq.current) return
       setStatus(next)
       setStatusError(false)
     } catch {
-      setStatusError(true)
+      if (seq === requestSeq.current) setStatusError(true)
     }
   }, [])
 
@@ -81,17 +177,7 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
     let unlisten: (() => void) | null = null
 
     const fetchStatus = () => {
-      void commands
-        .syncStatus()
-        .then((next) => {
-          if (active) {
-            setStatus(next)
-            setStatusError(false)
-          }
-        })
-        .catch(() => {
-          if (active) setStatusError(true)
-        })
+      if (active) void refreshStatus()
     }
 
     fetchStatus()
@@ -107,9 +193,25 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
 
     return () => {
       active = false
+      requestSeq.current += 1
       unlisten?.()
     }
-  }, [])
+  }, [refreshStatus])
+
+  const handleRelay = (allowRelay: boolean) => {
+    if (relayWrite.current || busy) return
+    relayWrite.current = true
+    returnRelayFocus.current = relayControl.current?.contains(document.activeElement) ?? false
+    setRelaySaving(true)
+    setManualResult(null)
+    // Apply the persisted preference, then reread effective policy from the current endpoint.
+    void onApplySettings({ allowRelay }).finally(() => {
+      void refreshStatus().finally(() => {
+        relayWrite.current = false
+        setRelaySaving(false)
+      })
+    })
+  }
 
   const handleCreateInvite = () => {
     setOperation('invite')
@@ -142,6 +244,7 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
       return
     }
     setOperation('pair')
+    setManualResult(null)
     onFeedback(null)
     void commands
       .syncPairWithToken(trimmed)
@@ -160,15 +263,17 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
 
   const handleSyncNow = () => {
     setOperation('sync')
+    setManualResult(null)
     onFeedback(null)
     void commands
       .syncNow()
-      .then((count) => {
-        onFeedback({ kind: 'ok', text: t('settings.sync.syncedPeers', { count }) })
+      .then((result) => {
+        setManualResult(result)
         return refreshStatus()
       })
-      .catch((err: unknown) => {
-        onFeedback({ kind: 'err', text: errorMessage(err) })
+      .catch(() => {
+        onFeedback({ kind: 'err', text: t('settings.sync.syncActionError') })
+        return refreshStatus()
       })
       .finally(() => {
         setOperation(null)
@@ -177,6 +282,7 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
 
   const handleChangeMode = (deviceId: string, mode: SyncModeDto) => {
     setOperation('mode')
+    setManualResult(null)
     void commands
       .syncSetDeviceMode(deviceId, mode)
       .then(() => refreshStatus())
@@ -190,6 +296,7 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
 
   const handleRemoveDevice = (deviceId: string) => {
     setOperation('remove')
+    setManualResult(null)
     void commands
       .syncRemoveDevice(deviceId)
       .then(() => refreshStatus())
@@ -201,6 +308,49 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
       })
   }
 
+  const service = serviceState(syncEnabled, status, statusError)
+  const savedRelay: unknown = settings.allowRelay
+  const effectiveRelay: unknown = status?.effectiveAllowRelay
+  const allowRelay = typeof savedRelay === 'boolean' ? savedRelay : true
+  const relaySupported =
+    typeof savedRelay === 'boolean' &&
+    (typeof effectiveRelay === 'boolean' || effectiveRelay === null)
+  const relayReady =
+    relaySupported && service === null && status?.effectiveAllowRelay === allowRelay
+  const relayHint = relaySaving
+    ? 'relaySaving'
+    : !relaySupported
+      ? status && loaded
+        ? 'relayUnsupported'
+        : null
+      : !syncEnabled
+        ? 'relayPaused'
+        : statusError
+          ? 'relayUnconfirmed'
+          : status?.transportStartFailed
+            ? 'relayFailed'
+            : !relayReady
+              ? 'relayApplying'
+              : allowRelay
+                ? null
+                : 'relayDirectOnly'
+  const devices =
+    status?.devices.map((dev) => ({
+      dev,
+      ...peerStatus(dev, service),
+      route: currentRoute(dev, service, relaySaving || !relayReady),
+    })) ?? []
+  const peers = devices.filter(({ dev }) => dev.syncMode !== 'off')
+  const statusKey =
+    service ??
+    (!devices.length
+      ? 'statusUnpaired'
+      : !peers.length
+        ? 'statusNoEnabled'
+        : overview(peers, operation === 'sync'))
+  const retry = statusKey === 'statusFailed'
+  const action =
+    peers.length > 1 ? (retry ? 'syncRetryAll' : 'syncNowAll') : retry ? 'syncRetry' : 'syncNow'
   return (
     <>
       <GlassCard className="settings-surface" surface="group">
@@ -211,11 +361,34 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
           </div>
           <GlassSwitch
             label={t('settings.sync.enabled')}
-            checked={settings.syncEnabled ?? true}
+            checked={syncEnabled}
             disabled={!loaded}
             onChange={(syncEnabled) => {
               void onApplySettings({ syncEnabled })
             }}
+          />
+        </div>
+        <div className="settings-row" data-sync-relay="" ref={relayControl}>
+          <div className="settings-label">
+            <p>{t('settings.sync.relayAllowed')}</p>
+            <p className="settings-note">{t('settings.sync.relayDesc')}</p>
+            {relayHint ? (
+              <p
+                role={relayHint === 'relayFailed' ? 'alert' : 'status'}
+                className={cn('settings-note', relayHint === 'relayFailed' && 'settings-error')}
+              >
+                {t('settings.sync.' + relayHint)}
+              </p>
+            ) : null}
+          </div>
+          <GlassSwitch
+            // The vendor switch has optimistic internal state. Recreate this instance at the
+            // transaction boundary so it always reflects the actual saved preference.
+            key={relaySaving ? 'saving' : 'settled'}
+            label={t('settings.sync.relayAllowed')}
+            checked={allowRelay}
+            disabled={!loaded || !relaySupported || busy}
+            onChange={handleRelay}
           />
         </div>
         <div className="settings-row">
@@ -237,10 +410,19 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
             <div className="settings-label" data-glass-skip="">
               <p>
                 {t('settings.sync.thisDevice')}: {status.deviceName}
-                <span className={cn('settings-badge', status.transportReady && 'settings-active')}>
-                  {status.transportReady ? t('settings.sync.ready') : t('settings.sync.starting')}
+                <span
+                  className={cn(
+                    'settings-badge',
+                    statusKey === 'exchangeDone' && 'settings-active',
+                    (retry || statusKey === 'statusStartFailed') && 'settings-error',
+                  )}
+                >
+                  {t('settings.sync.' + statusKey)}
                 </span>
               </p>
+              {statusKey === 'exchangeDone' ? (
+                <p className="settings-note">{t('settings.sync.exchangeDetail')}</p>
+              ) : null}
               <p className="settings-note settings-id">{status.localDeviceId}</p>
             </div>
             <GlassButton
@@ -271,16 +453,22 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
           </div>
         ) : null}
       </GlassCard>
+      <ManualSensitive
+        enabled={settings.manualSensitiveEnabled}
+        ready={loaded && service === null}
+        busy={operation !== null}
+        onApplySettings={onApplySettings}
+      />
       <GlassCard surface="group" className="settings-surface settings-block">
         <div className="settings-label">
           <h2>{t('settings.sync.pairTitle')}</h2>
           <p className="settings-note">{t('settings.sync.pairDesc')}</p>
         </div>
         <div className="settings-actions settings-leading">
-          <GlassButton size="sm" disabled={busy} onClick={handleCreateInvite}>
+          <GlassButton size="sm" disabled={busy || networkDisabled} onClick={handleCreateInvite}>
             {operation === 'invite' ? t('app.loading') : t('settings.sync.createInvite')}
           </GlassButton>
-          {inviteToken ? (
+          {syncEnabled && inviteToken ? (
             <GlassButton
               size="sm"
               variant="secondary"
@@ -292,7 +480,7 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
             </GlassButton>
           ) : null}
         </div>
-        {inviteToken ? (
+        {syncEnabled && inviteToken ? (
           <textarea
             readOnly
             data-glass-skip=""
@@ -316,7 +504,11 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
               setJoinToken(e.target.value)
             }}
           />
-          <GlassButton size="sm" disabled={busy || !joinToken.trim()} onClick={handlePair}>
+          <GlassButton
+            size="sm"
+            disabled={busy || networkDisabled || !joinToken.trim()}
+            onClick={handlePair}
+          >
             {operation === 'pair' ? t('settings.sync.pairing') : t('settings.sync.pairAction')}
           </GlassButton>
         </div>
@@ -324,21 +516,66 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
       <GlassCard surface="group" className="settings-surface settings-block">
         <div className="settings-heading">
           <h2>{t('settings.sync.devicesTitle')}</h2>
-          <GlassButton size="sm" variant="secondary" disabled={busy} onClick={handleSyncNow}>
-            {operation === 'sync' ? t('app.loading') : t('settings.sync.syncNow')}
+          <GlassButton
+            size="sm"
+            variant="secondary"
+            disabled={busy || !loaded || service !== null || peers.length === 0}
+            onClick={handleSyncNow}
+          >
+            {operation === 'sync' ? t('settings.sync.statusWorking') : t('settings.sync.' + action)}
           </GlassButton>
         </div>
-        {status?.devices.length ? (
-          status.devices.map((dev) => {
-            const badge = peerStateBadge(dev.state, t)
+        {manualResult && !service ? (
+          <p role="status" className="settings-note">
+            {manualResult.attempted
+              ? t('settings.sync.syncResult', {
+                  attempted: manualResult.attempted,
+                  exchanged: manualResult.exchanged,
+                })
+              : t('settings.sync.syncNoTargets')}
+          </p>
+        ) : null}
+        {devices.some(({ route }) => route !== null) ? (
+          <p className="settings-note">{t('settings.sync.routeScope')}</p>
+        ) : null}
+        {devices.length ? (
+          devices.map(({ dev, connection, data, route }) => {
             return (
               <div key={dev.deviceId} className="settings-device">
                 <div className="settings-label" data-glass-skip="">
                   <p>
                     {dev.name} <span className="settings-note">{dev.platform}</span>
-                    <span className={cn('settings-badge', badge.className)}>{badge.label}</span>
+                    <span
+                      className={cn(
+                        'settings-badge',
+                        connection === 'stateLive' && 'settings-active',
+                      )}
+                    >
+                      {t('settings.sync.' + connection)}
+                    </span>
                   </p>
-                  <p className="settings-id settings-note">{dev.deviceId.slice(0, 16)}…</p>
+                  {data ? (
+                    <p
+                      className={cn('settings-note', data === 'exchangeFailed' && 'settings-error')}
+                    >
+                      {t('settings.sync.' + data)}
+                    </p>
+                  ) : null}
+                  {route ? (
+                    <p className="settings-note" data-sync-route="">
+                      {t('settings.sync.currentRoute', { route: t('settings.sync.' + route) })}
+                    </p>
+                  ) : null}
+                  {dev.lastExchangeMs ? (
+                    <p className="settings-note">
+                      {t('settings.sync.exchangeLast', {
+                        time: new Intl.DateTimeFormat(i18n.language, {
+                          dateStyle: 'short',
+                          timeStyle: 'medium',
+                        }).format(dev.lastExchangeMs),
+                      })}
+                    </p>
+                  ) : null}
                 </div>
                 <div className="settings-actions">
                   <GlassSelect

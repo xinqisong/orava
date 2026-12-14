@@ -47,6 +47,9 @@
 }
 
 .panel-toolbar {
+  /* 给齿轮的外扩玻璃画布留出绘制区；按钮与卡片仍在同一右边线上。 */
+  margin-inline-end: calc(-1 * var(--space-2));
+  padding-inline-end: var(--space-2);
   flex: 0 0 var(--lg-search-h);
   gap: var(--space-2);
   min-width: 0;
@@ -55,8 +58,33 @@
 .panel-search {
   position: relative;
   z-index: 1;
-  flex: 1 1 var(--panel-search-w);
+  --lg-placeholder-space: var(--space-3);
+
+  flex: 0 0
+    clamp(
+      calc(var(--space-8) * 3 + var(--space-4)),
+      30% - var(--lg-search-h),
+      calc(var(--space-8) * 5)
+    );
   min-width: 0;
+}
+
+.panel-search[data-filled='true'] {
+  --lg-placeholder-space: calc(var(--space-8) + var(--space-1));
+}
+
+/* 紧凑框显示原输入的省略提示，避免原件跑马灯遮掉首尾文字。 */
+.panel-search input {
+  text-overflow: ellipsis;
+}
+
+.panel-input.lg-search input::placeholder {
+  color: var(--lg-muted);
+  font-size: clamp(var(--text-sm), 2vw, var(--text-base));
+}
+
+.panel-input.lg-search input + span[aria-hidden] {
+  display: none;
 }
 
 .panel-input {
@@ -77,7 +105,6 @@
   border-radius: var(--panel-radius-sm);
 }
 
-.panel-search .panel-key,
 .panel-search .panel-clear {
   --lg-button-h: var(--panel-action);
 
@@ -86,17 +113,48 @@
   right: var(--space-2);
 }
 
-.panel-search .panel-key {
-  pointer-events: none;
-}
-
 .panel-filters {
-  flex-shrink: 0;
-  gap: var(--space-2);
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-inline-end: auto;
+  overflow: auto hidden;
+  overscroll-behavior-x: contain;
+  scroll-padding-inline: var(--space-4);
+  border-radius: var(--radius-pill);
 }
 
-.panel-filters .panel-more {
-  width: calc(var(--panel-filter-w) * 2);
+.panel-filters[data-overflow-start] {
+  --rail-start: transparent;
+}
+
+.panel-filters[data-overflow-end] {
+  --rail-end: transparent;
+}
+
+/* 只在还有内容时淡出相应一侧；首尾完整可见时保留原件的圆边。 */
+.panel-filters:is([data-overflow-start], [data-overflow-end]) {
+  mask-image: linear-gradient(
+    to right,
+    var(--rail-start, var(--lg-ink)),
+    var(--lg-ink) var(--space-4),
+    var(--lg-ink) calc(100% - var(--space-4)),
+    var(--rail-end, var(--lg-ink))
+  );
+}
+
+/* 只让真实标签宽度参与横滚。镜片运动时的扩展画布不计入 scrollWidth。 */
+.panel-track {
+  display: flex;
+  flex: none;
+  width: max-content;
+  padding-block: var(--space-1);
+  overflow: hidden;
+  overflow: clip;
+}
+
+.panel-tabs {
+  position: relative;
+  flex: none;
 }
 
 .panel-status {
@@ -117,20 +175,15 @@
   color: var(--warning);
 }
 
-:where(.orava-panel[data-collapsed='true']) .panel-search .panel-key {
-  display: none;
+/* 先收紧字外留白，保留原版标签的高度、独立胶囊和滑动选中片。 */
+.orava-panel[data-collapsed='true'] .panel-tabs {
+  --lg-tab-pad: clamp(var(--space-1), 4vw - var(--space-5), var(--tab-max, var(--space-2)));
+
+  gap: max(var(--panel-stroke), var(--lg-tab-pad) - var(--space-1));
 }
 
-.orava-panel[data-collapsed='true'] .panel-search {
-  --lg-placeholder-space: var(--space-8);
-}
-
-.orava-panel[data-compact='true'] .panel-tabs {
-  --lg-tab-pad: var(--space-2);
-}
-
-.orava-panel[data-slim='true'] .panel-filters .panel-more {
-  width: calc(var(--panel-menu-w) - var(--space-8));
+.panel-filters:lang(en) {
+  --tab-max: var(--panel-radius-sm);
 }
 
 .clip-glass,
@@ -175,6 +228,13 @@
   transform: translateY(calc(-1 * var(--panel-focus)));
 }
 
+.clip-list .clip-card {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding-inline: var(--space-3);
+}
+
 .clip-card:active {
   box-shadow: var(--choice-inset);
 }
@@ -188,7 +248,7 @@
   box-shadow: inset 0 0 0 var(--panel-stroke) var(--lg-selected);
 }
 
-.orava-panel [role='listbox'][aria-orientation='horizontal']:focus-visible {
+.orava-panel [role='listbox'][aria-orientation]:focus-visible {
   outline: var(--panel-focus) solid var(--lg-focus);
   outline-offset: calc(-1 * var(--panel-focus));
   border-radius: var(--radius-card);
@@ -287,6 +347,11 @@
 
 .clip-front:is(:hover, :focus-within) .clip-badges {
   display: none;
+}
+
+.clip-list .clip-actions {
+  top: calc((var(--list-row) - var(--panel-action)) / 2);
+  right: var(--space-3);
 }
 
 .clip-actions:focus-within,
@@ -391,6 +456,162 @@
   border-top: var(--panel-stroke) solid var(--lg-line);
 }
 
+/* 同一个窗口的纵向密度；宽度和高度由当前显示器的工作区约束。 */
+.orava-panel[data-view='list'] {
+  --list-row: var(--list-row-standard);
+
+  height: 100%;
+  min-height: 0;
+}
+
+.orava-panel[data-view='list'][data-compact='true'] {
+  --list-row: var(--list-row-compact);
+}
+
+.orava-panel[data-view='list'] .orava-panel-shell {
+  min-height: 0;
+  height: 100%;
+}
+
+/* 列表优先给搜索框留出完整的双语提示；容不下时整组操作换行。 */
+.orava-panel[data-view='list'] .panel-toolbar {
+  flex: none;
+  flex-wrap: wrap;
+}
+
+.orava-panel[data-view='list'] .panel-search {
+  flex: 1 1 calc(var(--space-8) * 7);
+}
+
+.orava-panel[data-view='list'] .panel-status {
+  margin-inline-start: auto;
+  max-width: 100%;
+}
+
+.panel-kind-select {
+  flex: 0 1 var(--panel-menu-w);
+  width: var(--panel-menu-w);
+  min-width: 0;
+  color: var(--lg-ink);
+  font-size: var(--text-base);
+}
+
+.panel-kind-select .lg-select {
+  width: 100%;
+}
+
+.panel-kind-select[data-filtered='true'] :is(select, [data-slot='select-value']) {
+  color: var(--lg-selected);
+  font-weight: var(--weight-lg);
+}
+
+/* SDK 只在浮层本身设置不可继承的可用高度；列表必须减去上下内边距。 */
+[data-glass-popup] {
+  --lg-menu-max-h: calc(var(--available-height, 100vh) - 2 * var(--lg-menu-gap));
+}
+
+.clip-list,
+.orava-panel[data-view='list'] :is(.clip-state, .clip-loading) {
+  flex: 1 1 0;
+  min-height: 0;
+  margin-block: var(--space-1);
+  overscroll-behavior-y: contain;
+}
+
+.orava-panel[data-view='list'] .clip-state {
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.orava-panel[data-view='list'] .clip-loading {
+  flex-direction: column;
+  gap: var(--list-row-gap);
+}
+
+/* 给 GlassCard 的外扩画布保留绘制空间；滚动范围只由纵向条目决定。 */
+.clip-list {
+  width: auto;
+  margin-inline: calc(-1 * var(--space-2));
+  padding-inline: var(--space-2);
+}
+
+.clip-list .clip-glass[data-glass-host] > span[aria-hidden='true'][style] {
+  box-shadow: var(--lg-control-shadow) !important;
+}
+
+.clip-list .clip-position,
+.orava-panel[data-view='list'] .clip-loading > div,
+.clip-list :is(.clip-glass, .clip-paused) {
+  width: 100%;
+  height: var(--list-row);
+}
+
+.clip-list .clip-paused {
+  flex-direction: row;
+  align-items: center;
+  padding: var(--space-2) var(--space-3);
+}
+
+.clip-list .clip-card[aria-selected='true'] {
+  background: var(--lg-nav-track);
+}
+
+.clip-list .clip-position:hover .clip-glass {
+  transform: none;
+}
+
+.clip-row-icon,
+.clip-row-end {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: var(--space-2);
+  color: var(--lg-selected);
+}
+
+.clip-row-icon {
+  width: var(--space-8);
+  height: var(--space-8);
+  justify-content: center;
+  background: var(--lg-paper);
+  border-radius: var(--radius-control);
+}
+
+.clip-row-copy {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.clip-row-text,
+.clip-row-caption {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.clip-row-text {
+  font-size: var(--text-base);
+  line-height: var(--leading-base);
+  font-weight: var(--weight-md);
+  color: var(--lg-ink);
+}
+
+.clip-row-text[data-code='true'] {
+  font-family: var(--font-code);
+}
+
+.clip-row-caption {
+  margin-top: var(--panel-focus);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+  color: var(--lg-muted);
+}
+
+.clip-front:is(:hover, :focus-within) .clip-row-end {
+  visibility: hidden;
+  min-width: calc(3 * var(--panel-action));
+}
+
 @media (prefers-reduced-motion: reduce) {
   .clip-position:hover .clip-glass {
     transform: none;
@@ -401,5 +622,141 @@
   .clip-card[aria-selected='true'] {
     outline: var(--panel-focus) solid currentcolor;
     outline-offset: calc(-1 * var(--panel-focus));
+  }
+}
+
+/* Private transfer occupies the history area, without adding artificial cards or widening the window. */
+.orava-panel[data-private-open='true'] .panel-toolbar {
+  display: none;
+}
+
+.panel-private-toggle {
+  position: relative;
+  --lg-button-h: var(--lg-field-h);
+}
+
+.panel-private-dot {
+  position: absolute;
+  inset-block-start: var(--space-1);
+  inset-inline-end: var(--space-1);
+  width: var(--space-2);
+  height: var(--space-2);
+  border: var(--panel-stroke) solid var(--lg-paper);
+  border-radius: var(--radius-pill);
+  background: var(--lg-selected);
+  pointer-events: none;
+}
+
+.panel-private-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  width: 100%;
+  min-width: 0;
+  max-height: calc(100vh - 2 * (var(--panel-gutter) + var(--space-3) + var(--panel-stroke)));
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: var(--space-3);
+  color: var(--lg-ink);
+}
+
+.panel-private-body:focus {
+  outline: none;
+}
+
+.panel-private-body h2 {
+  font-size: var(--text-md);
+  font-weight: var(--weight-lg);
+}
+
+.panel-private-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.panel-private-note {
+  color: var(--lg-muted);
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+}
+
+.panel-private-error {
+  color: var(--danger);
+}
+
+.panel-private-device,
+.panel-private-select {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.panel-private-device {
+  color: var(--lg-selected);
+  font-weight: var(--weight-lg);
+}
+
+.panel-private-select {
+  width: calc(var(--panel-menu-w) * 2);
+}
+
+.panel-private-send {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.panel-private-send span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.panel-private-inbox {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
+  width: 100%;
+  min-width: 0;
+  border: var(--panel-stroke) solid var(--lg-line);
+  border-radius: var(--radius-control);
+  padding: var(--space-1) var(--space-2);
+  color: var(--lg-ink);
+  font-size: var(--text-base);
+  background: var(--lg-nav-track);
+}
+
+.panel-private-inbox-label {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.orava-panel[data-private-inbox='true'][data-view='cards'] .orava-panel-shell {
+  gap: var(--space-1);
+}
+
+.orava-panel[data-private-inbox='true'][data-compact='true'][data-view='cards']
+  .panel-private-inbox {
+  padding-block: var(--panel-stroke);
+}
+
+.orava-panel[data-private-inbox='true'][data-compact='true'][data-view='cards']
+  .panel-private-inbox
+  .lg-button {
+  --lg-button-h: var(--panel-filter-h);
+}
+
+/* On unusually short/narrow work areas, the same inbox is reachable from the lock badge. */
+@media (width < 440px) or (height < 304px) {
+  .orava-panel:not([data-private-open='true']) .panel-private-inbox {
+    display: none;
   }
 }

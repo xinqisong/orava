@@ -1,47 +1,304 @@
-//! 全局呼出快捷键注册与冲突提示（基于 `tauri-plugin-global-shortcut`）。
+//! 全局呼出键。旧键保持有效直到新键已注册且设置已落盘。
 
-use std::str::FromStr;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, Manager};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use orava_store::Store;
+use tauri::{AppHandle, Emitter, Listener, Manager};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
+use crate::error::IpcError;
 use crate::panel;
-use crate::state::AppState;
+use crate::state::{AppSettings, AppState, SETTINGS_KEY};
 
-/// 重新注册呼出面板的全局热键；注册失败时写入 `AppState.shortcut_error` 供界面引导修改，不静默失败。
-pub fn register_toggle_shortcut(app: &AppHandle, shortcut_str: &str) -> Result<(), String> {
-    let shortcut = Shortcut::from_str(shortcut_str.trim())
-        .map_err(|e| format!("invalid shortcut '{shortcut_str}': {e}"))?;
-
-    let manager = app.global_shortcut();
-    if let Err(err) = manager.unregister_all() {
-        tracing::warn!(error = %err, "failed to unregister previous shortcuts");
-    }
-
-    let result = manager
-        .on_shortcut(shortcut, |app_handle, _shortcut, event| {
-            if event.state == ShortcutState::Pressed {
-                panel::toggle_panel(app_handle);
-            }
-        })
-        .map_err(|e| format!("failed to register global shortcut '{shortcut_str}': {e}"));
-
-    let state = app.state::<AppState>();
-    let mut err_slot = state
-        .shortcut_error
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    match &result {
-        Ok(()) => {
-            *err_slot = None;
-            tracing::info!(shortcut = shortcut_str, "registered global toggle shortcut");
-        }
-        Err(msg) => {
-            *err_slot = Some(msg.clone());
-            tracing::warn!(shortcut = shortcut_str, error = %msg, "global shortcut conflict");
-        }
-    }
-
-    result
+#[derive(Default)]
+pub(crate) struct Runtime {
+    active: Mutex<Option<Shortcut>>,
+    recording_until: Mutex<Option<Instant>>,
+    // 设置页和托盘都能写同一条 SQLite 记录，串行化整个读改写流程。
+    pub(crate) writer: tokio::sync::Mutex<()>,
 }
+
+fn parse(raw: &str) -> Result<Shortcut, IpcError> {
+    use Code::*;
+    let invalid = || IpcError::InvalidArgument("invalid shortcut".into());
+    if raw.is_empty() || raw.len() > 64 || !raw.is_ascii() {
+        return Err(invalid());
+    }
+    let chord = raw.trim().parse::<Shortcut>().map_err(|_| invalid())?;
+    let mods = chord.mods;
+    let key = chord.key;
+    let mac = orava_platform::platform_name() == "macos";
+    let primary = mods.intersects(Modifiers::CONTROL | Modifiers::SUPER);
+    let alt = mods.contains(Modifiers::ALT);
+    let shift = mods.contains(Modifiers::SHIFT);
+    // 插件解析时会折叠重复修饰键；拒绝不完整组合、Win 组合及单 Shift。
+    if (!primary && !alt)
+        || (!mac && mods.contains(Modifiers::SUPER))
+        || raw.matches('+').count() != mods.bits().count_ones() as usize
+    {
+        return Err(invalid());
+    }
+    // 非打印键里只接受 F1..F11。排除输入法、窗口管理、调试器与面板内部快捷键。
+    let supported = matches!(
+        key,
+        KeyA | KeyB
+            | KeyC
+            | KeyD
+            | KeyE
+            | KeyF
+            | KeyG
+            | KeyH
+            | KeyI
+            | KeyJ
+            | KeyK
+            | KeyL
+            | KeyM
+            | KeyN
+            | KeyO
+            | KeyP
+            | KeyQ
+            | KeyR
+            | KeyS
+            | KeyT
+            | KeyU
+            | KeyV
+            | KeyW
+            | KeyX
+            | KeyY
+            | KeyZ
+            | Digit0
+            | Digit1
+            | Digit2
+            | Digit3
+            | Digit4
+            | Digit5
+            | Digit6
+            | Digit7
+            | Digit8
+            | Digit9
+            | Backquote
+            | Backslash
+            | BracketLeft
+            | BracketRight
+            | Comma
+            | Equal
+            | Minus
+            | Period
+            | Quote
+            | Semicolon
+            | Slash
+            | F1
+            | F2
+            | F3
+            | F4
+            | F5
+            | F6
+            | F7
+            | F8
+            | F9
+            | F10
+            | F11
+    );
+    let panel_key = matches!(
+        key,
+        KeyC | KeyF
+            | KeyP
+            | Digit1
+            | Digit2
+            | Digit3
+            | Digit4
+            | Digit5
+            | Digit6
+            | Digit7
+            | Digit8
+            | Digit9
+    );
+    let reserved = (alt && key == F4)
+        || (primary
+            && !alt
+            && (panel_key
+                || matches!(key, KeyW | KeyQ | F4)
+                || (!shift && matches!(key, KeyA | KeyV | KeyX | KeyY | KeyZ | KeyS))))
+        || (mac && mods.contains(Modifiers::SUPER) && matches!(key, KeyQ | KeyH | KeyM | KeyW))
+        || (orava_platform::platform_name() == "linux"
+            && primary
+            && alt
+            && matches!(key, F1 | F2 | F3 | F4 | F5 | F6 | F7 | F8 | F9 | F10 | F11));
+    if !supported || reserved {
+        return Err(invalid());
+    }
+    Ok(chord)
+}
+
+trait Registry {
+    fn register(&self, key: Shortcut) -> Result<(), IpcError>;
+    fn release(&self, key: Shortcut) -> Result<(), IpcError>;
+}
+
+impl Registry for AppHandle {
+    fn register(&self, key: Shortcut) -> Result<(), IpcError> {
+        let manager = self.global_shortcut();
+        if manager.is_registered(key) {
+            return Err(IpcError::Platform("shortcut in use".into()));
+        }
+        manager
+            .on_shortcut(key, |app, chord, event| {
+                let runtime = app.state::<Runtime>();
+                if event.state != ShortcutState::Pressed || runtime.active() != Some(*chord) {
+                    return;
+                }
+                // 已绑定的组合键在 Windows 上可能不产生 WebView keydown；只向录制窗口回送“当前键”。
+                if runtime.recording(Instant::now())
+                    && let Some(window) = app.get_webview_window("settings")
+                    && window.is_focused().unwrap_or(false)
+                {
+                    if let Err(error) = window.emit_to("settings", "shortcut_current", ()) {
+                        tracing::warn!(%error, "could not notify shortcut recorder");
+                    }
+                    return;
+                }
+                panel::toggle_panel(app);
+            })
+            .map_err(|error| {
+                tracing::warn!(%error, "global shortcut unavailable");
+                IpcError::Platform("shortcut unavailable".into())
+            })
+    }
+
+    fn release(&self, key: Shortcut) -> Result<(), IpcError> {
+        self.global_shortcut().unregister(key).map_err(|error| {
+            tracing::warn!(%error, "failed to release global shortcut");
+            IpcError::Platform("shortcut release failed".into())
+        })
+    }
+}
+
+impl Runtime {
+    fn active(&self) -> Option<Shortcut> {
+        *self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn activate(&self, key: Shortcut) {
+        *self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(key);
+    }
+
+    fn recording(&self, now: Instant) -> bool {
+        self.recording_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some_and(|until| until > now)
+    }
+
+    fn set_recording(&self, enabled: bool) {
+        // 前端 30 秒后自动取消，额外上限用于窗口崩溃或热更新未送达取消事件时兜底。
+        *self
+            .recording_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            enabled.then(|| Instant::now() + Duration::from_secs(32));
+    }
+
+    fn start(&self, registry: &impl Registry, raw: &str) -> Result<(), IpcError> {
+        let key = parse(raw)?;
+        registry.register(key)?;
+        self.activate(key);
+        Ok(())
+    }
+
+    async fn save<'a, F: Future<Output = Result<(), IpcError>>>(
+        &self,
+        registry: &impl Registry,
+        prev: &'a AppSettings,
+        next: &'a AppSettings,
+        mut write: impl FnMut(&'a AppSettings) -> F,
+    ) -> Result<(), IpcError> {
+        let current = self.active();
+        // 启动注册失败不能阻止修改外观等其他偏好；原样保存则表示用户在重试。
+        if prev.shortcut == next.shortcut && (current.is_some() || prev != next) {
+            return write(next).await;
+        }
+        let key = parse(&next.shortcut)?;
+        if current == Some(key) {
+            return write(next).await;
+        }
+        registry.register(key)?;
+        if let Err(error) = write(next).await {
+            if let Err(cleanup) = registry.release(key) {
+                tracing::warn!(%cleanup, "candidate shortcut cleanup failed");
+            }
+            return Err(error);
+        }
+        if let Some(old) = current
+            && let Err(error) = registry.release(old)
+        {
+            match write(prev).await {
+                Ok(()) => {
+                    if let Err(cleanup) = registry.release(key) {
+                        tracing::warn!(%cleanup, "candidate shortcut cleanup failed");
+                    }
+                    return Err(error);
+                }
+                Err(rollback) => {
+                    // 回滚也失败：SQLite 已保存候选值，只允许新键回调生效，避免内存与重启后不一致。
+                    tracing::error!(%rollback, "could not restore previous shortcut; kept saved binding");
+                }
+            }
+        }
+        self.activate(key);
+        Ok(())
+    }
+}
+
+pub(crate) fn install(app: &AppHandle, raw: &str) {
+    app.manage(Runtime::default());
+    let handle = app.clone();
+    app.listen("shortcut_recording", move |event| {
+        handle
+            .state::<Runtime>()
+            .set_recording(event.payload() == "true");
+    });
+    if let Err(error) = app.state::<Runtime>().start(app, raw) {
+        tracing::warn!(%error, "failed to register initial global shortcut");
+        *app.state::<AppState>()
+            .shortcut_error
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error.to_string());
+    }
+}
+
+async fn persist(store: &Store, settings: &AppSettings) -> Result<(), IpcError> {
+    let json = serde_json::to_string(settings).map_err(|e| IpcError::Internal(e.to_string()))?;
+    store
+        .set_setting(SETTINGS_KEY, json)
+        .await
+        .map_err(|e| IpcError::Storage(e.to_string()))
+}
+
+pub(crate) async fn save_settings(
+    app: &AppHandle,
+    state: &AppState,
+    prev: &AppSettings,
+    next: &AppSettings,
+) -> Result<(), IpcError> {
+    let runtime = app.state::<Runtime>();
+    runtime
+        .save(app, prev, next, |s| persist(&state.store, s))
+        .await?;
+    if runtime.active().is_some() {
+        *state
+            .shortcut_error
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

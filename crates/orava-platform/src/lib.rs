@@ -9,6 +9,7 @@ mod codec;
 #[cfg(not(target_os = "windows"))]
 mod fallback;
 pub mod parse;
+pub mod tray;
 #[cfg(target_os = "windows")]
 mod windows;
 
@@ -101,3 +102,12 @@ impl Paster for SystemPaster {
         self.inner.paste_into_target()
     }
 }
+
+#[cfg(target_os = "windows")]
+pub use windows::{
+    arm_private_clipboard, disarm_private_clipboard, prepare_private_clipboard,
+    read_private_clipboard,
+};
+
+#[cfg(target_os = "windows")]
+pub use windows::write_private_clipboard;

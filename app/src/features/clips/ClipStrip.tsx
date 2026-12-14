@@ -4,8 +4,8 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { useEffect, useLayoutEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import logoDarkUrl from '@/assets/logo-dark.svg'
-import logoLightUrl from '@/assets/logo.svg'
+import emptyHistoryUrl from '@/assets/empty-history.svg'
+import noResultsUrl from '@/assets/no-results.svg'
 import { GlassButton, GlassCard } from '@/components/glass'
 import { ClipCard } from '@/features/clips/ClipCard'
 import { formatShortcutDisplay } from '@/lib/time'
@@ -15,7 +15,9 @@ import { useSelectionStore } from '@/stores/selection'
 import { useSettingsStore } from '@/stores/settings'
 
 interface ClipStripProps {
-  card: { width: number; gap: number }
+  list: boolean
+  rowGap: number
+  card: { width: number; gap: number; row: number }
   onPaste: (id: string, plainTextOnly: boolean) => void
   onCopy: (id: string) => void
   onTogglePin: (id: string) => void
@@ -25,6 +27,8 @@ interface ClipStripProps {
 }
 
 export function ClipStrip({
+  list,
+  rowGap,
   card,
   onPaste,
   onCopy,
@@ -59,17 +63,17 @@ export function ClipStrip({
 
   // eslint-disable-next-line react-hooks/incompatible-library
   const virtualizer = useVirtualizer({
-    horizontal: true,
+    horizontal: !list,
     count: totalCount,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => card.width,
-    gap: card.gap,
+    estimateSize: () => (list ? card.row : card.width),
+    gap: list ? rowGap : card.gap,
     overscan: 4,
   })
 
   useLayoutEffect(() => {
     virtualizer.measure()
-  }, [card, virtualizer])
+  }, [list, rowGap, card, virtualizer])
 
   // 选中索引变化时自动滚入可视区
   useEffect(() => {
@@ -80,7 +84,7 @@ export function ClipStrip({
     virtualizer.scrollToIndex(targetIdx, { align: 'auto' })
   }, [activeIndex, ids.length, leadingOffset, card, virtualizer])
 
-  // 滚到右端时自动翻页加载更多
+  // 水平或垂直滚动接近末尾时，走同一分页查询。
   const virtualItems = virtualizer.getVirtualItems()
   useEffect(() => {
     const last = virtualItems.at(-1)
@@ -106,7 +110,7 @@ export function ClipStrip({
 
   if (loading && ids.length === 0) {
     return (
-      <div className="flex h-[calc(var(--card-h)+var(--space-4))] items-center gap-[var(--card-gap)] overflow-hidden py-[var(--space-2)]">
+      <div className="clip-loading flex h-[calc(var(--card-h)+var(--space-4))] items-center gap-[var(--card-gap)] overflow-hidden py-[var(--space-2)]">
         {Array.from({ length: 5 }).map((_, idx) => (
           <div
             key={idx}
@@ -127,7 +131,7 @@ export function ClipStrip({
 
   if (error) {
     return (
-      <div className="flex h-[calc(var(--card-h)+var(--space-4))] flex-col items-center justify-center gap-[var(--space-2)] text-center">
+      <div className="clip-state flex h-[calc(var(--card-h)+var(--space-4))] flex-col items-center justify-center gap-[var(--space-2)] text-center">
         <HugeiconsIcon icon={AlertCircleIcon} size={28} strokeWidth={1.9} className="text-danger" />
         <p className="text-[length:var(--text-md)] font-medium text-[color:var(--lg-ink)]">
           {t('state.errorTitle')}
@@ -145,17 +149,11 @@ export function ClipStrip({
   if (ids.length === 0 && !paused) {
     const hasFilter = searchText.trim().length > 0 || filter !== 'all'
     return (
-      <div className="flex h-[calc(var(--card-h)+var(--space-4))] flex-col items-center justify-center gap-[var(--space-2)] text-center">
+      <div className="clip-state flex h-[calc(var(--card-h)+var(--space-4))] flex-col items-center justify-center gap-[var(--space-2)] text-center">
         <img
-          src={logoLightUrl}
-          alt={t('app.name')}
-          className="orava-logo-light size-12 opacity-90"
-          draggable={false}
-        />
-        <img
-          src={logoDarkUrl}
-          alt={t('app.name')}
-          className="orava-logo-dark size-12 opacity-90"
+          src={hasFilter ? noResultsUrl : emptyHistoryUrl}
+          alt=""
+          className="size-12"
           draggable={false}
         />
         <p
@@ -191,21 +189,28 @@ export function ClipStrip({
           : undefined
       }
       aria-label={t('search.placeholder')}
-      aria-orientation="horizontal"
-      onWheel={handleWheel}
-      className="orava-no-scrollbar relative h-[calc(var(--card-h)+var(--space-4))] w-full overflow-x-auto overflow-y-hidden py-[var(--space-2)]"
+      aria-orientation={list ? 'vertical' : 'horizontal'}
+      onWheel={list ? undefined : handleWheel}
+      className={
+        list
+          ? 'clip-list orava-no-scrollbar relative w-full overflow-x-hidden overflow-y-auto'
+          : 'orava-no-scrollbar relative h-[calc(var(--card-h)+var(--space-4))] w-full overflow-x-auto overflow-y-hidden py-[var(--space-2)]'
+      }
     >
       <div
-        className="relative h-[var(--card-h)]"
-        style={{ width: `${String(virtualizer.getTotalSize())}px` }}
+        className={list ? 'relative w-full' : 'relative h-[var(--card-h)]'}
+        style={
+          list ? { height: virtualizer.getTotalSize() } : { width: virtualizer.getTotalSize() }
+        }
       >
         {virtualItems.map((virtualItem) => {
+          const transform = `translate${list ? 'Y' : 'X'}(${String(virtualItem.start)}px)`
           if (paused && virtualItem.index === 0) {
             return (
               <div
                 key="paused-notice"
                 className="clip-position absolute top-0 left-0"
-                style={{ transform: `translateX(${String(virtualItem.start)}px)` }}
+                style={{ transform }}
               >
                 <GlassCard surface="clip" className="clip-paused">
                   <div className="flex items-center gap-2 text-warning">
@@ -214,9 +219,11 @@ export function ClipStrip({
                       {t('state.pausedCardTitle')}
                     </span>
                   </div>
-                  <p className="text-[length:var(--text-sm)] leading-[var(--leading-base)] text-text-secondary">
-                    {t('state.pausedCardDesc')}
-                  </p>
+                  {!list ? (
+                    <p className="text-[length:var(--text-sm)] leading-[var(--leading-base)] text-text-secondary">
+                      {t('state.pausedCardDesc')}
+                    </p>
+                  ) : null}
                   <GlassButton variant="default" size="sm" onClick={onResumeRecording}>
                     <HugeiconsIcon icon={PlayIcon} size={14} strokeWidth={1.9} />
                     {t('state.resume')}
@@ -237,12 +244,9 @@ export function ClipStrip({
           }
 
           return (
-            <div
-              key={clipId}
-              className="clip-position absolute top-0 left-0"
-              style={{ transform: `translateX(${String(virtualItem.start)}px)` }}
-            >
+            <div key={clipId} className="clip-position absolute top-0 left-0" style={{ transform }}>
               <ClipCard
+                list={list}
                 clip={clip}
                 index={clipIndex}
                 selected={clipIndex === activeIndex}

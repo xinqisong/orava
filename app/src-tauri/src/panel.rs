@@ -1,4 +1,4 @@
-//! 面板与设置窗口管理：定位到鼠标所在显示器工作区底部悬浮、失焦自动隐藏、按需创建设置窗口。
+//! 面板与设置窗口管理：定位到唤起显示器工作区底部或中央、失焦自动隐藏、按需创建设置窗口。
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -7,12 +7,14 @@ use tauri::{
     WebviewWindowBuilder,
 };
 
-use crate::state::{AppState, current_unix_ms};
+use crate::state::{AppState, PanelLayout, current_unix_ms};
 
 const PANEL_MARGIN_X: f64 = 12.0;
 const PANEL_MARGIN_BOTTOM: f64 = 12.0;
-// 冷启动只留最小工具栏，首屏数据返回后由前端按卡片及间距上报目标宽度。
-const PANEL_INITIAL_WIDTH: u32 = 356;
+// 当前面板无论记录多少，都不影响下一次卡片模式的记忆宽度。
+const PANEL_INITIAL_WIDTH: u32 = 706;
+const LIST_WIDTH: f64 = 640.0;
+const LIST_HEIGHT: f64 = 570.0;
 const PANEL_STANDARD_HEIGHT: f64 = 356.0;
 const PANEL_COMPACT_HEIGHT: f64 = 314.0;
 const BLUR_GRACE_MS: u64 = 220;
@@ -31,10 +33,24 @@ fn panel_bounds(
     area: PhysicalSize<u32>,
     scale: f64,
     preferred: u32,
+    layout: PanelLayout,
 ) -> (PhysicalPosition<i32>, PhysicalSize<u32>) {
     let margin_x = (PANEL_MARGIN_X * scale).round() as u32;
     let margin_y = (PANEL_MARGIN_BOTTOM * scale).round() as u32;
     let available = area.width.saturating_sub(margin_x * 2).max(1);
+    if layout == PanelLayout::CenteredList {
+        // 按当前显示器的物理工作区居中，包含两侧任务栏、负坐标和非整数缩放。
+        let width = ((LIST_WIDTH * scale).round() as u32).clamp(1, available);
+        let height = ((LIST_HEIGHT * scale).round() as u32)
+            .clamp(1, area.height.saturating_sub(2 * margin_y).max(1));
+        return (
+            PhysicalPosition::new(
+                origin.x + (area.width.saturating_sub(width) / 2) as i32,
+                origin.y + (area.height.saturating_sub(height) / 2) as i32,
+            ),
+            PhysicalSize::new(width, height),
+        );
+    }
     let width = ((f64::from(preferred) * scale).round() as u32).clamp(1, available);
     let logical_height = if f64::from(area.height) / scale < 800.0 {
         PANEL_COMPACT_HEIGHT
@@ -55,8 +71,19 @@ fn panel_bounds(
 fn place_panel(window: &WebviewWindow, monitor: tauri::Monitor) {
     let work = monitor.work_area();
     let preferred = window.state::<PanelWidth>().0.load(Ordering::Relaxed);
-    let (position, size) =
-        panel_bounds(work.position, work.size, monitor.scale_factor(), preferred);
+    let layout = window
+        .state::<AppState>()
+        .settings
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .panel_layout;
+    let (position, size) = panel_bounds(
+        work.position,
+        work.size,
+        monitor.scale_factor(),
+        preferred,
+        layout,
+    );
     if window.inner_size().ok() != Some(size)
         && let Err(err) = window.set_size(size)
     {
@@ -109,7 +136,7 @@ fn find_monitor_at_cursor(window: &WebviewWindow) -> Option<tauri::Monitor> {
     })
 }
 
-/// 记住当前前台窗口，将面板定位并呼出到屏幕底部。
+/// 记住当前前台窗口，先按本机布局定位，再显示面板。
 pub fn show_panel(app: &AppHandle) {
     let state = app.state::<AppState>();
     state.paster.remember_target();
@@ -182,6 +209,9 @@ pub fn open_settings_window(app: &AppHandle) {
         WebviewUrl::App("windows/settings/index.html".into()),
     )
     .title("Orava 设置")
+    .initialization_script(
+        "Object.defineProperty(window, '__ORAVA_SHORTCUT_RECORDER__', { value: true });",
+    )
     .inner_size(880.0, 600.0)
     .min_inner_size(720.0, 480.0)
     .resizable(true)
@@ -213,12 +243,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn list_is_centered_and_never_dependent_on_card_count() {
+        for (x, y, width, height, scale) in [
+            (-2560, 64, 2560, 1370, 1.5),
+            (100, -1000, 1537, 961, 1.25),
+            (80, 40, 530, 403, 1.0),
+            (0, 0, 320, 240, 2.0),
+        ] {
+            let origin = PhysicalPosition::new(x, y);
+            let area = PhysicalSize::new(width, height);
+            let bounds =
+                |preferred| panel_bounds(origin, area, scale, preferred, PanelLayout::CenteredList);
+            let (pos, size) = bounds(574);
+            assert_eq!(bounds(65535), (pos, size));
+            let margin = (12.0 * scale).round() as u32;
+            assert_eq!(
+                size.width,
+                ((640.0 * scale).round() as u32).min(width - 2 * margin)
+            );
+            assert_eq!(
+                size.height,
+                ((570.0 * scale).round() as u32).min(height - 2 * margin)
+            );
+            let left = pos.x - x;
+            let top = pos.y - y;
+            assert!((2 * left + size.width as i32 - width as i32).abs() <= 1);
+            assert!((2 * top + size.height as i32 - height as i32).abs() <= 1);
+        }
+    }
+
+    #[test]
     fn panel_grows_symmetrically_then_caps_at_work_area() {
         let origin = PhysicalPosition::new(-2560, 60);
         let area = PhysicalSize::new(2560, 1380);
         let mut previous = 0;
         for preferred in [356, 485, 706, 927, 1148, 1369, 1590, 1811, 10_000] {
-            let (pos, size) = panel_bounds(origin, area, 1.5, preferred);
+            let (pos, size) = panel_bounds(origin, area, 1.5, preferred, PanelLayout::BottomCards);
             let left = pos.x - origin.x;
             let right = area.width as i32 - size.width as i32 - left;
             assert!((left - right).abs() <= 1);
@@ -237,6 +297,7 @@ mod tests {
             PhysicalSize::new(900, 850),
             1.25,
             928,
+            PanelLayout::BottomCards,
         );
         assert_eq!(size, PhysicalSize::new(870, 393));
         assert_eq!(pos, PhysicalPosition::new(90, 482));
@@ -245,6 +306,7 @@ mod tests {
             PhysicalSize::new(320, 240),
             1.0,
             356,
+            PanelLayout::BottomCards,
         );
         assert_eq!(size, PhysicalSize::new(296, 228));
         assert_eq!(pos, PhysicalPosition::new(12, 0));

@@ -88,7 +88,21 @@ export const commands = {
   syncRemoveDevice: (deviceId: string, options?: InvokeOptions) =>
     __TAURI_INVOKE<null>('sync_remove_device', { deviceId }, options),
   /** 立即向所有已信任设备触发一次差量同步，返回本次成功同步的对端数量。 */
-  syncNow: (options?: InvokeOptions) => __TAURI_INVOKE<number>('sync_now', undefined, options),
+  syncNow: (options?: InvokeOptions) => __TAURI_INVOKE<SyncNowDto>('sync_now', undefined, options),
+  manualSensitiveBegin: (peerId: string, options?: InvokeOptions) =>
+    __TAURI_INVOKE<PrivateSessionDto>('manual_sensitive_begin', { peerId }, options),
+  manualSensitivePrepare: (sessionId: string, options?: InvokeOptions) =>
+    __TAURI_INVOKE<PrivateConfirmationDto>('manual_sensitive_prepare', { sessionId }, options),
+  manualSensitiveConfirm: (confirmationId: string, options?: InvokeOptions) =>
+    __TAURI_INVOKE<PrivateSendDto>('manual_sensitive_confirm', { confirmationId }, options),
+  manualSensitiveInbox: (options?: InvokeOptions) =>
+    __TAURI_INVOKE<PrivateInboxDto[]>('manual_sensitive_inbox', undefined, options),
+  manualSensitiveCopy: (inboxId: string, options?: InvokeOptions) =>
+    __TAURI_INVOKE<null>('manual_sensitive_copy', { inboxId }, options),
+  manualSensitiveDiscard: (inboxId: string, options?: InvokeOptions) =>
+    __TAURI_INVOKE<null>('manual_sensitive_discard', { inboxId }, options),
+  manualSensitiveCancel: (sessionId: string, options?: InvokeOptions) =>
+    __TAURI_INVOKE<null>('manual_sensitive_cancel', { sessionId }, options),
 }
 
 /** Built-in Tauri events */
@@ -164,13 +178,16 @@ export type AppSettings_Deserialize = {
   /**  `"system"` | `"zh-CN"` | `"en"` */
   language: string
   density: DensityMode
+  panelLayout?: PanelLayout
   shortcut: string
   paused: boolean
   maxItems: number
   maxAgeDays: number
   ignoredApps: string[]
   syncEnabled?: boolean
+  allowRelay?: boolean
   universalClipboard?: boolean
+  manualSensitiveEnabled?: boolean
 }
 
 /**  持久化在 SQLite `settings` 表中的应用配置。 */
@@ -180,13 +197,16 @@ export type AppSettings_Serialize = {
   /**  `"system"` | `"zh-CN"` | `"en"` */
   language: string
   density: DensityMode
+  panelLayout: PanelLayout
   shortcut: string
   paused: boolean
   maxItems: number
   maxAgeDays: number
   ignoredApps: string[]
   syncEnabled: boolean
+  allowRelay: boolean
   universalClipboard: boolean
+  manualSensitiveEnabled: boolean
 }
 
 /**  单条记录的详情 DTO：图片等大对象只传 Blob 哈希（前端通过 `orava://blob/{hash}` 流式加载，禁止 base64 走 IPC）。 */
@@ -275,6 +295,9 @@ export type PairingInviteDto = {
   expiresAtMs: number | null
 }
 
+/**  面板呈现是本机偏好，不随剪贴历史或同步策略传播。 */
+export type PanelLayout = 'bottom_cards' | 'centered_list'
+
 /**  粘贴操作结果：当平台不支持或缺少辅助功能权限时降级为仅复制，由前端明确提示。 */
 export type PasteResultDto = {
   copied: boolean
@@ -283,6 +306,28 @@ export type PasteResultDto = {
 
 export type PeerStateDto =
   'idle' | 'connecting' | 'handshaking' | 'catching_up' | 'live' | 'backoff'
+
+export type PrivateConfirmationDto = {
+  confirmationId: string
+  targetName: string
+  expiresAtMs: number | null
+}
+
+export type PrivateInboxDto = {
+  inboxId: string
+  senderName: string
+  expiresAtMs: number | null
+}
+
+export type PrivateSendDto = {
+  accepted: boolean
+}
+
+export type PrivateSessionDto = {
+  sessionId: string
+  targetName: string
+  expiresAtMs: number | null
+}
 
 export type StorageStatsDto = {
   count: number
@@ -300,6 +345,9 @@ export type SyncDeviceDto_Deserialize = {
   syncMode: SyncModeDto
   state: PeerStateDto
   lastSeenMs?: number | null
+  lastExchangeMs?: number | null
+  exchangeFailed: boolean
+  transportPath: TransportPathDto
 }
 
 export type SyncDeviceDto_Serialize = {
@@ -310,9 +358,17 @@ export type SyncDeviceDto_Serialize = {
   syncMode: SyncModeDto
   state: PeerStateDto
   lastSeenMs: number | null
+  lastExchangeMs: number | null
+  exchangeFailed: boolean
+  transportPath: TransportPathDto
 }
 
 export type SyncModeDto = 'both' | 'send' | 'recv' | 'off'
+
+export type SyncNowDto = {
+  attempted: number
+  exchanged: number
+}
 
 export type SyncStatusDto = SyncStatusDto_Serialize | SyncStatusDto_Deserialize
 
@@ -320,6 +376,8 @@ export type SyncStatusDto_Deserialize = {
   enabled: boolean
   universalClipboard: boolean
   transportReady: boolean
+  effectiveAllowRelay?: boolean | null
+  transportStartFailed: boolean
   localDeviceId: string
   deviceName: string
   onlineCount: number
@@ -330,6 +388,8 @@ export type SyncStatusDto_Serialize = {
   enabled: boolean
   universalClipboard: boolean
   transportReady: boolean
+  effectiveAllowRelay: boolean | null
+  transportStartFailed: boolean
   localDeviceId: string
   deviceName: string
   onlineCount: number
@@ -337,6 +397,8 @@ export type SyncStatusDto_Serialize = {
 }
 
 export type ThemeMode = 'system' | 'light' | 'dark'
+
+export type TransportPathDto = 'unknown' | 'direct' | 'relay' | 'mixed'
 
 /* Tauri Specta runtime */
 type EventEmit<T> = [T] extends [null] ? () => Promise<void> : (payload: T) => Promise<void>

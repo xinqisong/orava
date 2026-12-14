@@ -36,6 +36,7 @@ const KIND_META: Record<ClipKindDto, { icon: IconSvgElement; colorClass: string 
 }
 
 interface ClipCardProps {
+  list: boolean
   clip: ClipSummaryDto_Serialize
   index: number
   selected: boolean
@@ -47,6 +48,7 @@ interface ClipCardProps {
 }
 
 export function ClipCard({
+  list,
   clip,
   index,
   selected,
@@ -95,34 +97,63 @@ export function ClipCard({
           }}
           className="clip-card"
         >
-          <div className="clip-head">
-            <HugeiconsIcon
-              icon={meta.icon}
-              size={14}
-              strokeWidth={1.9}
-              className={meta.colorClass}
-            />
-            {clip.sourceApp ? <SourceBadge name={appLabel} /> : null}
-            <span className="clip-app">{appLabel}</span>
-            <span className="clip-badges">
-              {clip.pinned ? <HugeiconsIcon icon={PinIcon} size={14} strokeWidth={1.9} /> : null}
-              {selected ? (
-                <span className="clip-check">
-                  <HugeiconsIcon icon={Tick02Icon} size={12} strokeWidth={1.9} />
+          {list ? (
+            <>
+              <span className="clip-row-icon">
+                <HugeiconsIcon
+                  icon={meta.icon}
+                  size={18}
+                  strokeWidth={1.9}
+                  className={meta.colorClass}
+                />
+              </span>
+              <div className="clip-row-copy">
+                <p className="clip-row-text" data-code={clip.kind === 'code'}>
+                  {clip.previewText.trim() || kind}
+                </p>
+                <p className="clip-row-caption">
+                  {[kind, appLabel, relTime].filter(Boolean).join(' · ')}
+                </p>
+              </div>
+              <div className="clip-row-end">
+                {clip.pinned ? <HugeiconsIcon icon={PinIcon} size={14} strokeWidth={1.9} /> : null}
+                {shortcut ? <kbd className="panel-key">{shortcut}</kbd> : null}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="clip-head">
+                <HugeiconsIcon
+                  icon={meta.icon}
+                  size={14}
+                  strokeWidth={1.9}
+                  className={meta.colorClass}
+                />
+                {clip.sourceApp ? <SourceBadge name={appLabel} /> : null}
+                <span className="clip-app">{appLabel}</span>
+                <span className="clip-badges">
+                  {clip.pinned ? (
+                    <HugeiconsIcon icon={PinIcon} size={14} strokeWidth={1.9} />
+                  ) : null}
+                  {selected ? (
+                    <span className="clip-check">
+                      <HugeiconsIcon icon={Tick02Icon} size={12} strokeWidth={1.9} />
+                    </span>
+                  ) : null}
                 </span>
-              ) : null}
-            </span>
-          </div>
-          <div className="clip-body">
-            <CardBody clip={clip} />
-          </div>
-          <div className="clip-foot">
-            <span className="truncate">
-              {kind}
-              {relTime ? ` · ${relTime}` : ''}
-            </span>
-            {shortcut ? <kbd className="panel-key">{shortcut}</kbd> : null}
-          </div>
+              </div>
+              <div className="clip-body">
+                <CardBody clip={clip} />
+              </div>
+              <div className="clip-foot">
+                <span className="truncate">
+                  {kind}
+                  {relTime ? ` · ${relTime}` : ''}
+                </span>
+                {shortcut ? <kbd className="panel-key">{shortcut}</kbd> : null}
+              </div>
+            </>
+          )}
         </div>
         {/* 动作与 option 同级，不参与整卡粘贴；只为选中或悬停的卡实例化按钮。 */}
         {hovered || selected ? (

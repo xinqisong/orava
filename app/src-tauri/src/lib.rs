@@ -54,6 +54,13 @@ fn specta_builder() -> Builder<tauri::Wry> {
         commands::sync::sync_set_device_mode,
         commands::sync::sync_remove_device,
         commands::sync::sync_now,
+        commands::manual_sensitive::manual_sensitive_begin,
+        commands::manual_sensitive::manual_sensitive_prepare,
+        commands::manual_sensitive::manual_sensitive_confirm,
+        commands::manual_sensitive::manual_sensitive_inbox,
+        commands::manual_sensitive::manual_sensitive_copy,
+        commands::manual_sensitive::manual_sensitive_discard,
+        commands::manual_sensitive::manual_sensitive_cancel,
     ])
 }
 
@@ -130,6 +137,7 @@ pub fn run() -> Result<()> {
                 identity,
                 group_key,
                 loaded_settings.to_sync_config(),
+                Arc::clone(&settings_lock),
                 is_dev,
             );
 
@@ -155,17 +163,12 @@ pub fn run() -> Result<()> {
                 raw_rx,
             );
 
+            hotkey::install(app.handle(), &loaded_settings.shortcut);
             if let Err(err) = tray::init_tray(app.handle()) {
                 tracing::warn!(error = %err, "failed to initialize system tray");
             }
 
-            if let Err(err) =
-                hotkey::register_toggle_shortcut(app.handle(), &loaded_settings.shortcut)
-            {
-                tracing::warn!(error = %err, "failed to register initial global shortcut");
-            }
-
-            // 绑定失焦自动隐藏，并在启动时将面板定位到底部悬浮显示以便立即预览与使用
+            // 启动时先完成已保存布局的原生定位，再显示，不短暂暴露配置文件中的默认尺寸。
             if let Some(panel_win) = app.get_webview_window("panel") {
                 let app_handle = app.handle().clone();
                 panel_win.on_window_event(move |event| {
@@ -173,7 +176,7 @@ pub fn run() -> Result<()> {
                         panel::handle_panel_blur(&app_handle);
                     }
                 });
-                panel::position_panel_at_cursor(&panel_win);
+                panel::show_panel(app.handle());
             }
 
             tracing::info!(

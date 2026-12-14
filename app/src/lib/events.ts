@@ -90,3 +90,11 @@ export function onSyncChanged(handler: () => void): Promise<UnlistenFn> {
     handler()
   })
 }
+
+/** Revokes send authorization for one specific local session; no contents cross the bridge. */
+export function onPrivateSessionRevoked(handler: (sessionId: string) => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return Promise.resolve(noopUnlisten)
+  return listen<string>('manual_sensitive_revoked', (ev) => {
+    if (typeof ev.payload === 'string' && ev.payload) handler(ev.payload)
+  })
+}

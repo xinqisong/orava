@@ -18,7 +18,7 @@ pub use crypto::{
 };
 pub use engine::{
     ApplyOutcome, DEFAULT_UNIVERSAL_CLIPBOARD_WINDOW_MS, PeerConnectionState, SyncConfig,
-    SyncEngine, SyncEvent,
+    SyncEngine, SyncEvent, SyncPermit, SyncSwitch,
 };
 pub use error::{SyncError, TransportError};
 pub use memory::{MemoryNetwork, MemoryTransport};
@@ -27,4 +27,4 @@ pub use protocol::{
     MAX_OPS_BATCH_COUNT, MetaField, Op, OpEnvelope, SYNC_PROTO_VERSION, SignatureBytes, SyncMsg,
     VersionVector,
 };
-pub use transport::{BoxFuture, Session, Transport};
+pub use transport::{BoxFuture, RegularPath, Session, Transport};

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use orava_core::DeviceId;
 use orava_store::SyncMode;
-use orava_sync::{GroupKey, PairingInvite, PeerConnectionState, Transport};
+use orava_sync::{GroupKey, PairingInvite, PeerConnectionState, SyncError, Transport};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::{AppHandle, Emitter, State};
@@ -67,6 +67,27 @@ impl From<PeerConnectionState> for PeerStateDto {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Type)]
+#[serde(rename_all = "lowercase")]
+pub enum TransportPathDto {
+    Unknown,
+    Direct,
+    Relay,
+    Mixed,
+}
+
+impl From<orava_sync::RegularPath> for TransportPathDto {
+    fn from(path: orava_sync::RegularPath) -> Self {
+        use orava_sync::RegularPath;
+        match path {
+            RegularPath::Unknown => Self::Unknown,
+            RegularPath::Direct => Self::Direct,
+            RegularPath::Relay => Self::Relay,
+            RegularPath::Mixed => Self::Mixed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncDeviceDto {
@@ -77,6 +98,9 @@ pub struct SyncDeviceDto {
     pub sync_mode: SyncModeDto,
     pub state: PeerStateDto,
     pub last_seen_ms: Option<f64>,
+    pub last_exchange_ms: Option<f64>,
+    pub exchange_failed: bool,
+    pub transport_path: TransportPathDto,
 }
 
 #[derive(Debug, Clone, Serialize, Type)]
@@ -85,6 +109,8 @@ pub struct SyncStatusDto {
     pub enabled: bool,
     pub universal_clipboard: bool,
     pub transport_ready: bool,
+    pub effective_allow_relay: Option<bool>,
+    pub transport_start_failed: bool,
     pub local_device_id: String,
     pub device_name: String,
     pub online_count: u32,
@@ -92,10 +118,24 @@ pub struct SyncStatusDto {
 }
 
 #[derive(Debug, Clone, Serialize, Type)]
+pub struct SyncNowDto {
+    pub attempted: u32,
+    pub exchanged: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PairingInviteDto {
     pub token: String,
     pub expires_at_ms: f64,
+}
+
+fn paused_ipc_error(_: SyncError) -> IpcError {
+    IpcError::Platform("synchronization is paused".to_owned())
+}
+
+fn starting_error() -> IpcError {
+    IpcError::Platform("P2P sync transport is still starting".to_owned())
 }
 
 /// 查询当前同步状态、本机设备 ID 与已配对设备列表。
@@ -116,13 +156,18 @@ pub async fn sync_status(state: State<'_, AppState>) -> Result<SyncStatusDto, Ip
         if rec.device_id == local_info.device_id || !rec.trusted {
             continue;
         }
-        let st = peer_states
-            .get(&rec.device_id)
-            .copied()
-            .unwrap_or(PeerConnectionState::Idle);
+        let st = if cfg.enabled {
+            peer_states
+                .get(&rec.device_id)
+                .copied()
+                .unwrap_or(PeerConnectionState::Idle)
+        } else {
+            PeerConnectionState::Idle
+        };
         if st == PeerConnectionState::Live {
             online_count = online_count.saturating_add(1);
         }
+        let (exchange_ms, exchange_failed) = state.sync.engine.peer_exchange(rec.device_id);
         devices.push(SyncDeviceDto {
             device_id: rec.device_id.to_hex(),
             name: rec.name,
@@ -131,13 +176,19 @@ pub async fn sync_status(state: State<'_, AppState>) -> Result<SyncStatusDto, Ip
             sync_mode: rec.sync_mode.into(),
             state: st.into(),
             last_seen_ms: rec.last_seen_ms.map(|v| v as f64),
+            last_exchange_ms: exchange_ms.map(|v| v as f64),
+            exchange_failed,
+            transport_path: state.sync.engine.peer_regular_path(rec.device_id).into(),
         });
     }
 
+    let effective_allow_relay = state.sync.effective_allow_relay();
     Ok(SyncStatusDto {
         enabled: cfg.enabled,
         universal_clipboard: cfg.universal_clipboard,
-        transport_ready: state.sync.current_transport().is_some(),
+        transport_ready: effective_allow_relay.is_some(),
+        effective_allow_relay,
+        transport_start_failed: state.sync.transport_start_failed(),
         local_device_id: local_info.device_id.to_hex(),
         device_name: local_info.name,
         online_count,
@@ -148,31 +199,42 @@ pub async fn sync_status(state: State<'_, AppState>) -> Result<SyncStatusDto, Ip
 /// 生成一次性 5 分钟有效配对邀请码（含本机公钥、直连地址、中继 URL 与 128-bit 随机秘钥）。
 #[tauri::command]
 pub async fn sync_create_invite(state: State<'_, AppState>) -> Result<PairingInviteDto, IpcError> {
-    let transport = state
-        .sync
-        .current_transport()
-        .ok_or_else(|| IpcError::Platform("P2P sync transport is still starting".to_owned()))?;
-
-    // 短暂等待中继上线（最多 2 秒），未上线也可直接用局域网地址配对
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), transport.wait_online()).await;
-
     let engine = state.sync.engine.clone();
+    let permit = engine.sync_permit().map_err(paused_ipc_error)?;
+    let transport = state.sync.current_transport().ok_or_else(starting_error)?;
+
+    // 最多等待 2 秒；旧启用周期不能在等待结束后签发邀请码。
+    let _ = permit
+        .run(tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            transport.wait_online(),
+        ))
+        .await
+        .map_err(paused_ipc_error)?;
+
     let local_info = engine.local_device_info();
     let group_key = state.sync.current_group_key();
     let now_ms = current_unix_ms();
-
-    let invite = transport.create_pairing_invite(
-        local_info,
-        group_key,
-        now_ms,
-        Arc::new(move |joiner| {
-            let eng = engine.clone();
-            Box::pin(async move {
-                eng.record_device_added(joiner, current_unix_ms()).await?;
-                Ok(())
-            })
-        }),
-    );
+    let callback_permit = permit.clone();
+    let invite = permit
+        .if_current(|| {
+            transport.create_pairing_invite(
+                local_info,
+                group_key,
+                now_ms,
+                Arc::new(move |joiner| {
+                    let eng = engine.clone();
+                    let permit = callback_permit.clone();
+                    Box::pin(async move {
+                        permit
+                            .run(eng.record_device_added(joiner, current_unix_ms()))
+                            .await??;
+                        Ok(())
+                    })
+                }),
+            )
+        })
+        .ok_or_else(|| paused_ipc_error(SyncError::Paused))?;
 
     let token = invite
         .encode_token()
@@ -191,6 +253,7 @@ pub async fn sync_pair_with_token(
     state: State<'_, AppState>,
     token: String,
 ) -> Result<SyncDeviceDto, IpcError> {
+    let permit = state.sync.engine.sync_permit().map_err(paused_ipc_error)?;
     if token.trim().is_empty() || token.len() > 8_192 {
         return Err(IpcError::InvalidArgument(
             "invalid pairing token".to_owned(),
@@ -209,29 +272,32 @@ pub async fn sync_pair_with_token(
         ));
     }
 
-    let transport = state
-        .sync
-        .current_transport()
-        .ok_or_else(|| IpcError::Platform("P2P sync transport is still starting".to_owned()))?;
-
+    let transport = state.sync.current_transport().ok_or_else(starting_error)?;
     let local_info = state.sync.engine.local_device_info();
-    let paired = transport
-        .pair_with_invite(&invite, local_info)
+    let inviter = permit
+        .run(async {
+            let paired = transport
+                .pair_with_invite(&invite, local_info)
+                .await
+                .map_err(|e| IpcError::Platform(e.to_string()))?;
+
+            // 保存邀请方下发的组密钥，但不让旧启用周期在关闭后写入。
+            permit
+                .if_current(|| state.sync.replace_group_key(paired.group_key))
+                .ok_or_else(|| paused_ipc_error(SyncError::Paused))?;
+
+            let inviter = paired.inviter;
+            state
+                .sync
+                .engine
+                .record_device_added(inviter.clone(), current_unix_ms())
+                .await
+                .map_err(|e| IpcError::Storage(e.to_string()))?;
+            state.sync.engine.notify_peer_discovered();
+            Ok::<_, IpcError>(inviter)
+        })
         .await
-        .map_err(|e| IpcError::Platform(e.to_string()))?;
-
-    // 保存邀请方下发的 256-bit 设备组密钥到系统钥匙串
-    state.sync.replace_group_key(paired.group_key);
-
-    let inviter = paired.inviter;
-    state
-        .sync
-        .engine
-        .record_device_added(inviter.clone(), current_unix_ms())
-        .await
-        .map_err(|e| IpcError::Storage(e.to_string()))?;
-
-    state.sync.engine.notify_peer_discovered();
+        .map_err(paused_ipc_error)??;
     let _ = app.emit("sync_changed", ());
 
     Ok(SyncDeviceDto {
@@ -242,6 +308,9 @@ pub async fn sync_pair_with_token(
         sync_mode: SyncModeDto::Both,
         state: PeerStateDto::Connecting,
         last_seen_ms: Some(current_unix_ms() as f64),
+        last_exchange_ms: None,
+        exchange_failed: false,
+        transport_path: TransportPathDto::Unknown,
     })
 }
 
@@ -255,11 +324,19 @@ pub async fn sync_set_device_mode(
 ) -> Result<(), IpcError> {
     let peer = DeviceId::from_hex(&device_id)
         .ok_or_else(|| IpcError::InvalidArgument("invalid deviceId".to_owned()))?;
+    let _manual_policy = state.sync.private.lock_policy().await;
     state
         .store
         .set_device_sync_mode(peer, mode.into())
         .await
         .map_err(|e| IpcError::Storage(e.to_string()))?;
+    let policy: SyncMode = mode.into();
+    state.sync.private.notify_revoked(
+        &app,
+        Some(peer),
+        !policy.allows_send(),
+        !policy.allows_recv(),
+    );
     state.sync.engine.notify_peer_discovered();
     let _ = app.emit("sync_changed", ());
     Ok(())
@@ -274,12 +351,17 @@ pub async fn sync_remove_device(
 ) -> Result<(), IpcError> {
     let peer = DeviceId::from_hex(&device_id)
         .ok_or_else(|| IpcError::InvalidArgument("invalid deviceId".to_owned()))?;
+    let _manual_policy = state.sync.private.lock_policy().await;
     state
         .sync
         .engine
         .record_device_removed(peer, current_unix_ms())
         .await
         .map_err(|e| IpcError::Storage(e.to_string()))?;
+    state
+        .sync
+        .private
+        .notify_revoked(&app, Some(peer), true, true);
     state.sync.replace_group_key(GroupKey::generate());
     let _ = app.emit("sync_changed", ());
     Ok(())
@@ -287,37 +369,47 @@ pub async fn sync_remove_device(
 
 /// 立即向所有已信任设备触发一次差量同步，返回本次成功同步的对端数量。
 #[tauri::command]
-pub async fn sync_now(state: State<'_, AppState>) -> Result<u32, IpcError> {
-    let transport = state
-        .sync
-        .current_transport()
-        .ok_or_else(|| IpcError::Platform("P2P sync transport is still starting".to_owned()))?;
+pub async fn sync_now(state: State<'_, AppState>) -> Result<SyncNowDto, IpcError> {
+    let engine = &state.sync.engine;
+    let permit = engine.sync_permit().map_err(paused_ipc_error)?;
+    permit
+        .run(async {
+            let devices = state
+                .store
+                .list_devices()
+                .await
+                .map_err(|e| IpcError::Storage(e.to_string()))?;
+            let mut summary = SyncNowDto {
+                attempted: 0,
+                exchanged: 0,
+            };
+            let devices = devices
+                .into_iter()
+                .filter(|dev| {
+                    dev.trusted
+                        && dev.sync_mode != SyncMode::Off
+                        && dev.device_id != engine.local_id()
+                })
+                .collect::<Vec<_>>();
+            if devices.is_empty() {
+                return Ok(summary);
+            }
+            let transport: Arc<dyn Transport> =
+                state.sync.current_transport().ok_or_else(starting_error)?;
 
-    state.sync.engine.notify_peer_discovered();
-    let devices = state
-        .store
-        .list_devices()
+            for dev in devices {
+                summary.attempted += 1;
+                match engine
+                    .sync_once_with_peer(Arc::clone(&transport), dev.device_id)
+                    .await
+                {
+                    Ok(_) => summary.exchanged += 1,
+                    Err(SyncError::Paused) => return Err(paused_ipc_error(SyncError::Paused)),
+                    Err(_) => {}
+                }
+            }
+            Ok(summary)
+        })
         .await
-        .map_err(|e| IpcError::Storage(e.to_string()))?;
-
-    let dyn_tr: Arc<dyn Transport> = transport;
-    let local_id = state.sync.engine.local_id();
-    let mut synced_peers = 0u32;
-
-    for dev in devices {
-        if !dev.trusted || dev.sync_mode == SyncMode::Off || dev.device_id == local_id {
-            continue;
-        }
-        if state
-            .sync
-            .engine
-            .sync_once_with_peer(Arc::clone(&dyn_tr), dev.device_id)
-            .await
-            .is_ok()
-        {
-            synced_peers = synced_peers.saturating_add(1);
-        }
-    }
-
-    Ok(synced_peers)
+        .map_err(paused_ipc_error)?
 }

@@ -8,13 +8,16 @@ const DEFAULT_SETTINGS: AppSettings = {
   glassMaterial: 'frosted',
   language: 'system',
   density: 'auto',
+  panelLayout: 'bottom_cards',
   shortcut: 'Alt+V',
   paused: false,
   maxItems: 1_000,
   maxAgeDays: 30,
   ignoredApps: [],
   syncEnabled: true,
+  allowRelay: true,
   universalClipboard: false,
+  manualSensitiveEnabled: false,
 }
 
 interface SettingsState {

@@ -200,6 +200,22 @@
   box-shadow: var(--settings-shadow) !important;
 }
 
+.settings-layout .lg-tabs {
+  --lg-tab-h: var(--lg-search-h);
+  --lg-tab-pad: var(--space-3);
+}
+
+.settings-layout .lg-tabs [role='radio'] {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.settings-layout .lg-tabs [role='radio'] svg {
+  width: var(--space-8);
+  height: var(--space-6);
+}
+
 .settings-window .lg-tabs [role='radio']:not([aria-checked='true']) {
   font-weight: var(--weight-base);
 }
@@ -381,8 +397,24 @@ textarea.settings-field {
   padding-block: var(--space-2);
 }
 
-.settings-shortcut {
-  width: var(--panel-menu-w);
+.settings-recorder .settings-label {
+  flex: none;
+}
+
+.settings-recorder .settings-shortcut {
+  max-width: 100%;
+  gap: var(--space-3);
+}
+
+.settings-shortcut kbd {
+  font-family: var(--font-code);
+  font-weight: var(--weight-md);
+  overflow-wrap: anywhere;
+}
+
+.settings-shortcut[aria-pressed='true'] {
+  outline: var(--panel-focus) solid var(--lg-focus);
+  outline-offset: var(--panel-stroke);
 }
 
 .settings-number {

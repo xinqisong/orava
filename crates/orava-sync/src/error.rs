@@ -20,6 +20,8 @@ pub enum TransportError {
 
 #[derive(Debug, Error)]
 pub enum SyncError {
+    #[error("synchronization is paused")]
+    Paused,
     #[error("storage error: {0}")]
     Store(#[from] StoreError),
     #[error("transport error: {0}")]

@@ -30,3 +30,5 @@ pub use port::{ClipboardSink, ClipboardSource, Paster, PlatformError, WatchHandl
 pub use retention::{
     DEFAULT_MAX_AGE_MS, DEFAULT_MAX_ITEMS, RetentionCandidate, RetentionPolicy, select_evictions,
 };
+
+pub use capture::is_ignored_app as source_is_ignored;
