@@ -91,6 +91,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub panel_layout: PanelLayout,
     pub shortcut: String,
+    #[serde(default)]
+    pub screenshot_shortcut: Option<String>,
     pub paused: bool,
     pub max_items: u32,
     pub max_age_days: u32,
@@ -114,6 +116,7 @@ impl Default for AppSettings {
             density: DensityMode::Auto,
             panel_layout: PanelLayout::default(),
             shortcut: orava_platform::default_toggle_shortcut().to_owned(),
+            screenshot_shortcut: None,
             paused: false,
             max_items: 1_000,
             max_age_days: 30,
@@ -413,6 +416,7 @@ pub struct AppState {
     pub sync: SyncRuntime,
     pub data_dir: PathBuf,
     pub shortcut_error: Arc<RwLock<Option<String>>>,
+    pub screenshot_shortcut_error: Arc<RwLock<Option<String>>>,
     pub last_panel_shown_ms: AtomicU64,
     pub(crate) sensitive_previews: SensitivePreviewPolicy,
     pub(crate) image_previews: crate::image_preview::ImagePreviews,
@@ -444,6 +448,7 @@ impl AppState {
             sync,
             data_dir,
             shortcut_error: Arc::new(RwLock::new(None)),
+            screenshot_shortcut_error: Arc::new(RwLock::new(None)),
             last_panel_shown_ms: AtomicU64::new(0),
             sensitive_previews: SensitivePreviewPolicy::new(show_sensitive_previews),
             image_previews: crate::image_preview::ImagePreviews::default(),

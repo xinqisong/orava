@@ -9,6 +9,7 @@ mod codec;
 #[cfg(not(target_os = "windows"))]
 mod fallback;
 pub mod parse;
+pub mod screenshot;
 pub mod tray;
 #[cfg(target_os = "windows")]
 mod windows;

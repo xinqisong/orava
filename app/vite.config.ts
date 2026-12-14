@@ -31,6 +31,8 @@ export default defineConfig({
       input: {
         panel: path.resolve(rootDir, 'windows/panel/index.html'),
         settings: path.resolve(rootDir, 'windows/settings/index.html'),
+        screenshot: path.resolve(rootDir, 'windows/screenshot/index.html'),
+        screenshotPin: path.resolve(rootDir, 'windows/screenshot-pin/index.html'),
       },
     },
   },

@@ -15,6 +15,7 @@ const BLOB_CSP: &str = "default-src 'none'; sandbox";
 enum Resource {
     Blob(ContentHash),
     ClipImage { id: ClipId, token: Option<ClipId> },
+    Screenshot(ClipId),
 }
 
 fn parse_resource(uri: &Uri) -> Option<Resource> {
@@ -32,6 +33,9 @@ fn parse_resource(uri: &Uri) -> Option<Resource> {
     let id = route.next()?;
     match kind {
         "blob" if route.next().is_none() => ContentHash::from_hex(id).map(Resource::Blob),
+        "screenshot" if route.next().is_none() => {
+            ClipId::from_str(id).ok().map(Resource::Screenshot)
+        }
         "clip-image" => {
             let id = ClipId::from_str(id).ok()?;
             let token = match route.next() {
@@ -53,16 +57,16 @@ pub fn handle_request<R: tauri::Runtime>(
     responder: UriSchemeResponder,
 ) {
     let app = ctx.app_handle().clone();
-    let panel = ctx.webview_label() == "panel";
+    let label = ctx.webview_label().to_owned();
     tauri::async_runtime::spawn(async move {
-        let response = resolve_request(&app, panel, req).await;
+        let response = resolve_request(&app, &label, req).await;
         responder.respond(response);
     });
 }
 
 async fn resolve_request<R: tauri::Runtime>(
     app: &AppHandle<R>,
-    panel: bool,
+    label: &str,
     req: Request<Vec<u8>>,
 ) -> Response<Vec<u8>> {
     if req.method() != Method::GET {
@@ -75,8 +79,49 @@ async fn resolve_request<R: tauri::Runtime>(
         return unavailable();
     };
     match resource {
-        Resource::ClipImage { id, token } if panel => clip_image(&state, id, token).await,
+        Resource::Screenshot(token) => {
+            let origin = req
+                .headers()
+                .get(header::ORIGIN)
+                .and_then(|o| o.to_str().ok());
+            let dev_origin = app
+                .config()
+                .build
+                .dev_url
+                .as_ref()
+                .map(|url| url.origin().ascii_serialization());
+            let Some(origin) = origin.filter(|origin| {
+                *origin == "http://tauri.localhost"
+                    || *origin == "https://tauri.localhost"
+                    || *origin == "tauri://localhost"
+                    || (tauri::is_dev() && Some(*origin) == dev_origin.as_deref())
+            }) else {
+                return unavailable();
+            };
+            let preview = app.state::<crate::screenshot::ScreenshotState>();
+            let Some(bytes) = preview.read_image(label, &token.to_string()) else {
+                return unavailable();
+            };
+            let mut response = image_response(bytes.as_ref().to_vec());
+            if let Ok(value) = header::HeaderValue::from_str(origin) {
+                response
+                    .headers_mut()
+                    .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+                response
+                    .headers_mut()
+                    .insert(header::VARY, header::HeaderValue::from_static("Origin"));
+                response.headers_mut().insert(
+                    "cross-origin-resource-policy",
+                    header::HeaderValue::from_static("cross-origin"),
+                );
+            }
+            response
+        }
+        Resource::ClipImage { id, token } if label == "panel" => {
+            clip_image(&state, id, token).await
+        }
         Resource::ClipImage { .. } => unavailable(),
+        Resource::Blob(_) if label.starts_with("screenshot_") => unavailable(),
         Resource::Blob(hash) => {
             // Legacy browser-only paths keep their existing sensitive-image block; sync reads
             // use Store::read_blob independently, not this webview protocol.

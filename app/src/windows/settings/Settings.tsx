@@ -15,8 +15,9 @@ import logoLightUrl from '@/assets/logo.svg'
 import { GlassButton, GlassCard, GlassSwitch, GlassTabs } from '@/components/glass'
 import { BackupSettings } from '@/features/settings/BackupSettings'
 import { GlassMaterialPicker } from '@/features/settings/GlassMaterialPicker'
+import { ScreenshotSettings } from '@/features/settings/ScreenshotSettings'
 import { PanelLayoutPicker } from '@/features/settings/PanelLayoutPicker'
-import { saveShortcutError } from '@/features/settings/shortcut'
+import { saveShortcutError, screenshotShortcutError } from '@/features/settings/shortcut'
 import { ShortcutRecorder } from '@/features/settings/ShortcutRecorder'
 import { SyncSettings } from '@/features/settings/SyncSettings'
 import { cn } from '@/lib/cn'
@@ -144,6 +145,9 @@ export function Settings() {
       try {
         await saveSettings({ ...useSettingsStore.getState().settings, ...patch })
         if (patch.shortcut) setAppInfo((info) => info && { ...info, shortcutError: null })
+        if (patch.screenshotShortcut !== undefined) {
+          setAppInfo((info) => info && { ...info, screenshotShortcutError: null })
+        }
         setFeedback({ kind: 'ok', text: t('toast.saved') })
       } catch (err) {
         const msg =
@@ -157,11 +161,13 @@ export function Settings() {
           kind: 'err',
           text: patch.shortcut
             ? t(saveShortcutError(err))
-            : patch.allowRelay !== undefined
-              ? t('settings.sync.relaySaveError')
-              : patch.showSensitivePreviews !== undefined
-                ? t('settings.privacy.sensitivePreviewSaveError')
-                : msg,
+            : patch.screenshotShortcut !== undefined
+              ? t(screenshotShortcutError(err))
+              : patch.allowRelay !== undefined
+                ? t('settings.sync.relaySaveError')
+                : patch.showSensitivePreviews !== undefined
+                  ? t('settings.privacy.sensitivePreviewSaveError')
+                  : msg,
         })
       } finally {
         setPendingSaves((n) => n - 1)
@@ -359,10 +365,23 @@ export function Settings() {
                     setFeedback(null)
                   }}
                   onApply={(shortcut) => {
-                    void applyPartial({ shortcut })
+                    if (shortcut !== null) void applyPartial({ shortcut })
                   }}
                 />
               </GlassCard>
+              {appInfo?.screenshotSupported ? (
+                <ScreenshotSettings
+                  shortcut={settings.screenshotShortcut ?? null}
+                  shortcutUnavailable={Boolean(appInfo.screenshotShortcutError)}
+                  disabled={!loaded || saving || settings.screenshotShortcut === undefined}
+                  onEdit={() => {
+                    setFeedback(null)
+                  }}
+                  onApply={(screenshotShortcut) => {
+                    void applyPartial({ screenshotShortcut })
+                  }}
+                />
+              ) : null}
               <GlassCard surface="group" className="settings-surface settings-block">
                 <h2>{t('settings.shortcuts.panelKeysTitle')}</h2>
                 <dl className="settings-key-list">

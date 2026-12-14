@@ -115,6 +115,7 @@
       "densityCompact": "Compact"
     },
     "shortcuts": {
+      "oravaConflict": "Another Orava action already uses this shortcut. Choose a different combination.",
       "togglePanel": "Toggle panel",
       "togglePanelDesc": "Choose Record, press {{modifiers}} with a letter, number or function key, then choose Apply.",
       "save": "Apply",
@@ -142,6 +143,25 @@
       "keyCopy": "Copy to clipboard only",
       "keyPin": "Pin / Unpin",
       "keyDelete": "Delete selected clip"
+    },
+    "screenshot": {
+      "title": "Screenshot",
+      "desc": "Select and edit a region on this device. Only “Add to history and sync” uses your existing sync settings.",
+      "start": "Start screenshot",
+      "starting": "Opening screenshot…",
+      "startFailed": "Couldn’t start a screenshot. Try again.",
+      "busy": "A screenshot is already in progress. Finish it or press Esc to cancel.",
+      "unsupported": "Screenshots aren’t supported on this platform yet.",
+      "captureFailed": "Couldn’t capture the current screen. Check that the desktop is available and try again.",
+      "windowFailed": "Couldn’t open the screenshot window. Try again.",
+      "shortcut": "Screenshot shortcut",
+      "shortcutDesc": "Unassigned by default. It won’t take over the clipboard or Windows screenshot shortcut. Record a combination using {{modifiers}}.",
+      "unbound": "Not set",
+      "pending": "Recorded. Choose Apply to activate this shortcut.",
+      "remove": "Remove screenshot shortcut",
+      "unavailable": "This shortcut couldn’t be registered. Retry or choose a different combination.",
+      "conflict": "This shortcut is already in use. Your screenshot shortcut has not changed.",
+      "saveFailed": "Couldn’t save the screenshot shortcut. Nothing changed."
     },
     "privacy": {
       "paused": "Pause recording",

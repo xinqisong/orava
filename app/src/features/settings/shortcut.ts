@@ -51,6 +51,14 @@ export function shortcutFromEvent(event: KeyboardEvent) {
   return { kind: 'ready', value: [...parts, key].join('+') } as const
 }
 
+export function screenshotShortcutError(error: unknown) {
+  const fallback = saveShortcutError(error)
+  if (fallback === 'settings.shortcuts.reserved') return fallback
+  return fallback === 'settings.shortcuts.conflict'
+    ? 'settings.screenshot.conflict'
+    : 'settings.screenshot.saveFailed'
+}
+
 export function saveShortcutError(error: unknown) {
   const kind = typeof error === 'object' && error && 'kind' in error ? error.kind : null
   if (kind === 'invalidArgument') return 'settings.shortcuts.reserved'
