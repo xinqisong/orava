@@ -2,7 +2,7 @@
 set -euo pipefail
 
 version=0.0.1
-source_commit=000331de0a9e814f2fdd04e7497c5e0d6e3b5404
+source_commit=dca6965fc9dd8f6af3b743715778f004cdc1ab65
 target=aarch64-apple-darwin
 identity=io.github.xinqisong.orava.devpreview
 
@@ -19,7 +19,7 @@ while IFS= read -r file; do
     *) printf 'Unexpected difference from the approved base: %s\n' "$file" >&2; exit 1 ;;
   esac
 done < <(git diff --name-only "$source_commit" HEAD)
-git apply --check .github/preview/identity.patch
+git apply --check --exclude="app/src-tauri/src/tray.rs" .github/preview/identity.patch
 
 if [[ "${1:-}" == --validate ]]; then
   printf 'macOS arm64, committed app %s, preview scope confirmed\n' "$source_commit"
@@ -29,9 +29,21 @@ fi
 [[ "$(node -p 'process.arch')" == arm64 ]]
 
 # This modifies only the hosted checkout, never the tracked app files on the experiment branch.
-git apply .github/preview/identity.patch
+git apply --exclude="app/src-tauri/src/tray.rs" .github/preview/identity.patch
 python3 - <<'PY'
 from pathlib import Path
+# Keep the committed tray screenshot guard intact; a new menu item changed
+# the Rust patch context, so reapply only the established preview labels.
+p = Path("app/src-tauri/src/tray.rs")
+s = p.read_text(encoding="utf-8")
+for old, new in (
+    ("打开 Orava", "打开 Orava Dev Preview"),
+    ('"退出 Orava"', '"退出 Orava Dev Preview"'),
+    ('.tooltip("Orava")', '.tooltip("Orava Dev Preview")'),
+):
+    assert s.count(old) == (3 if old == "打开 Orava" else 1), old
+    s = s.replace(old, new)
+p.write_text(s, encoding="utf-8")
 p = Path("app/src/features/settings/BackupSettings.tsx")
 s = p.read_text(encoding="utf-8")
 assert s.count("{msg('intro')}") == 1
@@ -74,7 +86,7 @@ unset APPLE_API_KEY_PATH APPLE_API_KEY APPLE_API_ISSUER APPLE_SIGNING_IDENTITY
 shopt -s nullglob
 dmgs=("$CARGO_TARGET_DIR/$target/debug/bundle/dmg/"*.dmg)
 [[ "${#dmgs[@]}" -eq 1 ]]
-dmg_name="Orava-Dev-Preview-${version}-macOS-arm64.dmg"
+dmg_name="Orava-Dev-Preview-${version}-macOS-arm64-dca6965.dmg"
 dmg="$artifacts/$dmg_name"
 /bin/cp "${dmgs[0]}" "$dmg"
 hdiutil verify "$dmg"
@@ -129,7 +141,7 @@ bytes="$(stat -f %z "$dmg")"
   printf 'app_source=%s\nworkflow_commit=%s\n' "$source_commit" "$GITHUB_SHA"
   printf 'version=%s\nbundle_id=%s\narch=arm64\nformat=dmg\nsigning=ad-hoc\nnotarized=false\napp_launched=false\n' "$version" "$identity"
   printf 'name=%s\nbytes=%s\nsha256=%s\n' "$dmg_name" "$bytes" "$sha"
-  printf 'limitation=Local file backup picker is not implemented on macOS.\n'
+  printf 'limitation=Screen capture and the local backup file picker are not implemented on macOS.\n'
 } > "$artifacts/build-info.txt"
 cat "$artifacts/build-info.txt"
 {
@@ -138,5 +150,5 @@ cat "$artifacts/build-info.txt"
   printf -- '- Package: %s (%s bytes)\n- SHA-256: %s\n' "$dmg_name" "$bytes" "$sha"
   echo '- Disk image mounted read-only and the embedded arm64 app was verified, not launched.'
   echo '- Ad hoc signing only; no Developer ID signature or Apple notarization.'
-  echo '- macOS backup file picker is unavailable in this preview.'
+  echo '- Screen capture and the local backup file picker are unavailable on macOS.'
 } >> "${GITHUB_STEP_SUMMARY:?}"

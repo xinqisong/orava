@@ -13,10 +13,32 @@ use crate::state::{AppSettings, AppState, SETTINGS_KEY};
 
 #[derive(Default)]
 pub(crate) struct Runtime {
-    active: Mutex<Option<Shortcut>>,
+    active: Mutex<Bindings>,
     recording_until: Mutex<Option<Instant>>,
     // 设置页和托盘都能写同一条 SQLite 记录，串行化整个读改写流程。
     pub(crate) writer: tokio::sync::Mutex<()>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Bindings {
+    panel: Option<Shortcut>,
+    screenshot: Option<Shortcut>,
+}
+
+impl Bindings {
+    fn keys(self) -> impl Iterator<Item = Shortcut> {
+        self.panel.into_iter().chain(self.screenshot)
+    }
+
+    fn target(self, chord: Shortcut) -> Option<&'static str> {
+        if self.panel == Some(chord) {
+            Some("panel")
+        } else if self.screenshot == Some(chord) {
+            Some("screenshot")
+        } else {
+            None
+        }
+    }
 }
 
 fn parse(raw: &str) -> Result<Shortcut, IpcError> {
@@ -145,20 +167,27 @@ impl Registry for AppHandle {
         manager
             .on_shortcut(key, |app, chord, event| {
                 let runtime = app.state::<Runtime>();
-                if event.state != ShortcutState::Pressed || runtime.active() != Some(*chord) {
+                if event.state != ShortcutState::Pressed {
                     return;
                 }
+                let Some(target) = runtime.bindings().target(*chord) else {
+                    return;
+                };
                 // 已绑定的组合键在 Windows 上可能不产生 WebView keydown；只向录制窗口回送“当前键”。
                 if runtime.recording(Instant::now())
                     && let Some(window) = app.get_webview_window("settings")
                     && window.is_focused().unwrap_or(false)
                 {
-                    if let Err(error) = window.emit_to("settings", "shortcut_current", ()) {
+                    if let Err(error) = window.emit_to("settings", "shortcut_current", target) {
                         tracing::warn!(%error, "could not notify shortcut recorder");
                     }
                     return;
                 }
-                panel::toggle_panel(app);
+                if target == "screenshot" {
+                    crate::screenshot::launch(app);
+                } else {
+                    panel::toggle_panel(app);
+                }
             })
             .map_err(|error| {
                 tracing::warn!(%error, "global shortcut unavailable");
@@ -175,18 +204,22 @@ impl Registry for AppHandle {
 }
 
 impl Runtime {
-    fn active(&self) -> Option<Shortcut> {
+    fn bindings(&self) -> Bindings {
         *self
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn activate(&self, key: Shortcut) {
+    fn active(&self) -> Option<Shortcut> {
+        self.bindings().panel
+    }
+
+    fn activate(&self, keys: Bindings) {
         *self
             .active
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(key);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = keys;
     }
 
     fn recording(&self, now: Instant) -> bool {
@@ -208,7 +241,10 @@ impl Runtime {
     fn start(&self, registry: &impl Registry, raw: &str) -> Result<(), IpcError> {
         let key = parse(raw)?;
         registry.register(key)?;
-        self.activate(key);
+        self.activate(Bindings {
+            panel: Some(key),
+            ..self.bindings()
+        });
         Ok(())
     }
 
@@ -219,44 +255,88 @@ impl Runtime {
         next: &'a AppSettings,
         mut write: impl FnMut(&'a AppSettings) -> F,
     ) -> Result<(), IpcError> {
-        let current = self.active();
-        // 启动注册失败不能阻止修改外观等其他偏好；原样保存则表示用户在重试。
-        if prev.shortcut == next.shortcut && (current.is_some() || prev != next) {
-            return write(next).await;
+        let current = self.bindings();
+        let retry = prev == next;
+        let panel = if prev.shortcut != next.shortcut || (retry && current.panel.is_none()) {
+            Some(parse(&next.shortcut)?)
+        } else {
+            current.panel
+        };
+        let screenshot = if cfg!(windows)
+            && (prev.screenshot_shortcut != next.screenshot_shortcut
+                || (retry && current.screenshot.is_none()))
+        {
+            next.screenshot_shortcut.as_deref().map(parse).transpose()?
+        } else {
+            current.screenshot
+        };
+        if let Some(raw) = next.screenshot_shortcut.as_deref()
+            && cfg!(windows)
+            && parse(raw)? == parse(&next.shortcut)?
+        {
+            return Err(IpcError::Platform("shortcut in use".into()));
         }
-        let key = parse(&next.shortcut)?;
-        if current == Some(key) {
-            return write(next).await;
-        }
-        registry.register(key)?;
-        if let Err(error) = write(next).await {
-            if let Err(cleanup) = registry.release(key) {
-                tracing::warn!(%cleanup, "candidate shortcut cleanup failed");
+        let next_keys = Bindings { panel, screenshot };
+        let mut acquired = Vec::with_capacity(2);
+        for key in next_keys
+            .keys()
+            .filter(|key| current.target(*key).is_none())
+        {
+            if let Err(error) = registry.register(key) {
+                release_candidates(registry, acquired);
+                return Err(error);
             }
+            acquired.push(key);
+        }
+        if let Err(error) = write(next).await {
+            release_candidates(registry, acquired);
             return Err(error);
         }
-        if let Some(old) = current
-            && let Err(error) = registry.release(old)
+
+        let mut released = Vec::with_capacity(2);
+        for old in current
+            .keys()
+            .filter(|key| next_keys.target(*key).is_none())
         {
-            match write(prev).await {
-                Ok(()) => {
-                    if let Err(cleanup) = registry.release(key) {
-                        tracing::warn!(%cleanup, "candidate shortcut cleanup failed");
+            if let Err(error) = registry.release(old) {
+                if write(prev).await.is_ok() {
+                    let mut restored = current;
+                    for key in released {
+                        if registry.register(key).is_err() {
+                            tracing::error!("previous shortcut could not be restored");
+                            if restored.panel == Some(key) {
+                                restored.panel = None;
+                            }
+                            if restored.screenshot == Some(key) {
+                                restored.screenshot = None;
+                            }
+                        }
                     }
+                    self.activate(restored);
+                    release_candidates(registry, acquired);
                     return Err(error);
                 }
-                Err(rollback) => {
-                    // 回滚也失败：SQLite 已保存候选值，只允许新键回调生效，避免内存与重启后不一致。
-                    tracing::error!(%rollback, "could not restore previous shortcut; kept saved binding");
-                }
+                // Disk still reflects the new settings. A stale system registration is
+                // inert because dispatch checks the live destination table.
+                tracing::error!("could not roll back saved shortcuts after release failure");
+                break;
             }
+            released.push(old);
         }
-        self.activate(key);
+        self.activate(next_keys);
         Ok(())
     }
 }
 
-pub(crate) fn install(app: &AppHandle, raw: &str) {
+fn release_candidates(registry: &impl Registry, candidates: Vec<Shortcut>) {
+    for key in candidates {
+        if let Err(error) = registry.release(key) {
+            tracing::warn!(%error, "candidate shortcut cleanup failed");
+        }
+    }
+}
+
+pub(crate) fn install(app: &AppHandle, raw: &str, screenshot: Option<&str>) {
     app.manage(Runtime::default());
     let handle = app.clone();
     app.listen("shortcut_recording", move |event| {
@@ -271,6 +351,28 @@ pub(crate) fn install(app: &AppHandle, raw: &str) {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error.to_string());
     }
+    if cfg!(windows)
+        && let Some(raw) = screenshot
+        && let Err(error) = install_screenshot(app, raw)
+    {
+        *app.state::<AppState>()
+            .screenshot_shortcut_error
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error.to_string());
+    }
+}
+
+fn install_screenshot(app: &AppHandle, raw: &str) -> Result<(), IpcError> {
+    let runtime = app.state::<Runtime>();
+    let mut bindings = runtime.bindings();
+    let key = parse(raw)?;
+    if bindings.panel == Some(key) {
+        return Err(IpcError::Platform("shortcut in use".into()));
+    }
+    app.register(key)?;
+    bindings.screenshot = Some(key);
+    runtime.activate(bindings);
+    Ok(())
 }
 
 async fn persist(store: &Store, settings: &AppSettings) -> Result<(), IpcError> {
@@ -291,6 +393,12 @@ pub(crate) async fn save_settings(
     runtime
         .save(app, prev, next, |s| persist(&state.store, s))
         .await?;
+    if next.screenshot_shortcut.is_none() || runtime.bindings().screenshot.is_some() {
+        *state
+            .screenshot_shortcut_error
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
     if runtime.active().is_some() {
         *state
             .shortcut_error

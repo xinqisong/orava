@@ -155,7 +155,10 @@ export function useSensitiveClips(refresh: () => Promise<void>) {
       void commands
         .clipsSetSensitive(id, false)
         .then(() => {
-          if (current()) close()
+          if (current()) {
+            if (picture) useClipsStore.getState().applySensitivity(id, false, false)
+            close()
+          }
           void refresh()
         })
         .catch(() => {

@@ -1,0 +1,1 @@
+{"identifier":"screenshot-pin","description":"Only explicitly pinned images may drag their own local window.","platforms":["windows"],"windows":["screenshot_pin_*"],"permissions":["core:window:allow-start-dragging"]}

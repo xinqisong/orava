@@ -16,6 +16,8 @@ pub struct AppInfo {
     pub is_dev: bool,
     pub data_dir: String,
     pub shortcut_error: Option<String>,
+    pub screenshot_shortcut_error: Option<String>,
+    pub screenshot_supported: bool,
 }
 
 /// 返回当前应用名称、版本号、开发态标识、数据目录与热键冲突状态。
@@ -39,5 +41,11 @@ pub async fn app_info(app: AppHandle, state: State<'_, AppState>) -> Result<AppI
         is_dev: crate::is_dev_build(),
         data_dir: state.data_dir.display().to_string(),
         shortcut_error,
+        screenshot_shortcut_error: state
+            .screenshot_shortcut_error
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+        screenshot_supported: cfg!(windows),
     })
 }

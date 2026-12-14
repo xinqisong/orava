@@ -372,6 +372,47 @@
 
 /* 材质独立于明暗主题。两扇窗口使用同一层着色，卡片保留实底。 */
 :root {
+  /* Lightweight capture and pin chrome. Annotations use stable, theme-independent inks. */
+  --capture-bg: #171719;
+  --capture-surface: var(--surface-card);
+  --capture-hover: var(--surface-control);
+  --capture-selected: var(--accent-soft);
+  --capture-rim: color-mix(in srgb, var(--text-primary) 13%, transparent);
+  --capture-ink: var(--text-primary);
+  --capture-muted: var(--text-secondary);
+  --capture-focus: var(--accent);
+  --capture-primary: var(--accent);
+  --capture-primary-ink: var(--accent-fg);
+  --capture-dim: rgb(15 18 22 / 0.46);
+  --capture-shadow: 0 8px 24px rgb(20 18 19 / 0.17), 0 2px 5px rgb(20 18 19 / 0.1);
+  --capture-red: #ed503b;
+  --capture-blue: #287be2;
+  --capture-gold: #f7ad14;
+  --capture-green: #149c6d;
+  --capture-white: #fff;
+  --capture-cover: #101218;
+  --capture-info: rgb(30 30 32 / 0.96);
+  --capture-info-rim: rgb(255 255 255 / 0.22);
+  --capture-outline: #f1824c;
+  --capture-handle: #bb4e20;
+  --capture-fine-shadow: 0 1px 4px rgb(10 10 15 / 0.24);
+  --capture-radius: 12px;
+  --capture-inset: 4px;
+  --capture-stroke: 1px;
+  --capture-button-r: calc(var(--capture-radius) - var(--capture-inset) - var(--capture-stroke));
+  --capture-step: 2px;
+  --capture-button: 32px;
+  --capture-icon: 18px;
+  --capture-handle-size: 8px;
+  --capture-dot: 16px;
+  --capture-badge: 24px;
+  --capture-safe: 8px;
+  --capture-panel-gap: 10px;
+  --capture-tip-limit: 26ch;
+  --capture-slider-track: 4px;
+  --capture-slider-thumb: 14px;
+  --capture-slider-length: 76px;
+
   --panel-glass: var(--glass-frosted);
   --lg-solid: var(--lg-solid-frost);
   --lg-surface-shadow: var(--lg-solid-shadow);

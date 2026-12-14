@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from 'react'
+import { memo, useCallback, useLayoutEffect, useMemo, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { GlassSelect, GlassTabs } from '@/components/glass'
@@ -7,24 +7,27 @@ import { FILTER_ORDER, useQueryStore } from '@/stores/query'
 
 const checkedRadio = '[role="radio"][aria-checked="true"]'
 
-function updateEdges(rail: HTMLElement) {
-  rail.toggleAttribute('data-overflow-start', rail.scrollLeft > 0)
-  rail.toggleAttribute(
-    'data-overflow-end',
-    Math.round(rail.scrollLeft) + rail.clientWidth < rail.scrollWidth,
-  )
-}
-
-// 只滚动筛选轨，不用 scrollIntoView 牵动外壳或下方的卡片条。
-function reveal(rail: HTMLElement, animate: boolean) {
-  const selected = rail.querySelector<HTMLElement>(checkedRadio)
-  if (!selected) return
-  const inset = Number.parseFloat(getComputedStyle(rail).scrollPaddingInlineStart)
-  const start = selected.offsetLeft - inset
-  const end = selected.offsetLeft + selected.offsetWidth + inset
-  const left = Math.min(start, Math.max(rail.scrollLeft, end - rail.clientWidth))
-  const smooth = animate && !window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  rail.scrollTo({ left, behavior: smooth ? 'smooth' : 'auto' })
+function syncRail(rail: HTMLElement, reveal: boolean) {
+  const width = rail.clientWidth
+  const max = rail.scrollWidth - width
+  let left = rail.scrollLeft
+  if (reveal && width > 0 && max > 0) {
+    const selected = rail.querySelector<HTMLElement>(checkedRadio)
+    if (selected) {
+      const inset = Number.parseFloat(getComputedStyle(rail).scrollPaddingInlineStart) || 0
+      const gutter = Math.min(inset, Math.max(0, (width - selected.offsetWidth) / 2))
+      const start = selected.offsetLeft - gutter
+      const end = selected.offsetLeft + selected.offsetWidth + gutter
+      const next = Math.min(max, Math.max(0, Math.min(start, Math.max(left, end - width))))
+      if (Math.abs(left - next) >= 1) {
+        // 只补当前裁掉的部分，镜片仍由原版 Tabs 滑行。不再额外启动一段原生平滑滚动。
+        rail.scrollLeft = next
+        left = rail.scrollLeft
+      }
+    }
+  }
+  rail.toggleAttribute('data-overflow-start', left >= 1)
+  rail.toggleAttribute('data-overflow-end', Math.round(left) < max)
 }
 
 // 两种布局共享同一个筛选值、顺序与快捷键，不在换布局或重新呼出时重置。
@@ -32,15 +35,18 @@ function useKindChoice() {
   const { t } = useTranslation()
   const value = useQueryStore((s) => s.filter)
   const setFilter = useQueryStore((s) => s.setFilter)
-  return {
-    label: t('search.filter'),
-    value,
-    items: FILTER_ORDER.map((item) => ({ value: item, label: t(`kind.${item}`) })),
-    onChange: (next: string) => {
+  const items = useMemo(
+    () => FILTER_ORDER.map((item) => ({ value: item, label: t(`kind.${item}`) })),
+    [t],
+  )
+  const onChange = useCallback(
+    (next: string) => {
       const key = FILTER_ORDER.find((name) => name === next)
       if (key) setFilter(key)
     },
-  }
+    [setFilter],
+  )
+  return { label: t('search.filter'), value, items, onChange }
 }
 
 export function KindSelect({ onPick }: { onPick: () => void }) {
@@ -74,7 +80,7 @@ export function KindSelect({ onPick }: { onPick: () => void }) {
   )
 }
 
-export function KindFilter() {
+export const KindFilter = memo(function KindFilter() {
   const { i18n } = useTranslation()
   const choice = useKindChoice()
   const railRef = useRef<HTMLDivElement>(null)
@@ -86,8 +92,7 @@ export function KindFilter() {
     if (!rail || !track) return
 
     const observer = new ResizeObserver(() => {
-      reveal(rail, false)
-      updateEdges(rail)
+      syncRail(rail, true)
     })
     observer.observe(rail)
     observer.observe(track)
@@ -103,7 +108,7 @@ export function KindFilter() {
     if (rail.contains(document.activeElement)) {
       rail.querySelector<HTMLElement>(checkedRadio)?.focus({ preventScroll: true })
     }
-    reveal(rail, true)
+    syncRail(rail, true)
   }, [choice.value])
 
   return (
@@ -119,7 +124,7 @@ export function KindFilter() {
         if (edge) choice.onChange(edge)
       }}
       onScroll={(event) => {
-        updateEdges(event.currentTarget)
+        syncRail(event.currentTarget, false)
       }}
       onWheel={(event) => {
         if (event.ctrlKey || event.shiftKey || Math.abs(event.deltaX) >= Math.abs(event.deltaY))
@@ -134,4 +139,4 @@ export function KindFilter() {
       </div>
     </div>
   )
-}
+})
