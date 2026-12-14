@@ -6,8 +6,8 @@ source_commit=000331de0a9e814f2fdd04e7497c5e0d6e3b5404
 target=aarch64-apple-darwin
 identity=io.github.xinqisong.orava.devpreview
 
-[[ "${{GITHUB_ACTIONS:-}" == true && "${{RUNNER_OS:-}" == macOS && "${{RUNNER_ARCH:-}" == ARM64 ]]
-[[ "${{GITHUB_REF:-}" == refs/heads/ci/macos-dmg-preview ]]
+[[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_OS:-}" == macOS && "${RUNNER_ARCH:-}" == ARM64 ]]
+[[ "${GITHUB_REF:-}" == refs/heads/ci/macos-dmg-preview ]]
 [[ "$(uname -m)" == arm64 ]]
 [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
 git merge-base --is-ancestor "$source_commit" HEAD
@@ -21,7 +21,7 @@ while IFS= read -r file; do
 done < <(git diff --name-only "$source_commit" HEAD)
 git apply --check .github/preview/identity.patch
 
-if [[ "${{1:-}" == --validate ]]; then
+if [[ "${1:-}" == --validate ]]; then
   printf 'macOS arm64, committed app %s, preview scope confirmed\n' "$source_commit"
   exit
 fi
@@ -42,7 +42,7 @@ s = s.replace("{msg('intro')}", "{msg('errors.unsupported')}").replace(
 p.write_text(s, encoding="utf-8")
 PY
 
-temp="${{RUNNER_TEMP:?}"
+temp="${RUNNER_TEMP:?}"
 export CARGO_TARGET_DIR="$temp/orava-macos-preview-target"
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=true
 export CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=3 CI=true
@@ -73,10 +73,10 @@ unset APPLE_API_KEY_PATH APPLE_API_KEY APPLE_API_ISSUER APPLE_SIGNING_IDENTITY
 
 shopt -s nullglob
 dmgs=("$CARGO_TARGET_DIR/$target/debug/bundle/dmg/"*.dmg)
-[[ "${{#dmgs[@]}" -eq 1 ]]
-dmg_name="Orava-Dev-Preview-${{version}-macOS-arm64.dmg"
+[[ "${#dmgs[@]}" -eq 1 ]]
+dmg_name="Orava-Dev-Preview-${version}-macOS-arm64.dmg"
 dmg="$artifacts/$dmg_name"
-/bin/cp "${{dmgs[0]}" "$dmg"
+/bin/cp "${dmgs[0]}" "$dmg"
 hdiutil verify "$dmg"
 mount="$(mktemp -d "$temp/orava-preview-mount.XXXXXX")"
 mounted=false
@@ -88,8 +88,8 @@ trap cleanup EXIT
 hdiutil attach "$dmg" -readonly -nobrowse -noautoopen -mountpoint "$mount"
 mounted=true
 apps=("$mount/"*.app)
-[[ "${{#apps[@]}" -eq 1 ]]
-app="${{apps[0]}"
+[[ "${#apps[@]}" -eq 1 ]]
+app="${apps[0]}"
 [[ "$(basename "$app")" == 'Orava Dev Preview.app' ]]
 plist="$app/Contents/Info.plist"
 plist_value() { /usr/libexec/PlistBuddy -c "Print :$1" "$plist"; }
@@ -139,4 +139,4 @@ cat "$artifacts/build-info.txt"
   echo '- Disk image mounted read-only and the embedded arm64 app was verified, not launched.'
   echo '- Ad hoc signing only; no Developer ID signature or Apple notarization.'
   echo '- macOS backup file picker is unavailable in this preview.'
-} >> "${{GITHUB_STEP_SUMMARY:?}"
+} >> "${GITHUB_STEP_SUMMARY:?}"

@@ -55,7 +55,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Orava-Dev-Preview-0.0.1-macOS-arm64-DMG
-          path: ${{{ runner.temp }}/orava-macos-preview-artifact
+          path: ${{ runner.temp }}/orava-macos-preview-artifact
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
