@@ -564,13 +564,16 @@ impl SyncEngine {
         field: MetaField,
         value: Vec<u8>,
         hlc: Hlc,
-    ) -> Result<OpEnvelope, SyncError> {
+    ) -> Result<Option<OpEnvelope>, SyncError> {
+        if self.inner.store.is_local_restore(clip_id).await? {
+            return Ok(None);
+        }
         let op = Op::MetaSet {
             clip_id,
             field,
             value,
         };
-        self.append_and_broadcast_local_op(hlc, op).await
+        self.append_and_broadcast_local_op(hlc, op).await.map(Some)
     }
 
     /// 配对成功后，由已信任本机签名并写入一条 `DeviceAdded` 成员 Op（随同步传播给组内其他设备）。

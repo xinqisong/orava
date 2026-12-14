@@ -7,8 +7,7 @@ import { useSelectionStore } from '@/stores/selection'
 
 interface UseClipKeyboardOptions {
   list: boolean
-  privateOpen: boolean
-  onPrivateEscape: () => void
+  sensitiveDialogOpen: boolean
   searchInputRef: RefObject<HTMLInputElement | null>
   onPaste: (id: string, plainTextOnly: boolean) => void
   onCopy: (id: string) => void
@@ -20,8 +19,7 @@ interface UseClipKeyboardOptions {
 /** 面板内完整键盘导航（严格遵循 docs/ui-design.md §7.2 与输入法组合输入安全规则）。 */
 export function useClipKeyboard({
   list,
-  privateOpen,
-  onPrivateEscape,
+  sensitiveDialogOpen,
   searchInputRef,
   onPaste,
   onCopy,
@@ -52,19 +50,23 @@ export function useClipKeyboard({
             return
         }
       }
-      if (privateOpen || target?.closest('.panel-private-inbox, .panel-private-toggle')) {
-        if (event.key === 'Escape' && privateOpen && !target?.closest('[data-glass-popup]')) {
-          if (
-            document.querySelector('.panel-private-select [aria-expanded="true"]') ||
-            (CSS.supports('selector(select:open)') &&
-              target?.matches('.panel-private-select select:open'))
-          )
-            return
+      // Native modal owns Escape, Tab, Space and Enter; never pass any shortcut into history.
+      if (sensitiveDialogOpen || document.querySelector('[data-orava-dialog]')) return
+      const inTimeline = target?.closest('.clip-timeline')
+      if (event.key === 'F7' || (inTimeline && event.key === 'Escape')) {
+        const next = inTimeline
+          ? document.getElementById('clip-history')
+          : document.querySelector<HTMLElement>(
+              '.clip-timeline:not([hidden]) [role="slider"][aria-disabled="false"], .clip-timeline:not([hidden]) button',
+            )
+        if (next instanceof HTMLElement) {
           event.preventDefault()
-          onPrivateEscape()
+          next.focus({ preventScroll: true })
         }
         return
       }
+      if (inTimeline) return
+      if (event.key === 'Tab' && target?.closest('.clip-actions, .clip-sensitive-view')) return
       if (
         (target?.closest('button, [role="button"], [role="radio"]') &&
           (event.key === 'Enter' || event.key === ' ')) ||
@@ -77,6 +79,17 @@ export function useClipKeyboard({
       const ids = useClipsStore.getState().ids
       const activeIndex = useSelectionStore.getState().activeIndex
       const activeId = ids[activeIndex]
+
+      if (event.key === 'F6' && activeId) {
+        const button = document
+          .getElementById('clip-option-' + String(activeIndex))
+          ?.parentElement?.querySelector<HTMLElement>('[data-sensitive-action]')
+        if (button) {
+          event.preventDefault()
+          button.focus({ preventScroll: true })
+          return
+        }
+      }
 
       if (mod && event.key.toLowerCase() === 'f') {
         event.preventDefault()
@@ -116,6 +129,7 @@ export function useClipKeyboard({
       }
 
       if (event.key === 'Enter' && activeId) {
+        if (event.repeat && useClipsStore.getState().byId[activeId]?.sensitive) return
         event.preventDefault()
         onPaste(activeId, event.shiftKey)
         return
@@ -179,7 +193,6 @@ export function useClipKeyboard({
     onPaste,
     onTogglePin,
     searchInputRef,
-    privateOpen,
-    onPrivateEscape,
+    sensitiveDialogOpen,
   ])
 }

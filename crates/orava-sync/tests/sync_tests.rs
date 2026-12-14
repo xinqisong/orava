@@ -1001,3 +1001,50 @@ async fn qa_reconnect_ack_cannot_be_overwritten_by_older_failed_dial() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn restored_clip_never_records_future_pin_touch_or_delete() {
+    let fixture = tempfile::tempdir().unwrap();
+    let local = DeviceIdentity::generate();
+    let store = Store::open(fixture.path()).unwrap();
+    let engine = SyncEngine::new(
+        local,
+        "test",
+        "test",
+        store.clone(),
+        Arc::new(Mutex::new(HlcClock::default())),
+        SyncConfig::default(),
+    );
+    store
+        .backup_restore(
+            vec![orava_store::BackupEntry {
+                captured_ms: 1000,
+                pinned: false,
+                format: orava_store::BackupFormat::Text,
+                data: b"fixture replay only".to_vec(),
+            }],
+            engine.local_id(),
+        )
+        .await
+        .unwrap();
+    let id = store
+        .page(PageQuery {
+            limit: 10,
+            ..PageQuery::default()
+        })
+        .await
+        .unwrap()
+        .items[0]
+        .id;
+    let hlc = orava_core::Hlc::new(2000, 0).unwrap();
+    for field in [MetaField::Pinned, MetaField::Touched, MetaField::Deleted] {
+        assert!(
+            engine
+                .record_local_meta(id, field, vec![1], hlc)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(store.version_vector().await.unwrap().is_empty());
+}

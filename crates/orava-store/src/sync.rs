@@ -223,7 +223,7 @@ pub(crate) fn exec_apply_remote_op(
             let existing: Option<ClipSummary> = tx
                 .query_row(
                     "SELECT c.id, c.kind, c.preview_text, c.source_app, c.created_hlc, c.sort_hlc, c.total_size,
-                            CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned
+                            CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned, c.sensitive
                      FROM classified_clips c
                      LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
                      LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
@@ -338,6 +338,7 @@ pub(crate) fn exec_apply_remote_op(
                         sort_hlc,
                         total_size,
                         pinned,
+                        sensitive: false,
                     },
                     missing_blobs,
                 }

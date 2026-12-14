@@ -1,9 +1,12 @@
 //! Orava Tauri 应用组装层：注册插件、自定义协议、Command、托盘、全局热键、后台捕获与 P2P 同步。
 
+mod backup_crypto;
+mod backup_format;
 pub mod capture;
 mod commands;
 pub mod error;
 mod hotkey;
+mod image_preview;
 mod logging;
 mod panel;
 mod paths;
@@ -36,6 +39,10 @@ fn specta_builder() -> Builder<tauri::Wry> {
         commands::clips::clips_page,
         commands::clips::clips_search,
         commands::clips::clips_get,
+        commands::clips::clips_set_sensitive,
+        commands::clips::clips_reveal_sensitive,
+        commands::clips::clips_reveal_sensitive_image,
+        commands::clips::clips_cancel_sensitive_image,
         commands::clips::clips_copy,
         commands::clips::clips_paste,
         commands::clips::clips_delete,
@@ -45,6 +52,11 @@ fn specta_builder() -> Builder<tauri::Wry> {
         commands::panel::panel_show,
         commands::panel::panel_fit,
         commands::panel::settings_open,
+        commands::backup::backup_export,
+        commands::backup::backup_choose_restore,
+        commands::backup::backup_preview,
+        commands::backup::backup_restore,
+        commands::backup::backup_cancel,
         commands::settings::settings_get,
         commands::settings::settings_set,
         commands::settings::storage_stats,
@@ -54,13 +66,6 @@ fn specta_builder() -> Builder<tauri::Wry> {
         commands::sync::sync_set_device_mode,
         commands::sync::sync_remove_device,
         commands::sync::sync_now,
-        commands::manual_sensitive::manual_sensitive_begin,
-        commands::manual_sensitive::manual_sensitive_prepare,
-        commands::manual_sensitive::manual_sensitive_confirm,
-        commands::manual_sensitive::manual_sensitive_inbox,
-        commands::manual_sensitive::manual_sensitive_copy,
-        commands::manual_sensitive::manual_sensitive_discard,
-        commands::manual_sensitive::manual_sensitive_cancel,
     ])
 }
 
@@ -71,11 +76,17 @@ pub fn run() -> Result<()> {
 
     tauri::Builder::default()
         .manage(panel::PanelWidth::default())
+        .manage(commands::backup::BackupBroker::default())
+        .on_window_event(|window, event| {
+            if window.label() == "settings" && matches!(event, tauri::WindowEvent::Destroyed) {
+                window.state::<commands::backup::BackupBroker>().clear();
+            }
+        })
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             panel::show_panel(app);
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .register_uri_scheme_protocol("orava", protocol::handle_request)
+        .register_asynchronous_uri_scheme_protocol("orava", protocol::handle_request)
         .invoke_handler(specta.invoke_handler())
         .setup(move |app| {
             specta

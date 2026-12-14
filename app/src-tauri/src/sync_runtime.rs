@@ -21,7 +21,6 @@ pub struct SyncRuntime {
     pub engine: SyncEngine,
     transport: Arc<RwLock<ActiveTransport>>,
     failed_start: Arc<RwLock<Option<SyncPermit>>>,
-    pub(crate) private: crate::commands::manual_sensitive::PrivateTransfers,
     pub group_key: Arc<RwLock<GroupKey>>,
     pub is_dev: bool,
 }
@@ -42,8 +41,6 @@ impl SyncRuntime {
         is_dev: bool,
     ) -> Self {
         let allow_relay = settings.read().is_ok_and(|s| s.allow_relay);
-        let private = crate::commands::manual_sensitive::PrivateTransfers::default();
-        let receive_private = private.receiver(app.clone(), store.clone(), settings);
         let device_name = detect_device_name(is_dev);
         let platform = orava_platform::platform_name();
         let secret_bytes = identity.secret_bytes();
@@ -63,8 +60,6 @@ impl SyncRuntime {
         let group_key_lock = Arc::new(RwLock::new(group_key));
 
         // 1. 订阅同步事件：刷新前端列表、触发通用剪贴板防回环写回
-        let private_events = private.clone();
-        let ev_store = store.clone();
         let mut events_rx = engine.subscribe_events();
         let ev_app = app.clone();
         let ev_capture_ctx = Arc::clone(&capture_ctx);
@@ -76,7 +71,7 @@ impl SyncRuntime {
                         let _ = ev_app.emit(
                             "clips_changed",
                             ClipsChangedEvent {
-                                summary: summary.into(),
+                                id: summary.id.to_string(),
                                 deduped: merged,
                             },
                         );
@@ -113,9 +108,7 @@ impl SyncRuntime {
                         // 防回环登记和写回在同一许可内；已排队的旧事件不能跨过关停边界。
                         let ctx = Arc::clone(&ev_capture_ctx);
                         let cb = Arc::clone(&ev_clipboard);
-                        let own_private_state = private_events.clone();
                         let _ = tokio::task::spawn_blocking(move || {
-                            own_private_state.while_no_private_draft(|| {
                             let _ = permit.if_current(|| {
                                 let now_ms = current_unix_ms();
                                 {
@@ -131,12 +124,10 @@ impl SyncRuntime {
                                     tracing::warn!(error = %err, "universal clipboard write-back failed");
                                 }
                             });
-                            });
                         })
                         .await;
                     }
                     Ok(SyncEvent::DeviceListChanged) => {
-                        private_events.reconcile_peers(&ev_app, &ev_store).await;
                         let _ = ev_app.emit("sync_changed", ());
                     }
                     Ok(
@@ -147,7 +138,6 @@ impl SyncRuntime {
                         let _ = ev_app.emit("sync_changed", ());
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        private_events.reconcile_peers(&ev_app, &ev_store).await;
                         let _ = ev_app.emit("sync_changed", ());
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -169,11 +159,11 @@ impl SyncRuntime {
             loop {
                 let enabled = sync_switch.borrow_and_update().enabled;
                 if enabled && let Ok(permit) = net_engine.sync_permit() {
-                    let bind = IrohTransport::bind_private_guarded(
+                    let bind = IrohTransport::bind_guarded(
                         secret_bytes,
+                        permit.allow_relay(),
                         Arc::clone(&blob_reader),
                         permit.clone(),
-                        receive_private.clone(),
                     );
                     match permit.run(bind).await {
                         Ok(Ok(transport)) => {
@@ -228,7 +218,6 @@ impl SyncRuntime {
             engine,
             transport: transport_slot,
             failed_start,
-            private,
             group_key: group_key_lock,
             is_dev,
         }

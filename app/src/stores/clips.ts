@@ -6,10 +6,14 @@ import {
   commands,
   type PageCursorDto,
 } from '@/lib/ipc'
+import { useSelectionStore } from '@/stores/selection'
+import { useSettingsStore } from '@/stores/settings'
+
+type Summary = ClipSummaryDto_Serialize
 
 interface ClipsState {
   ids: string[]
-  byId: Record<string, ClipSummaryDto_Serialize | undefined>
+  byId: Record<string, Summary | undefined>
   nextCursor: PageCursorDto | null
   loading: boolean
   loadingMore: boolean
@@ -18,18 +22,33 @@ interface ClipsState {
     query: string
     kind: ClipKindDto | null
     pinnedOnly: boolean
+    keepSelection?: boolean
   }) => Promise<void>
   loadMore: (params: { kind: ClipKindDto | null; pinnedOnly: boolean }) => Promise<void>
-  applyChanged: (
-    summary: ClipSummaryDto_Serialize,
-    filter: { query: string; kind: ClipKindDto | null; pinnedOnly: boolean },
-  ) => void
+  applyPreviewPolicy: (show: boolean) => void
   applyUpdated: (id: string, pinned: boolean, pinnedOnly: boolean) => void
   applyRemoved: (id: string) => void
+  applySensitivity: (id: string, sensitive: boolean, searching: boolean) => void
+  beginMask: (id: string, searching: boolean) => void
+  endMask: (id: string) => void
   clearAll: () => void
 }
 
 let activeRequestSeq = 0
+const masksInFlight = new Set<string>()
+
+function maskedSummary(clip: Summary): Summary {
+  return { ...clip, sensitive: true, previewText: '', sourceApp: null }
+}
+
+function allowPreviews() {
+  return useSettingsStore.getState().settings.showSensitivePreviews === true
+}
+
+function cleanSummary(clip: Summary, show: boolean): Summary {
+  if (masksInFlight.has(clip.id) || (clip.sensitive && !show)) return maskedSummary(clip)
+  return clip.sensitive ? { ...clip, sourceApp: null } : clip
+}
 
 function errorToMessage(err: unknown): string {
   if (
@@ -51,107 +70,85 @@ export const useClipsStore = create<ClipsState>((set, get) => ({
   loadingMore: false,
   error: null,
 
-  refresh: async ({ query, kind, pinnedOnly }) => {
-    const reqId = ++activeRequestSeq
+  refresh: async ({ query, kind, pinnedOnly, keepSelection }) => {
+    const seq = ++activeRequestSeq
+    const requestedPreview = allowPreviews()
     const hasExisting = get().ids.length > 0
-    if (!hasExisting) {
-      set({ loading: true, error: null })
-    } else {
-      set({ error: null })
-    }
-
+    set({ loading: !hasExisting, loadingMore: false, nextCursor: null, error: null })
     try {
       const trimmed = query.trim()
-      if (trimmed.length > 0) {
-        const items = await commands.clipsSearch(trimmed, kind, pinnedOnly, 80)
-        if (reqId !== activeRequestSeq) {
-          return
-        }
-        const byId: Record<string, ClipSummaryDto_Serialize> = {}
-        const ids: string[] = []
-        for (const item of items) {
-          byId[item.id] = item
-          ids.push(item.id)
-        }
-        set({ ids, byId, nextCursor: null, loading: false, error: null })
-      } else {
-        const page = await commands.clipsPage(null, 40, kind, pinnedOnly)
-        if (reqId !== activeRequestSeq) {
-          return
-        }
-        const byId: Record<string, ClipSummaryDto_Serialize> = {}
-        const ids: string[] = []
-        for (const item of page.items) {
-          byId[item.id] = item
-          ids.push(item.id)
-        }
-        set({ ids, byId, nextCursor: page.nextCursor, loading: false, error: null })
+      const { items, nextCursor } = trimmed
+        ? { items: await commands.clipsSearch(trimmed, kind, pinnedOnly, 80), nextCursor: null }
+        : await commands.clipsPage(null, 40, kind, pinnedOnly)
+      if (seq !== activeRequestSeq) return
+      const selection = useSelectionStore.getState()
+      const previouslyActive = keepSelection ? get().ids[selection.activeIndex] : undefined
+      const show = requestedPreview && allowPreviews()
+      const byId: Record<string, Summary> = {}
+      const ids: string[] = []
+      for (const item of items) {
+        const clean = cleanSummary(item, show)
+        if (trimmed && clean.sensitive) continue
+        byId[item.id] = clean
+        ids.push(item.id)
+      }
+      set({ ids, byId, nextCursor, loading: false, error: null })
+      if (previouslyActive) {
+        const index = ids.indexOf(previouslyActive)
+        if (index !== -1) selection.setActiveIndex(index)
       }
     } catch (err) {
-      if (reqId !== activeRequestSeq) {
-        return
+      if (seq === activeRequestSeq) {
+        set({ loading: false, error: errorToMessage(err) })
       }
-      set({ loading: false, error: errorToMessage(err) })
     }
   },
 
   loadMore: async ({ kind, pinnedOnly }) => {
     const { nextCursor, loadingMore } = get()
-    if (!nextCursor || loadingMore) {
-      return
-    }
+    if (!nextCursor || loadingMore) return
+    const seq = activeRequestSeq
+    const requestedPreview = allowPreviews()
     set({ loadingMore: true })
     try {
       const page = await commands.clipsPage(nextCursor, 40, kind, pinnedOnly)
+      if (seq !== activeRequestSeq) return
+      const show = requestedPreview && allowPreviews()
       set((state) => {
         const byId = { ...state.byId }
         const ids = [...state.ids]
         for (const item of page.items) {
           if (!(item.id in byId)) {
             ids.push(item.id)
+            byId[item.id] = cleanSummary(item, show)
           }
-          byId[item.id] = item
         }
-        return {
-          ids,
-          byId,
-          nextCursor: page.nextCursor,
-          loadingMore: false,
-        }
+        return { ids, byId, nextCursor: page.nextCursor, loadingMore: false }
       })
     } catch {
-      set({ loadingMore: false })
+      if (seq === activeRequestSeq) set({ loadingMore: false })
     }
   },
 
-  applyChanged: (summary, filter) => {
-    const matchesKind = !filter.kind || summary.kind === filter.kind
-    const matchesPinned = !filter.pinnedOnly || summary.pinned
-    const trimmed = filter.query.trim().toLowerCase()
-    const matchesQuery =
-      trimmed.length === 0 ||
-      summary.previewText.toLowerCase().includes(trimmed) ||
-      (summary.sourceApp?.toLowerCase().includes(trimmed) ?? false)
-
-    if (!matchesKind || !matchesPinned || !matchesQuery) {
-      return
-    }
-
+  applyPreviewPolicy: (show) => {
+    // Invalidate every outstanding page on either change; turning OFF erases cached values now.
+    activeRequestSeq += 1
     set((state) => {
-      const filtered = state.ids.filter((id) => id !== summary.id)
-      return {
-        ids: [summary.id, ...filtered],
-        byId: { ...state.byId, [summary.id]: summary },
-      }
+      if (show) return { loadingMore: false, nextCursor: null }
+      const byId = Object.fromEntries(
+        Object.entries(state.byId).map(([id, clip]) => [
+          id,
+          clip?.sensitive ? maskedSummary(clip) : clip,
+        ]),
+      )
+      return { byId, loadingMore: false, nextCursor: null }
     })
   },
 
   applyUpdated: (id, pinned, pinnedOnly) => {
     set((state) => {
       const existing = state.byId[id]
-      if (!existing) {
-        return state
-      }
+      if (!existing) return state
       const nextById = { ...state.byId, [id]: { ...existing, pinned } }
       const nextIds = pinnedOnly && !pinned ? state.ids.filter((x) => x !== id) : state.ids
       return { ids: nextIds, byId: nextById }
@@ -160,18 +157,39 @@ export const useClipsStore = create<ClipsState>((set, get) => ({
 
   applyRemoved: (id) => {
     set((state) => {
-      if (!(id in state.byId)) {
-        return state
-      }
+      if (!(id in state.byId)) return state
       const rest = Object.fromEntries(Object.entries(state.byId).filter(([k]) => k !== id))
+      return { ids: state.ids.filter((x) => x !== id), byId: rest }
+    })
+  },
+
+  applySensitivity: (id, sensitive, searching) => {
+    // Invalidate both the ordinary query and pagination. A response from before the
+    // mark must not restore a sensitive preview, even if it resolves much later.
+    activeRequestSeq += 1
+    if (searching && sensitive) get().applyRemoved(id)
+    set((state) => {
+      const existing = state.byId[id]
       return {
-        ids: state.ids.filter((x) => x !== id),
-        byId: rest,
+        loadingMore: false,
+        byId: sensitive && existing ? { ...state.byId, [id]: maskedSummary(existing) } : state.byId,
       }
     })
   },
 
+  beginMask: (id, searching) => {
+    masksInFlight.add(id)
+    get().applySensitivity(id, true, searching)
+  },
+
+  endMask: (id) => {
+    activeRequestSeq += 1
+    masksInFlight.delete(id)
+    set({ loadingMore: false })
+  },
+
   clearAll: () => {
-    set({ ids: [], byId: {}, nextCursor: null })
+    activeRequestSeq += 1
+    set({ ids: [], byId: {}, nextCursor: null, loading: false, loadingMore: false })
   },
 }))

@@ -140,7 +140,7 @@ pub fn spawn_capture_loop(
             async_rx,
             move |inserted| {
                 let payload = ClipsChangedEvent {
-                    summary: inserted.summary.into(),
+                    id: inserted.summary.id.to_string(),
                     deduped: inserted.deduped,
                 };
                 if let Err(err) = app.emit("clips_changed", payload) {

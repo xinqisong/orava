@@ -625,138 +625,55 @@
   }
 }
 
-/* Private transfer occupies the history area, without adding artificial cards or widening the window. */
-.orava-panel[data-private-open='true'] .panel-toolbar {
-  display: none;
+/* Locally masked cards use geometry already reserved by their regular variants. */
+.clip-front[data-can-mask='true']:is(:hover, :focus-within) .clip-head {
+  padding-inline-end: calc(4 * var(--panel-action) + var(--space-1));
 }
 
-.panel-private-toggle {
-  position: relative;
-  --lg-button-h: var(--lg-field-h);
+.clip-list .clip-front[data-can-mask='true']:is(:hover, :focus-within) .clip-row-end {
+  min-width: calc(4 * var(--panel-action));
 }
 
-.panel-private-dot {
+.clip-front .lg-button.clip-sensitive-view {
   position: absolute;
-  inset-block-start: var(--space-1);
-  inset-inline-end: var(--space-1);
-  width: var(--space-2);
-  height: var(--space-2);
-  border: var(--panel-stroke) solid var(--lg-paper);
-  border-radius: var(--radius-pill);
-  background: var(--lg-selected);
-  pointer-events: none;
-}
-
-.panel-private-body {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: var(--space-2);
-  width: 100%;
-  min-width: 0;
-  max-height: calc(100vh - 2 * (var(--panel-gutter) + var(--space-3) + var(--panel-stroke)));
-  overflow: auto;
-  overflow-wrap: anywhere;
-  padding: var(--space-3);
-  color: var(--lg-ink);
-}
-
-.panel-private-body:focus {
-  outline: none;
-}
-
-.panel-private-body h2 {
-  font-size: var(--text-md);
-  font-weight: var(--weight-lg);
-}
-
-.panel-private-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-  max-width: 100%;
-}
-
-.panel-private-note {
-  color: var(--lg-muted);
-  font-size: var(--text-sm);
-  line-height: var(--leading-sm);
-}
-
-.panel-private-error {
-  color: var(--danger);
-}
-
-.panel-private-device,
-.panel-private-select {
-  min-width: 0;
-  max-width: 100%;
-}
-
-.panel-private-device {
-  color: var(--lg-selected);
-  font-weight: var(--weight-lg);
-}
-
-.panel-private-select {
-  width: calc(var(--panel-menu-w) * 2);
-}
-
-.panel-private-send {
-  min-width: 0;
-  max-width: 100%;
-}
-
-.panel-private-send span {
-  overflow: hidden;
-  text-overflow: ellipsis;
+  inset-block-start: 58%;
+  inset-inline-start: 50%;
+  transform: translate(-50%, -50%);
   white-space: nowrap;
 }
 
-.panel-private-inbox {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: var(--space-1) var(--space-3);
+.clip-list .clip-front .lg-button.clip-sensitive-view {
+  --lg-button-h: var(--space-8);
+
+  inset-block-start: 50%;
+  inset-inline-start: var(--space-3);
+  transform: translateY(-50%);
+}
+
+.clip-list .clip-front[data-sensitive='true'] .clip-row-icon {
+  visibility: hidden;
+}
+
+.orava-panel[data-view='cards']
+  .clip-front[data-sensitive-preview='true']
+  .lg-button.clip-sensitive-view {
+  --lg-button-h: var(--panel-action);
+
+  inset-block: auto calc((var(--card-foot-h) - var(--panel-action)) / 2 + var(--panel-stroke));
+  inset-inline: auto var(--card-padding);
+  transform: none;
+}
+
+.clip-media[data-image-thumbnail='true'] {
   width: 100%;
-  min-width: 0;
-  border: var(--panel-stroke) solid var(--lg-line);
-  border-radius: var(--radius-control);
-  padding: var(--space-1) var(--space-2);
-  color: var(--lg-ink);
-  font-size: var(--text-base);
-  background: var(--lg-nav-track);
+  height: 100%;
+  overflow: hidden;
+  border-radius: var(--radius-card-inset);
+  padding: 0;
 }
 
-.panel-private-inbox-label {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-  min-width: 0;
-}
-
-.orava-panel[data-private-inbox='true'][data-view='cards'] .orava-panel-shell {
-  gap: var(--space-1);
-}
-
-.orava-panel[data-private-inbox='true'][data-compact='true'][data-view='cards']
-  .panel-private-inbox {
-  padding-block: var(--panel-stroke);
-}
-
-.orava-panel[data-private-inbox='true'][data-compact='true'][data-view='cards']
-  .panel-private-inbox
-  .lg-button {
-  --lg-button-h: var(--panel-filter-h);
-}
-
-/* On unusually short/narrow work areas, the same inbox is reachable from the lock badge. */
-@media (width < 440px) or (height < 304px) {
-  .orava-panel:not([data-private-open='true']) .panel-private-inbox {
-    display: none;
-  }
+.clip-media[data-image-thumbnail='true'] img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
 }

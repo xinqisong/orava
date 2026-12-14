@@ -7,12 +7,13 @@ import {
   SlidersHorizontalIcon,
 } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon, type IconSvgElement } from '@hugeicons/react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import logoDarkUrl from '@/assets/logo-dark.svg'
 import logoLightUrl from '@/assets/logo.svg'
 import { GlassButton, GlassCard, GlassSwitch, GlassTabs } from '@/components/glass'
+import { BackupSettings } from '@/features/settings/BackupSettings'
 import { GlassMaterialPicker } from '@/features/settings/GlassMaterialPicker'
 import { PanelLayoutPicker } from '@/features/settings/PanelLayoutPicker'
 import { saveShortcutError } from '@/features/settings/shortcut'
@@ -71,6 +72,19 @@ export function Settings() {
   const [ignoredDraft, setIgnoredDraft] = useState(settings.ignoredApps.join('\n'))
   const saves = useRef(Promise.resolve())
   const [pendingSaves, setPendingSaves] = useState(0)
+  const [savingSensitivePreview, setSavingSensitivePreview] = useState(false)
+  const previewControl = useRef<HTMLDivElement>(null)
+  const refocusPreview = useRef(false)
+  const previewSave = useRef(false)
+  useLayoutEffect(() => {
+    if (savingSensitivePreview || !refocusPreview.current) return
+    refocusPreview.current = false
+    if (document.activeElement === document.body) {
+      previewControl.current
+        ?.querySelector<HTMLElement>('[role="switch"]')
+        ?.focus({ preventScroll: true })
+    }
+  }, [savingSensitivePreview])
   const [appInfoFailed, setAppInfoFailed] = useState(false)
   const [statsFailed, setStatsFailed] = useState(false)
   const [clearing, setClearing] = useState(false)
@@ -145,13 +159,26 @@ export function Settings() {
             ? t(saveShortcutError(err))
             : patch.allowRelay !== undefined
               ? t('settings.sync.relaySaveError')
-              : msg,
+              : patch.showSensitivePreviews !== undefined
+                ? t('settings.privacy.sensitivePreviewSaveError')
+                : msg,
         })
       } finally {
         setPendingSaves((n) => n - 1)
       }
     })
     return saves.current
+  }
+
+  const handleSensitivePreviews = (showSensitivePreviews: boolean) => {
+    if (previewSave.current) return
+    previewSave.current = true
+    refocusPreview.current = previewControl.current?.contains(document.activeElement) ?? false
+    setSavingSensitivePreview(true)
+    void applyPartial({ showSensitivePreviews }).finally(() => {
+      previewSave.current = false
+      setSavingSensitivePreview(false)
+    })
   }
 
   const handleSavePrivacy = () => {
@@ -351,6 +378,7 @@ export function Settings() {
                     [t('settings.shortcuts.keyCopy'), `${mod}C`],
                     [t('settings.shortcuts.keyPin'), `${mod}P`],
                     [t('settings.shortcuts.keyDelete'), `Delete / ${mod}Backspace`],
+                    [t('sensitive.keyboard'), 'F6'],
                   ].map(([label, keys]) => (
                     <div key={label}>
                       <dt>{label}</dt>
@@ -379,6 +407,24 @@ export function Settings() {
                       void applyPartial({ paused })
                     }}
                   />
+                </SettingRow>
+                <SettingRow
+                  title={t('settings.privacy.sensitivePreview')}
+                  desc={t('settings.privacy.sensitivePreviewDesc')}
+                >
+                  <div ref={previewControl} data-sensitive-preview-setting="">
+                    <GlassSwitch
+                      key={savingSensitivePreview ? 'saving' : 'saved'}
+                      label={t('settings.privacy.sensitivePreview')}
+                      checked={settings.showSensitivePreviews === true}
+                      disabled={
+                        !loaded ||
+                        savingSensitivePreview ||
+                        settings.showSensitivePreviews === undefined
+                      }
+                      onChange={handleSensitivePreviews}
+                    />
+                  </div>
                 </SettingRow>
                 <SettingRow
                   title={t('settings.privacy.maxItems')}
@@ -488,6 +534,20 @@ export function Settings() {
                   </GlassButton>
                 </div>
               </GlassCard>
+              <BackupSettings
+                disabled={!loaded}
+                onImported={() => {
+                  void commands
+                    .storageStats()
+                    .then((value) => {
+                      setStats(value)
+                      setStatsFailed(false)
+                    })
+                    .catch(() => {
+                      setStatsFailed(true)
+                    })
+                }}
+              />
             </>
           ) : null}
           {tab === 'sync' ? (

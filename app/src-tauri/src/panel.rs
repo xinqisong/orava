@@ -164,6 +164,10 @@ pub fn show_panel(app: &AppHandle) {
 
 /// 隐藏面板窗口。
 pub fn hide_panel(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.image_previews.invalidate();
+    }
+    let _ = app.emit("panel_hidden", ());
     if let Some(window) = app.get_webview_window("panel")
         && let Err(err) = window.hide()
     {

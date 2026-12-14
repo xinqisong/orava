@@ -1,0 +1,351 @@
+.clip-timeline-wrap {
+  min-width: 0;
+  min-height: 0;
+}
+
+.clip-timeline-wrap[data-orientation='vertical'] {
+  display: flex;
+  flex: 1 1 0;
+  gap: var(--space-2);
+}
+
+.clip-timeline-wrap[data-orientation='vertical'][data-timeline-visible='true'] .clip-list {
+  margin-inline-end: 0;
+}
+
+.clip-timeline {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  min-width: 0;
+  gap: var(--space-2);
+  color: var(--lg-muted);
+  user-select: none;
+}
+
+.clip-timeline[hidden] {
+  display: none;
+}
+
+[data-orientation='horizontal'] > .clip-timeline {
+  height: var(--timeline-row-h);
+  margin-inline: var(--space-2);
+}
+
+[data-orientation='vertical'] > .clip-timeline {
+  flex: 0 0 auto;
+  width: max-content;
+  flex-direction: column;
+  align-items: flex-end;
+  min-height: 0;
+  margin-block: var(--space-1);
+}
+
+.clip-timeline-slider {
+  position: relative;
+  flex: 1 1 0;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  cursor: grab;
+  touch-action: none;
+  border-radius: var(--radius-control);
+}
+
+.clip-timeline-slider[data-held='true'] {
+  cursor: grabbing;
+}
+
+.clip-timeline-slider[aria-disabled='true'] {
+  visibility: hidden;
+}
+
+[data-orientation='horizontal'] .clip-timeline-slider {
+  height: 100%;
+}
+
+[data-orientation='vertical'] .clip-timeline-slider {
+  width: var(--timeline-side-w);
+}
+
+.clip-timeline-track {
+  position: absolute;
+  background: var(--lg-track);
+  border-radius: var(--radius-pill);
+  box-shadow: inset 0 0 0 var(--panel-stroke) var(--lg-line);
+}
+
+[data-orientation='horizontal'] .clip-timeline-track {
+  inset: var(--space-2) var(--space-3) auto;
+  height: var(--timeline-track);
+}
+
+[data-orientation='vertical'] .clip-timeline-track {
+  inset: var(--space-3) var(--space-2) var(--space-3) auto;
+  width: var(--timeline-track);
+}
+
+.clip-timeline-fill {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--lg-selected);
+  opacity: 0.72;
+}
+
+[data-orientation='horizontal'] .clip-timeline-fill {
+  clip-path: inset(0 calc(100% - var(--timeline-position)) 0 0);
+}
+
+[data-orientation='vertical'] .clip-timeline-fill {
+  clip-path: inset(0 0 calc(100% - var(--timeline-position)) 0);
+}
+
+.clip-timeline-thumb,
+.clip-timeline-mark {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  border-radius: var(--radius-pill);
+  pointer-events: none;
+}
+
+[data-orientation='horizontal'] :is(.clip-timeline-thumb, .clip-timeline-mark) {
+  left: var(--timeline-position);
+  top: 50%;
+}
+
+[data-orientation='vertical'] :is(.clip-timeline-thumb, .clip-timeline-mark) {
+  left: 50%;
+  top: var(--timeline-position);
+}
+
+.clip-timeline-mark {
+  z-index: 1;
+  width: var(--timeline-track);
+  height: var(--timeline-track);
+  background: var(--lg-edge);
+  box-shadow: 0 0 0 var(--panel-stroke) var(--lg-solid);
+}
+
+.clip-timeline-mark[data-tier='month'] {
+  background: var(--lg-selected);
+  scale: 1.18;
+}
+
+.clip-timeline-mark span {
+  position: absolute;
+  color: var(--lg-muted);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-md);
+  white-space: nowrap;
+}
+
+[data-orientation='horizontal'] .clip-timeline-mark span {
+  left: 50%;
+  top: var(--space-2);
+  transform: translateX(-50%);
+}
+
+[data-orientation='vertical'] .clip-timeline-mark span {
+  top: 50%;
+  right: var(--space-2);
+  transform: translateY(-50%);
+  line-height: var(--leading-xs);
+}
+
+[data-orientation='horizontal'] .clip-timeline-mark:first-of-type span {
+  left: 0;
+  transform: none;
+}
+
+.clip-timeline-thumb {
+  z-index: 2;
+  background: linear-gradient(var(--lg-card), var(--lg-pressed));
+  box-shadow:
+    var(--lg-control-shadow),
+    inset 0 0 0 var(--lg-hairline) var(--lg-edge);
+  transition: transform var(--duration-fast) var(--ease-standard);
+}
+
+.clip-timeline-thumb::before {
+  position: absolute;
+  inset: 25% 35%;
+  background: repeating-linear-gradient(
+    to right,
+    var(--lg-selected) 0 var(--panel-stroke),
+    transparent var(--panel-stroke) 40%
+  );
+  content: '';
+}
+
+[data-orientation='horizontal'] .clip-timeline-thumb {
+  width: var(--space-6);
+  height: var(--space-3);
+}
+
+[data-orientation='vertical'] .clip-timeline-thumb {
+  width: var(--space-2);
+  height: var(--space-5);
+}
+
+[data-orientation='vertical'] .clip-timeline-thumb::before {
+  inset: 30% 20%;
+  background: repeating-linear-gradient(
+    to bottom,
+    var(--lg-selected) 0 var(--panel-stroke),
+    transparent var(--panel-stroke) 40%
+  );
+}
+
+.clip-timeline-slider:focus-visible {
+  outline: none;
+}
+
+.clip-timeline-slider:focus-visible .clip-timeline-thumb {
+  outline: var(--panel-focus) solid var(--lg-focus);
+  outline-offset: var(--panel-stroke);
+}
+
+.clip-timeline-slider[data-held='true'] .clip-timeline-thumb {
+  transform: translate(-50%, -50%) scale(1.22);
+}
+
+.clip-timeline-bubble {
+  position: absolute;
+  z-index: 2;
+  max-width: max-content;
+  padding: var(--space-1) var(--space-3);
+  border: var(--lg-hairline) solid var(--lg-solid-rim);
+  border-radius: var(--radius-pill);
+  background: var(--lg-card);
+  box-shadow: var(--lg-control-shadow);
+  color: var(--lg-ink);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-lg);
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+[data-orientation='horizontal'] .clip-timeline-bubble {
+  inset-block-end: calc(100% + var(--panel-stroke));
+  left: clamp(
+    var(--timeline-bubble-inset),
+    var(--timeline-position),
+    100% - var(--timeline-bubble-inset)
+  );
+  transform: translateX(-50%);
+}
+
+[data-orientation='vertical'] .clip-timeline-bubble {
+  inset-inline-end: calc(var(--space-3) + var(--space-1));
+  top: clamp(var(--space-4), var(--timeline-position), 100% - var(--space-4));
+  transform: translateY(-50%);
+}
+
+.clip-timeline-slider:is(:hover, :focus-visible, [data-held='true']) .clip-timeline-bubble {
+  opacity: 1;
+}
+
+.clip-timeline-earlier {
+  flex: none;
+  padding: var(--space-1) var(--space-2);
+  border: var(--panel-stroke) solid var(--lg-line);
+  border-radius: var(--radius-pill);
+  background: var(--lg-card);
+  color: var(--lg-selected);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-lg);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+[data-orientation='vertical'] .clip-timeline-earlier {
+  max-width: max-content;
+  white-space: nowrap;
+  text-align: center;
+  padding-inline: var(--space-1);
+  font-size: var(--text-xs);
+}
+
+.clip-timeline-earlier:focus-visible {
+  outline: var(--panel-focus) solid var(--lg-focus);
+  outline-offset: var(--panel-stroke);
+}
+
+.clip-timeline-earlier[aria-disabled='true'] {
+  cursor: progress;
+  opacity: var(--lg-disabled);
+}
+
+.clip-timeline-earlier:not([aria-disabled='true']):hover {
+  background: var(--lg-hover);
+}
+
+.clip-timeline-error {
+  position: absolute;
+  z-index: 2;
+  inset-block-end: calc(100% + var(--space-1));
+  inset-inline-end: 0;
+  min-width: max-content;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-control);
+  background: var(--lg-card);
+  color: var(--danger);
+  font-size: var(--text-xs);
+  pointer-events: none;
+}
+
+/* 标准密度短工作区仍保留卡片原高；只收边距，不压卡片/把条藏到窗外。 */
+@media (height <= 330px) {
+  .orava-panel[data-view='cards'] .orava-panel-shell {
+    padding-block: var(--space-2);
+    gap: var(--space-1);
+  }
+
+  .clip-timeline-wrap[data-orientation='horizontal'][data-timeline-visible='true']
+    > [role='listbox'] {
+    padding-block: var(--space-1);
+    height: calc(var(--card-h) + 2 * var(--space-1));
+  }
+}
+
+@media (height <= 300px) {
+  .orava-panel[data-view='cards'] .orava-panel-shell {
+    padding-block: var(--space-1);
+  }
+
+  [data-orientation='horizontal'] > .clip-timeline {
+    height: var(--space-6);
+  }
+
+  [data-orientation='horizontal'] .clip-timeline-track {
+    inset-block-start: var(--space-1);
+  }
+
+  [data-orientation='horizontal'] .clip-timeline-mark span {
+    top: var(--space-1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .clip-timeline-thumb,
+  .clip-timeline-bubble {
+    transition: none;
+  }
+
+  .clip-timeline-slider[data-held='true'] .clip-timeline-thumb {
+    transform: translate(-50%, -50%);
+  }
+}
+
+@media (forced-colors: active) {
+  .clip-timeline-track,
+  .clip-timeline-thumb,
+  .clip-timeline-bubble {
+    border: var(--panel-stroke) solid currentcolor;
+  }
+}

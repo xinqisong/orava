@@ -313,6 +313,9 @@ pub struct ClipSummary {
     pub sort_hlc: Hlc,
     pub total_size: u64,
     pub pinned: bool,
+    /// Local-only display preference; never serialized into the sync protocol.
+    #[serde(skip)]
+    pub sensitive: bool,
 }
 
 impl fmt::Debug for ClipSummary {

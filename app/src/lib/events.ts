@@ -1,9 +1,9 @@
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 
-import type { AppSettings, ClipSummaryDto_Serialize } from '@/lib/ipc'
+import type { AppSettings } from '@/lib/ipc'
 
 export interface ClipsChangedPayload {
-  summary: ClipSummaryDto_Serialize
+  id: string
   deduped: boolean
 }
 
@@ -64,6 +64,13 @@ export function onClipsCleared(handler: () => void): Promise<UnlistenFn> {
   })
 }
 
+export function onClipsRestored(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return Promise.resolve(noopUnlisten)
+  return listen<null>('clips_restored', () => {
+    handler()
+  })
+}
+
 export function onPanelShown(handler: () => void): Promise<UnlistenFn> {
   if (!isTauriRuntime()) {
     return Promise.resolve(noopUnlisten)
@@ -91,10 +98,18 @@ export function onSyncChanged(handler: () => void): Promise<UnlistenFn> {
   })
 }
 
-/** Revokes send authorization for one specific local session; no contents cross the bridge. */
-export function onPrivateSessionRevoked(handler: (sessionId: string) => void): Promise<UnlistenFn> {
+export function onClipsSensitiveChanged(
+  handler: (payload: { id: string; sensitive: boolean }) => void,
+): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return Promise.resolve(noopUnlisten)
-  return listen<string>('manual_sensitive_revoked', (ev) => {
-    if (typeof ev.payload === 'string' && ev.payload) handler(ev.payload)
+  return listen<{ id: string; sensitive: boolean }>('clips_sensitive_changed', (ev) => {
+    handler(ev.payload)
+  })
+}
+
+export function onPanelHidden(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return Promise.resolve(noopUnlisten)
+  return listen<null>('panel_hidden', () => {
+    handler()
   })
 }

@@ -362,6 +362,7 @@ fn debug_formatting_redacts_clipboard_payloads() {
         sort_hlc: prepared.created_hlc,
         total_size: prepared.total_size,
         pinned: false,
+        sensitive: false,
     };
     assert!(!format!("{summary:?}").contains(secret));
 }

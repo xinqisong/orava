@@ -4,7 +4,6 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { useTranslation } from 'react-i18next'
 
 import { GlassButton, GlassCard, GlassSelect, GlassSwitch } from '@/components/glass'
-import { ManualSensitive } from '@/features/settings/ManualSensitive'
 import { cn } from '@/lib/cn'
 import { onSyncChanged } from '@/lib/events'
 import {
@@ -453,12 +452,6 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
           </div>
         ) : null}
       </GlassCard>
-      <ManualSensitive
-        enabled={settings.manualSensitiveEnabled}
-        ready={loaded && service === null}
-        busy={operation !== null}
-        onApplySettings={onApplySettings}
-      />
       <GlassCard surface="group" className="settings-surface settings-block">
         <div className="settings-label">
           <h2>{t('settings.sync.pairTitle')}</h2>

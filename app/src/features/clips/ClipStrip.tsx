@@ -1,13 +1,15 @@
 import { AlertCircleIcon, PauseIcon, PlayIcon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { useEffect, useLayoutEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import emptyHistoryUrl from '@/assets/empty-history.svg'
 import noResultsUrl from '@/assets/no-results.svg'
 import { GlassButton, GlassCard } from '@/components/glass'
 import { ClipCard } from '@/features/clips/ClipCard'
+import { ClipTimeline } from '@/features/clips/ClipTimeline'
+import { buildTimeline } from '@/features/clips/timelineScale'
 import { formatShortcutDisplay } from '@/lib/time'
 import { useClipsStore } from '@/stores/clips'
 import { filterToQueryParams, useQueryStore } from '@/stores/query'
@@ -22,6 +24,9 @@ interface ClipStripProps {
   onCopy: (id: string) => void
   onTogglePin: (id: string) => void
   onDelete: (id: string) => void
+  onMask: (id: string) => void
+  onReveal: (id: string) => void
+  onUnmark: (id: string) => void
   onResumeRecording: () => void
   onRetry: () => void
 }
@@ -34,17 +39,24 @@ export function ClipStrip({
   onCopy,
   onTogglePin,
   onDelete,
+  onMask,
+  onReveal,
+  onUnmark,
   onResumeRecording,
   onRetry,
 }: ClipStripProps) {
   const { t } = useTranslation()
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  const manualPaging = useRef(false)
+  const scrubbedIndex = useRef<number | null>(null)
+  const [earlierError, setEarlierError] = useState<string | null>(null)
 
   const ids = useClipsStore((s) => s.ids)
   const byId = useClipsStore((s) => s.byId)
   const loading = useClipsStore((s) => s.loading)
   const error = useClipsStore((s) => s.error)
   const nextCursor = useClipsStore((s) => s.nextCursor)
+  const loadingMore = useClipsStore((s) => s.loadingMore)
   const loadMore = useClipsStore((s) => s.loadMore)
 
   const searchText = useQueryStore((s) => s.searchText)
@@ -56,6 +68,26 @@ export function ClipStrip({
 
   const paused = useSettingsStore((s) => s.settings.paused)
   const shortcut = useSettingsStore((s) => s.settings.shortcut)
+  const showSensitivePreviews = useSettingsStore((s) => s.settings.showSensitivePreviews === true)
+
+  const queryKey = filter + ':' + searchText
+  const timeline = useMemo(
+    () =>
+      buildTimeline(
+        ids.map((id) => byId[id]?.sortAtMs ?? byId[id]?.createdAtMs ?? null),
+        new Date(),
+      ),
+    [byId, ids],
+  )
+  const loadEarlier = () => {
+    const before = useClipsStore.getState()
+    if (!before.nextCursor || before.loadingMore || searchText.trim()) return
+    setEarlierError(null)
+    const { kind, pinnedOnly } = filterToQueryParams(filter)
+    void loadMore({ kind, pinnedOnly }).then(() => {
+      if (before.nextCursor === useClipsStore.getState().nextCursor) setEarlierError(queryKey)
+    })
+  }
 
   // 暂停态在最左端插入一张提示卡片，仍允许正常浏览与粘贴已有历史
   const leadingOffset = paused ? 1 : 0
@@ -75,20 +107,27 @@ export function ClipStrip({
     virtualizer.measure()
   }, [list, rowGap, card, virtualizer])
 
-  // 选中索引变化时自动滚入可视区
+  // 查询变更时恢复普通分页；追加一页不拉回原选中项。
+  useLayoutEffect(() => {
+    manualPaging.current = false
+    scrubbedIndex.current = null
+    scrollRef.current?.scrollTo({ left: 0, top: 0 })
+  }, [queryKey])
+
+  const selectedId = ids[activeIndex]
+  const step = list ? card.row + rowGap : card.width + card.gap
   useEffect(() => {
-    if (ids.length === 0) {
-      return
-    }
-    const targetIdx = Math.min(activeIndex, ids.length - 1) + leadingOffset
-    virtualizer.scrollToIndex(targetIdx, { align: 'auto' })
-  }, [activeIndex, ids.length, leadingOffset, card, virtualizer])
+    if (!selectedId) return
+    if (scrubbedIndex.current === activeIndex) return
+    scrubbedIndex.current = null
+    virtualizer.scrollToIndex(activeIndex + leadingOffset, { align: 'auto' })
+  }, [activeIndex, leadingOffset, queryKey, selectedId, step, virtualizer])
 
   // 水平或垂直滚动接近末尾时，走同一分页查询。
   const virtualItems = virtualizer.getVirtualItems()
   useEffect(() => {
     const last = virtualItems.at(-1)
-    if (!last || !nextCursor || searchText.trim().length > 0) {
+    if (manualPaging.current || !last || !nextCursor || searchText.trim().length > 0) {
       return
     }
     if (last.index >= totalCount - 5) {
@@ -103,7 +142,7 @@ export function ClipStrip({
     if (!el || event.ctrlKey || event.shiftKey) {
       return
     }
-    if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+    if (!list && Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
       el.scrollLeft += event.deltaY
     }
   }
@@ -177,8 +216,9 @@ export function ClipStrip({
     )
   }
 
-  return (
+  const history = (
     <div
+      id="clip-history"
       ref={scrollRef}
       role="listbox"
       data-glass-skip=""
@@ -190,7 +230,13 @@ export function ClipStrip({
       }
       aria-label={t('search.placeholder')}
       aria-orientation={list ? 'vertical' : 'horizontal'}
-      onWheel={list ? undefined : handleWheel}
+      onPointerDown={() => {
+        manualPaging.current = false
+      }}
+      onWheel={(event) => {
+        if (!event.ctrlKey) manualPaging.current = false
+        handleWheel(event)
+      }}
       className={
         list
           ? 'clip-list orava-no-scrollbar relative w-full overflow-x-hidden overflow-y-auto'
@@ -246,6 +292,7 @@ export function ClipStrip({
           return (
             <div key={clipId} className="clip-position absolute top-0 left-0" style={{ transform }}>
               <ClipCard
+                showSensitivePreviews={showSensitivePreviews}
                 list={list}
                 clip={clip}
                 index={clipIndex}
@@ -262,6 +309,16 @@ export function ClipStrip({
                 onTogglePin={() => {
                   onTogglePin(clipId)
                 }}
+                onMask={() => {
+                  onMask(clipId)
+                }}
+                onReveal={() => {
+                  setActiveIndex(clipIndex)
+                  onReveal(clipId)
+                }}
+                onUnmark={() => {
+                  onUnmark(clipId)
+                }}
                 onDelete={() => {
                   onDelete(clipId)
                 }}
@@ -271,5 +328,26 @@ export function ClipStrip({
         })}
       </div>
     </div>
+  )
+
+  return (
+    <ClipTimeline
+      list={list}
+      model={timeline}
+      scrollRef={scrollRef}
+      more={nextCursor !== null && !searchText.trim()}
+      loading={loadingMore}
+      loadError={earlierError === queryKey}
+      onBrowse={() => {
+        manualPaging.current = true
+      }}
+      onCommit={(index) => {
+        scrubbedIndex.current = index
+        setActiveIndex(index)
+      }}
+      onEarlier={loadEarlier}
+    >
+      {history}
+    </ClipTimeline>
   )
 }

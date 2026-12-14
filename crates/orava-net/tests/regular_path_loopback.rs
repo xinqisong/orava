@@ -38,10 +38,7 @@ async fn selected_loopback_path_and_relay_policy_generations() {
     let ta = IrohTransport::bind_loopback_for_test(
         a_id.secret_bytes(),
         blob.clone(),
-        Some((
-            a.sync_permit().unwrap(),
-            Arc::new(|_, _, _| Box::pin(async { false })),
-        )),
+        Some(a.sync_permit().unwrap()),
     )
     .await
     .unwrap();
@@ -116,13 +113,6 @@ async fn selected_loopback_path_and_relay_policy_generations() {
             .await,
         Err(orava_sync::TransportError::Closed)
     ));
-    assert!(
-        ta.send_private_text(to, || async {
-            panic!("must not read after invalidation");
-        })
-        .await
-        .is_err()
-    );
     let invite = tb.create_pairing_invite(
         b.local_device_info(),
         orava_sync::GroupKey::generate(),
@@ -154,4 +144,30 @@ async fn selected_loopback_path_and_relay_policy_generations() {
     b_task.abort();
     ta.close().await;
     tb.close().await;
+}
+
+#[tokio::test]
+async fn retired_private_text_alpn_is_not_negotiated() {
+    let identity = DeviceIdentity::generate();
+    let blob: BlobReaderFn = Arc::new(|_| Box::pin(async { None }));
+    let orava = IrohTransport::bind_loopback_for_test(identity.secret_bytes(), blob, None)
+        .await
+        .unwrap();
+    let legacy = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .relay_mode(iroh::RelayMode::Disabled)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let attempted = tokio::time::timeout(
+        Duration::from_secs(5),
+        legacy.connect(orava.endpoint_addr(), b"orava-private-text/1"),
+    )
+    .await
+    .expect("retired handshake should be actively rejected");
+    assert!(attempted.is_err());
+    legacy.close().await;
+    orava.close().await;
 }

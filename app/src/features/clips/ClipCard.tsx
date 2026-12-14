@@ -10,13 +10,17 @@ import {
   SourceCodeIcon,
   TextFontIcon,
   TextIcon,
+  ShieldOffIcon,
+  ViewIcon,
+  ViewOffSlashIcon,
 } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon, type IconSvgElement } from '@hugeicons/react'
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { GlassButton, GlassCard } from '@/components/glass'
-import { commands, type ClipKindDto, type ClipSummaryDto_Serialize } from '@/lib/ipc'
+import type { ClipKindDto, ClipSummaryDto_Serialize } from '@/lib/ipc'
+import { clipImageUrl } from '@/features/clips/clipImageUrl'
 import {
   formatAppLabel,
   formatBytes,
@@ -37,6 +41,7 @@ const KIND_META: Record<ClipKindDto, { icon: IconSvgElement; colorClass: string 
 
 interface ClipCardProps {
   list: boolean
+  showSensitivePreviews: boolean
   clip: ClipSummaryDto_Serialize
   index: number
   selected: boolean
@@ -45,10 +50,14 @@ interface ClipCardProps {
   onCopy: () => void
   onTogglePin: () => void
   onDelete: () => void
+  onMask: () => void
+  onReveal: () => void
+  onUnmark: () => void
 }
 
 export function ClipCard({
   list,
+  showSensitivePreviews,
   clip,
   index,
   selected,
@@ -57,6 +66,9 @@ export function ClipCard({
   onCopy,
   onTogglePin,
   onDelete,
+  onMask,
+  onReveal,
+  onUnmark,
 }: ClipCardProps) {
   const { t, i18n } = useTranslation()
   const [hovered, setHovered] = useState(false)
@@ -65,6 +77,23 @@ export function ClipCard({
     formatAppLabel(clip.sourceApp?.split(/[\\/]/).pop() ?? null) ?? t('card.unknownApp')
   const relTime = formatRelativeTime(clip.sortAtMs, i18n.language)
   const kind = t(`kind.${clip.kind}`)
+  const picture = clip.kind === 'image'
+  const concealed = clip.sensitive && (!showSensitivePreviews || (!picture && !clip.previewText))
+  const maskedLabel = t(picture ? 'sensitive.imageMasked' : 'sensitive.masked')
+  const shown = clip.sensitive && !concealed
+  const viewLabel = t(
+    picture
+      ? 'sensitive.viewImage'
+      : showSensitivePreviews
+        ? 'sensitive.viewFull'
+        : 'sensitive.view',
+  )
+  const canMask =
+    clip.sensitive ||
+    clip.kind === 'text' ||
+    clip.kind === 'link' ||
+    clip.kind === 'code' ||
+    picture
   const shortcut = index < 9 ? `${modKeyLabel()}${String(index + 1)}` : null
 
   return (
@@ -72,6 +101,9 @@ export function ClipCard({
       <div
         className="clip-front"
         data-glass-skip=""
+        data-can-mask={canMask}
+        data-sensitive={clip.sensitive}
+        data-sensitive-preview={shown}
         onPointerEnter={() => {
           setHovered(true)
         }}
@@ -83,9 +115,11 @@ export function ClipCard({
           role="option"
           id={`clip-option-${String(index)}`}
           aria-selected={selected}
-          aria-label={[kind, appLabel, relTime, clip.previewText.slice(0, 100)]
-            .filter(Boolean)
-            .join(', ')}
+          aria-label={
+            concealed || (picture && clip.sensitive)
+              ? maskedLabel
+              : [kind, appLabel, relTime, clip.previewText.slice(0, 100)].filter(Boolean).join(', ')
+          }
           onClick={(event) => {
             event.currentTarget
               .closest<HTMLElement>('[role="listbox"]')
@@ -100,19 +134,31 @@ export function ClipCard({
           {list ? (
             <>
               <span className="clip-row-icon">
-                <HugeiconsIcon
-                  icon={meta.icon}
-                  size={18}
-                  strokeWidth={1.9}
-                  className={meta.colorClass}
-                />
+                {picture && !clip.sensitive ? (
+                  <ImagePreview id={clip.id} compact />
+                ) : (
+                  <HugeiconsIcon
+                    icon={meta.icon}
+                    size={18}
+                    strokeWidth={1.9}
+                    className={meta.colorClass}
+                  />
+                )}
               </span>
               <div className="clip-row-copy">
                 <p className="clip-row-text" data-code={clip.kind === 'code'}>
-                  {clip.previewText.trim() || kind}
+                  {concealed
+                    ? maskedLabel
+                    : picture
+                      ? clip.sensitive
+                        ? maskedLabel
+                        : kind
+                      : clip.previewText.trim() || kind}
                 </p>
                 <p className="clip-row-caption">
-                  {[kind, appLabel, relTime].filter(Boolean).join(' · ')}
+                  {(clip.sensitive ? [kind, relTime] : [kind, appLabel, relTime])
+                    .filter(Boolean)
+                    .join(' · ')}
                 </p>
               </div>
               <div className="clip-row-end">
@@ -129,8 +175,8 @@ export function ClipCard({
                   strokeWidth={1.9}
                   className={meta.colorClass}
                 />
-                {clip.sourceApp ? <SourceBadge name={appLabel} /> : null}
-                <span className="clip-app">{appLabel}</span>
+                {!clip.sensitive && clip.sourceApp ? <SourceBadge name={appLabel} /> : null}
+                <span className="clip-app">{clip.sensitive ? maskedLabel : appLabel}</span>
                 <span className="clip-badges">
                   {clip.pinned ? (
                     <HugeiconsIcon icon={PinIcon} size={14} strokeWidth={1.9} />
@@ -143,22 +189,69 @@ export function ClipCard({
                 </span>
               </div>
               <div className="clip-body">
-                <CardBody clip={clip} />
+                {!concealed ? (
+                  picture ? (
+                    <ImagePreview
+                      key={String(clip.sensitive)}
+                      id={clip.id}
+                      ordinarySize={clip.sensitive ? undefined : (clip.totalSize ?? undefined)}
+                    />
+                  ) : (
+                    <CardBody clip={clip} />
+                  )
+                ) : null}
               </div>
               <div className="clip-foot">
                 <span className="truncate">
                   {kind}
                   {relTime ? ` · ${relTime}` : ''}
                 </span>
-                {shortcut ? <kbd className="panel-key">{shortcut}</kbd> : null}
+                {shortcut && !shown ? <kbd className="panel-key">{shortcut}</kbd> : null}
               </div>
             </>
           )}
         </div>
+        {clip.sensitive ? (
+          <GlassButton
+            type="button"
+            className="clip-sensitive-view"
+            size={list ? 'icon' : 'sm'}
+            variant="secondary"
+            aria-label={viewLabel}
+            title={viewLabel}
+            tabIndex={selected ? 0 : -1}
+            data-sensitive-action=""
+            onClick={(event) => {
+              if (event.detail <= 1) onReveal()
+            }}
+          >
+            {list && shown && picture ? (
+              <ImagePreview id={clip.id} compact />
+            ) : (
+              <HugeiconsIcon
+                icon={showSensitivePreviews ? ViewIcon : ViewOffSlashIcon}
+                size={16}
+                strokeWidth={1.9}
+                aria-hidden="true"
+              />
+            )}
+            {!list ? <span>{viewLabel}</span> : null}
+          </GlassButton>
+        ) : null}
         {/* 动作与 option 同级，不参与整卡粘贴；只为选中或悬停的卡实例化按钮。 */}
         {hovered || selected ? (
           <div className="clip-actions" role="group" aria-label={kind}>
             {[
+              ...(canMask
+                ? [
+                    {
+                      icon: clip.sensitive ? ShieldOffIcon : ViewOffSlashIcon,
+                      label: t(clip.sensitive ? 'sensitive.unmark' : 'sensitive.mark'),
+                      action: clip.sensitive ? onUnmark : onMask,
+                      sensitive: !clip.sensitive,
+                    },
+                  ]
+                : []),
               {
                 icon: PinIcon,
                 label: clip.pinned ? t('card.unpin') : t('card.pin'),
@@ -166,7 +259,7 @@ export function ClipCard({
               },
               { icon: Copy01Icon, label: t('card.copy'), action: onCopy },
               { icon: Delete02Icon, label: t('card.delete'), action: onDelete },
-            ].map(({ icon, label, action }) => (
+            ].map(({ icon, label, action, ...metadata }) => (
               <GlassButton
                 key={label}
                 type="button"
@@ -175,6 +268,9 @@ export function ClipCard({
                 title={label}
                 aria-label={label}
                 tabIndex={selected ? 0 : -1}
+                data-sensitive-action={
+                  'sensitive' in metadata && metadata.sensitive ? '' : undefined
+                }
                 onClick={action}
               >
                 <HugeiconsIcon icon={icon} size={14} strokeWidth={1.9} />
@@ -210,10 +306,6 @@ function SourceBadge({ name }: { name: string }) {
 
 function CardBody({ clip }: { clip: ClipSummaryDto_Serialize }) {
   const { t } = useTranslation()
-  if (clip.kind === 'image') {
-    return <ImagePreview clip={clip} />
-  }
-
   if (clip.kind === 'color') {
     const color = clip.previewText.trim()
     return (
@@ -291,73 +383,72 @@ function CardBody({ clip }: { clip: ClipSummaryDto_Serialize }) {
   return <p className="orava-card-fade h-full whitespace-pre-wrap">{clip.previewText}</p>
 }
 
-function ImagePreview({ clip }: { clip: ClipSummaryDto_Serialize }) {
+function ImagePreview({
+  id,
+  compact = false,
+  ordinarySize,
+}: {
+  id: string
+  compact?: boolean
+  ordinarySize?: number
+}) {
   const { t } = useTranslation()
-  const holder = useRef<HTMLDivElement>(null)
-  const [image, setImage] = useState<{ src: string; format: string } | null>(null)
-  const [size, setSize] = useState('')
+  const holder = useRef<HTMLSpanElement>(null)
+  const [requested, setRequested] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const [dimensions, setDimensions] = useState('')
 
-  // 只为滚入视口的图片请求详情。只接受本机协议的哈希路径，不加载剪贴板中的任意 URL。
+  // Mount only when the card may display pixels. No detail, hash or file path crosses IPC.
   useEffect(() => {
     const element = holder.current
     if (!element) return
     let active = true
     const observer = new IntersectionObserver((entries) => {
-      if (!entries.some((entry) => entry.isIntersecting)) return
+      if (!active || !entries.some((entry) => entry.isIntersecting)) return
       observer.disconnect()
-      void commands
-        .clipsGet(clip.id)
-        .then(({ imageBlobHash: hash, imageMime }) => {
-          if (!active || !hash || !/^[\da-f]{64}$/i.test(hash)) return
-          const base = /Windows/i.test(navigator.userAgent)
-            ? 'http://orava.localhost/blob/'
-            : 'orava://blob/'
-          setImage({ src: base + hash, format: imageMime?.split('/')[1]?.toUpperCase() ?? '' })
-        })
-        .catch(() => {
-          // 已删除或尚未同步的 Blob 仍显示类型和大小。
-        })
+      setRequested(true)
     })
     observer.observe(element)
     return () => {
       active = false
       observer.disconnect()
     }
-  }, [clip.id])
+  }, [id])
 
   return (
-    <div ref={holder} className="clip-media">
-      {image ? (
+    <span ref={holder} className="clip-media" data-image-thumbnail={compact} data-glass-skip="">
+      {requested && !failed ? (
         <img
-          src={image.src}
+          src={clipImageUrl(id)}
           draggable={false}
           alt={t('card.imagePlaceholder')}
+          referrerPolicy="no-referrer"
           decoding="async"
           onLoad={({ currentTarget }) => {
-            setSize(
-              `${String(currentTarget.naturalWidth)} × ${String(currentTarget.naturalHeight)}`,
-            )
+            if (ordinarySize !== undefined)
+              setDimensions(
+                String(currentTarget.naturalWidth) + ' × ' + String(currentTarget.naturalHeight),
+              )
           }}
           onError={() => {
-            setImage(null)
+            setFailed(true)
+            setDimensions('')
           }}
         />
       ) : (
-        <div className="clip-image-placeholder">
+        <span className="clip-image-placeholder">
           <HugeiconsIcon
             icon={Image01Icon}
-            size={24}
+            size={compact ? 16 : 22}
             strokeWidth={1.9}
-            className="text-kind-image"
+            aria-hidden="true"
           />
-          {t('card.imagePlaceholder')}
-        </div>
+          {!compact ? t('card.imagePlaceholder') : null}
+        </span>
       )}
-      <span className="truncate">
-        {image && size
-          ? [size, image.format].filter(Boolean).join(' · ')
-          : formatBytes(clip.totalSize)}
-      </span>
-    </div>
+      {!compact && ordinarySize !== undefined ? (
+        <span className="truncate">{dimensions || formatBytes(ordinarySize)}</span>
+      ) : null}
+    </span>
   )
 }

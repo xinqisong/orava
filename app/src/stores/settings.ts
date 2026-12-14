@@ -11,13 +11,13 @@ const DEFAULT_SETTINGS: AppSettings = {
   panelLayout: 'bottom_cards',
   shortcut: 'Alt+V',
   paused: false,
+  showSensitivePreviews: false,
   maxItems: 1_000,
   maxAgeDays: 30,
   ignoredApps: [],
   syncEnabled: true,
   allowRelay: true,
   universalClipboard: false,
-  manualSensitiveEnabled: false,
 }
 
 interface SettingsState {
@@ -28,29 +28,39 @@ interface SettingsState {
   applyExternal: (next: AppSettings) => void
 }
 
+let revision = 0
+
 export const useSettingsStore = create<SettingsState>((set) => ({
   settings: DEFAULT_SETTINGS,
   loaded: false,
 
   load: async () => {
+    const request = ++revision
     try {
       const loaded = await commands.settingsGet()
+      if (request !== revision) return
       applyAppearance(loaded)
       set({ settings: loaded, loaded: true })
     } catch {
+      if (request !== revision) return
       applyAppearance(DEFAULT_SETTINGS)
       set({ loaded: true })
     }
   },
 
   save: async (next) => {
+    const before = revision
     const saved = await commands.settingsSet(next)
-    applyAppearance(saved)
-    set({ settings: saved, loaded: true })
+    if (before === revision) {
+      revision += 1
+      applyAppearance(saved)
+      set({ settings: saved, loaded: true })
+    }
     return saved
   },
 
   applyExternal: (next) => {
+    revision += 1
     applyAppearance(next)
     set({ settings: next, loaded: true })
   },

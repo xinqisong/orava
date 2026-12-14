@@ -3,9 +3,6 @@
 
 #![allow(unsafe_code)]
 
-mod privacy_gate;
-pub use privacy_gate::{arm_private_clipboard, disarm_private_clipboard};
-
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -14,19 +11,14 @@ use std::thread;
 use std::time::Duration;
 
 use orava_core::{PlatformError, RawClip, WatchHandle};
-use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, SetLastError,
-    WIN32_ERROR, WPARAM,
-};
+use windows::Win32::Foundation::{CloseHandle, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::{
-    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, EnumClipboardFormats,
-    GetClipboardData, GetClipboardFormatNameW, GetClipboardOwner, GetClipboardSequenceNumber,
-    OpenClipboard, RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
+    AddClipboardFormatListener, CloseClipboard, EnumClipboardFormats, GetClipboardData,
+    GetClipboardFormatNameW, GetClipboardOwner, GetClipboardSequenceNumber, OpenClipboard,
+    RemoveClipboardFormatListener,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{
-    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
-};
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -196,7 +188,7 @@ fn handle_clipboard_update(tx: &Sender<RawClip>) {
     // 稍微让出 15ms，避免与写入方刚刚结束的 CloseClipboard 竞争锁
     thread::sleep(Duration::from_millis(15));
     let sequence = clipboard_sequence();
-    if privacy_gate::suppressed(sequence) {
+    if sequence == 0 {
         return;
     }
     let captured_at_ms = current_unix_ms();
@@ -218,7 +210,7 @@ fn handle_clipboard_update(tx: &Sender<RawClip>) {
     for attempt in 0..3 {
         match read_formats() {
             Ok(formats) if !formats.is_empty() => {
-                if !privacy_gate::can_publish(sequence, clipboard_sequence()) {
+                if sequence != clipboard_sequence() {
                     return;
                 }
                 let _ = tx.send(RawClip {
@@ -322,29 +314,9 @@ fn inspect_app_for_hwnd(hwnd: HWND) -> Option<String> {
     }
 }
 
-/// Windows 自动回贴器：呼出面板前记住前台窗口，回贴时归还焦点并模拟 `Ctrl+V`。
-const MAX_PRIVATE_UTF8: usize = 16 * 1024;
-const CF_UNICODETEXT: u32 = 13;
-
-pub(super) fn clipboard_sequence() -> u32 {
+fn clipboard_sequence() -> u32 {
     // SAFETY: the sequence API does not take any caller-owned pointers.
     unsafe { GetClipboardSequenceNumber() }
-}
-
-pub(super) fn with_open_clipboard<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
-    struct Close;
-    impl Drop for Close {
-        fn drop(&mut self) {
-            // SAFETY: created only after successful OpenClipboard on this thread.
-            let _ = unsafe { CloseClipboard() };
-        }
-    }
-    // SAFETY: this read-only query takes no window handle.
-    unsafe {
-        OpenClipboard(None).ok()?;
-    }
-    let _close = Close;
-    f()
 }
 
 fn policy_dword_is_excluded(format: u32) -> Option<bool> {
@@ -370,189 +342,6 @@ fn policy_dword_is_excluded(format: u32) -> Option<bool> {
             _ => None,
         }
     }
-}
-
-fn inspect_private_owner(sequence: u32) -> Option<String> {
-    if sequence == 0 || clipboard_sequence() != sequence {
-        return None;
-    }
-    // SAFETY: called with the clipboard open on the current thread. Only native metadata
-    // and fixed-size policy DWORDs are inspected here; Unicode content is not opened.
-    unsafe {
-        let owner = GetClipboardOwner().ok().filter(|h| !h.0.is_null())?;
-        let mut pid = 0;
-        GetWindowThreadProcessId(owner, Some(&mut pid));
-        if pid == 0 || pid == std::process::id() {
-            return None;
-        }
-        let app = inspect_app_for_hwnd(owner)?;
-        let mut last = 0;
-        let mut text = false;
-        loop {
-            SetLastError(WIN32_ERROR(0));
-            let next = EnumClipboardFormats(last);
-            if next == 0 {
-                if GetLastError().0 != 0 {
-                    return None;
-                }
-                break;
-            }
-            last = next;
-            if next == CF_UNICODETEXT {
-                text = true;
-            }
-            if next < 0xC000 {
-                continue;
-            }
-            let mut buf = [0u16; 256];
-            let n = GetClipboardFormatNameW(next, &mut buf);
-            if n <= 0 {
-                return None;
-            }
-            let name = String::from_utf16(&buf[..n as usize]).ok()?;
-            if is_sensitive_format_name(&name) {
-                return None;
-            }
-            if (name.eq_ignore_ascii_case(WIN_CAN_INCLUDE_HISTORY)
-                || name.eq_ignore_ascii_case("CanUploadToCloudClipboard"))
-                && policy_dword_is_excluded(next)?
-            {
-                return None;
-            }
-        }
-        (text && clipboard_sequence() == sequence).then_some(app)
-    }
-}
-
-pub fn prepare_private_clipboard(
-    baseline: u32,
-    source_allowed: impl FnOnce(&str) -> bool,
-) -> Option<u32> {
-    with_open_clipboard(|| {
-        let sequence = clipboard_sequence();
-        if !privacy_gate::authorizes(sequence, baseline) {
-            return None;
-        }
-        let app = inspect_private_owner(sequence)?;
-        source_allowed(&app).then_some(sequence)
-    })
-}
-
-pub fn read_private_clipboard(
-    baseline: u32,
-    sequence: u32,
-    source_allowed: impl FnOnce(&str) -> bool,
-) -> Option<String> {
-    with_open_clipboard(|| {
-        if !privacy_gate::authorizes(sequence, baseline) {
-            return None;
-        }
-        let app = inspect_private_owner(sequence)?;
-        if !source_allowed(&app) {
-            return None;
-        }
-        // SAFETY: scoped locked HGLOBAL, bounded UTF-16 read before release. Reject rather
-        // than truncating oversized input. No clipboard contents enter the normal watcher.
-        let text = unsafe {
-            let raw = GetClipboardData(CF_UNICODETEXT).ok()?;
-            let handle = windows::Win32::Foundation::HGLOBAL(raw.0);
-            let count = GlobalSize(handle) / 2;
-            if count == 0 || count > MAX_PRIVATE_UTF8 + 1 {
-                return None;
-            }
-            let ptr = GlobalLock(handle);
-            if ptr.is_null() {
-                return None;
-            }
-            let units = std::slice::from_raw_parts(ptr.cast::<u16>(), count);
-            let text = units
-                .iter()
-                .position(|u| *u == 0)
-                .and_then(|end| String::from_utf16(&units[..end]).ok());
-            let _ = GlobalUnlock(handle);
-            text?
-        };
-        (clipboard_sequence() == sequence && !text.is_empty() && text.len() <= MAX_PRIVATE_UTF8)
-            .then_some(text)
-    })
-}
-
-pub fn write_private_clipboard(hwnd: isize, text: &str) -> Option<()> {
-    if hwnd == 0 || text.is_empty() || text.len() > MAX_PRIVATE_UTF8 || text.contains('\0') {
-        return None;
-    }
-    struct OwnedGlobal(HGLOBAL);
-    impl OwnedGlobal {
-        fn from_bytes(bytes: &[u8]) -> Option<Self> {
-            // SAFETY: allocation is owned by this RAII wrapper until successfully transferred.
-            unsafe {
-                let handle = Self(GlobalAlloc(GMEM_MOVEABLE, bytes.len()).ok()?);
-                let dst = GlobalLock(handle.0);
-                if dst.is_null() {
-                    return None;
-                }
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.cast::<u8>(), bytes.len());
-                let _ = GlobalUnlock(handle.0);
-                Some(handle)
-            }
-        }
-        fn transfer(mut self, format: u32) -> Option<()> {
-            // SAFETY: clipboard is held by caller and handle is a movable global allocation.
-            unsafe {
-                SetClipboardData(format, Some(HANDLE(self.0.0))).ok()?;
-            }
-            self.0 = HGLOBAL::default();
-            Some(())
-        }
-    }
-    impl Drop for OwnedGlobal {
-        fn drop(&mut self) {
-            if !self.0.0.is_null() {
-                // SAFETY: this allocation was never transferred to the clipboard.
-                let _ = unsafe { GlobalFree(Some(self.0)) };
-            }
-        }
-    }
-    struct ClipboardWriteLock;
-    impl Drop for ClipboardWriteLock {
-        fn drop(&mut self) {
-            let _ = unsafe { CloseClipboard() };
-        }
-    }
-    // SAFETY: these are static, NUL-terminated format names.
-    let markers = unsafe {
-        [
-            RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")),
-            RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")),
-            RegisterClipboardFormatW(w!("CanUploadToCloudClipboard")),
-        ]
-    };
-    if markers.contains(&0) {
-        return None;
-    }
-    let buffers = [
-        OwnedGlobal::from_bytes(&[0; 4])?,
-        OwnedGlobal::from_bytes(&[0; 4])?,
-        OwnedGlobal::from_bytes(&[0; 4])?,
-    ];
-    let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: initialized UTF-16 units exactly cover this byte slice.
-    let bytes = unsafe { std::slice::from_raw_parts(units.as_ptr().cast::<u8>(), units.len() * 2) };
-    let payload = OwnedGlobal::from_bytes(bytes)?;
-    // SAFETY: hwnd is supplied by the native Tauri window, and allocation has already completed.
-    unsafe {
-        OpenClipboard(Some(HWND(hwnd as *mut _))).ok()?;
-    }
-    let _closed = ClipboardWriteLock;
-    unsafe {
-        EmptyClipboard().ok()?;
-    }
-    // Never publish text if any mandatory marker could not be attached; other readers
-    // cannot open this clipboard until all formats have been installed and we close it.
-    for (format, value) in markers.into_iter().zip(buffers) {
-        value.transfer(format)?;
-    }
-    payload.transfer(CF_UNICODETEXT)
 }
 
 #[derive(Default)]

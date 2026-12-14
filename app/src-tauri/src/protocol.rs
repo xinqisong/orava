@@ -1,55 +1,147 @@
-//! `orava://` 自定义协议：从磁盘流式读取 Blob（如 `orava://blob/{hash}`），
-//! 避免大图片与文件通过 base64 经 IPC 传输。
-//!
-//! 安全约束：严格校验 64 位十六进制哈希参数，拒绝路径穿越，并在响应头设置严格 CSP。
+//! Local-only image schemes. Clip previews are selected by record ID and never by arbitrary path.
 
 use std::fs;
+use std::str::FromStr;
 
-use orava_core::ContentHash;
-use tauri::http::{Request, Response, StatusCode, header};
-use tauri::{Manager, UriSchemeContext};
+use orava_core::{ClipId, ContentHash};
+use orava_store::ImagePreviewAccess;
+use tauri::http::{Method, Request, Response, StatusCode, Uri, header};
+use tauri::{AppHandle, Manager, UriSchemeContext, UriSchemeResponder};
 
 use crate::state::AppState;
 
 const BLOB_CSP: &str = "default-src 'none'; sandbox";
 
-/// 处理 `orava://blob/<64-hex-hash>` 请求。
+enum Resource {
+    Blob(ContentHash),
+    ClipImage { id: ClipId, token: Option<ClipId> },
+}
+
+fn parse_resource(uri: &Uri) -> Option<Resource> {
+    if uri.query().is_some() {
+        return None;
+    }
+    let path = uri.path().strip_prefix('/')?;
+    let host = uri.host()?;
+    // WebView2 maps orava://clip-image/… to http://orava.localhost/clip-image/….
+    let mut route = path.split('/');
+    let kind = match host {
+        "orava.localhost" => route.next()?,
+        "blob" | "clip-image" => host,
+        _ => return None,
+    };
+    let id = route.next()?;
+    match kind {
+        "blob" if route.next().is_none() => ContentHash::from_hex(id).map(Resource::Blob),
+        "clip-image" => {
+            let id = ClipId::from_str(id).ok()?;
+            let token = match route.next() {
+                Some(value) => Some(ClipId::from_str(value).ok()?),
+                None => None,
+            };
+            if route.next().is_some() {
+                return None;
+            }
+            Some(Resource::ClipImage { id, token })
+        }
+        _ => None,
+    }
+}
+
 pub fn handle_request<R: tauri::Runtime>(
     ctx: UriSchemeContext<'_, R>,
     req: Request<Vec<u8>>,
+    responder: UriSchemeResponder,
+) {
+    let app = ctx.app_handle().clone();
+    let panel = ctx.webview_label() == "panel";
+    tauri::async_runtime::spawn(async move {
+        let response = resolve_request(&app, panel, req).await;
+        responder.respond(response);
+    });
+}
+
+async fn resolve_request<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    panel: bool,
+    req: Request<Vec<u8>>,
 ) -> Response<Vec<u8>> {
-    let uri = req.uri();
-    let host = uri.host().unwrap_or("");
-    let path = uri.path().trim_matches('/');
+    if req.method() != Method::GET {
+        return text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    let Some(resource) = parse_resource(req.uri()) else {
+        return unavailable();
+    };
+    let Some(state) = app.try_state::<AppState>() else {
+        return unavailable();
+    };
+    match resource {
+        Resource::ClipImage { id, token } if panel => clip_image(&state, id, token).await,
+        Resource::ClipImage { .. } => unavailable(),
+        Resource::Blob(hash) => {
+            // Legacy browser-only paths keep their existing sensitive-image block; sync reads
+            // use Store::read_blob independently, not this webview protocol.
+            let store = state.store.clone();
+            let got = tauri::async_runtime::spawn_blocking(move || {
+                let path = store.blob_path_for_preview(&hash)?;
+                let bytes = fs::read(path).ok()?;
+                // A previously visible hash may have been marked sensitive during the read.
+                store.blob_path_for_preview(&hash)?;
+                Some(bytes)
+            })
+            .await
+            .ok()
+            .flatten();
+            got.map_or_else(unavailable, image_response)
+        }
+    }
+}
 
-    // 兼容 Windows WebView2（`http://orava.localhost/blob/{hash}`）与标准自定义协议（`orava://blob/{hash}`）
-    let hash_str = if host == "blob" {
-        path
-    } else if let Some(rest) = path.strip_prefix("blob/") {
-        rest
+async fn clip_image(state: &AppState, id: ClipId, token: Option<ClipId>) -> Response<Vec<u8>> {
+    let preview = state.sensitive_previews.snapshot();
+    let revision = state.image_previews.revision();
+    let access = if let Some(token) = token {
+        if !state.image_previews.claim(id, token, preview) {
+            return unavailable();
+        }
+        ImagePreviewAccess::Reveal
     } else {
-        return text_response(StatusCode::NOT_FOUND, "unknown resource");
+        ImagePreviewAccess::Card {
+            show_sensitive: preview.allows_preview(),
+        }
     };
 
-    let Some(hash) = ContentHash::from_hex(hash_str) else {
-        return text_response(StatusCode::BAD_REQUEST, "invalid blob hash");
-    };
+    let bytes = state
+        .store
+        .read_preview_image(id, access)
+        .await
+        .ok()
+        .flatten();
+    let grant_current = token.is_none_or(|t| state.image_previews.finish(t));
+    if !grant_current
+        || preview != state.sensitive_previews.snapshot()
+        || revision != state.image_previews.revision()
+    {
+        return unavailable();
+    }
+    bytes.map_or_else(unavailable, image_response)
+}
 
-    let state = ctx.app_handle().state::<AppState>();
-    let Some(blob_path) = state.store.blob_path(&hash) else {
-        return text_response(StatusCode::NOT_FOUND, "blob not found");
-    };
+fn unavailable() -> Response<Vec<u8>> {
+    text_response(StatusCode::NOT_FOUND, "image unavailable")
+}
 
-    let Ok(bytes) = fs::read(&blob_path) else {
-        return text_response(StatusCode::INTERNAL_SERVER_ERROR, "failed to read blob");
+fn image_response(bytes: Vec<u8>) -> Response<Vec<u8>> {
+    let Some(mime) = sniff_mime(&bytes) else {
+        return unavailable();
     };
-
-    let mime = sniff_mime(&bytes);
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
         .header(header::CONTENT_SECURITY_POLICY, BLOB_CSP)
-        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::REFERRER_POLICY, "no-referrer")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(bytes)
         .unwrap_or_else(|_| Response::new(Vec::new()))
 }
@@ -59,22 +151,69 @@ fn text_response(status: StatusCode, msg: &str) -> Response<Vec<u8>> {
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .header(header::CONTENT_SECURITY_POLICY, BLOB_CSP)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(msg.as_bytes().to_vec())
         .unwrap_or_else(|_| Response::new(Vec::new()))
 }
 
-fn sniff_mime(bytes: &[u8]) -> &'static str {
+fn sniff_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
-        "image/png"
+        Some("image/png")
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        "image/jpeg"
+        Some("image/jpeg")
     } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        "image/gif"
+        Some("image/gif")
     } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        "image/webp"
+        Some("image/webp")
     } else if bytes.starts_with(b"BM") {
-        "image/bmp"
+        Some("image/bmp")
     } else {
-        "application/octet-stream"
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_webview_record_paths_in_both_platform_forms() {
+        let id = ClipId::new_v7(1);
+        let ticket = ClipId::new_v7(2);
+        let a: Uri = format!("http://orava.localhost/clip-image/{id}/{ticket}")
+            .parse()
+            .unwrap();
+        assert!(
+            matches!(parse_resource(&a), Some(Resource::ClipImage { id: found, token: Some(t) })
+            if id == found && ticket == t)
+        );
+        let b: Uri = format!("orava://clip-image/{id}").parse().unwrap();
+        assert!(
+            matches!(parse_resource(&b), Some(Resource::ClipImage { id: found, token: None })
+            if id == found)
+        );
+        for url in [
+            format!("http://external.invalid/clip-image/{id}"),
+            format!("http://orava.localhost/clip-image/{id}?token={ticket}"),
+            format!("http://orava.localhost/clip-image/{id}/../{ticket}"),
+            format!("orava://clip-image/{id}/invalid-token"),
+            format!("orava://clip-image/{id}/{ticket}/extra"),
+        ] {
+            assert!(parse_resource(&url.parse().unwrap()).is_none());
+        }
+    }
+
+    #[test]
+    fn successful_image_responses_are_noncacheable_raster_only() {
+        let png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let response = image_response(png);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            image_response(b"<svg>".to_vec()).status(),
+            StatusCode::NOT_FOUND
+        );
     }
 }

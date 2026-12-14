@@ -335,3 +335,267 @@ async fn store_evicts_respecting_pinned_and_persists_settings() {
     );
     assert_eq!(reopened.count().await.unwrap(), 2);
 }
+
+#[tokio::test]
+async fn local_sensitive_projection_survives_remote_and_local_dedup_and_reopen() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let dev = DeviceId::from_bytes([1; 32]);
+    let remote = DeviceId::from_bytes([2; 32]);
+    let mut ctx = CaptureContext::new(dev);
+    for (ix, size) in [16, INLINE_THRESHOLD_BYTES + 64].into_iter().enumerate() {
+        let now = 1000 + ix as u64 * 10;
+        let body = format!("fixture-redaction-{} {}", ix, "x".repeat(size));
+        let raw = make_clip(&mut ctx, &body, Some("FixtureSource"), now);
+        let id = raw.id;
+        let content_hash = raw.content_hash;
+        store.insert(raw).await.unwrap();
+        assert!(store.reveal_sensitive(id).await.is_err());
+        let before = store.version_vector().await.unwrap();
+        store.set_sensitive(id, true).await.unwrap();
+        assert_eq!(store.version_vector().await.unwrap(), before);
+
+        let view = store.get_for_preview(id).await.unwrap();
+        assert!(view.summary.sensitive);
+        assert!(view.summary.preview_text.is_empty());
+        assert!(view.summary.source_app.is_none());
+        assert!(view.formats.is_empty());
+        assert!(view.formats_meta.is_empty());
+        let copy = store.get(id).await.unwrap();
+        assert_eq!(copy.formats[0].bytes, body.as_bytes());
+        assert_eq!(store.reveal_sensitive(id).await.unwrap(), body);
+
+        for key in ["fixture-redaction", "FixtureSource"] {
+            let matches = store
+                .search(SearchQuery {
+                    query: key.into(),
+                    kind: None,
+                    pinned_only: false,
+                    limit: 20,
+                })
+                .await
+                .unwrap();
+            assert!(!matches.iter().any(|summary| summary.id == id));
+        }
+        let page = store.page(PageQuery::default()).await.unwrap();
+        let summary = page.items.iter().find(|s| s.id == id).unwrap();
+        assert!(summary.sensitive);
+        assert!(summary.preview_text.is_empty());
+        assert!(summary.source_app.is_none());
+
+        let duplicate = make_clip(&mut ctx, &body, Some("FixtureSource"), now + 1);
+        let dedup = store.insert(duplicate).await.unwrap();
+        assert!(dedup.deduped);
+        assert_eq!(dedup.summary.id, id);
+        assert!(dedup.summary.sensitive);
+
+        let hlc = Hlc::new(now + 2, 0).unwrap();
+        store
+            .apply_remote_op(
+                remote,
+                ix as u64 + 1,
+                hlc,
+                vec![ix as u8],
+                orava_store::RemoteOpMutation::ClipAdded {
+                    id,
+                    content_hash,
+                    origin_device: remote,
+                    created_hlc: hlc,
+                    kind: Kind::Text,
+                    preview_text: "fixture".into(),
+                    source_app: None,
+                    total_size: body.len() as u64,
+                    formats: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.reveal_sensitive(id).await.unwrap(), body);
+        if ix == 0 {
+            store.set_sensitive(id, false).await.unwrap();
+            assert!(!store.get_for_preview(id).await.unwrap().summary.sensitive);
+            assert!(store.reveal_sensitive(id).await.is_err());
+            store.set_sensitive(id, true).await.unwrap();
+            store
+                .tombstone_delete(id, Hlc::new(now + 3, 0).unwrap(), dev)
+                .await
+                .unwrap();
+            assert!(store.reveal_sensitive(id).await.is_err());
+            assert!(store.get_for_preview(id).await.is_err());
+        }
+    }
+    drop(store);
+    let reopened = Store::open(dir.path()).unwrap();
+    let page = reopened.page(PageQuery::default()).await.unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert!(page.items[0].sensitive);
+    assert!(page.items[0].preview_text.is_empty());
+}
+
+#[tokio::test]
+async fn private_blob_is_not_served_to_the_view_but_sync_read_is_unchanged() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let dev = DeviceId::from_bytes([1; 32]);
+    let mut ctx = CaptureContext::new(dev);
+    let body = "x".repeat(INLINE_THRESHOLD_BYTES + 8);
+    let mut clip = make_clip(&mut ctx, &body, None, 1000);
+    clip.formats.push(Format {
+        mime: "image/png".into(),
+        bytes: body.as_bytes().to_vec(),
+    });
+    let id = clip.id;
+    store.insert(clip).await.unwrap();
+    let hash = ContentHash::compute(body.as_bytes());
+    assert!(store.blob_path_for_preview(&hash).is_some());
+    store.set_sensitive(id, true).await.unwrap();
+    assert!(store.blob_path_for_preview(&hash).is_none());
+    assert_eq!(
+        store.read_blob(hash).await.unwrap().unwrap(),
+        body.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn opt_in_to_sensitive_previews_does_not_enable_full_content_or_search() {
+    let temp = tempdir().unwrap();
+    let store = Store::open(temp.path()).unwrap();
+    let mut ctx = CaptureContext::new(DeviceId::from_bytes([3; 32]));
+    let body = format!(
+        "fixture-preview-word {}",
+        "x".repeat(INLINE_THRESHOLD_BYTES + 30)
+    );
+    let clip = make_clip(&mut ctx, &body, Some("fixture-private-source"), 3000);
+    let clipped = clip.preview_text.clone();
+    assert!(clipped.len() < body.len());
+    let item = store.insert(clip).await.unwrap().summary.id;
+    store.set_sensitive(item, true).await.unwrap();
+
+    for show in [false, true, false] {
+        let page = store
+            .page_for_preview(PageQuery::default(), show)
+            .await
+            .unwrap();
+        let expected = if show { clipped.as_str() } else { "" };
+        assert!(page.items[0].sensitive);
+        assert_eq!(page.items[0].preview_text, expected);
+        assert!(page.items[0].source_app.is_none());
+        let detail = store.get_for_preview_with_policy(item, show).await.unwrap();
+        assert!(detail.summary.sensitive);
+        assert_eq!(detail.summary.preview_text, expected);
+        assert!(detail.summary.source_app.is_none());
+        assert!(detail.formats.is_empty() && detail.formats_meta.is_empty());
+        for query in ["fixture-preview-word", "fixture-private-source", ""] {
+            let results = store
+                .search_for_preview(
+                    SearchQuery {
+                        query: query.into(),
+                        kind: None,
+                        pinned_only: false,
+                        limit: 10,
+                    },
+                    show,
+                )
+                .await
+                .unwrap();
+            if query.is_empty() {
+                assert!(results[0].sensitive);
+                assert_eq!(results[0].preview_text, expected);
+            } else {
+                assert!(results.is_empty());
+            }
+        }
+        assert_eq!(store.reveal_sensitive(item).await.unwrap(), body);
+    }
+}
+
+// A raster fixture may be stored inline or by hash. The view only sees bytes for its
+// selected record after the matching display projection authorizes them.
+#[tokio::test]
+async fn sensitive_image_preview_is_item_scoped_inline_and_blob() {
+    use orava_store::ImagePreviewAccess;
+
+    let tmp = tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let device = DeviceId::from_bytes([109; 32]);
+    let mut ctx = CaptureContext::new(device);
+    let masked = ImagePreviewAccess::Card {
+        show_sensitive: false,
+    };
+    let visible = ImagePreviewAccess::Card {
+        show_sensitive: true,
+    };
+    let reveal = ImagePreviewAccess::Reveal;
+
+    for (ix, size) in [128, INLINE_THRESHOLD_BYTES + 27].into_iter().enumerate() {
+        let mut pixel_bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        pixel_bytes.resize(size, 0x29);
+        let now = 7_000 + (ix as u64) * 100;
+        let raw = RawClip {
+            formats: vec![Format::new("image/png", pixel_bytes.clone())],
+            source_app: Some("fixture-only-source.exe".to_owned()),
+            is_sensitive: false,
+            captured_at_ms: now,
+        };
+        let CaptureOutcome::New(mut prepared) = prepare(raw, &mut ctx) else {
+            panic!("synthetic raster not accepted");
+        };
+        prepared.preview_text = "fixture-only-private-name".into();
+        let id = store.insert(prepared).await.unwrap().summary.id;
+        assert_eq!(
+            store.read_preview_image(id, masked).await.unwrap(),
+            Some(pixel_bytes.clone())
+        );
+        assert!(!store.can_preview_image(id, reveal).await.unwrap());
+
+        let payload = store.get(id).await.unwrap();
+        let blob_hash = payload.formats_meta[0].blob_hash;
+        assert_eq!(blob_hash.is_some(), ix == 1);
+        store.set_sensitive(id, true).await.unwrap();
+
+        assert!(
+            store
+                .read_preview_image(id, masked)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        for mode in [visible, reveal] {
+            assert_eq!(
+                store.read_preview_image(id, mode).await.unwrap(),
+                Some(pixel_bytes.clone())
+            );
+        }
+        let detail = store.get_for_preview_with_policy(id, true).await.unwrap();
+        assert!(detail.summary.sensitive && detail.summary.preview_text.is_empty());
+        assert!(detail.summary.source_app.is_none() && detail.formats.is_empty());
+        let page = store
+            .page_for_preview(PageQuery::default(), true)
+            .await
+            .unwrap();
+        assert!(
+            page.items
+                .iter()
+                .any(|p| p.id == id && p.sensitive && p.preview_text.is_empty())
+        );
+        assert!(store.reveal_sensitive(id).await.is_err());
+        assert_eq!(store.get(id).await.unwrap().formats[0].bytes, pixel_bytes);
+        if let Some(hash) = blob_hash {
+            assert!(store.blob_path_for_preview(&hash).is_none());
+            assert_eq!(store.read_blob(hash).await.unwrap(), Some(pixel_bytes));
+        }
+
+        store
+            .tombstone_delete(id, Hlc::new(now + 10, 0).unwrap(), device)
+            .await
+            .unwrap();
+        assert!(!store.can_preview_image(id, visible).await.unwrap());
+        assert!(
+            store
+                .read_preview_image(id, reveal)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}

@@ -1,0 +1,45 @@
+.backup-heading,
+.backup-form,
+.backup-form-field {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-2);
+}
+
+.backup-form {
+  gap: var(--space-3);
+}
+
+.backup-settings-actions {
+  flex-wrap: wrap;
+}
+
+.backup-settings-actions .lg-button {
+  max-width: 100%;
+  white-space: normal;
+}
+
+.backup-form .settings-field {
+  width: 100%;
+  min-width: 0;
+}
+
+.backup-scope {
+  justify-self: start;
+  max-width: 100%;
+}
+
+.backup-summary {
+  min-width: 0;
+}
+
+.backup-summary dd {
+  text-align: end;
+}
+
+.backup-dialog-error {
+  color: var(--danger);
+  font-size: var(--text-sm);
+  line-height: var(--leading-base);
+  overflow-wrap: anywhere;
+}

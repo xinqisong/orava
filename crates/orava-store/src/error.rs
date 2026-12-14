@@ -6,6 +6,12 @@ use thiserror::Error;
 pub enum StoreError {
     #[error("clip not found")]
     NotFound,
+    #[error("sensitive preview unavailable")]
+    SensitiveUnavailable,
+    #[error("backup content invalid")]
+    BackupInvalid,
+    #[error("backup exceeds supported limits")]
+    BackupTooLarge,
     #[error("database error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("filesystem error: {0}")]

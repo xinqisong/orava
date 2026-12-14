@@ -3837,6 +3837,7 @@ dependencies = [
  "orava-platform",
  "orava-store",
  "orava-sync",
+ "ring",
  "serde",
  "serde_json",
  "specta",
@@ -3852,6 +3853,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]

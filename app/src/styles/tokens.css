@@ -188,6 +188,10 @@
   --card-w-compact: 166px;
   --card-gap-compact: 11px;
   --list-window-width: 640px;
+  --timeline-track: var(--space-1);
+  --timeline-row-h: var(--space-8);
+  --timeline-side-w: calc(var(--space-8) + var(--space-4));
+  --timeline-bubble-inset: calc(3 * var(--space-8));
   --list-row-standard: 60px;
   --list-row-compact: 52px;
   --list-row-gap: 6px;

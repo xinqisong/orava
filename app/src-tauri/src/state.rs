@@ -1,7 +1,7 @@
 //! 应用运行时状态、设置模型与跨 IPC 传输的 DTO 类型定义。
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -102,7 +102,7 @@ pub struct AppSettings {
     #[serde(default)]
     pub universal_clipboard: bool,
     #[serde(default)]
-    pub manual_sensitive_enabled: bool,
+    pub show_sensitive_previews: bool,
 }
 
 impl Default for AppSettings {
@@ -121,7 +121,7 @@ impl Default for AppSettings {
             sync_enabled: true,
             allow_relay: true,
             universal_clipboard: false,
-            manual_sensitive_enabled: false,
+            show_sensitive_previews: false,
         }
     }
 }
@@ -205,20 +205,32 @@ pub struct ClipSummaryDto {
     pub sort_hlc: String,
     pub total_size: f64,
     pub pinned: bool,
+    pub sensitive: bool,
 }
 
 impl From<ClipSummary> for ClipSummaryDto {
     fn from(s: ClipSummary) -> Self {
+        Self::for_preview(s, false)
+    }
+}
+
+impl ClipSummaryDto {
+    pub(crate) fn for_preview(s: ClipSummary, show_sensitive: bool) -> Self {
         Self {
             id: s.id.to_string(),
             kind: s.kind.into(),
-            preview_text: s.preview_text,
-            source_app: s.source_app,
+            preview_text: if s.sensitive && (!show_sensitive || s.kind == orava_core::Kind::Image) {
+                String::new()
+            } else {
+                s.preview_text
+            },
+            source_app: if s.sensitive { None } else { s.source_app },
             created_at_ms: s.created_hlc.physical_ms() as f64,
             sort_at_ms: s.sort_hlc.physical_ms() as f64,
             sort_hlc: s.sort_hlc.to_i64().to_string(),
             total_size: s.total_size as f64,
             pinned: s.pinned,
+            sensitive: s.sensitive,
         }
     }
 }
@@ -248,8 +260,18 @@ pub struct ClipsPageDto {
 
 impl From<Page<ClipSummary>> for ClipsPageDto {
     fn from(page: Page<ClipSummary>) -> Self {
+        Self::for_preview(page, false)
+    }
+}
+
+impl ClipsPageDto {
+    pub(crate) fn for_preview(page: Page<ClipSummary>, show_sensitive: bool) -> Self {
         Self {
-            items: page.items.into_iter().map(Into::into).collect(),
+            items: page
+                .items
+                .into_iter()
+                .map(|s| ClipSummaryDto::for_preview(s, show_sensitive))
+                .collect(),
             next_cursor: page.next_cursor.map(Into::into),
         }
     }
@@ -268,6 +290,21 @@ pub struct ClipDetailDto {
 
 impl From<ClipDetail> for ClipDetailDto {
     fn from(detail: ClipDetail) -> Self {
+        Self::for_preview(detail, false)
+    }
+}
+
+impl ClipDetailDto {
+    pub(crate) fn for_preview(detail: ClipDetail, show_sensitive: bool) -> Self {
+        if detail.summary.sensitive {
+            return Self {
+                summary: ClipSummaryDto::for_preview(detail.summary, show_sensitive),
+                plain_text: None,
+                image_blob_hash: None,
+                image_mime: None,
+                formats: Vec::new(),
+            };
+        }
         let plain_text = detail
             .formats
             .iter()
@@ -310,7 +347,7 @@ pub struct StorageStatsDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClipsChangedEvent {
-    pub summary: ClipSummaryDto,
+    pub id: String,
     pub deduped: bool,
 }
 
@@ -327,6 +364,45 @@ pub struct ClipsRemovedEvent {
     pub id: String,
 }
 
+/// Low bit is the policy; higher bits invalidate queries across toggles, even
+/// when the preference returns to the same value while an old query is pending.
+pub(crate) struct SensitivePreviewPolicy(AtomicU64);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SensitivePreviewSnapshot(u64);
+
+impl SensitivePreviewSnapshot {
+    pub(crate) fn allows_preview(self) -> bool {
+        self.0 & 1 != 0
+    }
+}
+
+impl SensitivePreviewPolicy {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self(AtomicU64::new(u64::from(enabled)))
+    }
+
+    pub(crate) fn snapshot(&self) -> SensitivePreviewSnapshot {
+        SensitivePreviewSnapshot(self.0.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn publish(&self, enabled: bool) {
+        // Settings writers are already serialized. Release at native apply, before
+        // sending settings_changed or returning the setting change to the caller.
+        let value = self.0.load(Ordering::Relaxed);
+        if (value & 1 != 0) != enabled {
+            self.0.store(
+                (value & !1).wrapping_add(2) | u64::from(enabled),
+                Ordering::Release,
+            );
+        }
+    }
+
+    pub(crate) fn still_allows(&self, snapshot: SensitivePreviewSnapshot) -> bool {
+        snapshot.allows_preview() && self.snapshot().0 == snapshot.0
+    }
+}
+
 /// 应用全局共享状态，由 Tauri `manage` 托管。
 pub struct AppState {
     pub store: Store,
@@ -338,6 +414,8 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub shortcut_error: Arc<RwLock<Option<String>>>,
     pub last_panel_shown_ms: AtomicU64,
+    pub(crate) sensitive_previews: SensitivePreviewPolicy,
+    pub(crate) image_previews: crate::image_preview::ImagePreviews,
     _watch_handle: Mutex<Option<WatchHandle>>,
 }
 
@@ -353,6 +431,10 @@ impl AppState {
         data_dir: PathBuf,
         watch_handle: Option<WatchHandle>,
     ) -> Self {
+        let show_sensitive_previews = settings
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .show_sensitive_previews;
         Self {
             store,
             clipboard,
@@ -363,6 +445,8 @@ impl AppState {
             data_dir,
             shortcut_error: Arc::new(RwLock::new(None)),
             last_panel_shown_ms: AtomicU64::new(0),
+            sensitive_previews: SensitivePreviewPolicy::new(show_sensitive_previews),
+            image_previews: crate::image_preview::ImagePreviews::default(),
             _watch_handle: Mutex::new(watch_handle),
         }
     }
@@ -371,6 +455,118 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn default_sensitive_preview_is_off_and_opt_in_roundtrips() {
+        let default = AppSettings::default();
+        assert!(!default.show_sensitive_previews);
+        let mut legacy = serde_json::to_value(default).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("showSensitivePreviews");
+        assert!(
+            !serde_json::from_value::<AppSettings>(legacy.clone())
+                .unwrap()
+                .show_sensitive_previews
+        );
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let store = Store::open(sandbox.path()).unwrap();
+        for show in [true, false] {
+            legacy["showSensitivePreviews"] = serde_json::json!(show);
+            store
+                .set_setting(SETTINGS_KEY, legacy.to_string())
+                .await
+                .unwrap();
+            let settings = serde_json::from_str::<AppSettings>(
+                &store.get_setting(SETTINGS_KEY).await.unwrap().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(settings.show_sensitive_previews, show);
+        }
+    }
+
+    #[test]
+    fn disabling_preview_invalidates_pending_reads_even_if_opted_in_again() {
+        let policy = SensitivePreviewPolicy::new(false);
+        let initial = policy.snapshot();
+        assert!(!initial.allows_preview());
+        policy.publish(true);
+        let pending = policy.snapshot();
+        assert!(policy.still_allows(pending));
+        assert!(!policy.still_allows(initial));
+        policy.publish(false);
+        assert!(!policy.still_allows(pending));
+        policy.publish(true);
+        assert!(!policy.still_allows(pending));
+        let now = policy.snapshot();
+        assert!(policy.still_allows(now));
+        policy.publish(true);
+        assert!(policy.still_allows(now));
+    }
+
+    #[test]
+    fn masked_display_dto_has_no_payload_even_from_internal_full_detail() {
+        let bytes = b"masked-fixture-value";
+        let hash = orava_core::ContentHash::compute(bytes);
+        let summary = ClipSummary {
+            id: orava_core::ClipId::new_v7(1000),
+            kind: Kind::Text,
+            preview_text: "masked-fixture-value".to_owned(),
+            source_app: Some("hidden-fixture-source".to_owned()),
+            created_hlc: orava_core::Hlc::new(1000, 0).unwrap(),
+            sort_hlc: orava_core::Hlc::new(1000, 0).unwrap(),
+            total_size: bytes.len() as u64,
+            pinned: false,
+            sensitive: true,
+        };
+        let internal = ClipDetail {
+            summary,
+            content_hash: hash,
+            formats: vec![orava_core::Format::text("masked-fixture-value")],
+            formats_meta: vec![orava_store::FormatMeta {
+                mime: "image/png".to_owned(),
+                size: bytes.len() as u64,
+                blob_hash: Some(hash),
+            }],
+        };
+        let visible =
+            serde_json::to_value(ClipDetailDto::for_preview(internal.clone(), true)).unwrap();
+        assert_eq!(visible["summary"]["previewText"], "masked-fixture-value");
+        assert!(visible["summary"]["sourceApp"].is_null());
+        assert!(visible["plainText"].is_null());
+        assert!(visible["imageBlobHash"].is_null());
+        assert_eq!(visible["formats"], serde_json::json!([]));
+        let dto = serde_json::to_value(ClipDetailDto::from(internal)).unwrap();
+        assert_eq!(dto["summary"]["sensitive"], true);
+        assert_eq!(dto["summary"]["previewText"], "");
+        assert!(dto["summary"]["sourceApp"].is_null());
+        assert!(dto["plainText"].is_null());
+        assert!(dto["imageBlobHash"].is_null());
+        assert!(dto["imageMime"].is_null());
+        assert_eq!(dto["formats"], serde_json::json!([]));
+        let changed = serde_json::to_value(ClipsChangedEvent {
+            id: "fixture-id".to_owned(),
+            deduped: false,
+        })
+        .unwrap();
+        assert_eq!(
+            changed,
+            serde_json::json!({"id": "fixture-id", "deduped": false})
+        );
+    }
+
+    #[test]
+    fn legacy_manual_sensitive_setting_is_ignored_and_not_written_back() {
+        let mut json = serde_json::to_value(AppSettings::default()).unwrap();
+        json["manualSensitiveEnabled"] = serde_json::json!(true);
+        json["allowRelay"] = serde_json::json!(false);
+        let loaded: AppSettings = serde_json::from_value(json).unwrap();
+        let stored = serde_json::to_value(loaded).unwrap();
+        assert!(stored.get("manualSensitiveEnabled").is_none());
+        assert_eq!(stored["allowRelay"], false);
+    }
 
     #[test]
     fn relay_preference_is_backward_compatible_and_explicit_off_round_trips() {

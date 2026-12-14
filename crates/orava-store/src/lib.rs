@@ -5,9 +5,13 @@
 //! - 直接对外提供具体的 [`Store`] 类型，不定义多余的存储/搜索端口 trait。
 //! - 不包含平台条件编译或 `unsafe` 代码。
 
+mod backup;
 mod blobs;
 mod error;
 mod migrate;
+mod preview_image;
+
+pub use preview_image::ImagePreviewAccess;
 mod pool;
 mod sync;
 
@@ -28,6 +32,10 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
+pub use backup::{
+    BACKUP_MAX_DATA_BYTES, BACKUP_MAX_FORMAT_BYTES, BACKUP_MAX_ITEMS, BackupCounts, BackupEntry,
+    BackupFormat, BackupScope, BackupSnapshot, backup_hash, valid_format,
+};
 pub use blobs::INLINE_THRESHOLD_BYTES;
 pub use error::StoreError;
 use pool::{DEFAULT_READ_POOL_SIZE, ReadPool};
@@ -102,6 +110,16 @@ impl fmt::Debug for ClipDetail {
 }
 
 enum WriteCmd {
+    BackupRestore {
+        entries: Vec<BackupEntry>,
+        device: DeviceId,
+        reply: oneshot::Sender<Result<BackupCounts, StoreError>>,
+    },
+    SetSensitive {
+        id: ClipId,
+        sensitive: bool,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
     Insert {
         clip: PreparedClip,
         reply: oneshot::Sender<Result<Inserted, StoreError>>,
@@ -250,21 +268,117 @@ impl Store {
 
     /// 游标分页读取剪贴记录摘要（按 `sort_hlc DESC, id DESC` 倒序）。
     pub async fn page(&self, q: PageQuery) -> Result<Page<ClipSummary>, StoreError> {
+        self.page_for_preview(q, false).await
+    }
+
+    /// Explicit local display policy; does not affect sync, copy, or keyword matches.
+    pub async fn page_for_preview(
+        &self,
+        q: PageQuery,
+        show_sensitive: bool,
+    ) -> Result<Page<ClipSummary>, StoreError> {
         let pool = Arc::clone(&self.inner.read_pool);
-        spawn_read(move || pool.with_conn(|conn| query_page(conn, &q))).await
+        spawn_read(move || pool.with_conn(|conn| query_page(conn, &q, show_sensitive))).await
     }
 
     /// 按关键词与可选类型/置顶条件搜索剪贴记录摘要。
     pub async fn search(&self, q: SearchQuery) -> Result<Vec<ClipSummary>, StoreError> {
+        self.search_for_preview(q, false).await
+    }
+
+    /// Only the empty query (equivalent to paging) uses a sensitive preview policy.
+    pub async fn search_for_preview(
+        &self,
+        q: SearchQuery,
+        show_sensitive: bool,
+    ) -> Result<Vec<ClipSummary>, StoreError> {
         let pool = Arc::clone(&self.inner.read_pool);
-        spawn_read(move || pool.with_conn(|conn| query_search(conn, &q))).await
+        spawn_read(move || pool.with_conn(|conn| query_search(conn, &q, show_sensitive))).await
     }
 
     /// 获取单条剪贴记录的完整格式内容（内联或从 Blob 目录读取）。
     pub async fn get(&self, id: ClipId) -> Result<ClipDetail, StoreError> {
         let pool = Arc::clone(&self.inner.read_pool);
         let blobs_dir = self.inner.blobs_dir.clone();
-        spawn_read(move || pool.with_conn(|conn| query_get(conn, &blobs_dir, id))).await
+        spawn_read(move || {
+            pool.with_conn(|conn| query_get(conn, &blobs_dir, id, DetailAccess::Full))
+        })
+        .await
+    }
+
+    /// Read only the ordinary display projection. A sensitive clip's formats are not loaded.
+    pub async fn get_for_preview(&self, id: ClipId) -> Result<ClipDetail, StoreError> {
+        self.get_for_preview_with_policy(id, false).await
+    }
+
+    /// When allowed, return the stored clipped preview, never marked full formats.
+    pub async fn get_for_preview_with_policy(
+        &self,
+        id: ClipId,
+        show_sensitive: bool,
+    ) -> Result<ClipDetail, StoreError> {
+        let pool = Arc::clone(&self.inner.read_pool);
+        let blobs_dir = self.inner.blobs_dir.clone();
+        spawn_read(move || {
+            pool.with_conn(|conn| {
+                let read = conn.unchecked_transaction()?;
+                let detail = query_get(
+                    &read,
+                    &blobs_dir,
+                    id,
+                    DetailAccess::Preview { show_sensitive },
+                )?;
+                read.commit()?;
+                Ok(detail)
+            })
+        })
+        .await
+    }
+
+    /// Explicit, item-scoped reveal: only a currently masked clip's UTF-8 text.
+    pub async fn reveal_sensitive(&self, id: ClipId) -> Result<String, StoreError> {
+        let pool = Arc::clone(&self.inner.read_pool);
+        let blobs_dir = self.inner.blobs_dir.clone();
+        spawn_read(move || pool.with_conn(|conn| query_reveal_sensitive(conn, &blobs_dir, id)))
+            .await
+    }
+
+    /// Change only local display metadata; do not produce a sync operation.
+    pub async fn set_sensitive(&self, id: ClipId, sensitive: bool) -> Result<(), StoreError> {
+        self.send_write(|reply| WriteCmd::SetSensitive {
+            id,
+            sensitive,
+            reply,
+        })
+        .await
+    }
+
+    /// Browser-only image path lookup. Network blob reads intentionally use a different path.
+    pub fn blob_path_for_preview(&self, hash: &ContentHash) -> Option<PathBuf> {
+        let visible = self
+            .inner
+            .read_pool
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(
+                    SELECT 1 FROM clip_formats f JOIN clips c ON c.id = f.clip_id
+                    WHERE f.blob_hash = ?1 AND lower(f.mime) LIKE 'image/%' AND c.sensitive = 0
+                      AND NOT EXISTS (SELECT 1 FROM clip_meta dm WHERE dm.clip_id = c.id
+                                      AND dm.field = 'deleted' AND dm.value = X'01')
+                 ) AND NOT EXISTS (
+                    SELECT 1 FROM clip_formats f JOIN clips c ON c.id = f.clip_id
+                    WHERE f.blob_hash = ?1 AND c.sensitive = 1
+                 )",
+                    params![hash.as_bytes().as_slice()],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(StoreError::from)
+            })
+            .ok()?;
+        if !visible {
+            return None;
+        }
+        self.blob_path(hash)
     }
 
     /// 永久删除单条记录并回收不再被引用的 Blob 文件。
@@ -536,6 +650,20 @@ async fn spawn_read<T: Send + 'static>(
 fn run_writer_loop(mut conn: Connection, blobs_dir: PathBuf, rx: mpsc::Receiver<WriteCmd>) {
     while let Ok(cmd) = rx.recv() {
         match cmd {
+            WriteCmd::BackupRestore {
+                entries,
+                device,
+                reply,
+            } => {
+                let _ = reply.send(backup::write_restore(&mut conn, entries, device));
+            }
+            WriteCmd::SetSensitive {
+                id,
+                sensitive,
+                reply,
+            } => {
+                let _ = reply.send(exec_set_sensitive(&conn, id, sensitive));
+            }
             WriteCmd::Insert { clip, reply } => {
                 let _ = reply.send(exec_insert(&mut conn, &blobs_dir, clip));
             }
@@ -627,7 +755,7 @@ fn exec_insert(
     let existing: Option<ClipSummary> = conn
         .query_row(
             "SELECT c.id, c.kind, c.preview_text, c.source_app, c.created_hlc, c.sort_hlc, c.total_size,
-                    CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned
+                    CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned, c.sensitive
              FROM classified_clips c
              LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
              LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
@@ -762,6 +890,7 @@ fn exec_insert(
             sort_hlc: clip.created_hlc,
             total_size: clip.total_size,
             pinned: false,
+            sensitive: false,
         },
         deduped: false,
     })
@@ -888,7 +1017,7 @@ fn exec_evict(
 ) -> Result<usize, StoreError> {
     let candidates = {
         let mut stmt = conn.prepare(
-            "SELECT c.id, c.sort_hlc, CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned
+            "SELECT c.id, c.sort_hlc, CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned, c.sensitive
              FROM clips c
              LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
              LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
@@ -954,7 +1083,11 @@ fn exec_set_setting(conn: &Connection, key: &str, value: &str) -> Result<(), Sto
     Ok(())
 }
 
-fn query_page(conn: &Connection, q: &PageQuery) -> Result<Page<ClipSummary>, StoreError> {
+fn query_page(
+    conn: &Connection,
+    q: &PageQuery,
+    show_sensitive: bool,
+) -> Result<Page<ClipSummary>, StoreError> {
     let limit = q.limit.clamp(1, MAX_PAGE_LIMIT);
     let fetch_limit = i64::try_from(limit + 1).unwrap_or(201);
     let kind_str = q.kind.map(Kind::as_str);
@@ -966,8 +1099,10 @@ fn query_page(conn: &Connection, q: &PageQuery) -> Result<Page<ClipSummary>, Sto
     };
 
     let mut stmt = conn.prepare(
-        "SELECT c.id, c.kind, c.preview_text, c.source_app, c.created_hlc, c.sort_hlc, c.total_size,
-                CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned
+        "SELECT c.id, c.kind,
+                CASE WHEN c.sensitive = 0 OR (?6 AND c.kind != 'image') THEN c.preview_text ELSE '' END,
+                CASE WHEN c.sensitive = 0 THEN c.source_app END, c.created_hlc, c.sort_hlc, c.total_size,
+                CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned, c.sensitive
          FROM classified_clips c
          LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
          LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
@@ -981,7 +1116,14 @@ fn query_page(conn: &Connection, q: &PageQuery) -> Result<Page<ClipSummary>, Sto
 
     let mut items: Vec<ClipSummary> = stmt
         .query_map(
-            params![kind_str, pinned_flag, cursor_hlc, cursor_id, fetch_limit],
+            params![
+                kind_str,
+                pinned_flag,
+                cursor_hlc,
+                cursor_id,
+                fetch_limit,
+                show_sensitive
+            ],
             row_to_summary,
         )?
         .collect::<Result<Vec<_>, _>>()?;
@@ -999,7 +1141,11 @@ fn query_page(conn: &Connection, q: &PageQuery) -> Result<Page<ClipSummary>, Sto
     Ok(Page { items, next_cursor })
 }
 
-fn query_search(conn: &Connection, q: &SearchQuery) -> Result<Vec<ClipSummary>, StoreError> {
+fn query_search(
+    conn: &Connection,
+    q: &SearchQuery,
+    show_sensitive: bool,
+) -> Result<Vec<ClipSummary>, StoreError> {
     let limit = i64::try_from(q.limit.clamp(1, MAX_PAGE_LIMIT)).unwrap_or(50);
     let trimmed = q.query.trim();
     if trimmed.is_empty() {
@@ -1011,6 +1157,7 @@ fn query_search(conn: &Connection, q: &SearchQuery) -> Result<Vec<ClipSummary>, 
                 kind: q.kind,
                 pinned_only: q.pinned_only,
             },
+            show_sensitive,
         )
         .map(|p| p.items);
     }
@@ -1021,13 +1168,14 @@ fn query_search(conn: &Connection, q: &SearchQuery) -> Result<Vec<ClipSummary>, 
 
     let mut stmt = conn.prepare(
         "SELECT c.id, c.kind, c.preview_text, c.source_app, c.created_hlc, c.sort_hlc, c.total_size,
-                CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned
+                CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned, c.sensitive
          FROM classified_clips c
          LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
          LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
          WHERE (dm.value IS NULL OR dm.value != X'01')
            AND (?1 IS NULL OR c.kind = ?1)
            AND (?2 = 0 OR pm.value = X'01')
+           AND c.sensitive = 0
            AND (c.preview_text LIKE ?3 ESCAPE '\\' OR COALESCE(c.source_app, '') LIKE ?3 ESCAPE '\\')
          ORDER BY c.sort_hlc DESC, c.id DESC
          LIMIT ?4",
@@ -1042,23 +1190,105 @@ fn query_search(conn: &Connection, q: &SearchQuery) -> Result<Vec<ClipSummary>, 
     Ok(items)
 }
 
-fn query_get(conn: &Connection, blobs_dir: &Path, id: ClipId) -> Result<ClipDetail, StoreError> {
+fn exec_set_sensitive(conn: &Connection, id: ClipId, sensitive: bool) -> Result<(), StoreError> {
+    let changed = conn.execute(
+        "UPDATE clips SET sensitive = ?2 WHERE id = ?1
+         AND NOT EXISTS (SELECT 1 FROM clip_meta m WHERE m.clip_id = ?1
+                         AND m.field = 'deleted' AND m.value = X'01')
+         AND (?2 = 0 OR (
+            EXISTS (
+               SELECT 1 FROM classified_clips c JOIN clip_formats f ON f.clip_id = c.id
+               WHERE c.id = ?1 AND (
+                 (c.kind IN ('text','code','link') AND lower(trim(f.mime)) = 'text/plain')
+                 OR (c.kind = 'image' AND lower(trim(f.mime)) IN
+                     ('image/png','image/jpeg','image/gif','image/webp','image/bmp'))
+               )
+             )
+         ))",
+        params![id.as_bytes().as_slice(), sensitive],
+    )?;
+    if changed == 0 {
+        return Err(StoreError::SensitiveUnavailable);
+    }
+    Ok(())
+}
+
+fn query_reveal_sensitive(
+    conn: &Connection,
+    blobs_dir: &Path,
+    id: ClipId,
+) -> Result<String, StoreError> {
+    let (inline, raw_hash) = conn
+        .query_row(
+            "SELECT f.inline, f.blob_hash FROM clips c JOIN clip_formats f ON f.clip_id = c.id
+         WHERE c.id = ?1 AND c.sensitive = 1 AND lower(trim(f.mime)) = 'text/plain'
+           AND NOT EXISTS (SELECT 1 FROM clip_meta m WHERE m.clip_id = c.id
+                           AND m.field = 'deleted' AND m.value = X'01')
+         ORDER BY f.mime LIMIT 1",
+            params![id.as_bytes().as_slice()],
+            |row| {
+                Ok((
+                    row.get::<_, Option<Vec<u8>>>(0)?,
+                    row.get::<_, Option<Vec<u8>>>(1)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or(StoreError::SensitiveUnavailable)?;
+    let bytes = match (inline, raw_hash) {
+        (Some(bytes), _) => bytes,
+        (None, Some(raw)) => blobs::read_blob(blobs_dir, &parse_hash(&raw)?)?,
+        (None, None) => return Err(StoreError::SensitiveUnavailable),
+    };
+    String::from_utf8(bytes).map_err(|_| StoreError::SensitiveUnavailable)
+}
+
+#[derive(Clone, Copy)]
+enum DetailAccess {
+    Full,
+    Preview { show_sensitive: bool },
+}
+
+fn query_get(
+    conn: &Connection,
+    blobs_dir: &Path,
+    id: ClipId,
+    access: DetailAccess,
+) -> Result<ClipDetail, StoreError> {
+    let full = matches!(access, DetailAccess::Full);
+    let show_preview = full
+        || matches!(
+            access,
+            DetailAccess::Preview {
+                show_sensitive: true
+            }
+        );
     let (summary, hash_raw): (ClipSummary, Vec<u8>) = conn
         .query_row(
-            "SELECT c.id, c.kind, c.preview_text, c.source_app, c.created_hlc, c.sort_hlc, c.total_size,
-                    CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned,
+            "SELECT c.id, c.kind,
+                    CASE WHEN c.sensitive = 0 OR ?3 OR (?2 AND c.kind != 'image') THEN c.preview_text ELSE '' END,
+                    CASE WHEN c.sensitive = 0 OR ?3 THEN c.source_app END, c.created_hlc, c.sort_hlc, c.total_size,
+                    CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned, c.sensitive,
                     c.content_hash
              FROM classified_clips c
              LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
              LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
              WHERE c.id = ?1 AND (dm.value IS NULL OR dm.value != X'01')",
-            params![id.as_bytes().as_slice()],
-            |row| Ok((row_to_summary(row)?, row.get(8)?)),
+            params![id.as_bytes().as_slice(), show_preview, full],
+            |row| Ok((row_to_summary(row)?, row.get(9)?)),
         )
         .optional()?
         .ok_or(StoreError::NotFound)?;
 
     let content_hash = parse_hash(&hash_raw)?;
+    if !full && summary.sensitive {
+        return Ok(ClipDetail {
+            summary,
+            content_hash,
+            formats: Vec::new(),
+            formats_meta: Vec::new(),
+        });
+    }
 
     let mut stmt = conn.prepare(
         "SELECT mime, inline, blob_hash, size FROM clip_formats WHERE clip_id = ?1 ORDER BY mime ASC",
@@ -1157,6 +1387,7 @@ fn row_to_summary(row: &Row<'_>) -> rusqlite::Result<ClipSummary> {
         sort_hlc,
         total_size: u64::try_from(total_size).unwrap_or(0),
         pinned: pinned != 0,
+        sensitive: row.get(8)?,
     })
 }
 

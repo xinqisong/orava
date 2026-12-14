@@ -34,7 +34,6 @@ pub(crate) async fn update(
 ) -> Result<AppSettings, IpcError> {
     let runtime = app.state::<hotkey::Runtime>();
     let _writer = runtime.writer.lock().await;
-    let _manual_policy = state.sync.private.lock_policy().await;
     let prev = state
         .settings
         .read()
@@ -57,14 +56,16 @@ pub(crate) async fn update(
         ));
     }
 
-    hotkey::save_settings(app, state, &prev, &next).await?;
-
-    // Mark the draft revoked before publishing either the new settings or endpoint
-    // generation. Otherwise a cancelled send can race its cleanup and release capture.
-    if !next.sync_enabled || !next.manual_sensitive_enabled {
-        state.sync.private.notify_revoked(app, None, true, true);
-    } else if prev.allow_relay != next.allow_relay {
-        state.sync.private.notify_revoked(app, None, true, false);
+    if prev.show_sensitive_previews && !next.show_sensitive_previews {
+        // Fail closed while a requested disable is being saved. A failed save
+        // restores the previous opt-in in a fresh epoch, not the old permit.
+        state.sensitive_previews.publish(false);
+    }
+    if let Err(error) = hotkey::save_settings(app, state, &prev, &next).await {
+        state
+            .sensitive_previews
+            .publish(prev.show_sensitive_previews);
+        return Err(error);
     }
 
     {
@@ -72,6 +73,9 @@ pub(crate) async fn update(
             .settings
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .sensitive_previews
+            .publish(next.show_sensitive_previews);
         *guard = next.clone();
     }
     {
@@ -85,13 +89,6 @@ pub(crate) async fn update(
         .sync
         .engine
         .set_config_and_relay(next.to_sync_config(), Some(next.allow_relay));
-    if prev.allow_relay != next.allow_relay {
-        // Cancel use of the old endpoint but preserve the announced native capture hold.
-        state.sync.private.notify_revoked(app, None, true, false);
-    }
-    if !next.sync_enabled || !next.manual_sensitive_enabled {
-        state.sync.private.notify_revoked(app, None, true, true);
-    }
 
     crate::tray::refresh_labels(app, &next);
     let _ = app.emit("settings_changed", &next);

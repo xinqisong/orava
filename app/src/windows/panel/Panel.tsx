@@ -6,15 +6,17 @@ import { useTranslation } from 'react-i18next'
 
 import { GlassButton, GlassCard } from '@/components/glass'
 import { ClipStrip } from '@/features/clips/ClipStrip'
+import { SensitiveClipDialog } from '@/features/clips/SensitiveClipDialog'
+import { useSensitiveClips } from '@/features/clips/useSensitiveClips'
 import { useClipKeyboard } from '@/features/clips/useClipKeyboard'
-import { PrivateInbox, PrivatePanel, PrivatePanelToggle } from '@/features/private/PrivatePanel'
-import { usePrivateTransfer } from '@/features/private/usePrivateTransfer'
 import { KindFilter, KindSelect } from '@/features/search/KindFilter'
 import { SearchBox } from '@/features/search/SearchBox'
 import {
   onClipsChanged,
   onClipsCleared,
   onClipsRemoved,
+  onClipsRestored,
+  onClipsSensitiveChanged,
   onClipsUpdated,
   onPanelShown,
   onSettingsChanged,
@@ -46,23 +48,38 @@ export function Panel() {
     prefersReducedMotion,
   )
   const toast = useSelectionStore((s) => s.toast)
-  const canUsePrivate = useSettingsStore(
-    (s) => s.settings.manualSensitiveEnabled === true && s.settings.syncEnabled !== false,
-  )
-  const transfer = usePrivateTransfer(
-    settingsReady && canUsePrivate && /Windows/i.test(navigator.userAgent),
-  )
-  const newPrivateNotice = transfer.open ? null : transfer.notice
-  useEffect(() => {
-    if (newPrivateNotice)
-      useSelectionStore.getState().showToast(t('settings.private.' + newPrivateNotice.key))
-  }, [newPrivateNotice, t])
-
   const refreshClips = useCallback(async () => {
     const { searchText: q, filter: f } = useQueryStore.getState()
     const { kind, pinnedOnly } = filterToQueryParams(f)
-    await useClipsStore.getState().refresh({ query: q, kind, pinnedOnly })
+    await useClipsStore.getState().refresh({ query: q, kind, pinnedOnly, keepSelection: true })
   }, [])
+
+  const queuedRefresh = useRef<ReturnType<typeof window.setTimeout> | null>(null)
+  const cancelQueuedRefresh = useCallback(() => {
+    if (queuedRefresh.current !== null) window.clearTimeout(queuedRefresh.current)
+    queuedRefresh.current = null
+  }, [])
+  const scheduleRefresh = useCallback(() => {
+    if (queuedRefresh.current !== null) return
+    queuedRefresh.current = window.setTimeout(() => {
+      queuedRefresh.current = null
+      void refreshClips()
+    }, 80)
+  }, [refreshClips])
+  const sensitive = useSensitiveClips(refreshClips)
+  const { close: closeSensitive, invalidate: invalidateSensitive } = sensitive
+
+  useEffect(
+    () =>
+      useSettingsStore.subscribe((current, previous) => {
+        const enabled = current.settings.showSensitivePreviews === true
+        if (enabled === (previous.settings.showSensitivePreviews === true)) return
+        cancelQueuedRefresh()
+        useClipsStore.getState().applyPreviewPolicy(enabled)
+        void refreshClips()
+      }),
+    [cancelQueuedRefresh, refreshClips],
+  )
 
   // 初始加载设置、应用元信息与第一屏剪贴历史
   useEffect(() => {
@@ -94,22 +111,30 @@ export function Panel() {
 
     const subscribe = async () => {
       const fns = await Promise.all([
-        onClipsChanged(({ summary }) => {
-          const { searchText: q, filter: f } = useQueryStore.getState()
-          const { kind, pinnedOnly } = filterToQueryParams(f)
-          useClipsStore.getState().applyChanged(summary, { query: q, kind, pinnedOnly })
+        onClipsChanged(scheduleRefresh),
+        onClipsRestored(scheduleRefresh),
+        onClipsSensitiveChanged(({ id, sensitive: hidden }) => {
+          invalidateSensitive(id)
+          cancelQueuedRefresh()
+          useClipsStore
+            .getState()
+            .applySensitivity(id, hidden, Boolean(useQueryStore.getState().searchText.trim()))
+          void refreshClips()
         }),
         onClipsUpdated(({ id, pinned }) => {
           const { pinnedOnly } = filterToQueryParams(useQueryStore.getState().filter)
           useClipsStore.getState().applyUpdated(id, pinned, pinnedOnly)
         }),
         onClipsRemoved(({ id }) => {
+          invalidateSensitive(id)
           useClipsStore.getState().applyRemoved(id)
         }),
         onClipsCleared(() => {
+          closeSensitive()
           void refreshClips()
         }),
         onPanelShown(() => {
+          closeSensitive()
           useSelectionStore.getState().setActiveIndex(0)
           setAnimKey((n) => n + 1)
           void refreshClips()
@@ -136,11 +161,12 @@ export function Panel() {
     void subscribe()
     return () => {
       active = false
+      cancelQueuedRefresh()
       for (const fn of unlisteners) {
         fn()
       }
     }
-  }, [refreshClips])
+  }, [refreshClips, scheduleRefresh, cancelQueuedRefresh, closeSensitive, invalidateSensitive])
 
   const handlePaste = useCallback(
     (id: string, plainTextOnly: boolean) => {
@@ -207,8 +233,9 @@ export function Panel() {
   )
 
   const handleHidePanel = useCallback(() => {
+    closeSensitive()
     void commands.panelHide().catch(() => {})
-  }, [])
+  }, [closeSensitive])
 
   const handleResumeRecording = useCallback(() => {
     const current = useSettingsStore.getState().settings
@@ -220,9 +247,7 @@ export function Panel() {
 
   useClipKeyboard({
     list,
-    privateOpen: transfer.open,
-    onPrivateEscape:
-      transfer.session || transfer.action === 'arming' ? transfer.cancel : transfer.back,
+    sensitiveDialogOpen: sensitive.dialog !== null,
     searchInputRef,
     onPaste: handlePaste,
     onCopy: handleCopy,
@@ -251,8 +276,6 @@ export function Panel() {
         data-compact={compact}
         data-slim={slim}
         data-collapsed={collapsed}
-        data-private-open={transfer.open}
-        data-private-inbox={Boolean(transfer.items?.length) && !transfer.open}
       >
         <GlassCard surface="shell" className="orava-panel-shell">
           {shortcutError ? (
@@ -264,6 +287,7 @@ export function Panel() {
               <GlassButton
                 type="button"
                 onClick={() => {
+                  closeSensitive()
                   void commands.settingsOpen()
                 }}
                 variant="ghost"
@@ -275,7 +299,7 @@ export function Panel() {
             </div>
           ) : null}
 
-          <header data-tauri-drag-region className="panel-toolbar" inert={transfer.open}>
+          <header data-tauri-drag-region className="panel-toolbar">
             <SearchBox
               list={list}
               inputRef={searchInputRef}
@@ -313,14 +337,12 @@ export function Panel() {
                 </GlassButton>
               ) : null}
 
-              {transfer.enabled ? (
-                <PrivatePanelToggle transfer={transfer} compact={list ? slim : collapsed} />
-              ) : null}
               <GlassButton
                 type="button"
                 title={t('settings.title')}
                 aria-label={t('settings.title')}
                 onClick={() => {
+                  closeSensitive()
                   void commands.settingsOpen().catch(() => {})
                 }}
                 size="icon"
@@ -331,27 +353,34 @@ export function Panel() {
             </div>
           </header>
 
-          {transfer.open ? (
-            <PrivatePanel transfer={transfer} />
-          ) : (
-            <>
-              {transfer.enabled ? <PrivateInbox transfer={transfer} /> : null}
-              <ClipStrip
-                key={list ? 'list' : 'cards'}
-                list={list}
-                rowGap={rowGap}
-                card={card}
-                onPaste={handlePaste}
-                onCopy={handleCopy}
-                onTogglePin={handleTogglePin}
-                onDelete={handleDelete}
-                onResumeRecording={handleResumeRecording}
-                onRetry={() => {
-                  void refreshClips()
-                }}
-              />
-            </>
-          )}
+          <ClipStrip
+            key={list ? 'list' : 'cards'}
+            list={list}
+            rowGap={rowGap}
+            card={card}
+            onPaste={handlePaste}
+            onCopy={handleCopy}
+            onTogglePin={handleTogglePin}
+            onDelete={handleDelete}
+            onMask={sensitive.mask}
+            onReveal={(id) => {
+              sensitive.open(id, 'confirm')
+            }}
+            onUnmark={(id) => {
+              sensitive.open(id, 'unmark')
+            }}
+            onResumeRecording={handleResumeRecording}
+            onRetry={() => {
+              void refreshClips()
+            }}
+          />
+          {sensitive.dialog ? (
+            <SensitiveClipDialog
+              state={sensitive.dialog}
+              onClose={sensitive.close}
+              onConfirm={sensitive.confirm}
+            />
+          ) : null}
 
           {/* 轻提示气泡 */}
           <AnimatePresence>

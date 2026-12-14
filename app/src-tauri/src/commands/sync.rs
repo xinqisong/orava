@@ -324,19 +324,11 @@ pub async fn sync_set_device_mode(
 ) -> Result<(), IpcError> {
     let peer = DeviceId::from_hex(&device_id)
         .ok_or_else(|| IpcError::InvalidArgument("invalid deviceId".to_owned()))?;
-    let _manual_policy = state.sync.private.lock_policy().await;
     state
         .store
         .set_device_sync_mode(peer, mode.into())
         .await
         .map_err(|e| IpcError::Storage(e.to_string()))?;
-    let policy: SyncMode = mode.into();
-    state.sync.private.notify_revoked(
-        &app,
-        Some(peer),
-        !policy.allows_send(),
-        !policy.allows_recv(),
-    );
     state.sync.engine.notify_peer_discovered();
     let _ = app.emit("sync_changed", ());
     Ok(())
@@ -351,17 +343,12 @@ pub async fn sync_remove_device(
 ) -> Result<(), IpcError> {
     let peer = DeviceId::from_hex(&device_id)
         .ok_or_else(|| IpcError::InvalidArgument("invalid deviceId".to_owned()))?;
-    let _manual_policy = state.sync.private.lock_policy().await;
     state
         .sync
         .engine
         .record_device_removed(peer, current_unix_ms())
         .await
         .map_err(|e| IpcError::Storage(e.to_string()))?;
-    state
-        .sync
-        .private
-        .notify_revoked(&app, Some(peer), true, true);
     state.sync.replace_group_key(GroupKey::generate());
     let _ = app.emit("sync_changed", ());
     Ok(())

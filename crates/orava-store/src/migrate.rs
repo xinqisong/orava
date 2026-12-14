@@ -7,6 +7,8 @@ use crate::error::StoreError;
 const MIGRATIONS: &[(i32, &str)] = &[
     (1, include_str!("../migrations/0001_init.sql")),
     (2, include_str!("../migrations/0002_local_kind.sql")),
+    (3, include_str!("../migrations/0003_sensitive.sql")),
+    (4, include_str!("../migrations/0004_backup_local.sql")),
 ];
 
 /// 按顺序应用所有尚未执行的迁移脚本。

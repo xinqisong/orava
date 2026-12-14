@@ -5,9 +5,9 @@
 use std::str::FromStr;
 
 use orava_core::{ClipId, Format, Hlc, compute_primary_hash};
-use orava_store::{PageCursor, PageQuery, SearchQuery, StoreError};
+use orava_store::{ImagePreviewAccess, PageCursor, PageQuery, SearchQuery, StoreError};
 use orava_sync::MetaField;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, State, WebviewWindow};
 
 use crate::error::IpcError;
 use crate::panel;
@@ -38,6 +38,9 @@ fn parse_cursor(cursor: Option<PageCursorDto>) -> Result<Option<PageCursor>, Ipc
 fn map_store_err(err: StoreError) -> IpcError {
     match err {
         StoreError::NotFound => IpcError::NotFound("clip not found".to_owned()),
+        StoreError::SensitiveUnavailable => {
+            IpcError::InvalidArgument("sensitive preview unavailable".to_owned())
+        }
         other => IpcError::Storage(other.to_string()),
     }
 }
@@ -52,17 +55,24 @@ pub async fn clips_page(
     pinned_only: Option<bool>,
 ) -> Result<ClipsPageDto, IpcError> {
     let parsed_cursor = parse_cursor(cursor)?;
+    let snapshot = state.sensitive_previews.snapshot();
     let page = state
         .store
-        .page(PageQuery {
-            cursor: parsed_cursor,
-            limit: usize::try_from(limit.unwrap_or(40).clamp(1, 200)).unwrap_or(40),
-            kind: kind.map(Into::into),
-            pinned_only: pinned_only.unwrap_or(false),
-        })
+        .page_for_preview(
+            PageQuery {
+                cursor: parsed_cursor,
+                limit: usize::try_from(limit.unwrap_or(40).clamp(1, 200)).unwrap_or(40),
+                kind: kind.map(Into::into),
+                pinned_only: pinned_only.unwrap_or(false),
+            },
+            snapshot.allows_preview(),
+        )
         .await
         .map_err(map_store_err)?;
-    Ok(page.into())
+    Ok(ClipsPageDto::for_preview(
+        page,
+        state.sensitive_previews.still_allows(snapshot),
+    ))
 }
 
 /// 按关键词与可选筛选条件搜索剪贴历史摘要。
@@ -79,25 +89,130 @@ pub async fn clips_search(
             "search query too long".to_owned(),
         ));
     }
+    let snapshot = state.sensitive_previews.snapshot();
     let items = state
         .store
-        .search(SearchQuery {
-            query,
-            kind: kind.map(Into::into),
-            pinned_only: pinned_only.unwrap_or(false),
-            limit: usize::try_from(limit.unwrap_or(60).clamp(1, 200)).unwrap_or(60),
-        })
+        .search_for_preview(
+            SearchQuery {
+                query,
+                kind: kind.map(Into::into),
+                pinned_only: pinned_only.unwrap_or(false),
+                limit: usize::try_from(limit.unwrap_or(60).clamp(1, 200)).unwrap_or(60),
+            },
+            snapshot.allows_preview(),
+        )
         .await
         .map_err(map_store_err)?;
-    Ok(items.into_iter().map(Into::into).collect())
+    let show = state.sensitive_previews.still_allows(snapshot);
+    Ok(items
+        .into_iter()
+        .map(|s| ClipSummaryDto::for_preview(s, show))
+        .collect())
 }
 
 /// 获取单条剪贴记录的详情（大对象返回 Blob 哈希，由 `orava://blob/{hash}` 读取）。
 #[tauri::command]
 pub async fn clips_get(state: State<'_, AppState>, id: String) -> Result<ClipDetailDto, IpcError> {
     let clip_id = parse_clip_id(&id)?;
-    let detail = state.store.get(clip_id).await.map_err(map_store_err)?;
-    Ok(detail.into())
+    let snapshot = state.sensitive_previews.snapshot();
+    let detail = state
+        .store
+        .get_for_preview_with_policy(clip_id, snapshot.allows_preview())
+        .await
+        .map_err(map_store_err)?;
+    Ok(ClipDetailDto::for_preview(
+        detail,
+        state.sensitive_previews.still_allows(snapshot),
+    ))
+}
+
+#[derive(Clone, serde::Serialize)]
+struct ClipSensitiveChanged {
+    id: String,
+    sensitive: bool,
+}
+
+/// Set a device-local preview preference. Does not encrypt or change sync.
+#[tauri::command]
+pub async fn clips_set_sensitive(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    sensitive: bool,
+) -> Result<(), IpcError> {
+    let clip_id = parse_clip_id(&id)?;
+    state
+        .store
+        .set_sensitive(clip_id, sensitive)
+        .await
+        .map_err(map_store_err)?;
+    state.image_previews.invalidate();
+    let _ = app.emit(
+        "clips_sensitive_changed",
+        ClipSensitiveChanged {
+            id: clip_id.to_string(),
+            sensitive,
+        },
+    );
+    Ok(())
+}
+
+/// Read only the explicitly selected masked clip's text.
+#[tauri::command]
+pub async fn clips_reveal_sensitive(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<String, IpcError> {
+    let clip_id = parse_clip_id(&id)?;
+    state
+        .store
+        .reveal_sensitive(clip_id)
+        .await
+        .map_err(|_| IpcError::InvalidArgument("sensitive preview unavailable".to_owned()))
+}
+
+/// Issue only a short, single-use panel capability. No bytes or filesystem path go through IPC.
+#[tauri::command]
+pub async fn clips_reveal_sensitive_image(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<String, IpcError> {
+    let unavailable = || IpcError::InvalidArgument("sensitive image unavailable".to_owned());
+    let clip_id = parse_clip_id(&id)?;
+    if window.label() != "panel" || !window.is_focused().unwrap_or(false) {
+        return Err(unavailable());
+    }
+    let policy = state.sensitive_previews.snapshot();
+    let revision = state.image_previews.revision();
+    let possible = state
+        .store
+        .can_preview_image(clip_id, ImagePreviewAccess::Reveal)
+        .await
+        .map_err(|_| unavailable())?;
+    let nonce = ClipId::new_v7(current_unix_ms());
+    if !possible
+        || !window.is_focused().unwrap_or(false)
+        || policy != state.sensitive_previews.snapshot()
+        || !state.image_previews.issue(clip_id, nonce, policy, revision)
+    {
+        return Err(unavailable());
+    }
+    Ok(nonce.to_string())
+}
+
+#[tauri::command]
+pub fn clips_cancel_sensitive_image(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    token: String,
+) -> Result<(), IpcError> {
+    if window.label() == "panel"
+        && let Ok(nonce) = parse_clip_id(&token)
+    {
+        state.image_previews.revoke(nonce);
+    }
+    Ok(())
 }
 
 /// 仅将选中条目写回系统剪贴板（先登记防回环守卫），并隐藏面板。

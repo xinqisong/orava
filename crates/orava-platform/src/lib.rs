@@ -103,11 +103,19 @@ impl Paster for SystemPaster {
     }
 }
 
-#[cfg(target_os = "windows")]
-pub use windows::{
-    arm_private_clipboard, disarm_private_clipboard, prepare_private_clipboard,
-    read_private_clipboard,
-};
+#[derive(Debug)]
+pub struct BackupPickerError;
 
 #[cfg(target_os = "windows")]
-pub use windows::write_private_clipboard;
+mod backup_picker;
+
+#[cfg(target_os = "windows")]
+pub use backup_picker::pick_backup_path;
+
+#[cfg(not(target_os = "windows"))]
+pub fn pick_backup_path(
+    _owner: isize,
+    _save: bool,
+) -> Result<Option<std::path::PathBuf>, BackupPickerError> {
+    Err(BackupPickerError)
+}
