@@ -9,6 +9,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (2, include_str!("../migrations/0002_local_kind.sql")),
     (3, include_str!("../migrations/0003_sensitive.sql")),
     (4, include_str!("../migrations/0004_backup_local.sql")),
+    (5, include_str!("../migrations/0005_detach_clip_meta.sql")),
 ];
 
 /// 按顺序应用所有尚未执行的迁移脚本。

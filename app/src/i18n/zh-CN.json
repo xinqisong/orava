@@ -115,6 +115,7 @@
       "densityCompact": "紧凑"
     },
     "shortcuts": {
+      "oravaConflict": "此组合键已被 Orava 的另一项功能使用。请选择其他组合。",
       "togglePanel": "呼出 / 隐藏面板",
       "togglePanelDesc": "点「录制」，按下 {{modifiers}} 加字母、数字或功能键，再点「应用」。",
       "save": "应用",
@@ -142,6 +143,25 @@
       "keyCopy": "仅复制到剪贴板",
       "keyPin": "置顶 / 取消置顶",
       "keyDelete": "删除选中项"
+    },
+    "screenshot": {
+      "title": "截图",
+      "desc": "在本机框选和编辑。只有选择「加入历史并同步」，才会进入历史并按现有规则同步。",
+      "start": "开始截图",
+      "starting": "正在打开截图…",
+      "startFailed": "无法开始截图，请重试。",
+      "busy": "已有截图在进行。完成截图，或按 Esc 取消后重试。",
+      "unsupported": "此平台暂不支持截图。",
+      "captureFailed": "无法获取当前屏幕。请确认桌面可用后重试。",
+      "windowFailed": "无法打开截图窗口，请重试。",
+      "shortcut": "截图快捷键",
+      "shortcutDesc": "默认未设置，不占用剪贴板呼出键或 Windows 自带截图键。可录入含 {{modifiers}} 的组合键。",
+      "unbound": "未设置",
+      "pending": "已录入，点击「应用」后生效。",
+      "remove": "移除截图快捷键",
+      "unavailable": "当前组合键未能注册。可重新尝试或换一个组合键。",
+      "conflict": "这个组合键已被占用。截图快捷键没有改变。",
+      "saveFailed": "无法保存截图快捷键，原来的设置未更改。"
     },
     "privacy": {
       "paused": "暂停记录剪贴板",

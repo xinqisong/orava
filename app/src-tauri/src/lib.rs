@@ -11,6 +11,7 @@ mod logging;
 mod panel;
 mod paths;
 mod protocol;
+mod screenshot;
 mod secrets;
 pub mod state;
 pub mod sync_runtime;
@@ -36,6 +37,15 @@ pub fn is_dev_build() -> bool {
 fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new().commands(collect_commands![
         commands::app::app_info,
+        screenshot::screenshot_start,
+        screenshot::screenshot_session,
+        screenshot::screenshot_ready,
+        screenshot::screenshot_cancel,
+        screenshot::screenshot_finish,
+        screenshot::screenshot_pin_session,
+        screenshot::screenshot_pin_ready,
+        screenshot::screenshot_pin_close,
+        screenshot::screenshot_pin_transform,
         commands::clips::clips_page,
         commands::clips::clips_search,
         commands::clips::clips_get,
@@ -73,11 +83,20 @@ fn specta_builder() -> Builder<tauri::Wry> {
 pub fn run() -> Result<()> {
     let specta = specta_builder();
     let is_dev = is_dev_build();
+    let app_ipc = specta.invoke_handler();
 
     tauri::Builder::default()
         .manage(panel::PanelWidth::default())
+        .manage(screenshot::ScreenshotState::default())
         .manage(commands::backup::BackupBroker::default())
         .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed)
+                && window.label().starts_with("screenshot_")
+            {
+                window
+                    .state::<screenshot::ScreenshotState>()
+                    .on_destroy(window.label());
+            }
             if window.label() == "settings" && matches!(event, tauri::WindowEvent::Destroyed) {
                 window.state::<commands::backup::BackupBroker>().clear();
             }
@@ -87,7 +106,14 @@ pub fn run() -> Result<()> {
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .register_asynchronous_uri_scheme_protocol("orava", protocol::handle_request)
-        .invoke_handler(specta.invoke_handler())
+        .invoke_handler(move |invoke| {
+            let label = invoke.message.webview();
+            if !screenshot::allows_app_ipc(label.label(), invoke.message.command()) {
+                invoke.resolver.reject("not permitted");
+                return true;
+            }
+            app_ipc(invoke)
+        })
         .setup(move |app| {
             specta
                 .mount_events(app)
@@ -174,7 +200,11 @@ pub fn run() -> Result<()> {
                 raw_rx,
             );
 
-            hotkey::install(app.handle(), &loaded_settings.shortcut);
+            hotkey::install(
+                app.handle(),
+                &loaded_settings.shortcut,
+                loaded_settings.screenshot_shortcut.as_deref(),
+            );
             if let Err(err) = tray::init_tray(app.handle()) {
                 tracing::warn!(error = %err, "failed to initialize system tray");
             }

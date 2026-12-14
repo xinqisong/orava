@@ -1,9 +1,46 @@
-import { animate } from 'motion/react'
-import { useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react'
+import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
 
 import { commands } from '@/lib/ipc'
 import { useClipsStore } from '@/stores/clips'
 import { useSettingsStore } from '@/stores/settings'
+
+const WIDTH_DEBOUNCE_MS = 32
+const reducedMotionPreference = window.matchMedia('(prefers-reduced-motion: reduce)')
+
+function subscribeToReducedMotion(update: () => void) {
+  reducedMotionPreference.addEventListener('change', update)
+  return () => {
+    reducedMotionPreference.removeEventListener('change', update)
+  }
+}
+
+type WidthIntent = { width: number; animate: boolean }
+
+function createWidthRequestQueue() {
+  let current: WidthIntent | undefined
+  let pending = false
+
+  async function send() {
+    const intent = current
+    if (pending || !intent) return
+    pending = true
+    current = undefined
+    try {
+      // 后端接收目标，而非浏览器逐帧提供尺寸。
+      await commands.panelFit(intent.width, intent.animate)
+    } catch {
+      console.warn('Unable to fit the clipboard panel')
+    } finally {
+      pending = false
+      void send()
+    }
+  }
+
+  return (intent: WidthIntent) => {
+    current = intent
+    void send()
+  }
+}
 
 function subscribeToSize(update: () => void) {
   window.addEventListener('resize', update)
@@ -15,11 +52,6 @@ function subscribeToSize(update: () => void) {
 function readLayout() {
   const styles = getComputedStyle(document.documentElement)
   const value = (name: string) => Number.parseFloat(styles.getPropertyValue(name))
-  // CSS 压缩会将 180ms 写成 .18s，浏览器时间 API 使用毫秒。
-  const durationMs = (name: string) => {
-    const raw = styles.getPropertyValue(name).trim()
-    return Number.parseFloat(raw) * (raw.endsWith('ms') ? 1 : 1000)
-  }
   return {
     regular: {
       width: value('--card-w-standard'),
@@ -37,28 +69,32 @@ function readLayout() {
     minimumSlots: value('--panel-min-slots'),
     collapseAt: value('--panel-breakpoint'),
     slimAt: value('--panel-slim-breakpoint'),
-    debounce: durationMs('--duration-instant'),
-    duration: durationMs('--duration-fast'),
-    shrinkDuration: durationMs('--duration-base'),
-    easing: styles.getPropertyValue('--ease-standard'),
   }
 }
 
-export function usePanelLayout(count: number, reducedMotion: boolean | null) {
+export function usePanelLayout(count: number) {
+  const reducedMotion = useSyncExternalStore(
+    subscribeToReducedMotion,
+    () => reducedMotionPreference.matches,
+  )
   const layout = useMemo(() => readLayout(), [])
-  const viewport = useSyncExternalStore(subscribeToSize, () => window.innerWidth)
+  // 原生调宽每帧都会有 resize；只有跨过语义断点才需要重渲染工具栏。
+  const collapsedViewport = useSyncExternalStore(
+    subscribeToSize,
+    () => window.innerWidth <= layout.collapseAt,
+  )
+  const slim = useSyncExternalStore(subscribeToSize, () => window.innerWidth <= layout.slimAt)
   const smallScreen = useSyncExternalStore(
     subscribeToSize,
     () => window.screen.availHeight < 800 || window.screen.availWidth <= layout.collapseAt,
   )
   const density = useSettingsStore((s) => s.settings.density)
   const list = useSettingsStore((s) => s.settings.panelLayout === 'centered_list')
-  const lastMode = useRef(list)
   const settingsReady = useSettingsStore((s) => s.loaded)
   const clipsReady = useClipsStore((s) => !s.loading)
   const frameRef = useRef<HTMLDivElement>(null)
-  const previous = useRef(viewport)
-  const sent = useRef<number | null>(null)
+  const sent = useRef<{ width: number; list: boolean; instant: boolean } | null>(null)
+  const requestWidth = useMemo(() => createWidthRequestQueue(), [])
 
   // 密度只看设置和显示器，不根据本次调宽的结果再改卡宽，避免跨断点来回跳。
   const compact = density === 'compact' || (density === 'auto' && smallScreen)
@@ -69,98 +105,46 @@ export function usePanelLayout(count: number, reducedMotion: boolean | null) {
   const preferred = list ? layout.listWidth : Math.min(65_535, layout.frame + content)
 
   useEffect(() => {
-    // 换布局时，即便卡片数相同也重新定位一次；列表固定尺寸，不响应条数变化。
-    if (lastMode.current !== list) {
-      sent.current = null
-      lastMode.current = list
+    const previous = sent.current
+    const instant = list || reducedMotion
+    const switchedMode = previous?.list !== list
+    if (!settingsReady || !clipsReady || !('__TAURI_INTERNALS__' in window)) return
+    if (previous?.width === preferred && !switchedMode && previous.instant === instant) return
+
+    const fit = (animate: boolean) => {
+      sent.current = { width: preferred, list, instant }
+      requestWidth({ width: preferred, animate })
     }
-    if (
-      !settingsReady ||
-      !clipsReady ||
-      sent.current === preferred ||
-      !('__TAURI_INTERNALS__' in window)
-    ) {
-      return
-    }
-    let pending = false
-    const fit = (width: number) => {
-      // 慢帧只跳过中间值；最后一帧始终落在最新目标。
-      if (width === sent.current || (pending && width !== preferred)) return
-      pending = true
-      sent.current = width
-      void commands
-        .panelFit(width)
-        .catch(() => {
-          if (sent.current === width) sent.current = null
-          console.warn('Unable to fit the clipboard panel')
-        })
-        .finally(() => {
-          pending = false
-        })
-    }
-    if (sent.current === null || document.hidden) {
-      fit(preferred)
+    if (!previous || instant || switchedMode || document.hidden) {
+      fit(false)
       return
     }
 
-    // 仅合并连续的调宽请求。收窄从当前可见宽度起步，原生端逐帧居中，文字和命中区不缩放。
-    let animation: ReturnType<typeof animate> | undefined
+    // 合并短时间内连续查询的结果；每次发送一个目标，过渡可以从实际宽度接续。
     const timer = window.setTimeout(() => {
-      const from = window.innerWidth
-      if (preferred >= from || reducedMotion || document.hidden) {
-        fit(preferred)
-        return
-      }
-      animation = animate(from, preferred, {
-        duration: layout.shrinkDuration / 1000,
-        ease: 'easeInOut',
-        onUpdate: (width) => {
-          fit(Math.round(width))
-        },
-      })
-    }, layout.debounce)
-
-    const stop = () => {
-      window.clearTimeout(timer)
-      animation?.stop()
-    }
+      fit(!document.hidden)
+    }, WIDTH_DEBOUNCE_MS)
     const onVisibilityChange = () => {
-      if (document.hidden) {
-        stop()
-        fit(preferred)
-      }
+      if (!document.hidden) return
+      window.clearTimeout(timer)
+      fit(false)
     }
     document.addEventListener('visibilitychange', onVisibilityChange)
     return () => {
-      stop()
+      window.clearTimeout(timer)
       document.removeEventListener('visibilitychange', onVisibilityChange)
     }
-  }, [preferred, settingsReady, clipsReady, reducedMotion, layout, list])
-
-  useLayoutEffect(() => {
-    const from = previous.current
-    previous.current = viewport
-    if (list || reducedMotion || viewport <= from || document.hidden) return
-    const animation = frameRef.current?.animate(
-      [
-        { transform: `scaleX(${String(Math.max(from / viewport, 0.92))})` },
-        { transform: 'scaleX(1)' },
-      ],
-      { duration: layout.duration, easing: layout.easing },
-    )
-    return () => {
-      animation?.cancel()
-    }
-  }, [viewport, reducedMotion, layout, list])
+  }, [preferred, settingsReady, clipsReady, reducedMotion, list, requestWidth])
 
   return {
     card,
     list,
     rowGap: layout.rowGap,
+    reducedMotion,
     settingsReady,
     compact,
-    collapsed: compact || viewport <= layout.collapseAt,
-    slim: viewport <= layout.slimAt,
+    collapsed: compact || collapsedViewport,
+    slim,
     frameRef,
   }
 }

@@ -15,6 +15,7 @@ const BLOB_CSP: &str = "default-src 'none'; sandbox";
 enum Resource {
     Blob(ContentHash),
     ClipImage { id: ClipId, token: Option<ClipId> },
+    Screenshot(ClipId),
 }
 
 fn parse_resource(uri: &Uri) -> Option<Resource> {
@@ -22,17 +23,19 @@ fn parse_resource(uri: &Uri) -> Option<Resource> {
         return None;
     }
     let path = uri.path().strip_prefix('/')?;
-    let host = uri.host()?;
-    // WebView2 maps orava://clip-image/… to http://orava.localhost/clip-image/….
     let mut route = path.split('/');
-    let kind = match host {
-        "orava.localhost" => route.next()?,
-        "blob" | "clip-image" => host,
+    // Wry turns Windows WebView2’s http://orava.localhost/… back into orava://localhost/….
+    let kind = match (uri.scheme_str()?, uri.authority()?.as_str()) {
+        ("orava", "localhost") | ("http" | "https", "orava.localhost") => route.next()?,
+        ("orava", host @ ("blob" | "clip-image")) => host,
         _ => return None,
     };
     let id = route.next()?;
     match kind {
         "blob" if route.next().is_none() => ContentHash::from_hex(id).map(Resource::Blob),
+        "screenshot" if route.next().is_none() => {
+            ClipId::from_str(id).ok().map(Resource::Screenshot)
+        }
         "clip-image" => {
             let id = ClipId::from_str(id).ok()?;
             let token = match route.next() {
@@ -54,16 +57,16 @@ pub fn handle_request<R: tauri::Runtime>(
     responder: UriSchemeResponder,
 ) {
     let app = ctx.app_handle().clone();
-    let panel = ctx.webview_label() == "panel";
+    let label = ctx.webview_label().to_owned();
     tauri::async_runtime::spawn(async move {
-        let response = resolve_request(&app, panel, req).await;
+        let response = resolve_request(&app, &label, req).await;
         responder.respond(response);
     });
 }
 
 async fn resolve_request<R: tauri::Runtime>(
     app: &AppHandle<R>,
-    panel: bool,
+    label: &str,
     req: Request<Vec<u8>>,
 ) -> Response<Vec<u8>> {
     if req.method() != Method::GET {
@@ -76,8 +79,49 @@ async fn resolve_request<R: tauri::Runtime>(
         return unavailable();
     };
     match resource {
-        Resource::ClipImage { id, token } if panel => clip_image(&state, id, token).await,
+        Resource::Screenshot(token) => {
+            let origin = req
+                .headers()
+                .get(header::ORIGIN)
+                .and_then(|o| o.to_str().ok());
+            let dev_origin = app
+                .config()
+                .build
+                .dev_url
+                .as_ref()
+                .map(|url| url.origin().ascii_serialization());
+            let Some(origin) = origin.filter(|origin| {
+                *origin == "http://tauri.localhost"
+                    || *origin == "https://tauri.localhost"
+                    || *origin == "tauri://localhost"
+                    || (tauri::is_dev() && Some(*origin) == dev_origin.as_deref())
+            }) else {
+                return unavailable();
+            };
+            let preview = app.state::<crate::screenshot::ScreenshotState>();
+            let Some(bytes) = preview.read_image(label, &token.to_string()) else {
+                return unavailable();
+            };
+            let mut response = image_response(bytes.as_ref().to_vec());
+            if let Ok(value) = header::HeaderValue::from_str(origin) {
+                response
+                    .headers_mut()
+                    .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+                response
+                    .headers_mut()
+                    .insert(header::VARY, header::HeaderValue::from_static("Origin"));
+                response.headers_mut().insert(
+                    "cross-origin-resource-policy",
+                    header::HeaderValue::from_static("cross-origin"),
+                );
+            }
+            response
+        }
+        Resource::ClipImage { id, token } if label == "panel" => {
+            clip_image(&state, id, token).await
+        }
         Resource::ClipImage { .. } => unavailable(),
+        Resource::Blob(_) if label.starts_with("screenshot_") => unavailable(),
         Resource::Blob(hash) => {
             // Legacy browser-only paths keep their existing sensitive-image block; sync reads
             // use Store::read_blob independently, not this webview protocol.
@@ -199,6 +243,33 @@ mod tests {
             format!("http://orava.localhost/clip-image/{id}/../{ticket}"),
             format!("orava://clip-image/{id}/invalid-token"),
             format!("orava://clip-image/{id}/{ticket}/extra"),
+        ] {
+            assert!(parse_resource(&url.parse().unwrap()).is_none());
+        }
+    }
+
+    #[test]
+    fn accepts_the_url_wry_passes_to_the_windows_handler() {
+        let id = ClipId::new_v7(1);
+        let permit = ClipId::new_v7(2);
+        for token in [None, Some(permit)] {
+            let mut path = format!("orava://localhost/clip-image/{id}");
+            if let Some(nonce) = token {
+                path.push('/');
+                path.push_str(&nonce.to_string());
+            }
+            assert!(matches!(parse_resource(&path.parse().unwrap()),
+                Some(Resource::ClipImage { id: found, token: found_token })
+                if found == id && found_token == token));
+        }
+        let hash = ContentHash::from_hex(&"ab".repeat(32)).unwrap();
+        let old: Uri = format!("orava://localhost/blob/{hash}").parse().unwrap();
+        assert!(matches!(parse_resource(&old), Some(Resource::Blob(found)) if found == hash));
+        for url in [
+            format!("orava://localhost.example.invalid/clip-image/{id}"),
+            format!("orava://localhost:5050/clip-image/{id}"),
+            format!("http://localhost/clip-image/{id}"),
+            format!("https://clip-image/{id}"),
         ] {
             assert!(parse_resource(&url.parse().unwrap()).is_none());
         }

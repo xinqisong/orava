@@ -152,9 +152,13 @@
   overflow: clip;
 }
 
+/* 只调整轨道可见宽度。标签和镜片的目标几何不跨窄窗断点突变。 */
 .panel-tabs {
+  --lg-tab-pad: var(--panel-tab-padding, var(--space-2));
+
   position: relative;
   flex: none;
+  gap: max(var(--panel-stroke), var(--lg-tab-pad) - var(--space-1));
 }
 
 .panel-status {
@@ -175,15 +179,12 @@
   color: var(--warning);
 }
 
-/* 先收紧字外留白，保留原版标签的高度、独立胶囊和滑动选中片。 */
-.orava-panel[data-collapsed='true'] .panel-tabs {
-  --lg-tab-pad: clamp(var(--space-1), 4vw - var(--space-5), var(--tab-max, var(--space-2)));
-
-  gap: max(var(--panel-stroke), var(--lg-tab-pad) - var(--space-1));
+.panel-filters:lang(en) {
+  --panel-tab-padding: var(--panel-radius-sm);
 }
 
-.panel-filters:lang(en) {
-  --tab-max: var(--panel-radius-sm);
+.orava-panel[data-compact='true'] .panel-tabs {
+  --lg-tab-pad: var(--space-1);
 }
 
 .clip-glass,

@@ -1,0 +1,163 @@
+.pin-frame {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  isolation: isolate;
+  background: var(--capture-bg);
+  color: var(--capture-ink);
+  user-select: none;
+}
+
+.pin-image,
+.pin-move {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.pin-image {
+  max-width: none;
+  pointer-events: none;
+  object-fit: contain;
+}
+
+.pin-move {
+  cursor: grab;
+  touch-action: none;
+  box-shadow: inset 0 0 0 var(--capture-stroke) var(--capture-rim);
+}
+
+.pin-move:active {
+  cursor: grabbing;
+}
+
+.pin-dock,
+.pin-message {
+  position: absolute;
+  left: 50%;
+  display: flex;
+  align-items: center;
+  max-width: 100%;
+  box-shadow: var(--capture-shadow);
+  background: var(--capture-surface);
+  border: var(--capture-stroke) solid var(--capture-rim);
+  border-radius: var(--capture-radius);
+}
+
+.pin-dock {
+  bottom: var(--capture-safe);
+  gap: var(--capture-step);
+  padding: var(--capture-inset);
+  opacity: 0;
+  pointer-events: none;
+  transform: translate(-50%, var(--space-1));
+  transition:
+    opacity var(--duration-fast) var(--ease-standard),
+    transform var(--duration-fast) var(--ease-standard);
+}
+
+.pin-dock:focus-within,
+.pin-frame:hover .pin-dock,
+.pin-frame[data-error] .pin-dock {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translate(-50%, 0);
+}
+
+.pin-dock button {
+  display: grid;
+  place-content: center;
+  cursor: pointer;
+  min-width: var(--capture-button);
+  height: var(--capture-button);
+  border-radius: var(--capture-button-r);
+  touch-action: manipulation;
+  transition: transform var(--duration-instant) var(--ease-standard);
+}
+
+.pin-dock button:hover {
+  background: var(--capture-hover);
+}
+
+.pin-dock button:active {
+  transform: scale(0.95);
+  background: var(--capture-selected);
+  color: var(--capture-primary);
+}
+
+.pin-dock button:focus-visible {
+  outline: var(--panel-focus) solid var(--capture-focus);
+  outline-offset: calc(-1 * var(--panel-focus));
+}
+
+.pin-dock .pin-close:hover {
+  background: var(--capture-selected);
+  color: var(--danger);
+}
+
+.pin-dock .pin-zoom {
+  min-width: calc(var(--space-8) + var(--space-5));
+  font-size: var(--text-base);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--capture-primary);
+}
+
+.pin-divider {
+  width: var(--capture-stroke);
+  height: var(--space-4);
+  margin-inline: var(--space-1);
+  background: var(--capture-rim);
+}
+
+.pin-message {
+  bottom: calc(var(--capture-safe) * 2 + var(--capture-button) + var(--capture-panel-gap));
+  width: max-content;
+  max-height: calc(100% - var(--capture-button) - var(--capture-safe) * 3);
+  overflow: auto;
+  padding: var(--space-2) var(--space-3);
+  transform: translateX(-50%);
+  font-size: var(--text-sm);
+  text-align: center;
+}
+
+/* 超窄钉图保留复位、关闭，滚轮与快捷键始终可用。 */
+@media (width < 195px) {
+  .pin-dock .pin-step {
+    display: none;
+  }
+}
+
+@media (width < 116px) {
+  .pin-dock .pin-zoom,
+  .pin-divider {
+    display: none;
+  }
+}
+
+@media (height < 58px), (width < 46px) {
+  .pin-dock {
+    bottom: 0;
+    transform: translate(-50%, 0);
+    padding: 0;
+    border-radius: var(--radius-control);
+  }
+
+  .pin-dock button {
+    min-width: var(--space-6);
+    height: var(--space-6);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pin-dock,
+  .pin-dock button {
+    transition: none;
+  }
+
+  .pin-dock button:active {
+    transform: none;
+  }
+}

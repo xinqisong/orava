@@ -1,5 +1,5 @@
 import { emit, listen } from '@tauri-apps/api/event'
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { GlassButton } from '@/components/glass'
@@ -7,14 +7,16 @@ import { isModifier, shortcutFromEvent } from '@/features/settings/shortcut'
 import { formatShortcutDisplay, isImeComposing, isMacPlatform } from '@/lib/time'
 
 interface ShortcutRecorderProps {
-  current: string
+  target?: 'panel' | 'screenshot'
+  current: string | null
   unavailable: boolean
   disabled: boolean
-  onApply: (value: string) => void
+  onApply: (value: string | null) => void
   onEdit: () => void
 }
 
 export function ShortcutRecorder({
+  target = 'panel',
   current,
   unavailable,
   disabled,
@@ -22,13 +24,16 @@ export function ShortcutRecorder({
   onEdit,
 }: ShortcutRecorderProps) {
   const { t } = useTranslation()
+  const labelId = useId()
+  const hintId = useId()
   const [recording, setRecording] = useState(false)
   const [draft, setDraft] = useState<string | null>(null)
   const [held, setHeld] = useState('')
   const [warning, setWarning] = useState('')
-  const defaultKey = isMacPlatform() ? 'CommandOrControl+Shift+V' : 'Alt+V'
+  const screenshot = target === 'screenshot'
+  const defaultKey = screenshot ? null : isMacPlatform() ? 'CommandOrControl+Shift+V' : 'Alt+V'
   const native = '__TAURI_INTERNALS__' in window
-  // 旧版 Dev 宿主还会先注销所有热键，不能在纯前端热更新后使用旧的保存路径。
+  // Old Dev hosts may still unregister other bindings before validating a new one.
   const unsupported = native && !('__ORAVA_SHORTCUT_RECORDER__' in window)
   const modifiers = t(
     isMacPlatform() ? 'settings.shortcuts.macModifiers' : 'settings.shortcuts.modifiers',
@@ -51,17 +56,27 @@ export function ShortcutRecorder({
         setRecording(false)
         setWarning('settings.shortcuts.captureFailed')
       }
-      void listen('shortcut_current', () => {
+      // Install the reply listener before telling native to suppress shortcut actions.
+      void listen<'panel' | 'screenshot' | null>('shortcut_current', ({ payload }) => {
         if (!active) return
-        setDraft(current)
-        cancel()
+        const pressed = payload ?? 'panel'
+        if (pressed === target) {
+          setDraft(current)
+          cancel()
+        } else {
+          setHeld('')
+          setWarning('settings.shortcuts.oravaConflict')
+        }
       })
         .then((stop) => {
-          if (active) unlisten = stop
-          else stop()
+          if (!active) {
+            stop()
+            return
+          }
+          unlisten = stop
+          return emit('shortcut_recording', true)
         })
         .catch(failed)
-      void emit('shortcut_recording', true).catch(failed)
     }
     return () => {
       active = false
@@ -70,31 +85,50 @@ export function ShortcutRecorder({
       unlisten?.()
       if (native) {
         void emit('shortcut_recording', false).catch(() => {
-          // 原生端另有录制时限，避免 WebView 关闭时静音状态常驻。
+          // The native recording guard also has its own deadline.
           console.warn('Could not end shortcut recording')
         })
       }
     }
-  }, [current, native, recording])
+  }, [current, native, recording, target])
 
   const changed = draft !== null && draft !== current
-  const display = recording
-    ? held || t('settings.shortcuts.waiting')
-    : formatShortcutDisplay(draft ?? current)
+  const waiting = t('settings.shortcuts.waiting')
+  const unbound = t('settings.screenshot.unbound')
+  const value = draft ?? current
+  const display = recording ? held || waiting : value ? formatShortcutDisplay(value) : unbound
+  const availableKey = current ? formatShortcutDisplay(current) : unbound
   const error = unsupported
     ? 'settings.shortcuts.restart'
-    : warning || (!recording && unavailable ? 'settings.shortcuts.unavailable' : '')
+    : warning ||
+      (!recording && unavailable
+        ? screenshot
+          ? 'settings.screenshot.unavailable'
+          : 'settings.shortcuts.unavailable'
+        : '')
   const hint = recording
     ? t('settings.shortcuts.listening')
     : changed
-      ? t('settings.shortcuts.pending', { shortcut: formatShortcutDisplay(current) })
-      : t('settings.shortcuts.togglePanelDesc', { modifiers })
+      ? screenshot && !current
+        ? t('settings.screenshot.pending')
+        : t('settings.shortcuts.pending', { shortcut: availableKey })
+      : t(screenshot ? 'settings.screenshot.shortcutDesc' : 'settings.shortcuts.togglePanelDesc', {
+          modifiers,
+        })
 
   return (
-    <div className="settings-block settings-recorder" data-glass-skip="">
+    <div
+      className="settings-block settings-recorder"
+      data-glass-skip=""
+      data-shortcut-recorder={target}
+      role="group"
+      aria-labelledby={labelId}
+    >
       <div className="settings-label">
-        <h2>{t('settings.shortcuts.togglePanel')}</h2>
-        <p className="settings-note" id="shortcut-hint">
+        <h2 id={labelId}>
+          {t(screenshot ? 'settings.screenshot.shortcut' : 'settings.shortcuts.togglePanel')}
+        </h2>
+        <p className="settings-note" id={hintId}>
           {hint}
         </p>
       </div>
@@ -103,7 +137,7 @@ export function ShortcutRecorder({
           size="sm"
           variant="secondary"
           aria-pressed={recording}
-          aria-describedby="shortcut-hint"
+          aria-describedby={hintId}
           className="settings-shortcut"
           disabled={locked}
           onClick={(event) => {
@@ -144,7 +178,7 @@ export function ShortcutRecorder({
               setRecording(false)
             } else {
               setHeld('')
-              setWarning(`settings.shortcuts.${capture.kind}`)
+              setWarning('settings.shortcuts.' + capture.kind)
             }
           }}
           onKeyUpCapture={(event) => {
@@ -159,9 +193,12 @@ export function ShortcutRecorder({
         </GlassButton>
         <GlassButton
           size="sm"
-          disabled={locked || recording || (!changed && !unavailable)}
+          disabled={locked || recording || !value || (!changed && !unavailable)}
+          aria-label={t(
+            unavailable && !changed ? 'settings.shortcuts.retry' : 'settings.shortcuts.save',
+          )}
           onClick={() => {
-            onApply(draft ?? current)
+            if (value) onApply(value)
           }}
         >
           {unavailable && !changed ? t('settings.shortcuts.retry') : t('settings.shortcuts.save')}
@@ -170,6 +207,7 @@ export function ShortcutRecorder({
           size="sm"
           variant="ghost"
           disabled={locked || recording || (current === defaultKey && !changed && !unavailable)}
+          aria-label={t(screenshot ? 'settings.screenshot.remove' : 'settings.shortcuts.reset')}
           onClick={() => {
             setWarning('')
             setDraft(null)
@@ -177,7 +215,7 @@ export function ShortcutRecorder({
             if (current !== defaultKey || unavailable) onApply(defaultKey)
           }}
         >
-          {t('settings.shortcuts.reset')}
+          {t(screenshot ? 'settings.screenshot.remove' : 'settings.shortcuts.reset')}
         </GlassButton>
       </div>
       {error ? (

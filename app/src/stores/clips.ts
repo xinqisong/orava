@@ -170,10 +170,13 @@ export const useClipsStore = create<ClipsState>((set, get) => ({
     if (searching && sensitive) get().applyRemoved(id)
     set((state) => {
       const existing = state.byId[id]
-      return {
-        loadingMore: false,
-        byId: sensitive && existing ? { ...state.byId, [id]: maskedSummary(existing) } : state.byId,
+      let byId = state.byId
+      if (sensitive && existing) byId = { ...byId, [id]: maskedSummary(existing) }
+      else if (existing?.kind === 'image' && existing.sensitive && !masksInFlight.has(id)) {
+        // The native write already succeeded; restore its clip-ID image without waiting for a page refresh.
+        byId = { ...byId, [id]: { ...existing, sensitive: false } }
       }
+      return { loadingMore: false, byId }
     })
   },
 

@@ -13,6 +13,7 @@ use crate::state::{AppSettings, AppState};
 const MENU_OPEN: &str = "tray_open";
 const MENU_TOGGLE_PAUSE: &str = "tray_toggle_pause";
 const MENU_SETTINGS: &str = "tray_settings";
+const MENU_SCREENSHOT: &str = "tray_screenshot";
 const MENU_QUIT: &str = "tray_quit";
 
 struct TrayLabels {
@@ -75,6 +76,13 @@ pub fn init_tray(app: &AppHandle) -> Result<()> {
     let sep2 = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, MENU_QUIT, "退出 Orava", true, None::<&str>)?;
 
+    let screenshot_item = MenuItem::with_id(
+        app,
+        MENU_SCREENSHOT,
+        "截图 / Screenshot",
+        true,
+        None::<&str>,
+    )?;
     let menu = Menu::with_items(
         app,
         &[
@@ -86,6 +94,10 @@ pub fn init_tray(app: &AppHandle) -> Result<()> {
             &quit_item,
         ],
     )?;
+
+    if cfg!(windows) {
+        menu.insert(&screenshot_item, 1)?;
+    }
 
     app.manage(TrayLabels {
         open: open_item,
@@ -101,6 +113,7 @@ pub fn init_tray(app: &AppHandle) -> Result<()> {
                 toggle_pause_from_tray(app_handle);
             }
             MENU_SETTINGS => panel::open_settings_window(app_handle),
+            MENU_SCREENSHOT if cfg!(windows) => crate::screenshot::launch(app_handle),
             MENU_QUIT => app_handle.exit(0),
             _ => {}
         })

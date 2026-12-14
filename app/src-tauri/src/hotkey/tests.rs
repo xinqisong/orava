@@ -204,3 +204,45 @@ fn recording_has_a_bounded_lifetime_and_cancel_is_immediate() {
     runtime.set_recording(false);
     assert!(!runtime.recording(Instant::now()));
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn screenshot_chord_is_optional_disjoint_and_keeps_old_binding_on_conflict() {
+    let runtime = Runtime::default();
+    let registry = Fake {
+        blocked: Some(parse("Ctrl+Alt+H").unwrap()),
+        ..Fake::default()
+    };
+    let old = settings("Alt+V");
+    runtime.start(&registry, &old.shortcut).unwrap();
+    for invalid in ["Alt+V", "Ctrl+Alt+H"] {
+        let next = AppSettings {
+            screenshot_shortcut: Some(invalid.to_owned()),
+            ..old.clone()
+        };
+        assert!(
+            runtime
+                .save(&registry, &old, &next, async |_| panic!("must not persist"))
+                .await
+                .is_err()
+        );
+    }
+    let next = AppSettings {
+        screenshot_shortcut: Some("Ctrl+Alt+S".to_owned()),
+        ..old.clone()
+    };
+    let shot = parse("Ctrl+Alt+S").unwrap();
+    let panel = parse("Alt+V").unwrap();
+    runtime
+        .save(&registry, &old, &next, async |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(runtime.bindings().target(shot), Some("screenshot"));
+    assert_eq!(runtime.bindings().target(panel), Some("panel"));
+    runtime
+        .save(&registry, &next, &old, async |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(*registry.held.borrow(), HashSet::from([panel]));
+    assert_eq!(runtime.bindings().target(shot), None);
+}
