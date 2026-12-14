@@ -4,9 +4,12 @@
 //! 敏感标记检查 → 忽略应用检查 → 空内容与体积上限检查 → 选主格式与类型识别 →
 //! 规范化并计算 blake3 哈希 → 回声守卫检查 → 生成预览文本 → 分配 HLC 与 ClipId。
 
+mod code;
+
 use crate::echo::EchoGuard;
 use crate::hlc::{HlcClock, HlcError};
 use crate::model::{ClipId, ContentHash, DeviceId, Format, Kind, PreparedClip, RawClip};
+use code::looks_like_code;
 
 /// 单条记录默认体积上限（50 MiB）。
 pub const DEFAULT_MAX_CLIP_BYTES: u64 = 50 * 1024 * 1024;
@@ -226,18 +229,25 @@ fn analyze_formats(formats: &[Format], max_preview_chars: usize) -> Option<Analy
             let plain_preview = find_format(formats, |m| m == "text/plain")
                 .map(|p| normalize_newlines(&String::from_utf8_lossy(&p.bytes)))
                 .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| strip_html_for_preview(&normalized_rich));
+                .filter(|s| !s.is_empty());
+            // 编辑器常同时提供 HTML/RTF 与源码。仅用纯文本判断，保留主格式和哈希。
+            let kind = if plain_preview.as_deref().is_some_and(looks_like_code) {
+                Kind::Code
+            } else {
+                Kind::RichText
+            };
+            let plain_preview =
+                plain_preview.unwrap_or_else(|| strip_html_for_preview(&normalized_rich));
             let preview_text = truncate_chars(&plain_preview, max_preview_chars);
             return Some(Analyzed {
-                kind: Kind::RichText,
+                kind,
                 content_hash,
                 preview_text,
             });
         }
     }
 
-    // 4. 纯文本（含链接、颜色识别）
+    // 4. 纯文本（含链接、颜色和代码识别）
     if let Some(plain_fmt) = find_format(formats, |m| m == "text/plain")
         .or_else(|| find_format(formats, |m| m.starts_with("text/")))
     {
@@ -269,7 +279,7 @@ fn find_format(formats: &[Format], predicate: impl Fn(&str) -> bool) -> Option<&
     formats.iter().find(|f| predicate(&f.normalized_mime()))
 }
 
-fn is_ignored_app(app_name: &str, ignored_apps: &[String]) -> bool {
+pub fn is_ignored_app(app_name: &str, ignored_apps: &[String]) -> bool {
     let target = normalize_app_name(app_name);
     if target.is_empty() {
         return false;
@@ -311,13 +321,16 @@ pub(crate) fn normalize_text_for_hash(input: &str) -> String {
     normalize_newlines(input).trim().to_owned()
 }
 
-/// 对规范化后的纯文本识别类型（颜色 / 链接 / 普通文本）。
+/// 对规范化后的纯文本识别类型（颜色 / 链接 / 代码 / 普通文本）。
 fn classify_plain_text(trimmed: &str) -> Kind {
     if is_css_color(trimmed) {
         return Kind::Color;
     }
     if is_http_url(trimmed) {
         return Kind::Link;
+    }
+    if looks_like_code(trimmed) {
+        return Kind::Code;
     }
     Kind::Text
 }

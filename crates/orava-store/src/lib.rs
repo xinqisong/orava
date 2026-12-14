@@ -623,12 +623,12 @@ fn exec_insert(
     blobs_dir: &Path,
     clip: PreparedClip,
 ) -> Result<Inserted, StoreError> {
-    // 1. 先检查是否已有同 content_hash 的活跃记录（去重仅更新 touched 与 sort_hlc）
+    // 1. 先检查是否已有同 content_hash 的活跃记录（去重时保留原始内容及同步头部）
     let existing: Option<ClipSummary> = conn
         .query_row(
             "SELECT c.id, c.kind, c.preview_text, c.source_app, c.created_hlc, c.sort_hlc, c.total_size,
                     CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned
-             FROM clips c
+             FROM classified_clips c
              LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
              LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
              WHERE c.content_hash = ?1 AND (dm.value IS NULL OR dm.value != X'01')
@@ -661,6 +661,17 @@ fn exec_insert(
             "UPDATE clips SET sort_hlc = ?1 WHERE id = ?2",
             params![new_sort_hlc.to_i64(), summary.id.as_bytes().as_slice()],
         )?;
+        // 旧版没有代码识别；同一富文本哈希可能附带不同的纯文本，先核对预览。
+        if matches!(summary.kind, Kind::Text | Kind::RichText)
+            && clip.kind == Kind::Code
+            && summary.preview_text == clip.preview_text
+        {
+            tx.execute(
+                "UPDATE clips SET local_kind = ?1 WHERE id = ?2",
+                params![clip.kind.as_str(), summary.id.as_bytes().as_slice()],
+            )?;
+            summary.kind = clip.kind;
+        }
         tx.commit()?;
 
         summary.sort_hlc = new_sort_hlc;
@@ -957,7 +968,7 @@ fn query_page(conn: &Connection, q: &PageQuery) -> Result<Page<ClipSummary>, Sto
     let mut stmt = conn.prepare(
         "SELECT c.id, c.kind, c.preview_text, c.source_app, c.created_hlc, c.sort_hlc, c.total_size,
                 CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned
-         FROM clips c
+         FROM classified_clips c
          LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
          LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
          WHERE (dm.value IS NULL OR dm.value != X'01')
@@ -1011,7 +1022,7 @@ fn query_search(conn: &Connection, q: &SearchQuery) -> Result<Vec<ClipSummary>, 
     let mut stmt = conn.prepare(
         "SELECT c.id, c.kind, c.preview_text, c.source_app, c.created_hlc, c.sort_hlc, c.total_size,
                 CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned
-         FROM clips c
+         FROM classified_clips c
          LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
          LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
          WHERE (dm.value IS NULL OR dm.value != X'01')
@@ -1037,7 +1048,7 @@ fn query_get(conn: &Connection, blobs_dir: &Path, id: ClipId) -> Result<ClipDeta
             "SELECT c.id, c.kind, c.preview_text, c.source_app, c.created_hlc, c.sort_hlc, c.total_size,
                     CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned,
                     c.content_hash
-             FROM clips c
+             FROM classified_clips c
              LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
              LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
              WHERE c.id = ?1 AND (dm.value IS NULL OR dm.value != X'01')",

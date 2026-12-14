@@ -224,7 +224,7 @@ pub(crate) fn exec_apply_remote_op(
                 .query_row(
                     "SELECT c.id, c.kind, c.preview_text, c.source_app, c.created_hlc, c.sort_hlc, c.total_size,
                             CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned
-                     FROM clips c
+                     FROM classified_clips c
                      LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
                      LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
                      WHERE c.content_hash = ?1 AND (dm.value IS NULL OR dm.value != X'01')

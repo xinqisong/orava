@@ -4,7 +4,10 @@ use rusqlite::Connection;
 
 use crate::error::StoreError;
 
-const MIGRATIONS: &[(i32, &str)] = &[(1, include_str!("../migrations/0001_init.sql"))];
+const MIGRATIONS: &[(i32, &str)] = &[
+    (1, include_str!("../migrations/0001_init.sql")),
+    (2, include_str!("../migrations/0002_local_kind.sql")),
+];
 
 /// 按顺序应用所有尚未执行的迁移脚本。
 pub fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {

@@ -239,6 +239,95 @@ fn prepare_classifies_kinds_and_preserves_raw_html() {
 }
 
 #[test]
+fn prepare_detects_code_before_truncation_and_preserves_editor_formats() {
+    let mut ctx = CaptureContext::new(test_device(3));
+    ctx.policy.max_preview_chars = 8;
+    let source = "// 示例\r\nctx.store.insert(clip).await?;";
+    for extra in [
+        None,
+        Some(Format::html("<pre><span>pub</span> fn load()</pre>")),
+        Some(Format::new("text/rtf", br"{\rtf1 pub fn load()}".to_vec())),
+    ] {
+        let mut raw = raw_text(source, 1_000);
+        raw.formats.extend(extra);
+        let formats = raw.formats.clone();
+        let CaptureOutcome::New(clip) = prepare(raw, &mut ctx) else {
+            panic!("expected code");
+        };
+        assert_eq!(clip.kind, Kind::Code);
+        assert_eq!(clip.preview_text, "// 示例\nct…");
+        assert_eq!(clip.formats, formats);
+        let primary = if formats.len() == 2 {
+            ContentHash::compute(&formats[1].bytes)
+        } else {
+            ContentHash::compute(source.replace("\r\n", "\n").as_bytes())
+        };
+        assert_eq!(clip.content_hash, primary);
+        assert_eq!(compute_primary_hash(&formats), Some(primary));
+    }
+}
+
+#[test]
+fn prepare_distinguishes_code_from_notes_copied_in_the_same_editor() {
+    let mut ctx = CaptureContext::new(test_device(3));
+    for source in [
+        "fn main() {}",
+        "pub(crate) async fn load() -> Result<(), Error> {\n    Ok(())\n}",
+        "use std::collections::HashMap;",
+        "let mut entries: Vec<_> = iter.collect();",
+        "#[derive(Clone)]\npub struct Entry {\n    id: u32,\n}",
+        "impl Default for Entry {\n    // ...\n}",
+        "println!(\"Hello, world!\");",
+        "match value {\n    Some(x) => x,\n    None => 0,\n}",
+        "const MAX_SIZE: usize = 512;",
+        "if let Some(id) = selected {\r\n    open(id);\r\n}",
+        "while let Ok(item) = rx.recv() { work(item) }",
+        "#[tauri::command]",
+        "if raw.is_sensitive {\n    return CaptureOutcome::Skip(SkipReason::Sensitive);\n}",
+        "self.queue.push_back(item);",
+        "ctx.store.insert(clip).await?;",
+        "let current = items\n    .iter()\n    .collect::<Vec<_>>();",
+        "save_record(item);",
+        "#[derive(Debug, Clone)]",
+        "let n = 42; // example",
+        "Some(clip) => Ok(clip),\nNone => Err(Error::NotFound),",
+        "System.out.println(42);",
+        "const double = (x) => x * 2",
+    ] {
+        let CaptureOutcome::New(clip) = prepare(raw_text(source, 1_000), &mut ctx) else {
+            panic!("expected code");
+        };
+        assert_eq!(clip.kind, Kind::Code, "{source}");
+    }
+    for prose in [
+        "今天要看 Rust 的 fn main() 和 let 语句。",
+        "please use std::collections::HashMap; thanks",
+        "let me know when x = 2;",
+        "use this link; it's helpful",
+        "meeting notes (draft);\n- [ ] review {name}\n- [ ] remind @dev",
+        "D:\\code\\Kopio\\crates\\orava-core\\src\\capture.rs",
+        "fn key (keyboard shortcut)",
+        "call support (urgent);",
+        "打开设置（重试）；然后检查网络。",
+        "Rust 支持 self.queue.push_back(item);",
+        "notes: status = ready; // internal",
+        "登记 9:00 => 签到，10:00 => 离开",
+        "#[work items]",
+        "notes (draft);",
+        "notes(draft);",
+        "备注(重要);",
+        "meeting at 9:00; call foo.bar();",
+        "https://example.org/push(item); and docs",
+        "2026-12-13 INFO crate::store: loaded {count: 3}",
+    ] {
+        let CaptureOutcome::New(clip) = prepare(raw_text(prose, 2_000), &mut ctx) else {
+            panic!("expected text");
+        };
+        assert_eq!(clip.kind, Kind::Text, "{prose}");
+    }
+}
+
+#[test]
 fn prepare_truncates_multibyte_preview_safely() {
     let policy = CapturePolicy {
         max_preview_chars: 5,
