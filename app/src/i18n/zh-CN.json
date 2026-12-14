@@ -152,6 +152,7 @@
       "startFailed": "无法开始截图，请重试。",
       "busy": "已有截图在进行。完成截图，或按 Esc 取消后重试。",
       "unsupported": "此平台暂不支持截图。",
+      "panelHideFailed": "无法确认剪贴板面板已隐藏，本次未截图。请重试。",
       "captureFailed": "无法获取当前屏幕。请确认桌面可用后重试。",
       "windowFailed": "无法打开截图窗口，请重试。",
       "shortcut": "截图快捷键",

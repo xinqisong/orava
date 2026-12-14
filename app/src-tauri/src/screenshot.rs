@@ -2,11 +2,18 @@
 mod pin;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use orava_core::{CaptureOutcome, ClipId, Format, RawClip, prepare};
-use orava_platform::screenshot::{self as platform, PNG_MAX, ScreenRect};
+use orava_platform::screenshot::{
+    self as platform, PNG_MAX, ScreenFrame, ScreenRect, ScreenshotError,
+};
+#[cfg(target_os = "windows")]
+type CapturePlacement = orava_platform::capture_placement::ParkedPanel;
+#[cfg(not(target_os = "windows"))]
+struct CapturePlacement;
 use serde::Serialize;
 use specta::Type;
 use tauri::ipc::{InvokeBody, Request};
@@ -19,6 +26,9 @@ use crate::error::IpcError;
 use crate::state::{AppState, ClipsChangedEvent, current_unix_ms};
 
 const DRAFT_TTL: Duration = Duration::from_secs(5 * 60);
+#[cfg(target_os = "windows")]
+const HIDE_TIMEOUT: Duration = Duration::from_millis(350);
+const CAPTURE_TIMEOUT: Duration = Duration::from_millis(1500);
 const READY_TTL: Duration = Duration::from_secs(15);
 const MAX_PINS: usize = 3;
 const MAX_PIN_BYTES: usize = 64 * 1024 * 1024;
@@ -69,7 +79,36 @@ impl Frame {
     }
 }
 
+struct OpeningCapture<'a> {
+    state: &'a ScreenshotState,
+    permit: Arc<AtomicBool>,
+}
+
+impl Drop for OpeningCapture<'_> {
+    fn drop(&mut self) {
+        // A timed-out/cancelled async caller must not leave a late worker free to read pixels.
+        self.permit.store(false, Ordering::Release);
+        self.state.frames().opening = false;
+    }
+}
+
 impl ScreenshotState {
+    fn begin_capture(&self) -> Result<OpeningCapture<'_>, IpcError> {
+        let mut frames = self.frames();
+        if frames.opening || frames.editor.is_some() {
+            return Err(issue("screenshot_busy"));
+        }
+        frames.opening = true;
+        Ok(OpeningCapture {
+            state: self,
+            permit: Arc::new(AtomicBool::new(true)),
+        })
+    }
+
+    pub(crate) fn panel_show_blocked(&self) -> bool {
+        self.frames().opening
+    }
+
     fn frames(&self) -> std::sync::MutexGuard<'_, Frames> {
         self.0
             .lock()
@@ -169,35 +208,80 @@ pub(crate) fn launch(app: &AppHandle) {
     });
 }
 
+#[cfg(target_os = "windows")]
+async fn request_capture_panel_hide(
+    app: &AppHandle,
+    permit: Arc<AtomicBool>,
+) -> Result<Option<CapturePlacement>, IpcError> {
+    let app_for_ui = app.clone();
+    let (reply, wait) = tokio::sync::oneshot::channel();
+    let hidden_failed = || issue("screenshot_panel_hide_failed");
+    app.run_on_main_thread(move || {
+        if reply.is_closed() || !permit.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = reply.send(crate::panel::hide_panel_for_capture(&app_for_ui));
+    })
+    .map_err(|_| hidden_failed())?;
+    tokio::time::timeout(HIDE_TIMEOUT, wait)
+        .await
+        .map_err(|_| hidden_failed())?
+        .map_err(|_| hidden_failed())?
+        .map_err(|_| hidden_failed())
+}
+
+#[cfg(not(target_os = "windows"))]
+async fn request_capture_panel_hide(
+    _: &AppHandle,
+    _: Arc<AtomicBool>,
+) -> Result<Option<CapturePlacement>, IpcError> {
+    Err(issue("screenshot_unsupported"))
+}
+
+#[cfg(target_os = "windows")]
+fn read_parked_desktop(
+    parked: Option<CapturePlacement>,
+    permit: &AtomicBool,
+) -> Result<ScreenFrame, ScreenshotError> {
+    let permitted = || permit.load(Ordering::Acquire);
+    if let Some(panel) = parked.as_ref() {
+        panel.wait_for_scanout(permitted)?;
+    }
+    let hwnd = parked.as_ref().map(CapturePlacement::owner);
+    // Cursor monitor selection remains in the original native capture routine.
+    platform::capture_cursor_monitor(hwnd, || {
+        permitted() && parked.as_ref().is_none_or(CapturePlacement::still_excluded)
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn read_parked_desktop(
+    _: Option<CapturePlacement>,
+    _: &AtomicBool,
+) -> Result<ScreenFrame, ScreenshotError> {
+    Err(ScreenshotError)
+}
+
 async fn begin(app: &AppHandle) -> Result<(), IpcError> {
     if !cfg!(windows) {
         return Err(issue("screenshot_unsupported"));
     }
-    {
-        let state = app.state::<ScreenshotState>();
-        let mut frames = state.frames();
-        if frames.opening || frames.editor.is_some() {
-            return Err(issue("screenshot_busy"));
-        }
-        frames.opening = true;
-    }
-
-    // Hide only the invoking panel if it was visible. Capture before constructing the new
-    // window to avoid including its stale pixels, then allow the compositor to settle briefly.
-    if let Some(panel) = app.get_webview_window("panel")
-        && panel.is_visible().unwrap_or(false)
-    {
-        crate::panel::hide_panel(app);
-        tokio::time::sleep(Duration::from_millis(75)).await;
-    }
-    let frame = tauri::async_runtime::spawn_blocking(platform::capture_cursor_monitor).await;
+    // Hold the opening lease throughout native hide, composition, and pixel transfer.
     let state = app.state::<ScreenshotState>();
+    let opening = state.begin_capture()?;
+    let parked = request_capture_panel_hide(app, Arc::clone(&opening.permit)).await?;
+    let permit = Arc::clone(&opening.permit);
+    let failed = || issue("screenshot_capture_failed");
+    let frame = tokio::time::timeout(
+        CAPTURE_TIMEOUT,
+        tauri::async_runtime::spawn_blocking(move || read_parked_desktop(parked, &permit)),
+    )
+    .await
+    .map_err(|_| failed())?
+    .map_err(|_| failed())?
+    .map_err(|_| failed())?;
     let (label, rect) = {
         let mut frames = state.frames();
-        frames.opening = false;
-        let frame = frame
-            .map_err(|_| issue("screenshot_capture_failed"))?
-            .map_err(|_| issue("screenshot_capture_failed"))?;
         let rect = frame.rect;
         let id = ClipId::new_v7(current_unix_ms()).to_string();
         let label = label_for(&id, false);
@@ -642,6 +726,22 @@ mod tests {
             ready: true,
             finishing: false,
         }
+    }
+
+    #[test]
+    fn opening_lease_blocks_second_capture_and_panel_show_until_release() {
+        let broker = ScreenshotState::default();
+        assert!(!broker.panel_show_blocked());
+        let Ok(lease) = broker.begin_capture() else {
+            panic!("initial lease unavailable");
+        };
+        let permit = Arc::clone(&lease.permit);
+        assert!(broker.panel_show_blocked());
+        assert!(broker.begin_capture().is_err());
+        drop(lease);
+        assert!(!permit.load(Ordering::Acquire));
+        assert!(!broker.panel_show_blocked());
+        assert!(broker.begin_capture().is_ok());
     }
 
     #[test]

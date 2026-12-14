@@ -1,4 +1,4 @@
-import { AlertCircleIcon, PauseIcon, Settings01Icon } from '@hugeicons/core-free-icons'
+import { AlertCircleIcon, CropIcon, PauseIcon, Settings01Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { AnimatePresence, motion } from 'motion/react'
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -9,6 +9,7 @@ import { ClipStrip } from '@/features/clips/ClipStrip'
 import { SensitiveClipDialog } from '@/features/clips/SensitiveClipDialog'
 import { useSensitiveClips } from '@/features/clips/useSensitiveClips'
 import { useClipKeyboard } from '@/features/clips/useClipKeyboard'
+import { useScreenshotLauncher } from '@/features/screenshot/useScreenshotLauncher'
 import { KindFilter, KindSelect } from '@/features/search/KindFilter'
 import { SearchBox } from '@/features/search/SearchBox'
 import {
@@ -35,12 +36,14 @@ export function Panel() {
   const { t } = useTranslation()
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const [shortcutError, setShortcutError] = useState<string | null>(null)
+  const [screenshotSupported, setScreenshotSupported] = useState(false)
   const [animKey, setAnimKey] = useState(0)
 
   const searchText = useQueryStore((s) => s.searchText)
   const filter = useQueryStore((s) => s.filter)
   const idsLength = useClipsStore((s) => s.ids.length)
   const moreClips = useClipsStore((s) => s.nextCursor !== null)
+  const screenshotShortcut = useSettingsStore((s) => s.settings.screenshotShortcut)
   const paused = useSettingsStore((s) => s.settings.paused)
   const {
     card,
@@ -87,6 +90,19 @@ export function Panel() {
     [cancelQueuedRefresh, refreshClips],
   )
 
+  const { launching, start } = useScreenshotLauncher({
+    disabled: !screenshotSupported,
+    beforeStart: closeSensitive,
+    onError: async (error) => {
+      // The native launcher has already hidden this window on capture/setup failures.
+      // Don't raise the panel over a capture that another entry has already started.
+      if (error === 'panelHideFailed' || error === 'captureFailed' || error === 'windowFailed') {
+        await commands.panelShow().catch(() => {})
+      }
+      useSelectionStore.getState().showToast(t('settings.screenshot.' + error))
+    },
+  })
+
   // 初始加载设置、应用元信息与第一屏剪贴历史
   useEffect(() => {
     void useSettingsStore.getState().load()
@@ -94,6 +110,7 @@ export function Panel() {
       .appInfo()
       .then((info) => {
         setShortcutError(info.shortcutError)
+        setScreenshotSupported(info.screenshotSupported)
       })
       .catch(() => {})
   }, [])
@@ -151,6 +168,7 @@ export function Panel() {
             .appInfo()
             .then((info) => {
               setShortcutError(info.shortcutError)
+              setScreenshotSupported(info.screenshotSupported)
             })
             .catch(() => {})
         }),
@@ -341,6 +359,31 @@ export function Panel() {
                 </GlassButton>
               ) : null}
 
+              {screenshotSupported ? (
+                <GlassButton
+                  type="button"
+                  title={
+                    launching
+                      ? t('settings.screenshot.starting')
+                      : [t('settings.screenshot.start'), screenshotShortcut]
+                          .filter(Boolean)
+                          .join(' · ')
+                  }
+                  aria-label={t(
+                    launching ? 'settings.screenshot.starting' : 'settings.screenshot.start',
+                  )}
+                  aria-keyshortcuts="F8"
+                  aria-busy={launching}
+                  disabled={launching}
+                  size="icon"
+                  className="panel-screenshot"
+                  onClick={() => {
+                    void start()
+                  }}
+                >
+                  <HugeiconsIcon icon={CropIcon} size={17} strokeWidth={1.9} aria-hidden="true" />
+                </GlassButton>
+              ) : null}
               <GlassButton
                 type="button"
                 title={t('settings.title')}

@@ -106,7 +106,7 @@
     inset 0 0 0 var(--panel-stroke) var(--choice-rim);
 }
 
-:where(.panel-settings, .panel-clear, .clip-actions button):focus-visible {
+:where(.panel-screenshot, .panel-settings, .panel-clear, .clip-actions button):focus-visible {
   outline: var(--panel-focus) solid var(--focus-ring);
   outline-offset: var(--panel-focus);
 }

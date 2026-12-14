@@ -1,4 +1,4 @@
-//! 基于 `clipboard-rs` 的剪贴板读写格式编解码。
+//! ���� `clipboard-rs` �ļ������д��ʽ����롣
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -8,7 +8,7 @@ use orava_core::{Format, PlatformError};
 
 use crate::parse::{files_to_uri_list, uri_list_to_files};
 
-/// 获取当前 Unix 毫秒时间戳。
+/// ��ȡ��ǰ Unix ����ʱ�����
 pub fn current_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -17,7 +17,7 @@ pub fn current_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// 通过 `clipboard-rs` 读取当前系统剪贴板中的全部支持格式。
+/// ͨ�� `clipboard-rs` ��ȡ��ǰϵͳ�������е�ȫ��֧�ָ�ʽ��
 pub fn read_formats() -> Result<Vec<Format>, PlatformError> {
     let ctx = ClipboardContext::new().map_err(|e| PlatformError::ReadFailed(e.to_string()))?;
     let mut formats = Vec::new();
@@ -65,10 +65,14 @@ pub fn read_formats() -> Result<Vec<Format>, PlatformError> {
     Ok(formats)
 }
 
-/// 通过 `clipboard-rs` 将多格式内容一次性写回系统剪贴板。
+/// ͨ�� `clipboard-rs` �����ʽ����һ����д��ϵͳ�����塣
 pub fn write_formats(formats: &[Format]) -> Result<(), PlatformError> {
     if formats.is_empty() {
         return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(result) = crate::windows::image_clipboard::try_write(formats) {
+        return result;
     }
     let ctx = ClipboardContext::new().map_err(|e| PlatformError::WriteFailed(e.to_string()))?;
 

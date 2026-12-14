@@ -52,6 +52,19 @@ export function useClipKeyboard({
       }
       // Native modal owns Escape, Tab, Space and Enter; never pass any shortcut into history.
       if (sensitiveDialogOpen || document.querySelector('[data-orava-dialog]')) return
+      // F8 moves focus to the capture button without launching or binding a global hotkey.
+      if (event.key === 'F8' && !mod && !event.altKey && !event.shiftKey) {
+        const screenshot = document.querySelector<HTMLButtonElement>(
+          '.panel-screenshot:not(:disabled)',
+        )
+        if (screenshot) {
+          event.preventDefault()
+          screenshot.focus({ preventScroll: true })
+          return
+        }
+      }
+      // Tab still switches filters elsewhere; from the action buttons it navigates normally.
+      if (event.key === 'Tab' && target?.closest('.panel-screenshot, .panel-settings')) return
       const inTimeline = target?.closest('.clip-timeline')
       if (event.key === 'F7' || (inTimeline && event.key === 'Escape')) {
         const next = inTimeline

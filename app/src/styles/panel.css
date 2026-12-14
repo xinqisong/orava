@@ -47,7 +47,7 @@
 }
 
 .panel-toolbar {
-  /* 给齿轮的外扩玻璃画布留出绘制区；按钮与卡片仍在同一右边线上。 */
+  /* 给右端按钮的外扩玻璃画布留出绘制区；按钮与卡片仍在同一右边线上。 */
   margin-inline-end: calc(-1 * var(--space-2));
   padding-inline-end: var(--space-2);
   flex: 0 0 var(--lg-search-h);
@@ -169,7 +169,8 @@
   white-space: nowrap;
 }
 
-.panel-status .panel-settings {
+.panel-status :is(.panel-screenshot, .panel-settings) {
+  flex: none;
   --lg-button-h: var(--lg-field-h);
 }
 

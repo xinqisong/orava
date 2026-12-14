@@ -152,6 +152,7 @@
       "startFailed": "Couldn’t start a screenshot. Try again.",
       "busy": "A screenshot is already in progress. Finish it or press Esc to cancel.",
       "unsupported": "Screenshots aren’t supported on this platform yet.",
+      "panelHideFailed": "Could not verify that the clipboard panel was hidden. No screenshot was taken. Try again.",
       "captureFailed": "Couldn’t capture the current screen. Check that the desktop is available and try again.",
       "windowFailed": "Couldn’t open the screenshot window. Try again.",
       "shortcut": "Screenshot shortcut",

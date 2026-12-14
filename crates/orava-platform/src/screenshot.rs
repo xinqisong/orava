@@ -48,15 +48,25 @@ fn checked_pixels(width: u32, height: u32) -> Result<u32, ScreenshotError> {
 }
 
 #[cfg(target_os = "windows")]
-pub use crate::windows::screenshot::{capture_cursor_monitor, copy_locally};
+pub use crate::windows::screenshot::{
+    capture_cursor_monitor, confirm_capture_panel_hidden, copy_locally,
+};
 
 #[cfg(not(target_os = "windows"))]
-pub fn capture_cursor_monitor() -> Result<ScreenFrame, ScreenshotError> {
+pub fn capture_cursor_monitor(
+    _: Option<isize>,
+    _: impl Fn() -> bool,
+) -> Result<ScreenFrame, ScreenshotError> {
     Err(ScreenshotError)
 }
 
 #[cfg(not(target_os = "windows"))]
 pub fn copy_locally(_: isize, _: &[u8]) -> Result<(), ScreenshotError> {
+    Err(ScreenshotError)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn confirm_capture_panel_hidden(_: isize) -> Result<(), ScreenshotError> {
     Err(ScreenshotError)
 }
 

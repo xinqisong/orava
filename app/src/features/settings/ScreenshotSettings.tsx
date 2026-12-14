@@ -5,14 +5,7 @@ import { useTranslation } from 'react-i18next'
 
 import { GlassButton, GlassCard } from '@/components/glass'
 import { ShortcutRecorder } from '@/features/settings/ShortcutRecorder'
-import { commands } from '@/lib/ipc'
-
-const START_ERRORS = new Map([
-  ['screenshot_busy', 'busy'],
-  ['screenshot_unsupported', 'unsupported'],
-  ['screenshot_capture_failed', 'captureFailed'],
-  ['screenshot_window_failed', 'windowFailed'],
-])
+import { useScreenshotLauncher } from '@/features/screenshot/useScreenshotLauncher'
 
 export function ScreenshotSettings({
   shortcut,
@@ -28,11 +21,19 @@ export function ScreenshotSettings({
   onEdit: () => void
 }) {
   const { t } = useTranslation()
-  const launchLock = useRef(false)
   const startButton = useRef<HTMLButtonElement>(null)
   const refocus = useRef(false)
-  const [launching, setLaunching] = useState(false)
   const [error, setError] = useState<string | null>(null)
+
+  const { launching, start } = useScreenshotLauncher({
+    disabled,
+    beforeStart: () => {
+      refocus.current = document.activeElement === startButton.current
+      setError(null)
+      onEdit()
+    },
+    onError: setError,
+  })
 
   useLayoutEffect(() => {
     if (launching || !refocus.current) return
@@ -41,30 +42,6 @@ export function ScreenshotSettings({
       startButton.current?.focus({ preventScroll: true })
     }
   }, [error, launching])
-
-  const start = async () => {
-    if (disabled || launchLock.current) return
-    launchLock.current = true
-    refocus.current = document.activeElement === startButton.current
-    setLaunching(true)
-    setError(null)
-    onEdit()
-    try {
-      await commands.screenshotStart()
-    } catch (error) {
-      const code =
-        typeof error === 'object' &&
-        error !== null &&
-        'message' in error &&
-        typeof error.message === 'string'
-          ? error.message
-          : ''
-      setError(START_ERRORS.get(code) ?? 'startFailed')
-    } finally {
-      launchLock.current = false
-      setLaunching(false)
-    }
-  }
 
   return (
     <GlassCard surface="group" className="settings-surface">

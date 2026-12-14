@@ -3,23 +3,27 @@
 
 use clipboard_rs::RustImageData;
 use clipboard_rs::common::RustImage;
-use windows::Win32::Foundation::GlobalFree;
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, POINT};
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, GetMonitorInfoW, HGDIOBJ,
     MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW,
 };
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetPhysicalCursorPos;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetPhysicalCursorPos, GetWindowThreadProcessId, IsWindowVisible, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+};
 use windows::core::w;
 
+use super::image_clipboard::ClipboardBlock;
 use crate::screenshot::{ScreenFrame, ScreenRect, ScreenshotError, opaque_bmp};
 
 struct PhysicalDpi(DPI_AWARENESS_CONTEXT);
@@ -33,7 +37,98 @@ impl Drop for PhysicalDpi {
     }
 }
 
-pub fn capture_cursor_monitor() -> Result<ScreenFrame, ScreenshotError> {
+fn panel_owner(hwnd: HWND) -> Option<u32> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut process = 0;
+    // SAFETY: this only queries a HWND and writes to one local PID slot.
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process)) };
+    // SAFETY: GetCurrentProcessId takes no memory arguments.
+    (thread != 0 && process == unsafe { GetCurrentProcessId() }).then_some(thread)
+}
+
+/// The normal Tauri hide is called first, to keep Tao's cached window flags consistent.
+/// Call this only on that same owning UI thread before scheduling screenshot work.
+pub fn confirm_capture_panel_hidden(owner: isize) -> Result<(), ScreenshotError> {
+    let hwnd = HWND(owner as *mut core::ffi::c_void);
+    // SAFETY: the current thread query takes no arguments.
+    if panel_owner(hwnd) != Some(unsafe { GetCurrentThreadId() }) {
+        return Err(ScreenshotError);
+    }
+    // SAFETY: this HWND was validated as our own window on this UI thread. We never activate,
+    // move, resize or change the Z-order; this is a synchronous fallback only if not hidden.
+    unsafe {
+        if IsWindowVisible(hwnd).as_bool() {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_HIDEWINDOW
+                    | SWP_NOACTIVATE
+                    | SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_NOOWNERZORDER,
+            )
+            .map_err(|_| ScreenshotError)?;
+        }
+        if IsWindowVisible(hwnd).as_bool() {
+            return Err(ScreenshotError);
+        }
+    }
+    Ok(())
+}
+
+fn panel_still_hidden(owner: isize) -> bool {
+    let hwnd = HWND(owner as *mut core::ffi::c_void);
+    // SAFETY: passive Win32 visibility query, scoped to an app-owned handle.
+    panel_owner(hwnd).is_some() && !unsafe { IsWindowVisible(hwnd).as_bool() }
+}
+
+fn read_after_panel_hide<T>(
+    permitted: impl Fn() -> bool,
+    hidden: impl Fn() -> bool,
+    composed: impl FnOnce() -> Result<(), ScreenshotError>,
+    pixels: impl FnOnce() -> Result<T, ScreenshotError>,
+) -> Result<T, ScreenshotError> {
+    let ready = || permitted() && hidden();
+    if !ready() {
+        return Err(ScreenshotError);
+    }
+    composed()?;
+    if !ready() {
+        return Err(ScreenshotError);
+    }
+    let frame = pixels()?;
+    // Never publish even a successful BitBlt if the panel reappeared or the attempt timed out.
+    if !ready() {
+        return Err(ScreenshotError);
+    }
+    Ok(frame)
+}
+
+pub fn capture_cursor_monitor(
+    excluded_panel: Option<isize>,
+    permitted: impl Fn() -> bool,
+) -> Result<ScreenFrame, ScreenshotError> {
+    let hidden = || excluded_panel.is_none_or(panel_still_hidden);
+    read_after_panel_hide(
+        &permitted,
+        hidden,
+        || {
+            // SAFETY: waits for this application's outstanding compositor presents.
+            // Runs on a blocking worker, never on the window's UI thread.
+            unsafe { DwmFlush() }.map_err(|_| ScreenshotError)
+        },
+        || grab_cursor_monitor(|| permitted() && hidden()),
+    )
+}
+
+fn grab_cursor_monitor(permitted: impl FnOnce() -> bool) -> Result<ScreenFrame, ScreenshotError> {
     // SAFETY: All handles are locally acquired, used and released on this calling thread.
     // Win32 receives initialized structs with matching sizes. The DIB maps exactly
     // width * 4 * height checked bytes and GdiFlush completes it before Rust reads it.
@@ -89,6 +184,11 @@ pub fn capture_cursor_monitor() -> Result<ScreenFrame, ScreenshotError> {
                 let object = HGDIOBJ(bitmap.0);
                 let old = SelectObject(dst, object);
                 let result = if !pixels.is_null() && !old.0.is_null() && old.0 as isize != -1 {
+                    if !permitted() {
+                        let _ = SelectObject(dst, old);
+                        let _ = DeleteObject(object);
+                        return Err(ScreenshotError);
+                    }
                     let result = BitBlt(
                         dst,
                         0,
@@ -120,46 +220,6 @@ pub fn capture_cursor_monitor() -> Result<ScreenFrame, ScreenshotError> {
         })();
         let _ = ReleaseDC(None, dc);
         result.map(|bmp| ScreenFrame { rect, bmp })
-    }
-}
-
-struct ClipboardBlock(Option<HGLOBAL>);
-
-impl ClipboardBlock {
-    fn new(bytes: &[u8]) -> Result<Self, ScreenshotError> {
-        // SAFETY: allocation is sized for the source, pointers are used only until unlock.
-        unsafe {
-            let mut owned = Self(Some(
-                GlobalAlloc(GMEM_MOVEABLE, bytes.len()).map_err(|_| ScreenshotError)?,
-            ));
-            let handle = owned.0.ok_or(ScreenshotError)?;
-            let ptr = GlobalLock(handle);
-            if ptr.is_null() {
-                return Err(ScreenshotError);
-            }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
-            let _ = GlobalUnlock(handle);
-            owned.0 = Some(handle);
-            Ok(owned)
-        }
-    }
-
-    fn publish(&mut self, format: u32) -> Result<(), ScreenshotError> {
-        let handle = self.0.ok_or(ScreenshotError)?;
-        // SAFETY: locally allocated movable handle, with this thread holding OpenClipboard.
-        // Windows assumes ownership only when SetClipboardData succeeds.
-        unsafe { SetClipboardData(format, Some(HANDLE(handle.0))) }.map_err(|_| ScreenshotError)?;
-        self.0 = None;
-        Ok(())
-    }
-}
-
-impl Drop for ClipboardBlock {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            // SAFETY: ownership was not transferred, so only we can free this handle.
-            let _ = unsafe { GlobalFree(Some(handle)) };
-        }
     }
 }
 
@@ -200,5 +260,105 @@ pub fn copy_locally(owner: isize, png: &[u8]) -> Result<(), ScreenshotError> {
         })();
         let _ = CloseClipboard();
         result
+    }
+}
+
+#[cfg(test)]
+mod capture_gate_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn capture_reads_only_after_hidden_panel_and_compositor() {
+        let order = RefCell::new(vec![]);
+        let bytes = read_after_panel_hide(
+            || true,
+            || {
+                order.borrow_mut().push("hidden");
+                true
+            },
+            || {
+                order.borrow_mut().push("compose");
+                Ok(())
+            },
+            || {
+                order.borrow_mut().push("pixels");
+                Ok([42, 24])
+            },
+        );
+        assert!(matches!(bytes, Ok([42, 24])));
+        assert_eq!(
+            *order.borrow(),
+            ["hidden", "compose", "hidden", "pixels", "hidden"]
+        );
+    }
+
+    #[test]
+    fn no_pixels_when_visible_uncomposed_or_timed_out() {
+        for reason in ["visible", "compositor", "deadline"] {
+            let active = Cell::new(true);
+            let frame: Result<(), ScreenshotError> = read_after_panel_hide(
+                || active.get(),
+                || reason != "visible",
+                || {
+                    match reason {
+                        "compositor" => return Err(ScreenshotError),
+                        "deadline" => active.set(false),
+                        _ => {}
+                    }
+                    Ok(())
+                },
+                || panic!("must not capture on {reason}"),
+            );
+            assert!(frame.is_err());
+        }
+    }
+
+    #[test]
+    fn discard_frame_if_panel_returns_during_read() {
+        let hidden = Cell::new(true);
+        let result = read_after_panel_hide(
+            || true,
+            || hidden.get(),
+            || Ok(()),
+            || {
+                hidden.set(false);
+                Ok("synthetic-frame")
+            },
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn only_owner_thread_can_confirm_hidden_native_fixture() -> windows::core::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_POPUP,
+        };
+        // SAFETY: creates an undisplayed HWND that is unique to this unit test. No data source
+        // is attached; neither this test nor the gate tests invoke the actual capture/read APIs.
+        let window = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("Orava hidden fixture"),
+                WS_POPUP,
+                0,
+                0,
+                32,
+                32,
+                None,
+                None,
+                None,
+                None,
+            )
+        }?;
+        let owner = window.0 as isize;
+        let correct = confirm_capture_panel_hidden(owner);
+        let foreign = std::thread::spawn(move || confirm_capture_panel_hidden(owner)).join();
+        let hidden = panel_still_hidden(owner);
+        // SAFETY: deletes only the test's private window on the creating thread.
+        unsafe { DestroyWindow(window) }?;
+        assert!(correct.is_ok() && matches!(foreign, Ok(Err(_))) && hidden);
+        Ok(())
     }
 }

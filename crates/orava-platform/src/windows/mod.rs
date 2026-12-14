@@ -3,6 +3,7 @@
 
 #![allow(unsafe_code)]
 
+pub(crate) mod image_clipboard;
 pub(crate) mod screenshot;
 
 use std::ffi::OsString;
@@ -137,6 +138,7 @@ fn run_message_loop(tx: Sender<RawClip>, ready_tx: Sender<Result<isize, Platform
         return;
     }
 
+    image_clipboard::attach(hwnd);
     let _ = ready_tx.send(Ok(hwnd.0 as isize));
 
     let mut msg = MSG::default();
@@ -147,6 +149,7 @@ fn run_message_loop(tx: Sender<RawClip>, ready_tx: Sender<Result<isize, Platform
             DispatchMessageW(&msg);
         }
 
+        image_clipboard::detach(hwnd);
         let _ = RemoveClipboardFormatListener(hwnd);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         drop(Box::from_raw(state_ptr));
@@ -165,7 +168,7 @@ unsafe extern "system" fn wnd_proc(
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WatcherState;
             if !ptr.is_null() {
                 let state = unsafe { &*ptr };
-                handle_clipboard_update(&state.tx);
+                handle_clipboard_update(hwnd, &state.tx);
             }
             LRESULT(0)
         }
@@ -186,11 +189,11 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-fn handle_clipboard_update(tx: &Sender<RawClip>) {
+fn handle_clipboard_update(hwnd: HWND, tx: &Sender<RawClip>) {
     // 稍微让出 15ms，避免与写入方刚刚结束的 CloseClipboard 竞争锁
     thread::sleep(Duration::from_millis(15));
     let sequence = clipboard_sequence();
-    if sequence == 0 {
+    if sequence == 0 || image_clipboard::is_own_write(hwnd, sequence) {
         return;
     }
     let captured_at_ms = current_unix_ms();

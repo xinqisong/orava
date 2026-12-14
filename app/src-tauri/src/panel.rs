@@ -1,5 +1,7 @@
 //! 面板与设置窗口管理：定位到唤起显示器工作区底部或中央、失焦自动隐藏、按需创建设置窗口。
 
+#[cfg(target_os = "windows")]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -22,7 +24,16 @@ const BLUR_GRACE_MS: u64 = 220;
 const WIDTH_DURATION: Duration = Duration::from_millis(220);
 const WIDTH_FRAME: Duration = Duration::from_millis(16);
 
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+struct BeforeParking {
+    position: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+}
+
 pub struct PanelWidth {
+    #[cfg(target_os = "windows")]
+    before_parking: Mutex<Option<BeforeParking>>,
     preferred: AtomicU32,
     epoch: AtomicU64,
 }
@@ -36,6 +47,8 @@ impl PanelWidth {
 impl Default for PanelWidth {
     fn default() -> Self {
         Self {
+            #[cfg(target_os = "windows")]
+            before_parking: Mutex::new(None),
             preferred: AtomicU32::new(PANEL_INITIAL_WIDTH),
             epoch: AtomicU64::new(0),
         }
@@ -259,7 +272,7 @@ impl WidthTransition {
 }
 
 /// 每次呼出时使用鼠标所在显示器的工作区，保留上次筛选后的目标宽度。
-pub fn position_panel_at_cursor(window: &WebviewWindow) {
+pub fn position_panel_at_cursor(window: &WebviewWindow) -> bool {
     window.state::<PanelWidth>().cancel();
     if let Some(monitor) = find_monitor_at_cursor(window)
         .or_else(|| window.current_monitor().ok().flatten())
@@ -267,6 +280,34 @@ pub fn position_panel_at_cursor(window: &WebviewWindow) {
     {
         place_panel(window, monitor);
     }
+    #[cfg(target_os = "windows")]
+    {
+        let settings = window.state::<PanelWidth>();
+        let saved = settings
+            .before_parking
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(saved) = saved {
+            let visible_bounds = || {
+                window.hwnd().is_ok_and(|h| {
+                    orava_platform::capture_placement::panel_on_monitor(h.0 as isize)
+                })
+            };
+            if !visible_bounds() {
+                apply_bounds(window, saved.position, saved.size);
+            }
+            if !visible_bounds() {
+                // Keep the window hidden, retaining the last on-screen placement for the next attempt.
+                *settings
+                    .before_parking
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(saved);
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// 只接收目标宽度。每次变更都从当前实际尺寸开始，淘汰上一个过渡，不追随鼠标跨屏。
@@ -336,6 +377,19 @@ fn find_monitor_at_cursor(window: &WebviewWindow) -> Option<tauri::Monitor> {
 
 /// 记住当前前台窗口，先按本机布局定位，再显示面板。
 pub fn show_panel(app: &AppHandle) {
+    let owner = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || show_panel_on_main(&owner)) {
+        tracing::warn!(%error, "failed to schedule panel show");
+    }
+}
+
+fn show_panel_on_main(app: &AppHandle) {
+    if app
+        .try_state::<crate::screenshot::ScreenshotState>()
+        .is_some_and(|screenshot| screenshot.panel_show_blocked())
+    {
+        return;
+    }
     let state = app.state::<AppState>();
     state.paster.remember_target();
 
@@ -344,7 +398,10 @@ pub fn show_panel(app: &AppHandle) {
         return;
     };
 
-    position_panel_at_cursor(&window);
+    if !position_panel_at_cursor(&window) {
+        tracing::warn!("parked panel could not be returned to a display");
+        return;
+    }
     state
         .last_panel_shown_ms
         .store(current_unix_ms(), Ordering::SeqCst);
@@ -360,18 +417,57 @@ pub fn show_panel(app: &AppHandle) {
     let _ = app.emit("panel_shown", ());
 }
 
-/// 隐藏面板窗口。
-pub fn hide_panel(app: &AppHandle) {
+fn invalidate_panel_on_hide(app: &AppHandle) {
     app.state::<PanelWidth>().cancel();
     if let Some(state) = app.try_state::<AppState>() {
         state.image_previews.invalidate();
     }
     let _ = app.emit("panel_hidden", ());
+}
+
+/// 隐藏面板窗口。
+pub fn hide_panel(app: &AppHandle) {
+    invalidate_panel_on_hide(app);
     if let Some(window) = app.get_webview_window("panel")
         && let Err(err) = window.hide()
     {
         tracing::warn!(error = %err, "failed to hide panel window");
     }
+}
+
+/// On the owning UI thread: pair Tao's stateful hide with a verified Win32 hide.
+#[cfg(target_os = "windows")]
+pub(crate) fn hide_panel_for_capture(
+    app: &AppHandle,
+) -> Result<
+    Option<orava_platform::capture_placement::ParkedPanel>,
+    orava_platform::screenshot::ScreenshotError,
+> {
+    use orava_platform::{capture_placement::park_capture_panel, screenshot::ScreenshotError};
+    let Some(window) = app.get_webview_window("panel") else {
+        return Ok(None);
+    };
+    let hwnd = window.hwnd().map_err(|_| ScreenshotError)?;
+    let was_visible = window.is_visible().map_err(|_| ScreenshotError)?;
+    if was_visible {
+        invalidate_panel_on_hide(app);
+    }
+    let width = window.state::<PanelWidth>();
+    {
+        let mut saved = width
+            .before_parking
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if saved.is_none() {
+            let position = window.outer_position().map_err(|_| ScreenshotError)?;
+            let size = window.inner_size().map_err(|_| ScreenshotError)?;
+            *saved = Some(BeforeParking { position, size });
+        }
+    }
+    let parked = park_capture_panel(hwnd.0 as isize);
+    // Mirror the Win32 hide into Tao's visibility state before a later panel show.
+    window.hide().map_err(|_| ScreenshotError)?;
+    parked.map(Some)
 }
 
 /// 若面板当前可见则隐藏，否则呼出。
