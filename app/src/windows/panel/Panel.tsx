@@ -1,6 +1,6 @@
 import { AlertCircleIcon, PauseIcon, Settings01Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
+import { AnimatePresence, motion } from 'motion/react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -33,7 +33,6 @@ import '@/styles/panel.css'
 
 export function Panel() {
   const { t } = useTranslation()
-  const prefersReducedMotion = useReducedMotion()
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const [shortcutError, setShortcutError] = useState<string | null>(null)
   const [animKey, setAnimKey] = useState(0)
@@ -43,10 +42,17 @@ export function Panel() {
   const idsLength = useClipsStore((s) => s.ids.length)
   const moreClips = useClipsStore((s) => s.nextCursor !== null)
   const paused = useSettingsStore((s) => s.settings.paused)
-  const { card, list, rowGap, settingsReady, compact, collapsed, slim, frameRef } = usePanelLayout(
-    idsLength + Number(paused),
-    prefersReducedMotion,
-  )
+  const {
+    card,
+    list,
+    rowGap,
+    settingsReady,
+    compact,
+    collapsed,
+    slim,
+    frameRef,
+    reducedMotion: prefersReducedMotion,
+  } = usePanelLayout(idsLength + Number(paused))
   const toast = useSelectionStore((s) => s.toast)
   const refreshClips = useCallback(async () => {
     const { searchText: q, filter: f } = useQueryStore.getState()
@@ -263,10 +269,8 @@ export function Panel() {
     <div className="orava-panel-window" ref={frameRef}>
       <motion.main
         key={animKey}
-        initial={
-          prefersReducedMotion || list ? { opacity: 0.6 } : { opacity: 0.6, y: 24, scaleX: 0.96 }
-        }
-        animate={{ opacity: 1, y: 0, scaleX: 1 }}
+        initial={prefersReducedMotion || list ? { opacity: 0.6 } : { opacity: 0.6, y: 24 }}
+        animate={{ opacity: 1, y: 0 }}
         transition={{
           duration: prefersReducedMotion ? 0.08 : 0.18,
           ease: [0.2, 0, 0, 1],

@@ -34,6 +34,17 @@
   margin-inline: var(--space-2);
 }
 
+/* 壳底固定：横向时间轴不适用时也要保留原高度，不让顶栏随分类跳动。 */
+[data-orientation='horizontal'][data-timeline-visible='false']::after {
+  display: block;
+  height: var(--timeline-row-h);
+  content: '';
+}
+
+.orava-panel[data-view='cards'] :is(.clip-loading, .clip-state) {
+  margin-block-end: var(--timeline-row-h);
+}
+
 [data-orientation='vertical'] > .clip-timeline {
   flex: 0 0 auto;
   width: max-content;
@@ -306,20 +317,20 @@
     gap: var(--space-1);
   }
 
-  .clip-timeline-wrap[data-orientation='horizontal'][data-timeline-visible='true']
-    > [role='listbox'] {
+  .clip-timeline-wrap[data-orientation='horizontal'] > [role='listbox'],
+  .orava-panel[data-view='cards'] :is(.clip-loading, .clip-state) {
     padding-block: var(--space-1);
     height: calc(var(--card-h) + 2 * var(--space-1));
   }
 }
 
 @media (height <= 300px) {
-  .orava-panel[data-view='cards'] .orava-panel-shell {
-    padding-block: var(--space-1);
+  .orava-panel[data-view='cards'] {
+    --timeline-row-h: var(--space-6);
   }
 
-  [data-orientation='horizontal'] > .clip-timeline {
-    height: var(--space-6);
+  .orava-panel[data-view='cards'] .orava-panel-shell {
+    padding-block: var(--space-1);
   }
 
   [data-orientation='horizontal'] .clip-timeline-track {

@@ -69,8 +69,8 @@ export const commands = {
   /** 将主面板定位到鼠标所在屏幕底部并显示。 */
   panelShow: (options?: InvokeOptions) => __TAURI_INVOKE<null>('panel_show', undefined, options),
   /** 按当前可见卡片的布局宽度调整主面板，不移动其他窗口。 */
-  panelFit: (width: number, options?: InvokeOptions) =>
-    __TAURI_INVOKE<null>('panel_fit', { width }, options),
+  panelFit: (width: number, animate: boolean | null, options?: InvokeOptions) =>
+    __TAURI_INVOKE<null>('panel_fit', { width, animate }, options),
   /** 按需打开或聚焦设置窗口。 */
   settingsOpen: (options?: InvokeOptions) =>
     __TAURI_INVOKE<null>('settings_open', undefined, options),

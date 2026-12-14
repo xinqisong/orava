@@ -22,12 +22,11 @@ fn parse_resource(uri: &Uri) -> Option<Resource> {
         return None;
     }
     let path = uri.path().strip_prefix('/')?;
-    let host = uri.host()?;
-    // WebView2 maps orava://clip-image/… to http://orava.localhost/clip-image/….
     let mut route = path.split('/');
-    let kind = match host {
-        "orava.localhost" => route.next()?,
-        "blob" | "clip-image" => host,
+    // Wry turns Windows WebView2’s http://orava.localhost/… back into orava://localhost/….
+    let kind = match (uri.scheme_str()?, uri.authority()?.as_str()) {
+        ("orava", "localhost") | ("http" | "https", "orava.localhost") => route.next()?,
+        ("orava", host @ ("blob" | "clip-image")) => host,
         _ => return None,
     };
     let id = route.next()?;
@@ -199,6 +198,33 @@ mod tests {
             format!("http://orava.localhost/clip-image/{id}/../{ticket}"),
             format!("orava://clip-image/{id}/invalid-token"),
             format!("orava://clip-image/{id}/{ticket}/extra"),
+        ] {
+            assert!(parse_resource(&url.parse().unwrap()).is_none());
+        }
+    }
+
+    #[test]
+    fn accepts_the_url_wry_passes_to_the_windows_handler() {
+        let id = ClipId::new_v7(1);
+        let permit = ClipId::new_v7(2);
+        for token in [None, Some(permit)] {
+            let mut path = format!("orava://localhost/clip-image/{id}");
+            if let Some(nonce) = token {
+                path.push('/');
+                path.push_str(&nonce.to_string());
+            }
+            assert!(matches!(parse_resource(&path.parse().unwrap()),
+                Some(Resource::ClipImage { id: found, token: found_token })
+                if found == id && found_token == token));
+        }
+        let hash = ContentHash::from_hex(&"ab".repeat(32)).unwrap();
+        let old: Uri = format!("orava://localhost/blob/{hash}").parse().unwrap();
+        assert!(matches!(parse_resource(&old), Some(Resource::Blob(found)) if found == hash));
+        for url in [
+            format!("orava://localhost.example.invalid/clip-image/{id}"),
+            format!("orava://localhost:5050/clip-image/{id}"),
+            format!("http://localhost/clip-image/{id}"),
+            format!("https://clip-image/{id}"),
         ] {
             assert!(parse_resource(&url.parse().unwrap()).is_none());
         }

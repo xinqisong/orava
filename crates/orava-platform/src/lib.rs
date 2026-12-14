@@ -119,3 +119,9 @@ pub fn pick_backup_path(
 ) -> Result<Option<std::path::PathBuf>, BackupPickerError> {
     Err(BackupPickerError)
 }
+
+#[cfg(target_os = "windows")]
+mod window_bounds;
+
+#[cfg(target_os = "windows")]
+pub use window_bounds::set_borderless_bounds;

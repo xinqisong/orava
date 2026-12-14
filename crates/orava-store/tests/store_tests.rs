@@ -582,7 +582,26 @@ async fn sensitive_image_preview_is_item_scoped_inline_and_blob() {
         assert_eq!(store.get(id).await.unwrap().formats[0].bytes, pixel_bytes);
         if let Some(hash) = blob_hash {
             assert!(store.blob_path_for_preview(&hash).is_none());
-            assert_eq!(store.read_blob(hash).await.unwrap(), Some(pixel_bytes));
+            assert_eq!(
+                store.read_blob(hash).await.unwrap(),
+                Some(pixel_bytes.clone())
+            );
+        }
+
+        store.set_sensitive(id, false).await.unwrap();
+        for access in [masked, visible] {
+            assert_eq!(
+                store.read_preview_image(id, access).await.unwrap(),
+                Some(pixel_bytes.clone())
+            );
+        }
+        assert!(!store.can_preview_image(id, reveal).await.unwrap());
+        for show in [false, true] {
+            let page = store
+                .page_for_preview(PageQuery::default(), show)
+                .await
+                .unwrap();
+            assert!(page.items.iter().any(|p| p.id == id && !p.sensitive));
         }
 
         store
