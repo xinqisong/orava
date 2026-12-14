@@ -24,6 +24,12 @@ English | [简体中文](./README.zh-CN.md)
 - [Sync design](./docs/sync-design.md)
 - [Key decisions](./docs/decisions.md)
 
+## Windows x64 Dev Preview installer
+
+In the private repository, open **Actions → Windows x64 Dev Preview → Run workflow** and select `main`. The default version is `0.0.1`. When the run succeeds, download its Actions artifact; it contains the unsigned NSIS installer, `SHA256SUMS.txt`, and build provenance. This workflow neither creates a GitHub Release nor tags a commit.
+
+The installer uses the separate **Orava Dev Preview** application name, data folder, and credential-store identity. It does not replace your regular Orava or local development instance.
+
 ## License
 
 [AGPL-3.0](./LICENSE)

@@ -24,6 +24,12 @@
 - [同步设计](./docs/sync-design.md)
 - [关键决策](./docs/decisions.md)
 
+## Windows x64 开发预览安装包
+
+在私有仓库打开 **Actions → Windows x64 Dev Preview → Run workflow**，选择 `main`。默认版本为 `0.0.1`。构建成功后从该次运行下载 artifact，内含未签名的 NSIS 安装包、`SHA256SUMS.txt` 和构建信息。此工作流不会创建 GitHub Release 或标签。
+
+该安装包使用独立的 **Orava Dev Preview** 应用名、数据目录和系统凭据标识，不会替换普通版或本地开发实例。
+
 ## 许可证
 
 [AGPL-3.0](./LICENSE)
