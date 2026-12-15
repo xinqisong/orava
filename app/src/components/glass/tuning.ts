@@ -15,7 +15,17 @@ export type ColorKey = (typeof COLOR_KEYS)[number] | typeof GLASS_BASE_KEY
 export type GlassDraft = Partial<Record<OpticKey, number> & Record<ColorKey, string>>
 export type GlassPresets = Partial<Record<GlassKey, GlassDraft>>
 
-const STORAGE = 'orava.light-glass-tuning.v1'
+// Both the frontend build and the native host must opt in to the packaged preview.
+export const glassTuningAvailable =
+  '__ORAVA_LIGHT_GLASS__' in window &&
+  (import.meta.env.DEV ||
+    (import.meta.env.VITE_ORAVA_DEV_PREVIEW_GLASS === '1' &&
+      '__ORAVA_DEV_GLASS_TUNING__' in window))
+
+const STORAGE =
+  import.meta.env.DEV || import.meta.env.VITE_ORAVA_DEV_PREVIEW_GLASS === '1'
+    ? 'orava.light-glass-tuning.v1'
+    : ''
 const CHANGED = 'orava:glass-tuning-changed'
 let devAuthorized = false
 const PRESETS = ['light:clear', 'light:frosted', 'dark:clear', 'dark:frosted'] as const
@@ -40,6 +50,7 @@ export function normalizeDraft(value: unknown): GlassDraft {
 }
 
 export function readGlassPresets(): GlassPresets {
+  if (!glassTuningAvailable || !devAuthorized) return {}
   try {
     const raw = localStorage.getItem(STORAGE)
     if (!raw || raw.length > 2048) return {}
@@ -58,6 +69,7 @@ export function readGlassPresets(): GlassPresets {
 }
 
 export function saveGlassPreset(key: GlassKey, value: GlassDraft) {
+  if (!glassTuningAvailable || !devAuthorized) throw new Error('Glass tuning is unavailable')
   const previous = readGlassPresets()
   const presets: GlassPresets = {}
   for (const preset of PRESETS) {
@@ -72,7 +84,7 @@ export function saveGlassPreset(key: GlassKey, value: GlassDraft) {
 }
 
 export function authorizeGlassTuning(isDev: boolean) {
-  if (!import.meta.env.DEV || !('__ORAVA_LIGHT_GLASS__' in window)) return
+  if (!glassTuningAvailable) return
   devAuthorized = isDev
   window.dispatchEvent(new Event(CHANGED))
 }

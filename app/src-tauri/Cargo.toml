@@ -10,6 +10,9 @@ description = "Cross-platform, low-memory, high-performance clipboard manager"
 name = "orava_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+dev-preview-glass-tuning = []
+
 [build-dependencies]
 tauri-build = { workspace = true }
 

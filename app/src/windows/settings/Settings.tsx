@@ -13,8 +13,7 @@ import { useTranslation } from 'react-i18next'
 import logoDarkUrl from '@/assets/logo-dark.svg'
 import logoLightUrl from '@/assets/logo.svg'
 import { GlassButton, GlassCard, GlassSwitch, GlassTabs } from '@/components/glass'
-import { lightweight } from '@/components/glass/runtime'
-import { authorizeGlassTuning } from '@/components/glass/tuning'
+import { authorizeGlassTuning, glassTuningAvailable } from '@/components/glass/tuning'
 import { GlassLabSettings } from '@/features/settings/GlassLabSettings'
 import { AboutSupport } from '@/features/settings/AboutSupport'
 import { BackupSettings } from '@/features/settings/BackupSettings'
@@ -236,7 +235,7 @@ export function Settings() {
   const mod = modKeyLabel()
 
   const saving = pendingSaves > 0
-  const canTuneGlass = import.meta.env.DEV && lightweight && appInfo?.isDev === true
+  const canTuneGlass = glassTuningAvailable && appInfo?.isDev === true
   const navigation = NAV_ITEMS.filter(({ key }) => key !== 'glassLab' || canTuneGlass)
   const integrated = '__ORAVA_SETTINGS_FRAME__' in window
   return (

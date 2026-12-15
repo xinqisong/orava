@@ -1,6 +1,6 @@
 import { createContext } from 'react'
 
-import { installGlassTuning } from './tuning'
+import { glassTuningAvailable, installGlassTuning } from './tuning'
 
 type Registry = typeof import('@/components/glass-upstream')
 
@@ -12,7 +12,7 @@ const root = document.documentElement
 export const lightweight = '__ORAVA_LIGHT_GLASS__' in window
 if (lightweight) {
   root.dataset.glassRenderer = 'lightweight'
-  if (import.meta.env.DEV) {
+  if (glassTuningAvailable) {
     const teardown = installGlassTuning(root, darkScheme)
     if (import.meta.hot) import.meta.hot.dispose(teardown)
   }

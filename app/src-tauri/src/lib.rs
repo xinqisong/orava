@@ -28,9 +28,12 @@ use tauri_specta::{Builder, collect_commands};
 use crate::state::{AppSettings, AppState, SETTINGS_KEY};
 use crate::sync_runtime::SyncRuntime;
 
-/// 判断当前进程是否为开发构建（`tauri dev` 或 debug 编译）。
+// 只有 Windows 私有预览工作流显式编译此能力，普通发行版不接受运行时开启。
+const PACKAGED_GLASS_TUNING: bool = cfg!(all(windows, feature = "dev-preview-glass-tuning"));
+
+/// 判断当前进程是否为开发构建（`tauri dev`、debug 编译或隔离预览版）。
 pub fn is_dev_build() -> bool {
-    tauri::is_dev() || cfg!(debug_assertions)
+    tauri::is_dev() || cfg!(debug_assertions) || PACKAGED_GLASS_TUNING
 }
 
 /// 构建带全部 IPC Command 的 `tauri-specta` 构造器，供运行时和类型导出复用。
@@ -91,7 +94,12 @@ pub fn run() -> Result<()> {
         ";Object.defineProperty(window, '__ORAVA_COMPACT_PREVIEWS__', { value: true });",
     );
     // 仅当前进程启用，不改写已保存的外观偏好。
-    if std::env::args_os().any(|arg| arg == "--light-glass") {
+    if PACKAGED_GLASS_TUNING {
+        builder = builder.append_invoke_initialization_script(
+            ";Object.defineProperty(window, '__ORAVA_LIGHT_GLASS__', { value: true });\
+             Object.defineProperty(window, '__ORAVA_DEV_GLASS_TUNING__', { value: true });",
+        );
+    } else if std::env::args_os().any(|arg| arg == "--light-glass") {
         builder = builder.append_invoke_initialization_script(
             ";Object.defineProperty(window, '__ORAVA_LIGHT_GLASS__', { value: true });",
         );
@@ -267,6 +275,17 @@ mod tests {
         specta_builder()
             .export(Typescript::default(), &out_path)
             .expect("failed to export TypeScript IPC bindings");
+    }
+
+    #[test]
+    fn packaged_glass_tuning_requires_the_explicit_windows_preview_feature() {
+        assert_eq!(
+            PACKAGED_GLASS_TUNING,
+            cfg!(all(windows, feature = "dev-preview-glass-tuning"))
+        );
+        if PACKAGED_GLASS_TUNING {
+            assert!(is_dev_build());
+        }
     }
 
     #[test]

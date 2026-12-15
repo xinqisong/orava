@@ -6,7 +6,11 @@ on:
       version:
         description: Numeric preview version (major.minor.patch)
         required: true
-        default: '0.0.1'
+        default: '0.1.0'
+        type: string
+      source_commit:
+        description: Full SHA that must match the dispatched main commit
+        required: true
         type: string
 
 permissions:
@@ -20,11 +24,13 @@ jobs:
     timeout-minutes: 45
     env:
       PREVIEW_VERSION: ${{ inputs.version }}
+      PREVIEW_SOURCE: ${{ inputs.source_commit }}
       RUSTUP_TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
     steps:
       - name: Checkout the requested main commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Set up Node.js
@@ -51,7 +57,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $target = Join-Path $env:RUNNER_TEMP 'orava-preview-target'
           $artifacts = Join-Path $env:RUNNER_TEMP 'orava-preview-artifact'
-          & ./.github/preview/build-windows.ps1 -Version $env:PREVIEW_VERSION -TargetDir $target -ArtifactDir $artifacts
+          & ./.github/preview/build-windows.ps1 -Version $env:PREVIEW_VERSION -ExpectedCommit $env:PREVIEW_SOURCE -TargetDir $target -ArtifactDir $artifacts
           "artifact_dir=$artifacts" >> $env:GITHUB_OUTPUT
           "version=$env:PREVIEW_VERSION" >> $env:GITHUB_OUTPUT
 
