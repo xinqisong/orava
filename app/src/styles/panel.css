@@ -206,6 +206,8 @@
 }
 
 .panel-status :is(.panel-screenshot, .panel-settings) {
+  --lg-button-state-ink: var(--lg-control-accent, var(--lg-selected));
+
   flex: none;
   --lg-button-h: var(--lg-field-h);
 }
@@ -453,7 +455,7 @@
 .clip-code {
   height: 100%;
   overflow: hidden;
-  color: var(--lg-selected);
+  color: var(--lg-reference-detail);
   font-family: var(--font-code);
   white-space: pre-wrap;
   tab-size: 2;
@@ -575,7 +577,7 @@
 }
 
 .panel-kind-select[data-filtered='true'] :is(select, [data-slot='select-value']) {
-  color: var(--lg-selected);
+  color: var(--lg-choice-ink, var(--lg-selected));
   font-weight: var(--weight-lg);
 }
 
@@ -627,7 +629,11 @@
 }
 
 .clip-list .clip-card[aria-selected='true'] {
-  background: var(--lg-nav-track);
+  background: var(--lg-choice-fill, var(--lg-nav-track));
+}
+
+.clip-card[aria-selected='true'] .clip-title {
+  color: var(--lg-choice-ink, var(--lg-selected));
 }
 
 .clip-list .clip-position:hover .clip-glass {

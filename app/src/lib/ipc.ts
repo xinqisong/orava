@@ -9,6 +9,10 @@ export const commands = {
   /** 返回当前应用名称、版本号、开发态标识、数据目录与热键冲突状态。 */
   appInfo: (options?: InvokeOptions) =>
     __TAURI_INVOKE<AppInfo_Serialize>('app_info', undefined, options),
+  supportDiagnostics: (options?: InvokeOptions) =>
+    __TAURI_INVOKE<DiagnosticEntry[]>('support_diagnostics', undefined, options),
+  supportOpenIssue: (options?: InvokeOptions) =>
+    __TAURI_INVOKE<null>('support_open_issue', undefined, options),
   screenshotStart: (options?: InvokeOptions) =>
     __TAURI_INVOKE<null>('screenshot_start', undefined, options),
   screenshotSession: (options?: InvokeOptions) =>
@@ -208,6 +212,9 @@ export type AppInfo_Deserialize = {
   shortcutError?: string | null
   screenshotShortcutError?: string | null
   screenshotSupported: boolean
+  trayColorSupported: boolean
+  trayContrastSupported: boolean
+  aboutSupportAvailable: boolean
 }
 
 /**  返回给前端的应用基础信息。 */
@@ -219,6 +226,9 @@ export type AppInfo_Serialize = {
   shortcutError: string | null
   screenshotShortcutError: string | null
   screenshotSupported: boolean
+  trayColorSupported: boolean
+  trayContrastSupported: boolean
+  aboutSupportAvailable: boolean
 }
 
 /**  持久化在 SQLite `settings` 表中的应用配置。 */
@@ -228,6 +238,8 @@ export type AppSettings = AppSettings_Serialize | AppSettings_Deserialize
 export type AppSettings_Deserialize = {
   theme: ThemeMode
   glassMaterial?: GlassMaterial
+  /**  本机 Windows 托盘前景色；null 跟随任务栏亮暗。 */
+  trayColor?: [number, number, number] | null
   /**  `"system"` | `"zh-CN"` | `"en"` */
   language: string
   density: DensityMode
@@ -248,6 +260,8 @@ export type AppSettings_Deserialize = {
 export type AppSettings_Serialize = {
   theme: ThemeMode
   glassMaterial: GlassMaterial
+  /**  本机 Windows 托盘前景色；null 跟随任务栏亮暗。 */
+  trayColor: [number, number, number] | null
   /**  `"system"` | `"zh-CN"` | `"en"` */
   language: string
   density: DensityMode
@@ -377,6 +391,34 @@ export type ClipsPageDto_Serialize = {
 }
 
 export type DensityMode = 'auto' | 'standard' | 'compact'
+
+export type DiagnosticEntry = {
+  at: string
+  level: DiagnosticLevel
+  event: DiagnosticEvent
+}
+
+export type DiagnosticEvent =
+  | 'started'
+  | 'syncStarted'
+  | 'storageUpgraded'
+  | 'relayThrottled'
+  | 'syncRejected'
+  | 'syncFailed'
+  | 'pasteFallback'
+  | 'historyWriteFailed'
+  | 'captureFailed'
+  | 'screenshotHistoryFailed'
+  | 'screenshotSyncFailed'
+  | 'shortcutFailed'
+  | 'panelFailed'
+  | 'trayFailed'
+  | 'keychainFailed'
+  | 'storageFailed'
+  | 'clipboardFailed'
+  | 'applicationFailed'
+
+export type DiagnosticLevel = 'info' | 'warn' | 'error'
 
 export type GlassMaterial = 'frosted' | 'clear'
 

@@ -1,5 +1,7 @@
 import { createContext } from 'react'
 
+import { installGlassTuning } from './tuning'
+
 type Registry = typeof import('@/components/glass-upstream')
 
 const displayQuery =
@@ -8,7 +10,13 @@ const display = matchMedia(displayQuery)
 const darkScheme = matchMedia('(prefers-color-scheme: dark)')
 const root = document.documentElement
 export const lightweight = '__ORAVA_LIGHT_GLASS__' in window
-if (lightweight) root.dataset.glassRenderer = 'lightweight'
+if (lightweight) {
+  root.dataset.glassRenderer = 'lightweight'
+  if (import.meta.env.DEV) {
+    const teardown = installGlassTuning(root, darkScheme)
+    if (import.meta.hot) import.meta.hot.dispose(teardown)
+  }
+}
 
 export function subscribe(update: () => void) {
   const observer = new MutationObserver(update)

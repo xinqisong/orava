@@ -18,6 +18,9 @@ pub struct AppInfo {
     pub shortcut_error: Option<String>,
     pub screenshot_shortcut_error: Option<String>,
     pub screenshot_supported: bool,
+    pub tray_color_supported: bool,
+    pub tray_contrast_supported: bool,
+    pub about_support_available: bool,
 }
 
 /// 返回当前应用名称、版本号、开发态标识、数据目录与热键冲突状态。
@@ -47,5 +50,8 @@ pub async fn app_info(app: AppHandle, state: State<'_, AppState>) -> Result<AppI
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone(),
         screenshot_supported: cfg!(windows),
+        tray_color_supported: crate::tray::color_supported(&app),
+        tray_contrast_supported: crate::tray::color_supported(&app),
+        about_support_available: true,
     })
 }

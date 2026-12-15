@@ -1,5 +1,22 @@
 //! 系统任务栏可能与应用窗口使用不同的亮暗模式。这里只读取外壳配色，绝不改写设置。
 
+#[cfg(target_os = "windows")]
+mod watch;
+#[cfg(target_os = "windows")]
+pub use watch::observe_appearance;
+
+/// 对比度主题使用系统通知按钮前景，由 Windows 支持配色。
+pub fn high_contrast_ink() -> Option<[u8; 3]> {
+    #[cfg(target_os = "windows")]
+    {
+        watch::high_contrast_ink()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 /// 返回任务栏是否为深色。仅在启动及外观变化时由后台任务调用。
 pub fn dark_taskbar() -> Option<bool> {
     #[cfg(target_os = "windows")]

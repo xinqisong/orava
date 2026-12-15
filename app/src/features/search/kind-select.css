@@ -69,8 +69,8 @@
 }
 
 .panel-kind-menu [role='option'][aria-selected='true'] {
-  color: var(--lg-selected);
-  background: var(--lg-nav-active);
+  color: var(--lg-choice-ink, var(--lg-selected));
+  background: var(--lg-choice-fill, var(--lg-nav-active));
 }
 
 .panel-kind-menu [role='option']:focus-visible {

@@ -3,12 +3,12 @@
   --lg-solid: var(--lg-lite-base);
   --lg-card: var(--lg-lite-card);
   --lg-solid-rim: var(--lg-lite-line);
-  --lg-lite-cover: var(--lg-lite-frost);
-  --lg-lite-relief: inset 0 var(--lg-hairline) 0 var(--lg-lite-glint), var(--lg-control-shadow);
+  --lg-lite-cover: var(--lg-tuned-opacity, var(--lg-lite-frost));
+  --lg-lite-relief: inset 0 var(--lg-hairline) 0 var(--lg-lite-glint), var(--lg-lite-shadow);
 }
 
 :root[data-glass-renderer='lightweight'][data-material='clear'] {
-  --lg-lite-cover: var(--lg-lite-clear);
+  --lg-lite-cover: var(--lg-tuned-opacity, var(--lg-lite-clear));
 }
 
 @media not ((forced-colors: active) or (prefers-contrast: more) or (prefers-reduced-motion: reduce) or (prefers-reduced-transparency: reduce)) {
@@ -86,7 +86,7 @@
     width: var(--lens-w);
     height: var(--lens-h);
     border-radius: var(--radius-pill);
-    background: var(--lg-lite-card);
+    background: var(--lg-choice-fill, var(--lg-lite-card));
     box-shadow: var(--lg-lite-relief);
     transform: translate(var(--lens-x), var(--lens-y));
     transition:

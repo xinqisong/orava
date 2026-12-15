@@ -13,6 +13,10 @@ import { useTranslation } from 'react-i18next'
 import logoDarkUrl from '@/assets/logo-dark.svg'
 import logoLightUrl from '@/assets/logo.svg'
 import { GlassButton, GlassCard, GlassSwitch, GlassTabs } from '@/components/glass'
+import { lightweight } from '@/components/glass/runtime'
+import { authorizeGlassTuning } from '@/components/glass/tuning'
+import { GlassLabSettings } from '@/features/settings/GlassLabSettings'
+import { AboutSupport } from '@/features/settings/AboutSupport'
 import { BackupSettings } from '@/features/settings/BackupSettings'
 import { GlassMaterialPicker } from '@/features/settings/GlassMaterialPicker'
 import { ScreenshotSettings } from '@/features/settings/ScreenshotSettings'
@@ -20,6 +24,7 @@ import { PanelLayoutPicker } from '@/features/settings/PanelLayoutPicker'
 import { saveShortcutError, screenshotShortcutError } from '@/features/settings/shortcut'
 import { ShortcutRecorder } from '@/features/settings/ShortcutRecorder'
 import { SyncSettings } from '@/features/settings/SyncSettings'
+import { TrayColorPicker } from '@/features/settings/TrayColorPicker'
 import { cn } from '@/lib/cn'
 import { onSettingsChanged } from '@/lib/events'
 import {
@@ -37,10 +42,11 @@ import { SettingsTitleBar } from './SettingsTitleBar'
 
 import '@/styles/settings.css'
 
-type NavTab = 'general' | 'shortcuts' | 'privacy' | 'sync' | 'about'
+type NavTab = 'general' | 'shortcuts' | 'privacy' | 'sync' | 'about' | 'glassLab'
 
 const NAV_ITEMS: readonly { key: NavTab; icon: IconSvgElement }[] = [
   { key: 'general', icon: SlidersHorizontalIcon },
+  { key: 'glassLab', icon: SlidersHorizontalIcon },
   { key: 'shortcuts', icon: KeyboardIcon },
   { key: 'privacy', icon: Shield01Icon },
   { key: 'sync', icon: Link01Icon },
@@ -104,7 +110,10 @@ export function Settings() {
       })
     void commands
       .appInfo()
-      .then(setAppInfo)
+      .then((info) => {
+        authorizeGlassTuning(info.isDev)
+        setAppInfo(info)
+      })
       .catch(() => {
         setAppInfoFailed(true)
       })
@@ -167,7 +176,9 @@ export function Settings() {
                 ? t('settings.sync.relaySaveError')
                 : patch.showSensitivePreviews !== undefined
                   ? t('settings.privacy.sensitivePreviewSaveError')
-                  : msg,
+                  : patch.trayColor !== undefined
+                    ? t('settings.general.tray.error')
+                    : msg,
         })
       } finally {
         setPendingSaves((n) => n - 1)
@@ -225,6 +236,8 @@ export function Settings() {
   const mod = modKeyLabel()
 
   const saving = pendingSaves > 0
+  const canTuneGlass = import.meta.env.DEV && lightweight && appInfo?.isDev === true
+  const navigation = NAV_ITEMS.filter(({ key }) => key !== 'glassLab' || canTuneGlass)
   const integrated = '__ORAVA_SETTINGS_FRAME__' in window
   return (
     <GlassCard
@@ -246,14 +259,14 @@ export function Settings() {
               className="settings-nav"
               orientation="vertical"
               label={t('settings.title')}
-              items={NAV_ITEMS.map(({ key, icon }) => ({
+              items={navigation.map(({ key, icon }) => ({
                 value: key,
                 label: t(`settings.nav.${key}`),
                 icon: <HugeiconsIcon icon={icon} strokeWidth={1.9} aria-hidden="true" />,
               }))}
               value={tab}
               onChange={(next) => {
-                const item = NAV_ITEMS.find(({ key }) => key === next)
+                const item = navigation.find(({ key }) => key === next)
                 if (!item) return
                 setTab(item.key)
                 setConfirmClear(false)
@@ -314,6 +327,17 @@ export function Settings() {
                   void applyPartial({ glassMaterial })
                 }}
               />
+              {appInfo?.trayColorSupported ? (
+                <TrayColorPicker
+                  value={settings.trayColor ?? null}
+                  contrastSafe={appInfo.trayContrastSupported}
+                  disabled={!loaded}
+                  saving={saving}
+                  onChange={(trayColor) => {
+                    void applyPartial({ trayColor })
+                  }}
+                />
+              ) : null}
               <SettingRow
                 title={t('settings.general.density')}
                 desc={t('settings.general.densityDesc')}
@@ -351,6 +375,13 @@ export function Settings() {
                 />
               </SettingRow>
             </GlassCard>
+          ) : null}
+
+          {tab === 'glassLab' && canTuneGlass ? (
+            <GlassLabSettings
+              theme={settings.theme}
+              material={settings.glassMaterial ?? 'frosted'}
+            />
           ) : null}
 
           {tab === 'shortcuts' ? (
@@ -600,6 +631,7 @@ export function Settings() {
                   <dd>github.com/xinqisong/orava</dd>
                 </div>
               </dl>
+              {appInfo?.aboutSupportAvailable ? <AboutSupport /> : null}
             </GlassCard>
           ) : null}
         </div>

@@ -102,7 +102,7 @@
   position: absolute;
   inset: 0;
   border-radius: inherit;
-  background: var(--lg-selected);
+  background: var(--lg-interaction-accent);
   opacity: 0.72;
 }
 
@@ -141,7 +141,7 @@
 }
 
 .clip-timeline-mark[data-tier='month'] {
-  background: var(--lg-selected);
+  background: var(--lg-reference-detail);
   scale: 1.18;
 }
 
@@ -185,7 +185,7 @@
   inset: 25% 35%;
   background: repeating-linear-gradient(
     to right,
-    var(--lg-selected) 0 var(--panel-stroke),
+    var(--lg-interaction-accent) 0 var(--panel-stroke),
     transparent var(--panel-stroke) 40%
   );
   content: '';
@@ -205,7 +205,7 @@
   inset: 30% 20%;
   background: repeating-linear-gradient(
     to bottom,
-    var(--lg-selected) 0 var(--panel-stroke),
+    var(--lg-interaction-accent) 0 var(--panel-stroke),
     transparent var(--panel-stroke) 40%
   );
 }
@@ -267,7 +267,7 @@
   border: var(--panel-stroke) solid var(--lg-line);
   border-radius: var(--radius-pill);
   background: var(--lg-card);
-  color: var(--lg-selected);
+  color: var(--lg-reference-detail);
   font-size: var(--text-xs);
   font-weight: var(--weight-lg);
   white-space: nowrap;

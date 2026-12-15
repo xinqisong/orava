@@ -37,6 +37,8 @@ pub fn is_dev_build() -> bool {
 fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new().commands(collect_commands![
         commands::app::app_info,
+        commands::support::support_diagnostics,
+        commands::support::support_open_issue,
         screenshot::screenshot_start,
         screenshot::screenshot_session,
         screenshot::screenshot_ready,

@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next'
 
 import { GlassButton } from '@/components/glass'
 import { lightweight } from '@/components/glass/runtime'
+import { authorizeGlassTuning } from '@/components/glass/tuning'
 import { ClipStrip } from '@/features/clips/ClipStrip'
 import { SensitiveClipDialog } from '@/features/clips/SensitiveClipDialog'
 import { useSensitiveClips } from '@/features/clips/useSensitiveClips'
@@ -109,6 +110,7 @@ export function Panel() {
     void commands
       .appInfo()
       .then((info) => {
+        authorizeGlassTuning(info.isDev)
         setShortcutError(info.shortcutError)
         setScreenshotSupported(info.screenshotSupported)
       })
@@ -168,6 +170,7 @@ export function Panel() {
           void commands
             .appInfo()
             .then((info) => {
+              authorizeGlassTuning(info.isDev)
               setShortcutError(info.shortcutError)
               setScreenshotSupported(info.screenshotSupported)
             })

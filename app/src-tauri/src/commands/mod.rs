@@ -5,4 +5,5 @@ pub mod backup;
 pub mod clips;
 pub mod panel;
 pub mod settings;
+pub mod support;
 pub mod sync;

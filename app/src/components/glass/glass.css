@@ -42,8 +42,8 @@
   box-shadow:
     inset 0 0 0 var(--lg-hairline) var(--lg-divider),
     var(--lg-control-shadow);
-  background: var(--lg-card);
-  color: var(--lg-selected);
+  background: var(--lg-choice-fill, var(--lg-card));
+  color: var(--lg-choice-ink, var(--lg-selected));
 }
 
 .lg-select {
@@ -126,10 +126,11 @@
 }
 
 .lg-dom.lg-switch[aria-checked='true'] {
-  background: var(--lg-switch-bg);
+  background: var(--lg-control-accent, var(--lg-switch-bg));
 }
 
 .lg-dom.lg-switch[aria-checked='true']::before {
+  background: var(--lg-control-knob, var(--lg-switch-fg));
   margin-inline-start: auto;
 }
 
@@ -179,7 +180,7 @@
 }
 
 .lg-tabs:not([data-glass-moving]) [role='radio'][aria-checked='true'] {
-  color: var(--lg-selected);
+  color: var(--lg-choice-ink, var(--lg-selected));
 }
 
 .lg-tabs:not([data-glass-moving]) [role='radio'][aria-checked='false']:hover {
@@ -189,14 +190,14 @@
 .lg-tabs:not([data-glass-moving]) [role='radio']:active,
 .lg-button:active,
 .lg-select :is(select, [role='combobox']):active {
-  color: var(--lg-on-state);
+  color: var(--lg-button-state-ink, var(--lg-on-state));
 }
 
 .lg-tabs.lg-dom [role='radio']:active,
 .lg-button.lg-dom:active,
 .lg-select.lg-dom select:active {
   background: var(--lg-pressed);
-  color: var(--lg-on-state);
+  color: var(--lg-button-state-ink, var(--lg-on-state));
   box-shadow: var(--choice-inset);
 }
 
@@ -204,7 +205,7 @@
 .lg-button.lg-dom:hover:not(:active),
 .lg-select.lg-dom select:hover:not(:active) {
   background: var(--lg-hover);
-  color: var(--lg-ink);
+  color: var(--lg-button-state-ink, var(--lg-ink));
 }
 
 .lg-button[data-variant='destructive'] {
@@ -240,12 +241,20 @@
 }
 
 .lg-button.lg-dom[data-variant='default'] {
-  color: var(--lg-selected);
+  color: var(--lg-action-ink, var(--lg-selected));
   font-weight: var(--weight-lg);
 }
 
 .lg-search input::placeholder {
   color: var(--lg-muted);
+}
+
+/* Do not override the system selection colors in forced-color mode. */
+@media (forced-colors: none) {
+  .lg-search input::selection {
+    color: var(--lg-choice-ink, var(--lg-selected));
+    background-color: var(--lg-choice-fill, var(--lg-nav-active));
+  }
 }
 
 .lg-search input:focus-visible {
@@ -345,6 +354,12 @@
 .lg-switch [role='switch']:focus-visible {
   outline: var(--panel-focus) solid var(--lg-focus);
   outline-offset: var(--panel-focus);
+}
+
+@media (forced-colors: none) {
+  .lg-search:focus-within {
+    outline-color: var(--lg-interaction-accent);
+  }
 }
 
 .lg-button:disabled,

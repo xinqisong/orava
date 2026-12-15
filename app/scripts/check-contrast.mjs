@@ -89,10 +89,12 @@ function parseTokenColor(vars, name, baseBg) {
   return toRgb(parsed)
 }
 
+// Plain :root supplies shared aliases; explicit light/dark theme blocks override it.
+const sharedBlock = extractBlock(css, /\n:root\s*\{/)
 const lightBlock = extractBlock(css, /:root,\s*:root\[data-theme='light'\]\s*\{/)
 const darkBlock = extractBlock(css, /\n:root\[data-theme='dark'\]\s*\{/)
 
-const lightVars = extractVars(lightBlock)
+const lightVars = new Map([...extractVars(sharedBlock), ...extractVars(lightBlock)])
 // 暗色块仅覆盖变化的变量，其余（如 --focus-ring）继承自 :root
 const darkVars = new Map([...lightVars, ...extractVars(darkBlock)])
 

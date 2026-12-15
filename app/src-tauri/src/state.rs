@@ -74,6 +74,13 @@ impl<'de> Deserialize<'de> for PanelLayout {
     }
 }
 
+// 只接受 3 个整数字节，不解析 CSS 或文件路径；坏值仅回退本项，不能丢掉其他设置。
+fn tray_color<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<[u8; 3]>, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(deserializer)?).ok())
+}
+
 fn default_true() -> bool {
     true
 }
@@ -85,6 +92,10 @@ pub struct AppSettings {
     pub theme: ThemeMode,
     #[serde(default)]
     pub glass_material: GlassMaterial,
+    /// 本机 Windows 托盘前景色；null 跟随任务栏亮暗。
+    #[serde(default, deserialize_with = "tray_color")]
+    #[specta(type = Option<[u8; 3]>)]
+    pub tray_color: Option<[u8; 3]>,
     /// `"system"` | `"zh-CN"` | `"en"`
     pub language: String,
     pub density: DensityMode,
@@ -112,6 +123,7 @@ impl Default for AppSettings {
         Self {
             theme: ThemeMode::System,
             glass_material: GlassMaterial::Frosted,
+            tray_color: None,
             language: "system".to_owned(),
             density: DensityMode::Auto,
             panel_layout: PanelLayout::default(),
@@ -597,6 +609,66 @@ mod tests {
         assert_eq!(loaded.glass_material, GlassMaterial::Frosted);
         assert_eq!(loaded.theme, ThemeMode::Dark);
         assert_eq!(loaded.density, DensityMode::Compact);
+    }
+
+    #[test]
+    fn invalid_or_missing_tray_color_retains_other_preferences() {
+        let expected = AppSettings {
+            theme: ThemeMode::Dark,
+            shortcut: "Ctrl+Shift+K".into(),
+            sync_enabled: false,
+            ..AppSettings::default()
+        };
+        let mut v = serde_json::to_value(&expected).unwrap();
+        v.as_object_mut().unwrap().remove("trayColor");
+        assert_eq!(
+            serde_json::from_value::<AppSettings>(v.clone()).unwrap(),
+            expected
+        );
+        for invalid in serde_json::json!([
+            null,
+            false,
+            "invalid",
+            [-1, 0, 1],
+            [0, 0, 256],
+            [1.2, 2, 3],
+            [1, 2],
+            [0, 1, 2, 3],
+            {}
+        ])
+        .as_array()
+        .unwrap()
+        {
+            v["trayColor"] = invalid.clone();
+            assert_eq!(
+                serde_json::from_value::<AppSettings>(v.clone()).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tray_color_is_local_and_survives_store_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        for tray_color in [Some([0, 128, 255]), Some([0, 0, 0]), None] {
+            let expected = AppSettings {
+                tray_color,
+                sync_enabled: false,
+                ..AppSettings::default()
+            };
+            {
+                let db = Store::open(dir.path()).unwrap();
+                db.set_setting(SETTINGS_KEY, serde_json::to_string(&expected).unwrap())
+                    .await
+                    .unwrap();
+            }
+            let db = Store::open(dir.path()).unwrap();
+            let raw = db.get_setting(SETTINGS_KEY).await.unwrap().unwrap();
+            let actual: AppSettings = serde_json::from_str(&raw).unwrap();
+            assert_eq!(actual, expected);
+            assert!(!actual.to_sync_config().enabled);
+            assert_eq!(db.count().await.unwrap(), 0);
+        }
     }
 
     #[test]

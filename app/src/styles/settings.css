@@ -172,6 +172,12 @@
 }
 
 /* 原件的折射画布超出宿主边界，只有内容层参加滚动尺寸计算。 */
+@media (forced-colors: none) {
+  .settings-window {
+    scrollbar-color: var(--lg-interaction-accent) var(--lg-track);
+  }
+}
+
 .settings-sidebar-body {
   display: flex;
   flex: 1;
@@ -241,7 +247,7 @@
 
 .settings-nav [data-glass-highlight],
 .settings-sidebar .lg-dom.settings-nav [aria-checked='true'] {
-  background: var(--lg-nav-active);
+  background: var(--lg-choice-fill, var(--lg-nav-active));
   box-shadow: var(--lg-control-shadow);
 }
 
@@ -350,7 +356,7 @@
   line-height: var(--leading-sm);
   overflow-wrap: anywhere;
   font-weight: var(--weight-md);
-  color: var(--lg-selected);
+  color: var(--lg-control-accent, var(--lg-selected));
 }
 
 .settings-feedback:empty {
@@ -562,7 +568,7 @@ textarea.settings-field {
 }
 
 .settings-active {
-  color: var(--lg-selected);
+  color: var(--lg-control-accent, var(--lg-selected));
 }
 
 .settings-error {

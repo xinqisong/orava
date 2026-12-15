@@ -2,6 +2,10 @@
 
 mod brand;
 
+pub(crate) use brand::{color_supported, set_color};
+
+const TRAY_ID: &str = "orava-tray";
+
 use anyhow::Result;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -54,12 +58,12 @@ pub(crate) fn refresh_labels(app: &AppHandle, next: &AppSettings) {
 /// 初始化系统托盘图标与菜单。
 pub fn init_tray(app: &AppHandle) -> Result<()> {
     let state = app.state::<AppState>();
-    let (shortcut, paused) = {
+    let (shortcut, paused, tray_color) = {
         let s = state
             .settings
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (s.shortcut.clone(), s.paused)
+        (s.shortcut.clone(), s.paused, s.tray_color)
     };
 
     let open_label = open_label(app, &shortcut);
@@ -103,7 +107,7 @@ pub fn init_tray(app: &AppHandle) -> Result<()> {
         open: open_item,
         pause: pause_item,
     });
-    let builder = TrayIconBuilder::with_id("orava-tray")
+    let builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
         .tooltip("Orava")
         .show_menu_on_left_click(false)
@@ -131,7 +135,7 @@ pub fn init_tray(app: &AppHandle) -> Result<()> {
             }
         });
 
-    brand::install(app, builder)
+    brand::install(app, builder, tray_color)
 }
 
 fn toggle_pause_from_tray(app: &AppHandle) {
