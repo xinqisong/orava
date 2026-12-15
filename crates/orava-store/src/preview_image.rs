@@ -8,7 +8,7 @@ use std::sync::Arc;
 use orava_core::{ClipId, DEFAULT_MAX_CLIP_BYTES};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::{Store, StoreError, blobs, parse_hash, spawn_read};
+use crate::{Store, StoreError, blobs, parse_hash, pool::ReadPool, spawn_read};
 
 #[derive(Clone, Copy)]
 pub enum ImagePreviewAccess {
@@ -54,17 +54,39 @@ impl Store {
         id: ClipId,
         access: ImagePreviewAccess,
     ) -> Result<Option<Vec<u8>>, StoreError> {
+        self.read_preview_image_with_blob_transform(id, access, |bytes| bytes)
+            .await
+    }
+
+    /// Apply an optional rendering transform to blob-backed raster data on the same bounded
+    /// worker slot, outside the DB connection, then re-authorize the exact source before use.
+    /// Small inline images are served as stored.
+    pub async fn read_preview_image_with_blob_transform(
+        &self,
+        id: ClipId,
+        access: ImagePreviewAccess,
+        transform: impl FnOnce(Vec<u8>) -> Vec<u8> + Send + 'static,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        // Previously the SQLite pool also bounded concurrent image reads. Keep that
+        // bound separately so browsing never ties up all database connections on I/O.
+        let slot = self
+            .inner
+            .read_pool
+            .image_preview_slots()
+            .acquire_owned()
+            .await
+            .map_err(|err| StoreError::TaskJoin(err.to_string()))?;
         let pool = Arc::clone(&self.inner.read_pool);
         let blobs_dir = self.inner.blobs_dir.clone();
         spawn_read(move || {
-            pool.with_conn(|conn| {
-                let data = read_image(conn, &blobs_dir, id, access)?;
-                if can_read(conn, id, access)? {
-                    Ok(data)
-                } else {
-                    Ok(None)
-                }
-            })
+            let _slot = slot;
+            preview_image_map(
+                &pool,
+                id,
+                access,
+                |raw| read_blob_image(&blobs_dir, raw),
+                transform,
+            )
         })
         .await
     }
@@ -85,15 +107,23 @@ fn can_read(conn: &Connection, id: ClipId, access: ImagePreviewAccess) -> Result
     )?)
 }
 
-fn read_image(
+enum SelectedImage {
+    Inline(Vec<u8>),
+    Blob {
+        mime: String,
+        hash: Vec<u8>,
+        size: i64,
+    },
+}
+
+fn select_image(
     conn: &Connection,
-    blobs_dir: &Path,
     id: ClipId,
     access: ImagePreviewAccess,
-) -> Result<Option<Vec<u8>>, StoreError> {
+) -> Result<Option<SelectedImage>, StoreError> {
     let (allow, require) = access.flags();
     let sql = format!(
-        "SELECT f.inline, f.blob_hash {SELECTABLE_IMAGE}
+        "SELECT f.inline, f.blob_hash, f.mime, f.size {SELECTABLE_IMAGE}
            ORDER BY CASE lower(trim(f.mime)) WHEN 'image/png' THEN 0 WHEN 'image/jpeg' THEN 1 ELSE 2 END,
                     f.mime LIMIT 1"
     );
@@ -110,20 +140,100 @@ fn read_image(
                 Ok((
                     r.get::<_, Option<Vec<u8>>>(0)?,
                     r.get::<_, Option<Vec<u8>>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
                 ))
             },
         )
         .optional()?;
-    let bytes = match row {
-        Some((Some(bytes), _)) => bytes,
-        Some((None, Some(raw))) => {
-            let file = File::open(blobs::blob_file_path(blobs_dir, &parse_hash(&raw)?))?;
-            let mut bytes = Vec::new();
-            file.take(DEFAULT_MAX_CLIP_BYTES + 1)
-                .read_to_end(&mut bytes)?;
+    Ok(match row {
+        Some((Some(bytes), _, _, _)) => Some(SelectedImage::Inline(bytes)),
+        Some((None, Some(hash), mime, size)) => Some(SelectedImage::Blob { mime, hash, size }),
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+fn preview_image(
+    pool: &ReadPool,
+    id: ClipId,
+    access: ImagePreviewAccess,
+    read_blob: impl FnOnce(&[u8]) -> Result<Vec<u8>, StoreError>,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    preview_image_map(pool, id, access, read_blob, |bytes| bytes)
+}
+
+fn preview_image_map(
+    pool: &ReadPool,
+    id: ClipId,
+    access: ImagePreviewAccess,
+    read_blob: impl FnOnce(&[u8]) -> Result<Vec<u8>, StoreError>,
+    transform: impl FnOnce(Vec<u8>) -> Vec<u8>,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    let selected = pool.with_conn(|conn| match select_image(conn, id, access)? {
+        Some(SelectedImage::Inline(bytes)) if can_read(conn, id, access)? => {
+            Ok(Some(SelectedImage::Inline(bytes)))
+        }
+        Some(blob @ SelectedImage::Blob { .. }) => Ok(Some(blob)),
+        _ => Ok(None),
+    })?;
+
+    let bytes = match selected {
+        None => return Ok(None),
+        Some(SelectedImage::Inline(bytes)) => bytes,
+        Some(SelectedImage::Blob { mime, hash, size }) => {
+            let source = read_blob(&hash)?;
+            if source.is_empty() || source.len() as u64 > DEFAULT_MAX_CLIP_BYTES {
+                return Ok(None);
+            }
+            let bytes = transform(source);
+            // Authorize the exact blob that was read, not just any remaining image.
+            // Another transaction can mark, remove, or replace the format during I/O.
+            if !pool.with_conn(|conn| can_read_blob(conn, id, access, &mime, &hash, size))? {
+                return Ok(None);
+            }
             bytes
         }
-        _ => return Ok(None),
     };
     Ok((!bytes.is_empty() && bytes.len() as u64 <= DEFAULT_MAX_CLIP_BYTES).then_some(bytes))
 }
+
+fn can_read_blob(
+    conn: &Connection,
+    id: ClipId,
+    access: ImagePreviewAccess,
+    mime: &str,
+    hash: &[u8],
+    size: i64,
+) -> Result<bool, StoreError> {
+    let (allow, require) = access.flags();
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 {SELECTABLE_IMAGE}
+            AND f.mime = ?5 AND f.blob_hash = ?6 AND f.size = ?7 AND f.inline IS NULL)"
+    );
+    Ok(conn.query_row(
+        &sql,
+        params![
+            id.as_bytes().as_slice(),
+            allow,
+            require,
+            i64::try_from(DEFAULT_MAX_CLIP_BYTES).unwrap_or(i64::MAX),
+            mime,
+            hash,
+            size
+        ],
+        |r| r.get(0),
+    )?)
+}
+
+fn read_blob_image(blobs_dir: &Path, raw: &[u8]) -> Result<Vec<u8>, StoreError> {
+    let file = File::open(blobs::blob_file_path(blobs_dir, &parse_hash(raw)?))?;
+    let mut bytes = Vec::new();
+    file.take(DEFAULT_MAX_CLIP_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+#[path = "preview_image_tests.rs"]
+mod tests;

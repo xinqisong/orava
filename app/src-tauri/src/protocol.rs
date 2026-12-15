@@ -15,6 +15,7 @@ const BLOB_CSP: &str = "default-src 'none'; sandbox";
 enum Resource {
     Blob(ContentHash),
     ClipImage { id: ClipId, token: Option<ClipId> },
+    ClipThumbnail(ClipId),
     Screenshot(ClipId),
 }
 
@@ -39,6 +40,12 @@ fn parse_resource(uri: &Uri) -> Option<Resource> {
         "clip-image" => {
             let id = ClipId::from_str(id).ok()?;
             let token = match route.next() {
+                Some("thumb") => {
+                    return route
+                        .next()
+                        .is_none()
+                        .then_some(Resource::ClipThumbnail(id));
+                }
                 Some(value) => Some(ClipId::from_str(value).ok()?),
                 None => None,
             };
@@ -118,9 +125,10 @@ async fn resolve_request<R: tauri::Runtime>(
             response
         }
         Resource::ClipImage { id, token } if label == "panel" => {
-            clip_image(&state, id, token).await
+            clip_image(&state, id, token, false).await
         }
-        Resource::ClipImage { .. } => unavailable(),
+        Resource::ClipThumbnail(id) if label == "panel" => clip_image(&state, id, None, true).await,
+        Resource::ClipImage { .. } | Resource::ClipThumbnail(_) => unavailable(),
         Resource::Blob(_) if label.starts_with("screenshot_") => unavailable(),
         Resource::Blob(hash) => {
             // Legacy browser-only paths keep their existing sensitive-image block; sync reads
@@ -141,7 +149,12 @@ async fn resolve_request<R: tauri::Runtime>(
     }
 }
 
-async fn clip_image(state: &AppState, id: ClipId, token: Option<ClipId>) -> Response<Vec<u8>> {
+async fn clip_image(
+    state: &AppState,
+    id: ClipId,
+    token: Option<ClipId>,
+    compact: bool,
+) -> Response<Vec<u8>> {
     let preview = state.sensitive_previews.snapshot();
     let revision = state.image_previews.revision();
     let access = if let Some(token) = token {
@@ -155,12 +168,31 @@ async fn clip_image(state: &AppState, id: ClipId, token: Option<ClipId>) -> Resp
         }
     };
 
-    let bytes = state
-        .store
-        .read_preview_image(id, access)
-        .await
-        .ok()
-        .flatten();
+    let bytes = if compact && !preview.allows_preview() {
+        // Serialize cold raster decodes; queued requests do not hold source buffers or DB slots.
+        let Ok(_worker) = state.image_previews.thumbnail_worker.acquire().await else {
+            return unavailable();
+        };
+        if preview != state.sensitive_previews.snapshot()
+            || revision != state.image_previews.revision()
+        {
+            return unavailable();
+        }
+        let cache = std::sync::Arc::clone(&state.image_previews.thumbnails);
+        let epoch = cache.lock().map(|c| c.epoch()).unwrap_or(u64::MAX);
+        state
+            .store
+            .read_preview_image_with_blob_transform(id, access, move |source| {
+                crate::image_preview::compact_previews(&cache, epoch, source)
+            })
+            .await
+    } else {
+        // Explicit reveals, full cards, and globally permitted sensitive preview do not
+        // populate the thumbnail cache or change original natural dimensions.
+        state.store.read_preview_image(id, access).await
+    }
+    .ok()
+    .flatten();
     let grant_current = token.is_none_or(|t| state.image_previews.finish(t));
     if !grant_current
         || preview != state.sensitive_previews.snapshot()
@@ -272,6 +304,29 @@ mod tests {
             format!("https://clip-image/{id}"),
         ] {
             assert!(parse_resource(&url.parse().unwrap()).is_none());
+        }
+    }
+
+    #[test]
+    fn compact_route_never_accepts_or_spends_an_image_permit() {
+        let id = ClipId::new_v7(1);
+        let nonce = ClipId::new_v7(2);
+        for prefix in [
+            "orava://clip-image/",
+            "orava://localhost/clip-image/",
+            "http://orava.localhost/clip-image/",
+        ] {
+            let url: Uri = format!("{prefix}{id}/thumb").parse().unwrap();
+            assert!(
+                matches!(parse_resource(&url), Some(Resource::ClipThumbnail(found)) if found == id)
+            );
+            for bad in [
+                format!("{prefix}{id}/thumb/{nonce}"),
+                format!("{prefix}{id}/{nonce}/thumb"),
+                format!("{prefix}{id}/thumb?token={nonce}"),
+            ] {
+                assert!(parse_resource(&bad.parse().unwrap()).is_none());
+            }
         }
     }
 

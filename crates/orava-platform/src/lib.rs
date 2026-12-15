@@ -11,6 +11,7 @@ mod codec;
 #[cfg(not(target_os = "windows"))]
 mod fallback;
 pub mod parse;
+pub mod raster_preview;
 pub mod screenshot;
 pub mod tray;
 pub mod window_selection;

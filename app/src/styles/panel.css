@@ -52,7 +52,7 @@
   }
 }
 
-.panel-toolbar,
+.panel-primary,
 .panel-status,
 .panel-filters,
 .panel-search,
@@ -75,9 +75,19 @@
   /* 给右端按钮的外扩玻璃画布留出绘制区；按钮与卡片仍在同一右边线上。 */
   margin-inline-end: calc(-1 * var(--space-2));
   padding-inline-end: var(--space-2);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, max-content) minmax(max-content, 1fr);
+  align-items: center;
   flex: 0 0 var(--lg-search-h);
-  gap: var(--space-2);
+  column-gap: var(--space-2);
   min-width: 0;
+  container-type: inline-size;
+}
+
+.panel-primary {
+  grid-column: 2;
+  min-width: 0;
+  gap: var(--space-2);
 }
 
 .panel-search {
@@ -85,13 +95,13 @@
   z-index: 1;
   --lg-placeholder-space: var(--space-3);
 
-  flex: 0 0
-    clamp(
-      calc(var(--space-8) * 3 + var(--space-4)),
-      30% - var(--lg-search-h),
-      calc(var(--space-8) * 5)
-    );
-  min-width: 0;
+  flex: 0 0 auto;
+  width: clamp(
+    calc(var(--space-8) * 4),
+    calc(24cqi - var(--lg-search-h)),
+    calc(var(--space-8) * 5)
+  );
+  min-width: calc(var(--space-8) * 4);
 }
 
 .panel-search[data-filled='true'] {
@@ -141,7 +151,6 @@
 .panel-filters {
   flex: 0 1 auto;
   min-width: 0;
-  margin-inline-end: auto;
   overflow: auto hidden;
   overscroll-behavior-x: contain;
   scroll-padding-inline: var(--space-4);
@@ -187,7 +196,9 @@
 }
 
 .panel-status {
-  flex-shrink: 0;
+  grid-column: 3;
+  justify-self: end;
+  min-width: max-content;
   gap: var(--space-2);
   color: var(--lg-muted);
   font-size: var(--text-xs);
@@ -513,17 +524,42 @@
 
 /* 列表优先给搜索框留出完整的双语提示；容不下时整组操作换行。 */
 .orava-panel[data-view='list'] .panel-toolbar {
+  grid-template-columns: minmax(0, max-content) minmax(max-content, 1fr);
   flex: none;
-  flex-wrap: wrap;
 }
 
-.orava-panel[data-view='list'] .panel-search {
-  flex: 1 1 calc(var(--space-8) * 7);
+.orava-panel[data-view='list'] .panel-primary {
+  grid-column: 1;
+  justify-self: start;
+  width: min(calc(var(--space-8) * 11), 100%);
 }
 
 .orava-panel[data-view='list'] .panel-status {
-  margin-inline-start: auto;
-  max-width: 100%;
+  grid-column: 2;
+}
+
+.orava-panel[data-view='list'] .panel-search {
+  flex: 1 1 0;
+  width: auto;
+}
+
+/* Give the search and category selector a full row on narrow list windows. */
+@media (width <= 34rem) {
+  .orava-panel[data-view='list'] .panel-toolbar {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: var(--space-2);
+  }
+
+  .orava-panel[data-view='list'] .panel-primary {
+    grid-column: 1 / -1;
+    grid-row: 1;
+    width: 100%;
+  }
+
+  .orava-panel[data-view='list'] .panel-status {
+    grid-column: 1;
+    grid-row: 2;
+  }
 }
 
 .panel-kind-select {

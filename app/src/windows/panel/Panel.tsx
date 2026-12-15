@@ -316,26 +316,28 @@ export function Panel() {
           ) : null}
 
           <header data-tauri-drag-region className="panel-toolbar">
-            <SearchBox
-              list={list}
-              inputRef={searchInputRef}
-              onMoveToStrip={() => {
-                frameRef.current
-                  ?.querySelector<HTMLElement>('[role="listbox"][aria-orientation]')
-                  ?.focus({ preventScroll: true })
-              }}
-              onEdgeArrow={(dir) => {
-                const len = useClipsStore.getState().ids.length
-                useSelectionStore.getState().moveBy(dir, len)
-              }}
-            />
+            <div className="panel-primary">
+              <SearchBox
+                list={list}
+                inputRef={searchInputRef}
+                onMoveToStrip={() => {
+                  frameRef.current
+                    ?.querySelector<HTMLElement>('[role="listbox"][aria-orientation]')
+                    ?.focus({ preventScroll: true })
+                }}
+                onEdgeArrow={(dir) => {
+                  const len = useClipsStore.getState().ids.length
+                  useSelectionStore.getState().moveBy(dir, len)
+                }}
+              />
 
-            {!list ? <KindFilter /> : null}
-
-            <div className="panel-status">
+              {!list ? <KindFilter /> : null}
               {list ? (
                 <KindSelect onPick={() => searchInputRef.current?.focus({ preventScroll: true })} />
               ) : null}
+            </div>
+
+            <div className="panel-status">
               {!collapsed && idsLength > 0 ? (
                 <span>{t('search.results', { count: idsLength, more: moreClips ? '+' : '' })}</span>
               ) : null}

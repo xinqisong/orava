@@ -20,7 +20,7 @@ import { useTranslation } from 'react-i18next'
 
 import { GlassButton, GlassCard } from '@/components/glass'
 import type { ClipKindDto, ClipSummaryDto_Serialize } from '@/lib/ipc'
-import { clipImageUrl } from '@/features/clips/clipImageUrl'
+import { clipImageUrl, clipThumbnailUrl } from '@/features/clips/clipImageUrl'
 import {
   formatAppLabel,
   formatBytes,
@@ -398,6 +398,9 @@ function ImagePreview({
   const [failed, setFailed] = useState(false)
   const [ready, setReady] = useState(false)
   const [dimensions, setDimensions] = useState('')
+  const [fallbackId, setFallbackId] = useState<string | null>(null)
+  const hasThumbnailRequest =
+    compact && '__ORAVA_COMPACT_PREVIEWS__' in window && fallbackId !== id
 
   // Mount only when the card may display pixels. No detail, hash or file path crosses IPC.
   useEffect(() => {
@@ -445,7 +448,7 @@ function ImagePreview({
         ) : null}
         {requested && !failed ? (
           <img
-            src={clipImageUrl(id)}
+            src={hasThumbnailRequest ? clipThumbnailUrl(id) : clipImageUrl(id)}
             draggable={false}
             alt={t('card.imagePlaceholder')}
             referrerPolicy="no-referrer"
@@ -465,6 +468,11 @@ function ImagePreview({
                 })
             }}
             onError={() => {
+              // An older Dev host has no /thumb route; retry the same permissioned image URL.
+              if (hasThumbnailRequest && !document.hidden) {
+                setFallbackId(id)
+                return
+              }
               setFailed(true)
               setReady(false)
               setDimensions('')

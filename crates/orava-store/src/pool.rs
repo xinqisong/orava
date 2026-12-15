@@ -2,9 +2,10 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use rusqlite::{Connection, OpenFlags};
+use tokio::sync::Semaphore;
 
 use crate::error::StoreError;
 
@@ -13,6 +14,7 @@ pub const DEFAULT_READ_POOL_SIZE: usize = 4;
 pub struct ReadPool {
     conns: Mutex<VecDeque<Connection>>,
     available: Condvar,
+    image_preview_slots: Arc<Semaphore>,
 }
 
 impl ReadPool {
@@ -33,7 +35,12 @@ impl ReadPool {
         Ok(Self {
             conns: Mutex::new(queue),
             available: Condvar::new(),
+            image_preview_slots: Arc::new(Semaphore::new(count)),
         })
+    }
+
+    pub fn image_preview_slots(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.image_preview_slots)
     }
 
     /// 借用一个读连接执行同步闭包，返回后自动归还到池中。
