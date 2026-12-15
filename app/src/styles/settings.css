@@ -1,3 +1,61 @@
+.settings-boot-content[inert] {
+  isolation: isolate;
+}
+
+/* 出现第一帧前用稳定的中性色，不展示等待中的设置控件。 */
+.settings-loading {
+  position: fixed;
+  z-index: 1;
+  inset: 0;
+  overflow: hidden;
+  border-radius: var(--radius-panel);
+  color: var(--lg-ink);
+  background: var(--lg-solid-frost);
+}
+
+.settings-loading-layout {
+  display: grid;
+  grid-template-columns: var(--settings-sidebar-w) minmax(0, 1fr);
+  grid-template-rows: var(--settings-title-h) minmax(0, 1fr);
+  gap: var(--space-3);
+  height: 100%;
+  padding-inline: var(--space-3);
+  padding-block-end: var(--space-3);
+}
+
+.settings-loading-title {
+  display: flex;
+  grid-column: 1 / -1;
+  align-items: center;
+  gap: var(--space-2);
+  padding-inline: var(--space-2);
+}
+
+.settings-loading-sidebar,
+.settings-loading-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  border: var(--lg-hairline) solid var(--lg-line);
+  border-radius: var(--radius-card);
+  padding: var(--space-3);
+}
+
+.settings-loading-main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+  padding: var(--space-3);
+}
+
+.settings-loading-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
 /* 设置窗复用主面板材质；外壳、侧栏与分组由 GlassCard 提供，不再叠一层底片。 */
 .settings-window.lg-card {
   display: flex;

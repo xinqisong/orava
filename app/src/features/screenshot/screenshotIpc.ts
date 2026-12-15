@@ -1,7 +1,7 @@
 import { commands, type ScreenshotSession } from '@/lib/ipc'
 
 export type CaptureSession = ScreenshotSession
-export type CaptureAction = 'clipboard' | 'history' | 'pin'
+export type CaptureAction = 'clipboard' | 'pin'
 
 export const screenshot = {
   session: commands.screenshotSession,

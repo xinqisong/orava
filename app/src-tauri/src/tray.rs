@@ -113,11 +113,14 @@ pub fn init_tray(app: &AppHandle) -> Result<()> {
                 toggle_pause_from_tray(app_handle);
             }
             MENU_SETTINGS => panel::open_settings_window(app_handle),
-            MENU_SCREENSHOT if cfg!(windows) => crate::screenshot::launch(app_handle),
+            MENU_SCREENSHOT if cfg!(windows) => crate::screenshot::launch_from_tray(app_handle),
             MENU_QUIT => app_handle.exit(0),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
+            if matches!(&event, TrayIconEvent::Enter { .. }) {
+                crate::screenshot::remember_before_tray(tray.app_handle());
+            }
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,

@@ -396,6 +396,7 @@ function ImagePreview({
   const holder = useRef<HTMLSpanElement>(null)
   const [requested, setRequested] = useState(false)
   const [failed, setFailed] = useState(false)
+  const [ready, setReady] = useState(false)
   const [dimensions, setDimensions] = useState('')
 
   // Mount only when the card may display pixels. No detail, hash or file path crosses IPC.
@@ -404,48 +405,73 @@ function ImagePreview({
     if (!element) return
     let active = true
     const observer = new IntersectionObserver((entries) => {
-      if (!active || !entries.some((entry) => entry.isIntersecting)) return
+      if (!active || document.hidden || !entries.some((entry) => entry.isIntersecting)) return
       observer.disconnect()
       setRequested(true)
     })
-    observer.observe(element)
+    // 保留列表元数据与选择位置，不让隐藏的 WebView 解码新图片或持有原图节点。
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        observer.disconnect()
+        setRequested(false)
+        setReady(false)
+      } else {
+        setFailed(false)
+        observer.observe(element)
+      }
+    }
+    onVisibilityChange()
+    document.addEventListener('visibilitychange', onVisibilityChange)
     return () => {
       active = false
+      document.removeEventListener('visibilitychange', onVisibilityChange)
       observer.disconnect()
     }
   }, [id])
 
   return (
     <span ref={holder} className="clip-media" data-image-thumbnail={compact} data-glass-skip="">
-      {requested && !failed ? (
-        <img
-          src={clipImageUrl(id)}
-          draggable={false}
-          alt={t('card.imagePlaceholder')}
-          referrerPolicy="no-referrer"
-          decoding="async"
-          onLoad={({ currentTarget }) => {
-            if (ordinarySize !== undefined)
-              setDimensions(
-                String(currentTarget.naturalWidth) + ' × ' + String(currentTarget.naturalHeight),
-              )
-          }}
-          onError={() => {
-            setFailed(true)
-            setDimensions('')
-          }}
-        />
-      ) : (
-        <span className="clip-image-placeholder">
-          <HugeiconsIcon
-            icon={Image01Icon}
-            size={compact ? 16 : 22}
-            strokeWidth={1.9}
-            aria-hidden="true"
+      <span className="clip-image-visual">
+        {!ready ? (
+          <span className="clip-image-placeholder">
+            <HugeiconsIcon
+              icon={Image01Icon}
+              size={compact ? 16 : 22}
+              strokeWidth={1.9}
+              aria-hidden="true"
+            />
+            {!compact ? t('card.imagePlaceholder') : null}
+          </span>
+        ) : null}
+        {requested && !failed ? (
+          <img
+            src={clipImageUrl(id)}
+            draggable={false}
+            alt={t('card.imagePlaceholder')}
+            referrerPolicy="no-referrer"
+            decoding="async"
+            data-ready={ready}
+            onLoad={({ currentTarget: img }) => {
+              void img
+                .decode()
+                .then(() => {
+                  if (!img.isConnected || document.hidden) return
+                  setReady(true)
+                  if (ordinarySize !== undefined)
+                    setDimensions(String(img.naturalWidth) + ' × ' + String(img.naturalHeight))
+                })
+                .catch(() => {
+                  if (img.isConnected && !document.hidden) setFailed(true)
+                })
+            }}
+            onError={() => {
+              setFailed(true)
+              setReady(false)
+              setDimensions('')
+            }}
           />
-          {!compact ? t('card.imagePlaceholder') : null}
-        </span>
-      )}
+        ) : null}
+      </span>
       {!compact && ordinarySize !== undefined ? (
         <span className="truncate">{dimensions || formatBytes(ordinarySize)}</span>
       ) : null}

@@ -12,7 +12,7 @@ export const commands = {
   screenshotStart: (options?: InvokeOptions) =>
     __TAURI_INVOKE<null>('screenshot_start', undefined, options),
   screenshotSession: (options?: InvokeOptions) =>
-    __TAURI_INVOKE<ScreenshotSession | null>('screenshot_session', undefined, options),
+    __TAURI_INVOKE<ScreenshotSession_Serialize | null>('screenshot_session', undefined, options),
   screenshotReady: (id: string, options?: InvokeOptions) =>
     __TAURI_INVOKE<null>('screenshot_ready', { id }, options),
   screenshotCancel: (options?: InvokeOptions) =>
@@ -24,7 +24,11 @@ export const commands = {
       options,
     ),
   screenshotPinSession: (options?: InvokeOptions) =>
-    __TAURI_INVOKE<ScreenshotSession | null>('screenshot_pin_session', undefined, options),
+    __TAURI_INVOKE<ScreenshotSession_Serialize | null>(
+      'screenshot_pin_session',
+      undefined,
+      options,
+    ),
   screenshotPinReady: (id: string, options?: InvokeOptions) =>
     __TAURI_INVOKE<null>('screenshot_pin_ready', { id }, options),
   screenshotPinClose: (options?: InvokeOptions) =>
@@ -405,11 +409,30 @@ export type PasteResultDto = {
 export type PeerStateDto =
   'idle' | 'connecting' | 'handshaking' | 'catching_up' | 'live' | 'backoff'
 
-export type ScreenshotSession = {
+/**  Only frame-local pixel coordinates cross IPC, never native handles or titles. */
+export type ScreenshotSelection = {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export type ScreenshotSession = ScreenshotSession_Serialize | ScreenshotSession_Deserialize
+
+export type ScreenshotSession_Deserialize = {
   id: string
   width: number
   height: number
   imageUrl: string
+  initialSelection?: ScreenshotSelection | null
+}
+
+export type ScreenshotSession_Serialize = {
+  id: string
+  width: number
+  height: number
+  imageUrl: string
+  initialSelection: ScreenshotSelection | null
 }
 
 export type StorageStatsDto = {

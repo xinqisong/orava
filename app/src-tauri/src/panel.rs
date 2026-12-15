@@ -391,6 +391,7 @@ fn show_panel_on_main(app: &AppHandle) {
         return;
     }
     let state = app.state::<AppState>();
+    crate::screenshot::remember_foreground(app);
     state.paster.remember_target();
 
     let Some(window) = app.get_webview_window("panel") else {
@@ -406,7 +407,17 @@ fn show_panel_on_main(app: &AppHandle) {
         .last_panel_shown_ms
         .store(current_unix_ms(), Ordering::SeqCst);
 
+    // WebviewWindow 只操作宿主 HWND；需先恢复 WebView2，再显示宿主并聚焦。
+    if cfg!(target_os = "windows")
+        && let Err(error) = window.as_ref().show()
+    {
+        tracing::warn!(%error, "failed to resume panel webview");
+        return;
+    }
     if let Err(err) = window.show() {
+        if cfg!(target_os = "windows") {
+            let _ = window.as_ref().hide();
+        }
         tracing::warn!(error = %err, "failed to show panel window");
         return;
     }
@@ -425,13 +436,29 @@ fn invalidate_panel_on_hide(app: &AppHandle) {
     let _ = app.emit("panel_hidden", ());
 }
 
+// 主线程串行处理宿主与内嵌视图，避免紧接着的热键只打开一个空窗口。
+// WebView2 只有在控制器也隐藏后才发 visibilitychange、停止离屏绘制。
+fn hide_panel_window(window: &WebviewWindow) -> tauri::Result<()> {
+    window.hide()?;
+    if cfg!(target_os = "windows")
+        && let Err(error) = window.as_ref().hide()
+    {
+        tracing::warn!(%error, "failed to pause panel webview");
+    }
+    Ok(())
+}
+
 /// 隐藏面板窗口。
 pub fn hide_panel(app: &AppHandle) {
     invalidate_panel_on_hide(app);
     if let Some(window) = app.get_webview_window("panel")
-        && let Err(err) = window.hide()
+        && let Err(error) = app.run_on_main_thread(move || {
+            if let Err(error) = hide_panel_window(&window) {
+                tracing::warn!(%error, "failed to hide panel window");
+            }
+        })
     {
-        tracing::warn!(error = %err, "failed to hide panel window");
+        tracing::warn!(%error, "failed to schedule panel hide");
     }
 }
 
@@ -466,7 +493,7 @@ pub(crate) fn hide_panel_for_capture(
     }
     let parked = park_capture_panel(hwnd.0 as isize);
     // Mirror the Win32 hide into Tao's visibility state before a later panel show.
-    window.hide().map_err(|_| ScreenshotError)?;
+    hide_panel_window(&window).map_err(|_| ScreenshotError)?;
     parked.map(Some)
 }
 
@@ -495,6 +522,7 @@ pub fn handle_panel_blur(app: &AppHandle) {
 
 /// 按需打开（或聚焦）设置窗口；关闭即销毁，不常驻占用内存。
 pub fn open_settings_window(app: &AppHandle) {
+    crate::screenshot::remember_foreground(app);
     if let Some(existing) = app.get_webview_window("settings") {
         let _ = existing.show();
         let _ = existing.unminimize();

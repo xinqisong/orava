@@ -1,0 +1,102 @@
+/* --light-glass 为进程级实验。两个窗口共用相同的单层着色，不给文字降透明度。 */
+:root[data-glass-renderer='lightweight'] {
+  --lg-solid: var(--lg-lite-base);
+  --lg-card: var(--lg-lite-card);
+  --lg-solid-rim: var(--lg-lite-line);
+  --lg-lite-cover: var(--lg-lite-frost);
+  --lg-lite-relief: inset 0 var(--lg-hairline) 0 var(--lg-lite-glint), var(--lg-control-shadow);
+}
+
+:root[data-glass-renderer='lightweight'][data-material='clear'] {
+  --lg-lite-cover: var(--lg-lite-clear);
+}
+
+@media not ((forced-colors: active) or (prefers-contrast: more) or (prefers-reduced-motion: reduce) or (prefers-reduced-transparency: reduce)) {
+  :root[data-glass-renderer='lightweight'] .lg-card.lg-dom.lg-shell {
+    position: relative;
+    isolation: isolate;
+    background: transparent;
+    box-shadow: var(--lg-lite-relief);
+  }
+
+  :root[data-glass-renderer='lightweight'] .lg-card.lg-dom.lg-shell::before {
+    position: absolute;
+    z-index: -1;
+    inset: 0;
+    border-radius: inherit;
+    background: var(--lg-lite-base);
+    opacity: var(--lg-lite-cover);
+    pointer-events: none;
+    content: '';
+  }
+
+  :root[data-glass-renderer='lightweight'] .lg-card.lg-dom.lg-sidebar {
+    background: var(--lg-lite-sidebar);
+    border-color: var(--lg-lite-line);
+  }
+
+  :root[data-glass-renderer='lightweight'] .lg-card.lg-dom:is(.lg-clip, .lg-group) {
+    background: var(--lg-lite-sheet);
+    box-shadow: var(--lg-lite-relief);
+  }
+
+  :root[data-glass-renderer='lightweight'] .lg-dom:is(.lg-search, .lg-button),
+  :root[data-glass-renderer='lightweight'] .lg-dom.lg-select select {
+    border-color: var(--lg-lite-line);
+    background: var(--lg-lite-control);
+    box-shadow: var(--lg-lite-relief);
+    transition:
+      background-color var(--duration-fast) var(--ease-standard),
+      border-color var(--duration-fast) var(--ease-standard),
+      transform var(--duration-instant) var(--ease-standard);
+  }
+
+  :root[data-glass-renderer='lightweight'] .lg-button.lg-dom:not(:disabled):hover,
+  :root[data-glass-renderer='lightweight'] .lg-search.lg-dom:focus-within {
+    border-color: var(--lg-edge);
+    background: var(--lg-lite-card);
+  }
+
+  :root[data-glass-renderer='lightweight'] .lg-button.lg-dom:not(:disabled):active {
+    box-shadow: var(--choice-inset);
+    transform: scale(var(--lg-press-scale));
+  }
+
+  :root[data-glass-renderer='lightweight'] .lg-dom.lg-switch::before {
+    margin-inline-start: 0;
+    transition: transform var(--duration-base) var(--ease-standard);
+  }
+
+  :root[data-glass-renderer='lightweight'] .lg-dom.lg-switch[aria-checked='true']::before {
+    transform: translateX(calc(var(--lg-switch-w) - var(--lg-switch-h)));
+  }
+
+  .lg-dom.lg-tabs[data-light-lens] {
+    position: relative;
+    isolation: isolate;
+    background: var(--lg-lite-rail);
+  }
+
+  .lg-dom.lg-tabs[data-light-lens]::before {
+    content: '';
+    position: absolute;
+    inset: 0 auto auto 0;
+    z-index: -1;
+    pointer-events: none;
+    width: var(--lens-w);
+    height: var(--lens-h);
+    border-radius: var(--radius-pill);
+    background: var(--lg-lite-card);
+    box-shadow: var(--lg-lite-relief);
+    transform: translate(var(--lens-x), var(--lens-y));
+    transition:
+      transform var(--duration-base) var(--ease-standard),
+      width var(--duration-base) var(--ease-standard),
+      height var(--duration-base) var(--ease-standard);
+  }
+
+  :root[data-glass-renderer='lightweight'] .lg-dom.lg-tabs[data-light-lens] [aria-checked='true'] {
+    background: transparent;
+    box-shadow: none;
+  }
+}

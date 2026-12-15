@@ -4,7 +4,8 @@ import { AnimatePresence, motion } from 'motion/react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { GlassButton, GlassCard } from '@/components/glass'
+import { GlassButton } from '@/components/glass'
+import { lightweight } from '@/components/glass/runtime'
 import { ClipStrip } from '@/features/clips/ClipStrip'
 import { SensitiveClipDialog } from '@/features/clips/SensitiveClipDialog'
 import { useSensitiveClips } from '@/features/clips/useSensitiveClips'
@@ -37,7 +38,6 @@ export function Panel() {
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const [shortcutError, setShortcutError] = useState<string | null>(null)
   const [screenshotSupported, setScreenshotSupported] = useState(false)
-  const [animKey, setAnimKey] = useState(0)
 
   const searchText = useQueryStore((s) => s.searchText)
   const filter = useQueryStore((s) => s.filter)
@@ -57,10 +57,10 @@ export function Panel() {
     reducedMotion: prefersReducedMotion,
   } = usePanelLayout(idsLength + Number(paused))
   const toast = useSelectionStore((s) => s.toast)
-  const refreshClips = useCallback(async () => {
+  const refreshClips = useCallback(async (keepSelection = true) => {
     const { searchText: q, filter: f } = useQueryStore.getState()
     const { kind, pinnedOnly } = filterToQueryParams(f)
-    await useClipsStore.getState().refresh({ query: q, kind, pinnedOnly, keepSelection: true })
+    await useClipsStore.getState().refresh({ query: q, kind, pinnedOnly, keepSelection })
   }, [])
 
   const queuedRefresh = useRef<ReturnType<typeof window.setTimeout> | null>(null)
@@ -158,9 +158,10 @@ export function Panel() {
         }),
         onPanelShown(() => {
           closeSensitive()
+          // 重开选第一条，不能在加载到新截图后又恢复到上一次选择的 ID。
+          if (lightweight) cancelQueuedRefresh()
           useSelectionStore.getState().setActiveIndex(0)
-          setAnimKey((n) => n + 1)
-          void refreshClips()
+          void refreshClips(!lightweight)
         }),
         onSettingsChanged((next) => {
           useSettingsStore.getState().applyExternal(next)
@@ -285,21 +286,14 @@ export function Panel() {
 
   return (
     <div className="orava-panel-window" ref={frameRef}>
-      <motion.main
-        key={animKey}
-        initial={prefersReducedMotion || list ? { opacity: 0.6 } : { opacity: 0.6, y: 24 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{
-          duration: prefersReducedMotion ? 0.08 : 0.18,
-          ease: [0.2, 0, 0, 1],
-        }}
+      <main
         className="orava-panel"
         data-view={list ? 'list' : 'cards'}
         data-compact={compact}
         data-slim={slim}
         data-collapsed={collapsed}
       >
-        <GlassCard surface="shell" className="orava-panel-shell">
+        <div className="lg-card lg-dom lg-shell orava-panel-shell">
           {shortcutError ? (
             <div className="flex items-center justify-between gap-[var(--space-2)] rounded-[var(--radius-control)] border border-danger/30 bg-surface-control px-[var(--space-3)] py-1.5 text-[length:var(--text-sm)] text-danger">
               <div className="flex items-center gap-1.5">
@@ -444,8 +438,8 @@ export function Panel() {
               </motion.div>
             ) : null}
           </AnimatePresence>
-        </GlassCard>
-      </motion.main>
+        </div>
+      </main>
     </div>
   )
 }

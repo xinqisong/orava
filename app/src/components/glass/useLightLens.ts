@@ -1,0 +1,52 @@
+import { useLayoutEffect, useRef } from 'react'
+
+import { lightweight } from './runtime'
+
+function place(track: HTMLDivElement, item: HTMLButtonElement) {
+  if (!item.offsetWidth || !item.offsetHeight) return
+  const style = track.style
+  style.setProperty('--lens-x', String(item.offsetLeft) + 'px')
+  style.setProperty('--lens-y', String(item.offsetTop) + 'px')
+  style.setProperty('--lens-w', String(item.offsetWidth) + 'px')
+  style.setProperty('--lens-h', String(item.offsetHeight) + 'px')
+  track.dataset.lightLens = ''
+}
+
+// 只移动选中底片。滚动容器、真实按钮和键盘焦点不随镜片移动。
+export function useLightLens(value?: string, orientation?: 'horizontal' | 'vertical') {
+  const track = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    if (!lightweight) return
+    const node = track.current
+    const item = node?.querySelector<HTMLButtonElement>('button[aria-checked="true"]')
+    if (!node || !item) {
+      node?.removeAttribute('data-light-lens')
+      return
+    }
+    const position = () => {
+      place(node, item)
+    }
+    position()
+    const size = new ResizeObserver(position)
+    size.observe(node)
+    for (const button of node.querySelectorAll('button')) size.observe(button)
+    return () => {
+      size.disconnect()
+    }
+  }, [value, orientation])
+
+  function preview(x: number, y: number) {
+    if (!lightweight || !track.current) return
+    const node = track.current
+    const item = document.elementFromPoint(x, y)?.closest<HTMLButtonElement>('button:enabled')
+    if (item && node.contains(item)) place(node, item)
+  }
+
+  function restore() {
+    if (!lightweight || !track.current) return
+    const item = track.current.querySelector<HTMLButtonElement>('button[aria-checked="true"]')
+    if (item) place(track.current, item)
+  }
+
+  return { track, preview, restore }
+}

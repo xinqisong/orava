@@ -5,7 +5,7 @@
 //! - 连接退避状态机（1s → 2s → … → 5min；本地新 Op 或发现对端时立即唤醒重连）
 //! - 可选“通用剪贴板”模式（到达时间窗口内通知上层写回系统剪贴板，上层写回前登记 `EchoGuard` 防回环）
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -29,6 +29,8 @@ use crate::transport::{RegularPath, Session, Transport};
 /// 通用剪贴板默认自动写回窗口（30 秒，见 sync-design.md §6）。
 pub const DEFAULT_UNIVERSAL_CLIPBOARD_WINDOW_MS: u64 = 30_000;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const MANUAL_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(45);
+const BACKGROUND_BLOB_BUDGET: Duration = Duration::from_secs(60);
 const LIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const BACKOFF_INITIAL_SECS: u64 = 1;
 const BACKOFF_MAX_SECS: u64 = 300;
@@ -312,6 +314,7 @@ struct EngineInner {
     local_op_tx: broadcast::Sender<OpEnvelope>,
     event_tx: broadcast::Sender<SyncEvent>,
     wake_notify: Notify,
+    blob_jobs: Mutex<BTreeSet<DeviceId>>,
 }
 
 impl SyncEngine {
@@ -345,6 +348,7 @@ impl SyncEngine {
                 local_op_tx,
                 event_tx,
                 wake_notify: Notify::new(),
+                blob_jobs: Mutex::new(BTreeSet::new()),
             }),
         }
     }
@@ -690,13 +694,29 @@ impl SyncEngine {
         Ok(ApplyOutcome::Applied)
     }
 
-    /// 运行一次完整的双向差量同步（握手 + 补发所有缺失 Op + 拉取缺失小 Blob），结束后返回。
-    ///
-    /// 适用于主动触发同步按钮以及确定性的网络分区收敛测试。
+    /// Run one exchange and wait for opportunistic attachments (deterministic callers).
     pub async fn sync_once_with_peer(
         &self,
         transport: Arc<dyn Transport>,
         peer: DeviceId,
+    ) -> Result<usize, SyncError> {
+        self.sync_once_inner(transport, peer, true).await
+    }
+
+    /// Finish a user-requested round at the record ACK; images catch up independently.
+    pub async fn sync_records_with_peer(
+        &self,
+        transport: Arc<dyn Transport>,
+        peer: DeviceId,
+    ) -> Result<usize, SyncError> {
+        self.sync_once_inner(transport, peer, false).await
+    }
+
+    async fn sync_once_inner(
+        &self,
+        transport: Arc<dyn Transport>,
+        peer: DeviceId,
+        wait_for_images: bool,
     ) -> Result<usize, SyncError> {
         let permit = self.sync_permit()?;
         permit
@@ -705,19 +725,72 @@ impl SyncEngine {
                     return Err(SyncError::UntrustedDevice(peer));
                 }
                 let attempt = self.begin_attempt(&permit, peer, PeerConnectionState::Connecting)?;
-                let result = async {
+                let exchange = async {
                     let mut session = transport.connect(peer).await?;
-                    self.run_catchup_handshake(&mut *session, &transport, peer, true, &attempt)
+                    self.run_catchup_handshake(&mut *session, peer, true, &attempt)
                         .await
+                };
+                let result = if wait_for_images {
+                    exchange.await
+                } else {
+                    tokio::time::timeout(MANUAL_EXCHANGE_TIMEOUT, exchange)
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(SyncError::Transport(crate::error::TransportError::Io(
+                                "record exchange timed out".to_owned(),
+                            )))
+                        })
+                };
+                match result {
+                    Ok((applied, true)) => {
+                        if wait_for_images {
+                            let _ = self.fetch_missing_blobs_from(&transport, peer).await;
+                        } else {
+                            self.queue_missing_blobs(transport, peer, permit.clone());
+                        }
+                        Ok(applied)
+                    }
+                    Ok((applied, false)) => Ok(applied),
+                    Err(error) => {
+                        attempt.exchange(false);
+                        attempt.finish(PeerConnectionState::Backoff);
+                        Err(error)
+                    }
                 }
-                .await;
-                if result.is_err() {
-                    attempt.exchange(false);
-                    attempt.finish(PeerConnectionState::Backoff);
-                }
-                result
             })
             .await?
+    }
+
+    fn queue_missing_blobs(
+        &self,
+        transport: Arc<dyn Transport>,
+        peer: DeviceId,
+        permit: SyncPermit,
+    ) {
+        if !self
+            .inner
+            .blob_jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(peer)
+        {
+            return;
+        }
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let _ = permit
+                .run(tokio::time::timeout(
+                    BACKGROUND_BLOB_BUDGET,
+                    engine.fetch_missing_blobs_from(&transport, peer),
+                ))
+                .await;
+            engine
+                .inner
+                .blob_jobs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&peer);
+        });
     }
 
     /// 处理一条已建立的同步会话：握手 → 差量追赶 → 自动拉取 Blob → 实时 `Push` + `Ping`/`Pong`。
@@ -783,7 +856,8 @@ impl SyncEngine {
         if !self.is_peer_trusted(peer).await? {
             return Err(SyncError::UntrustedDevice(peer));
         }
-        self.run_catchup_handshake(&mut *session, &transport, peer, is_initiator, attempt)
+        let (_, receives_images) = self
+            .run_catchup_handshake(&mut *session, peer, is_initiator, attempt)
             .await?;
         let _ = self
             .inner
@@ -796,6 +870,9 @@ impl SyncEngine {
             attempt.path(*rx.borrow_and_update());
         }
         attempt.phase(PeerConnectionState::Live);
+        if receives_images {
+            self.queue_missing_blobs(transport.clone(), peer, attempt.permit.clone());
+        }
         let mut local_rx = self.inner.local_op_tx.subscribe();
         let mut ping_interval = tokio::time::interval(KEEPALIVE_INTERVAL);
         ping_interval.tick().await;
@@ -1032,24 +1109,31 @@ impl SyncEngine {
             return Err(SyncError::UntrustedDevice(peer));
         }
         let attempt = self.begin_attempt(permit, peer, PeerConnectionState::Handshaking)?;
-        let result = self
-            .run_catchup_handshake(&mut *session, &transport, peer, false, &attempt)
-            .await;
-        if result.is_err() {
-            attempt.exchange(false);
-            attempt.finish(PeerConnectionState::Backoff);
+        match self
+            .run_catchup_handshake(&mut *session, peer, false, &attempt)
+            .await
+        {
+            Ok((applied, receives_images)) => {
+                if receives_images {
+                    let _ = self.fetch_missing_blobs_from(&transport, peer).await;
+                }
+                Ok(applied)
+            }
+            Err(error) => {
+                attempt.exchange(false);
+                attempt.finish(PeerConnectionState::Backoff);
+                Err(error)
+            }
         }
-        result
     }
 
     async fn run_catchup_handshake(
         &self,
         session: &mut dyn Session,
-        transport: &Arc<dyn Transport>,
         peer: DeviceId,
         is_initiator: bool,
         attempt: &PeerAttempt,
-    ) -> Result<usize, SyncError> {
+    ) -> Result<(usize, bool), SyncError> {
         attempt.phase(PeerConnectionState::Handshaking);
         let local_vv = VersionVector::from_map(self.inner.store.version_vector().await?);
         let hello = SyncMsg::Hello {
@@ -1109,11 +1193,7 @@ impl SyncEngine {
             Some(_) => return Err(SyncError::Codec("expected Ack during catchup".to_owned())),
         }
 
-        if allow_recv {
-            let _ = self.fetch_missing_blobs_from(transport, peer).await;
-        }
-
-        Ok(applied_count)
+        Ok((applied_count, allow_recv))
     }
 
     async fn expect_hello(&self, session: &mut dyn Session) -> Result<VersionVector, SyncError> {
@@ -1283,6 +1363,9 @@ impl SyncEngine {
         for (hash, size) in missing {
             if size > AUTO_FETCH_BLOB_MAX_BYTES {
                 continue;
+            }
+            if !self.peer_allows_recv(peer).await? {
+                break;
             }
             match transport.fetch_blob(peer, hash).await {
                 Ok(bytes) => {

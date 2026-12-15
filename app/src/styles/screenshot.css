@@ -33,13 +33,20 @@
   pointer-events: none;
 }
 
-.capture-selection {
+.capture-selection,
+.capture-suggestion {
   position: absolute;
   box-shadow: 0 0 0 150vmax var(--capture-dim);
   outline: var(--capture-stroke) solid var(--capture-outline);
 }
 
-.capture-stage[data-mode='move'] .capture-selection {
+.capture-suggestion {
+  outline-style: dashed;
+  outline-offset: calc(-1 * var(--capture-stroke));
+  pointer-events: none;
+}
+
+.capture-stage[data-capture-stage='edit'][data-mode='move'] .capture-selection {
   cursor: move;
 }
 
@@ -136,6 +143,12 @@
   min-height: var(--capture-button);
   padding-inline: var(--capture-radius);
   border-radius: var(--radius-pill);
+}
+
+.capture-hint {
+  max-width: calc(100% - 2 * var(--capture-safe));
+  white-space: normal;
+  text-align: center;
 }
 
 .capture-restore {

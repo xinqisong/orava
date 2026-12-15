@@ -2,11 +2,19 @@
 mod pin;
 
 use std::collections::HashMap;
+#[cfg(any(windows, test))]
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use orava_core::{CaptureOutcome, ClipId, Format, RawClip, prepare};
+use orava_core::ClipId;
+#[cfg(any(windows, test))]
+use orava_core::{
+    CaptureContext, CaptureOutcome, ContentHash, Format, PreparedClip, RawClip, prepare,
+    source_is_ignored,
+};
+use orava_platform::window_selection::{FocusHistory, WindowTarget};
 use orava_platform::screenshot::{
     self as platform, PNG_MAX, ScreenFrame, ScreenRect, ScreenshotError,
 };
@@ -23,7 +31,11 @@ use tauri::{
 };
 
 use crate::error::IpcError;
-use crate::state::{AppState, ClipsChangedEvent, current_unix_ms};
+#[cfg(any(windows, test))]
+use crate::state::AppSettings;
+use crate::state::current_unix_ms;
+#[cfg(windows)]
+use crate::state::{AppState, ClipsChangedEvent};
 
 const DRAFT_TTL: Duration = Duration::from_secs(5 * 60);
 #[cfg(target_os = "windows")]
@@ -40,6 +52,7 @@ pub struct ScreenshotState(Mutex<Frames>);
 
 #[derive(Default)]
 struct Frames {
+    focus: FocusHistory,
     opening: bool,
     editor: Option<Frame>,
     pins: HashMap<String, Frame>,
@@ -50,6 +63,7 @@ struct Frame {
     id: String,
     rect: ScreenRect,
     image: Arc<[u8]>,
+    initial_selection: Option<ScreenshotSelection>,
     expires: Option<Instant>,
     ready: bool,
     finishing: bool,
@@ -62,6 +76,23 @@ pub struct ScreenshotSession {
     width: u32,
     height: u32,
     image_url: String,
+    initial_selection: Option<ScreenshotSelection>,
+}
+
+/// Only frame-local pixel coordinates cross IPC, never native handles or titles.
+#[derive(Clone, Copy, Debug, Serialize, Type)]
+pub struct ScreenshotSelection {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+impl From<ScreenRect> for ScreenshotSelection {
+    fn from(rect: ScreenRect) -> Self {
+        let ScreenRect { x, y, width, height } = rect;
+        Self { x, y, width, height }
+    }
 }
 
 impl Frame {
@@ -70,6 +101,7 @@ impl Frame {
             id: self.id.clone(),
             width: self.rect.width,
             height: self.rect.height,
+            initial_selection: self.initial_selection,
             image_url: if cfg!(windows) {
                 format!("http://orava.localhost/screenshot/{}", self.id)
             } else {
@@ -196,13 +228,35 @@ pub async fn screenshot_start(window: WebviewWindow) -> Result<(), IpcError> {
     if !matches!(window.label(), "panel" | "settings") {
         return Err(not_ready());
     }
-    begin(window.app_handle()).await
+    let app = window.app_handle();
+    let target = selected_target(app, false);
+    begin(app, target).await
+}
+
+pub(crate) fn remember_foreground(app: &AppHandle) {
+    app.state::<ScreenshotState>().frames().focus.remember();
+}
+
+pub(crate) fn remember_before_tray(app: &AppHandle) {
+    app.state::<ScreenshotState>().frames().focus.entering_tray();
+}
+
+fn selected_target(app: &AppHandle, tray: bool) -> Option<WindowTarget> {
+    app.state::<ScreenshotState>().frames().focus.target(tray)
 }
 
 pub(crate) fn launch(app: &AppHandle) {
+    launch_for(app, selected_target(app, false));
+}
+
+pub(crate) fn launch_from_tray(app: &AppHandle) {
+    launch_for(app, selected_target(app, true));
+}
+
+fn launch_for(app: &AppHandle, target: Option<WindowTarget>) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(error) = begin(&app).await {
+        if let Err(error) = begin(&app, target).await {
             let _ = app.emit("screenshot_error", &error);
         }
     });
@@ -262,7 +316,7 @@ fn read_parked_desktop(
     Err(ScreenshotError)
 }
 
-async fn begin(app: &AppHandle) -> Result<(), IpcError> {
+async fn begin(app: &AppHandle, target: Option<WindowTarget>) -> Result<(), IpcError> {
     if !cfg!(windows) {
         return Err(issue("screenshot_unsupported"));
     }
@@ -272,9 +326,19 @@ async fn begin(app: &AppHandle) -> Result<(), IpcError> {
     let parked = request_capture_panel_hide(app, Arc::clone(&opening.permit)).await?;
     let permit = Arc::clone(&opening.permit);
     let failed = || issue("screenshot_capture_failed");
-    let frame = tokio::time::timeout(
+    let (frame, initial_selection) = tokio::time::timeout(
         CAPTURE_TIMEOUT,
-        tauri::async_runtime::spawn_blocking(move || read_parked_desktop(parked, &permit)),
+        tauri::async_runtime::spawn_blocking(move || {
+            // One frozen frame. If its target disappeared or moved while the panel
+            // was parked, never guess at a stale selection or take another snapshot.
+            let before = target.and_then(WindowTarget::bounds);
+            let frame = read_parked_desktop(parked, &permit)?;
+            let selection = before
+                .filter(|bounds| Some(*bounds) == target.and_then(WindowTarget::bounds))
+                .and_then(|bounds| bounds.relative_to(frame.rect))
+                .map(ScreenshotSelection::from);
+            Ok::<_, ScreenshotError>((frame, selection))
+        }),
     )
     .await
     .map_err(|_| failed())?
@@ -289,6 +353,7 @@ async fn begin(app: &AppHandle) -> Result<(), IpcError> {
             id,
             rect,
             image: frame.bmp.into(),
+            initial_selection,
             expires: Some(Instant::now() + DRAFT_TTL),
             ready: false,
             finishing: false,
@@ -475,7 +540,6 @@ pub async fn screenshot_pin_close(window: WebviewWindow) -> Result<(), IpcError>
 #[derive(Clone, Copy)]
 enum Action {
     Clipboard,
-    History,
     Pin,
 }
 
@@ -483,7 +547,6 @@ impl Action {
     fn parse(value: &str) -> Option<Self> {
         match value {
             "clipboard" => Some(Self::Clipboard),
-            "history" => Some(Self::History),
             "pin" => Some(Self::Pin),
             _ => None,
         }
@@ -559,7 +622,6 @@ pub async fn screenshot_finish(
     };
     let result = match action {
         Action::Clipboard => copy_clipboard(&window, bytes).await,
-        Action::History => save_history(app, bytes).await,
         Action::Pin => {
             if let Some(id) = pin_label {
                 pin_image(
@@ -605,16 +667,86 @@ fn clear_finish(state: &ScreenshotState, id: &str) {
     }
 }
 
+// The Windows writer suppresses OS history, cloud upload and recapture. Only the
+// final edited PNG is handed to Orava explicitly, after publication succeeds.
+#[cfg(any(windows, test))]
+fn publish_edited_png(
+    bytes: Vec<u8>,
+    capture: &Mutex<CaptureContext>,
+    settings: &RwLock<AppSettings>,
+    publish: impl FnOnce(&[u8]) -> Result<(), IpcError>,
+) -> Result<Option<(PreparedClip, bool)>, IpcError> {
+    const SOURCE: &str = "Orava Screenshot";
+    let permissions = || {
+        let prefs = settings
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            !prefs.paused && !source_is_ignored(SOURCE, &prefs.ignored_apps),
+            prefs.sync_enabled,
+        )
+    };
+    let (capture_allowed, sync_allowed) = permissions();
+    let hash = ContentHash::compute(&bytes);
+    let captured_at_ms = current_unix_ms();
+    capture
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .echo_guard
+        .remember(hash, captured_at_ms);
+    // Never hold Orava locks while opening the system clipboard.
+    publish(&bytes)?;
+    let (still_allowed, still_syncing) = permissions();
+    if !capture_allowed || !still_allowed {
+        return Ok(None);
+    }
+
+    // This is the intentional write, not the listener echo. Reuse the device,
+    // policy and clock, but keep the listener's guard armed, including on retries.
+    let mut ctx = capture
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut intent = CaptureContext::new(ctx.device_id)
+        .with_policy(ctx.policy.clone())
+        .with_clock(ctx.clock.clone());
+    let outcome = prepare(
+        RawClip {
+            formats: vec![Format::new("image/png", bytes)],
+            source_app: Some(SOURCE.to_owned()),
+            is_sensitive: false,
+            captured_at_ms,
+        },
+        &mut intent,
+    );
+    ctx.clock = intent.clock;
+    Ok(match outcome {
+        CaptureOutcome::New(clip) => Some((clip, sync_allowed && still_syncing)),
+        CaptureOutcome::Skip(_) => None,
+    })
+}
+
 #[cfg(windows)]
 async fn copy_clipboard(window: &WebviewWindow, bytes: Vec<u8>) -> Result<(), IpcError> {
     let hwnd = window
         .hwnd()
         .map_err(|_| issue("screenshot_clipboard_failed"))?
         .0 as isize;
-    tauri::async_runtime::spawn_blocking(move || platform::copy_locally(hwnd, &bytes))
-        .await
-        .map_err(|_| issue("screenshot_clipboard_failed"))?
-        .map_err(|_| issue("screenshot_clipboard_failed"))
+    let state = window.state::<AppState>();
+    let capture = state.capture_ctx.clone();
+    let settings = state.settings.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        publish_edited_png(bytes, &capture, &settings, |png| {
+            platform::copy_locally(hwnd, png).map_err(|_| issue("screenshot_clipboard_failed"))
+        })
+    })
+    .await
+    .map_err(|_| issue("screenshot_clipboard_failed"))??;
+    if let Some((prepared, sync_allowed)) = result {
+        // Commit locally before closing the editor. A network exchange is never
+        // part of the copy result; a storage failure cannot undo a completed paste.
+        save_history(window.app_handle(), prepared, sync_allowed).await;
+    }
+    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -622,37 +754,14 @@ async fn copy_clipboard(_: &WebviewWindow, _: Vec<u8>) -> Result<(), IpcError> {
     Err(issue("screenshot_unsupported"))
 }
 
-async fn save_history(app: &AppHandle, bytes: Vec<u8>) -> Result<(), IpcError> {
+#[cfg(windows)]
+async fn save_history(app: &AppHandle, prepared: PreparedClip, sync_allowed: bool) {
     let state = app.state::<AppState>();
-    let outcome = {
-        let mut cx = state
-            .capture_ctx
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        prepare(
-            RawClip {
-                formats: vec![Format::new("image/png", bytes)],
-                source_app: Some("Orava Screenshot".to_owned()),
-                is_sensitive: false,
-                captured_at_ms: current_unix_ms(),
-            },
-            &mut cx,
-        )
+    let for_sync = sync_allowed.then(|| prepared.clone());
+    let Ok(inserted) = state.store.insert(prepared).await else {
+        tracing::warn!("screenshot copied; local history unavailable");
+        return;
     };
-    let CaptureOutcome::New(prepared) = outcome else {
-        return Err(issue("screenshot_history_rejected"));
-    };
-    let sync_enabled = state
-        .settings
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .sync_enabled;
-    let for_sync = sync_enabled.then(|| prepared.clone());
-    let inserted = state
-        .store
-        .insert(prepared)
-        .await
-        .map_err(|_| IpcError::Storage("screenshot_history_failed".to_owned()))?;
     let _ = app.emit(
         "clips_changed",
         ClipsChangedEvent {
@@ -660,8 +769,19 @@ async fn save_history(app: &AppHandle, bytes: Vec<u8>) -> Result<(), IpcError> {
             deduped: inserted.deduped,
         },
     );
-    if let Some(prepared) = for_sync {
-        let sync = &state.sync.engine;
+    let Some(prepared) = for_sync else { return };
+    let sync = state.sync.engine.clone();
+    let settings = state.settings.clone();
+    tauri::async_runtime::spawn(async move {
+        let allowed = {
+            let prefs = settings
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            prefs.sync_enabled && !prefs.paused
+        };
+        if !allowed {
+            return;
+        }
         let result = if inserted.deduped {
             sync.record_local_meta(
                 inserted.summary.id,
@@ -677,8 +797,7 @@ async fn save_history(app: &AppHandle, bytes: Vec<u8>) -> Result<(), IpcError> {
         if result.is_err() {
             tracing::warn!("screenshot saved locally; sync enqueue failed");
         }
-    }
-    Ok(())
+    });
 }
 
 fn pin_image(
@@ -695,6 +814,7 @@ fn pin_image(
             id,
             rect,
             image: bytes.into(),
+            initial_selection: None,
             expires: None,
             ready: false,
             finishing: false,
@@ -722,6 +842,7 @@ mod tests {
                 height: 4,
             },
             image: Arc::from(image),
+            initial_selection: None,
             expires,
             ready: true,
             finishing: false,
@@ -827,16 +948,115 @@ mod tests {
         ));
     }
 
+    fn context() -> Mutex<CaptureContext> {
+        Mutex::new(CaptureContext::new(orava_core::DeviceId::from_bytes(
+            [22; 32],
+        )))
+    }
+
+    #[test]
+    fn copy_publishes_once_and_blocks_listener_echo() {
+        let capture = context();
+        let settings = RwLock::new(AppSettings {
+            sync_enabled: false,
+            ..AppSettings::default()
+        });
+        let data = b"synthetic edited PNG".to_vec();
+        let mut writes = 0;
+        let result = publish_edited_png(data.clone(), &capture, &settings, |png| {
+            assert_eq!(png, data);
+            writes += 1;
+            let Ok(mut ctx) = capture.try_lock() else {
+                panic!("writer cannot hold the capture lock")
+            };
+            let echo = RawClip {
+                formats: vec![Format::new("image/png", png.to_vec())],
+                source_app: None,
+                is_sensitive: false,
+                captured_at_ms: current_unix_ms(),
+            };
+            assert!(matches!(
+                prepare(echo, &mut ctx),
+                CaptureOutcome::Skip(orava_core::SkipReason::Echo)
+            ));
+            Ok(())
+        });
+        let Ok(Some((clip, sync))) = result else {
+            panic!("expected one local history insert")
+        };
+        assert_eq!(writes, 1);
+        assert_eq!(clip.formats[0].bytes, data);
+        assert!(!sync);
+    }
+
+    #[test]
+    fn failed_publish_never_saves_or_enqueues_but_retry_is_allowed() {
+        let capture = context();
+        let settings = RwLock::new(AppSettings {
+            sync_enabled: true,
+            ..AppSettings::default()
+        });
+        let data = b"retry".to_vec();
+        assert!(
+            publish_edited_png(data.clone(), &capture, &settings, |_| Err(issue("busy"))).is_err()
+        );
+        assert!(matches!(
+            publish_edited_png(data, &capture, &settings, |_| Ok(())),
+            Ok(Some((_, true)))
+        ));
+    }
+
+    #[test]
+    fn paused_ignored_or_disabled_while_copying_cannot_leak_history_or_sync() {
+        let capture = context();
+        for prefs in [
+            AppSettings {
+                paused: true,
+                ..AppSettings::default()
+            },
+            AppSettings {
+                ignored_apps: vec!["Orava Screenshot".into()],
+                ..AppSettings::default()
+            },
+        ] {
+            let mut written = false;
+            let outcome = publish_edited_png(vec![1], &capture, &RwLock::new(prefs), |_| {
+                written = true;
+                Ok(())
+            });
+            assert!(written && matches!(outcome, Ok(None)));
+        }
+        let settings = RwLock::new(AppSettings {
+            sync_enabled: true,
+            ..AppSettings::default()
+        });
+        let outcome = publish_edited_png(vec![2], &capture, &settings, |_| {
+            settings
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sync_enabled = false;
+            Ok(())
+        });
+        assert!(matches!(outcome, Ok(Some((_, false)))));
+        let outcome = publish_edited_png(vec![3], &capture, &settings, |_| {
+            settings
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .paused = true;
+            Ok(())
+        });
+        assert!(matches!(outcome, Ok(None)));
+    }
+
     #[test]
     fn unknown_dispositions_cannot_default_to_history() {
-        for value in ["", "local", "History", "clipboard,history"] {
+        for value in ["", "local", "history", "History", "clipboard,history"] {
             assert!(Action::parse(value).is_none());
         }
         assert!(matches!(
             Action::parse("clipboard"),
             Some(Action::Clipboard)
         ));
-        assert!(matches!(Action::parse("history"), Some(Action::History)));
         assert!(matches!(Action::parse("pin"), Some(Action::Pin)));
     }
 }

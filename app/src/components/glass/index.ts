@@ -1,4 +1,5 @@
 import './glass.css'
+import './lightweight.css'
 export { GlassRoot } from './GlassRoot'
 export { GlassTabs, GlassSelect, GlassCard, GlassButton, GlassSwitch } from './controls'
 export { GlassSearch } from './GlassSearch'

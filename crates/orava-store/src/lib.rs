@@ -13,6 +13,7 @@ mod preview_image;
 
 pub use preview_image::ImagePreviewAccess;
 mod pool;
+mod search_candidate;
 mod sync;
 
 use std::collections::BTreeMap;
@@ -1164,28 +1165,29 @@ fn query_search(
 
     let pattern = format!("%{}%", escape_like(trimmed));
     let kind_str = q.kind.map(Kind::as_str);
-    let pinned_flag = i64::from(q.pinned_only);
-
-    let mut stmt = conn.prepare(
+    let join_pinned = if q.pinned_only {
+        "JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned' AND pm.value = X'01'"
+    } else {
+        "LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'"
+    };
+    let sql = format!(
         "SELECT c.id, c.kind, c.preview_text, c.source_app, c.created_hlc, c.sort_hlc, c.total_size,
                 CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned, c.sensitive
          FROM classified_clips c
-         LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
+         {join_pinned}
          LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
-         WHERE (dm.value IS NULL OR dm.value != X'01')
+         WHERE c.sensitive = 0
            AND (?1 IS NULL OR c.kind = ?1)
-           AND (?2 = 0 OR pm.value = X'01')
-           AND c.sensitive = 0
-           AND (c.preview_text LIKE ?3 ESCAPE '\\' OR COALESCE(c.source_app, '') LIKE ?3 ESCAPE '\\')
+           AND orava_search_candidate(c.preview_text, c.source_app, ?3)
+           AND (dm.value IS NULL OR dm.value != X'01')
+           AND (c.preview_text LIKE ?2 ESCAPE '\\' OR COALESCE(c.source_app, '') LIKE ?2 ESCAPE '\\')
          ORDER BY c.sort_hlc DESC, c.id DESC
-         LIMIT ?4",
-    )?;
+         LIMIT ?4"
+    );
 
+    let mut stmt = conn.prepare_cached(&sql)?;
     let items = stmt
-        .query_map(
-            params![kind_str, pinned_flag, pattern, limit],
-            row_to_summary,
-        )?
+        .query_map(params![kind_str, pattern, trimmed, limit], row_to_summary)?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(items)
 }

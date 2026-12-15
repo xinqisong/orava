@@ -3,6 +3,7 @@ import { HugeiconsIcon } from '@hugeicons/react'
 import { useRef } from 'react'
 
 import type { CardProps, ButtonProps, ChoiceProps, InputProps, SwitchProps } from './props'
+import { useLightLens } from './useLightLens'
 
 export function NativeTabs({
   className,
@@ -16,9 +17,11 @@ export function NativeTabs({
   const enabled = items.filter((item) => !item.disabled)
   const current = enabled.find((item) => item.value === value) ?? enabled.at(0)
   const pressed = useRef<number | null>(null)
+  const { track, preview, restore } = useLightLens(current?.value, orientation)
   return (
     <div
       className={['lg-tabs lg-dom', className].join(' ')}
+      ref={track}
       role="radiogroup"
       aria-label={label}
       aria-orientation={orientation ?? 'horizontal'}
@@ -34,15 +37,21 @@ export function NativeTabs({
         pressed.current = e.pointerId
         e.currentTarget.setPointerCapture(e.pointerId)
       }}
+      onPointerMove={(e) => {
+        if (pressed.current === e.pointerId) preview(e.clientX, e.clientY)
+      }}
       onLostPointerCapture={() => {
+        restore()
         pressed.current = null
       }}
       onPointerCancel={() => {
+        restore()
         pressed.current = null
       }}
       onPointerUp={(e) => {
         if (pressed.current !== e.pointerId) return
         pressed.current = null
+        restore()
         const option = document
           .elementFromPoint(e.clientX, e.clientY)
           ?.closest<HTMLButtonElement>('button:enabled')

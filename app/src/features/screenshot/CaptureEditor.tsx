@@ -45,6 +45,28 @@ type CaptureProps = {
   onFinished: () => void
 }
 
+// Physical pixels, relative to this frozen image. A suggestion is not an editable crop.
+const CLICK_SLOP = 3 // CSS pixels, independent of the frozen image DPI.
+type SelectionDrag = Drag & { click?: { start: Point; moved: boolean } }
+const contains = (r: PixelRect, p: Point) =>
+  p.x >= r.x && p.x <= r.x + r.width && p.y >= r.y && p.y <= r.y + r.height
+
+function initialSuggestion(image: CaptureSession): PixelRect | null {
+  const r = image.initialSelection
+  if (
+    !r ||
+    ![r.x, r.y, r.width, r.height].every(Number.isSafeInteger) ||
+    r.x < 0 ||
+    r.y < 0 ||
+    r.width < MIN_EDGE ||
+    r.height < MIN_EDGE ||
+    r.x + r.width > image.width ||
+    r.y + r.height > image.height
+  )
+    return null
+  return r
+}
+
 export function CaptureEditor({ image, source, language, onCancel, onFinished }: CaptureProps) {
   const { copy } = language
   const [screen, setScreen] = useState(viewport)
@@ -55,6 +77,7 @@ export function CaptureEditor({ image, source, language, onCancel, onFinished }:
   const [marks, setMarks] = useState<Annotation[]>([])
   const [undone, setUndone] = useState<Annotation[]>([])
   const [draft, setDraft] = useState<PixelRect | null>(null)
+  const [suggestion, setSuggestion] = useState<PixelRect | null>(() => initialSuggestion(image))
   const [crop, setCrop] = useState<PixelRect | null>(null)
   const [busy, setBusy] = useState(false)
   const [hidden, setHidden] = useState(false)
@@ -64,7 +87,9 @@ export function CaptureEditor({ image, source, language, onCancel, onFinished }:
   const [outline] = useState(() => ink('outline'))
   const canvas = useRef<HTMLCanvasElement>(null)
   const frame = useRef(0)
-  const drag = useRef<Drag | null>(null)
+  const drag = useRef<SelectionDrag | null>(null)
+  // The same mouse click that confirms a suggestion must not arm double-click copy.
+  const confirmationClick = useRef<'pending' | 'blocked' | null>(null)
   const drawing = useRef<{ id: number; mark: Annotation } | null>(null)
   const saving = useRef(false)
   const available = useRef(true)
@@ -120,6 +145,21 @@ export function CaptureEditor({ image, source, language, onCancel, onFinished }:
     setMarks(marks.slice(0, -1))
     setError(null)
   }, [marks, undone])
+  const commitSelection = useCallback((next: PixelRect) => {
+    setSuggestion(null)
+    setCrop(next)
+    setHidden(false)
+  }, [])
+  const reselect = useCallback(() => {
+    if (drag.current || drawing.current || saving.current) return
+    setSuggestion(null)
+    confirmationClick.current = null
+    setCrop(null)
+    setDraft(null)
+    setTool('move')
+    setHidden(false)
+    setError(null)
+  }, [])
   const redo = useCallback(() => {
     const last = undone.at(-1)
     if (!last) return
@@ -172,11 +212,21 @@ export function CaptureEditor({ image, source, language, onCancel, onFinished }:
       if (drag.current || drawing.current) return
       if (mod && key === 'A') {
         e.preventDefault()
-        setCrop({ x: 0, y: 0, width: image.width, height: image.height })
-        setHidden(false)
+        commitSelection({ x: 0, y: 0, width: image.width, height: image.height })
         return
       }
-      if (!crop) return
+      if (!mod && key === 'S' && (crop || suggestion)) {
+        e.preventDefault()
+        if (!e.repeat) reselect()
+        return
+      }
+      if (!crop) {
+        if (suggestion && !mod && key === 'ENTER') {
+          e.preventDefault()
+          if (!e.repeat) commitSelection(suggestion)
+        } else if (mod && (key === 'C' || key === 'T')) e.preventDefault()
+        return
+      }
       const next = nudge(crop, image, e.key, mod, e.shiftKey)
       if (next) {
         e.preventDefault()
@@ -188,9 +238,9 @@ export function CaptureEditor({ image, source, language, onCancel, onFinished }:
           e.preventDefault()
           if (key === 'Y' || e.shiftKey) redo()
           else undo()
-        } else if (key === 'C' || key === 'T' || key === 'ENTER') {
+        } else if (key === 'C' || key === 'T') {
           e.preventDefault()
-          if (!e.repeat) void finish(key === 'C' ? 'clipboard' : key === 'T' ? 'pin' : 'history')
+          if (!e.repeat) void finish(key === 'T' ? 'pin' : 'clipboard')
         }
         return
       }
@@ -247,7 +297,7 @@ export function CaptureEditor({ image, source, language, onCancel, onFinished }:
       window.removeEventListener('keyup', keyUp)
       window.removeEventListener('blur', blur)
     }
-  }, [crop, finish, image, onCancel, redo, redraw, undo])
+  }, [commitSelection, crop, finish, image, onCancel, redo, redraw, reselect, suggestion, undo])
 
   function point(e: PointerEvent<HTMLDivElement>): Point {
     return pointOnImage(
@@ -261,12 +311,7 @@ export function CaptureEditor({ image, source, language, onCancel, onFinished }:
     const at = point(e)
     const edge =
       e.target instanceof HTMLElement ? (e.target.dataset.handle as Action | undefined) : undefined
-    const inside =
-      crop &&
-      at.x >= crop.x &&
-      at.x <= crop.x + crop.width &&
-      at.y >= crop.y &&
-      at.y <= crop.y + crop.height
+    const inside = crop && contains(crop, at)
     const stage = e.currentTarget
     stage.setPointerCapture(e.pointerId)
     stage.focus({ preventScroll: true })
@@ -283,15 +328,36 @@ export function CaptureEditor({ image, source, language, onCancel, onFinished }:
       queue()
     } else {
       const action = edge ?? (inside ? 'move' : 'select')
-      drag.current = { id: e.pointerId, at, action, before: crop }
-      setDraft(adjustRect(drag.current, at, image, e.shiftKey))
+      const click =
+        !crop && suggestion && contains(suggestion, at)
+          ? { start: { x: e.clientX, y: e.clientY }, moved: false }
+          : undefined
+      drag.current = { id: e.pointerId, at, action, before: crop, click }
+      // Keep the suggestion stable through a simple click, but never use its bounds for a drag.
+      if (!click) setDraft(adjustRect(drag.current, at, image, e.shiftKey))
     }
   }
   function update(e: PointerEvent<HTMLDivElement>, done: boolean) {
     const current = drag.current,
       pen = drawing.current
     if (current?.id === e.pointerId) {
-      const next = adjustRect(current, point(e), image, e.shiftKey)
+      const pixel = point(e)
+      const click = current.click
+      if (click) {
+        click.moved ||=
+          Math.hypot(e.clientX - click.start.x, e.clientY - click.start.y) >= CLICK_SLOP
+        if (!click.moved) {
+          if (done) {
+            drag.current = null
+            if (suggestion && contains(suggestion, pixel)) {
+              confirmationClick.current = 'pending'
+              commitSelection(suggestion)
+            }
+          }
+          return
+        }
+      }
+      const next = adjustRect(current, pixel, image, e.shiftKey)
       if (!done) {
         setDraft(next)
         return
@@ -299,9 +365,11 @@ export function CaptureEditor({ image, source, language, onCancel, onFinished }:
       drag.current = null
       setDraft(null)
       if (Math.min(next.width, next.height) >= MIN_EDGE) {
-        setCrop(next)
-        setHidden(false)
-        if (current.action === 'select') change('move')
+        commitSelection(next)
+        if (current.action === 'select') {
+          confirmationClick.current = null
+          change('move')
+        }
       }
     } else if (pen?.id === e.pointerId) {
       const p = point(e)
@@ -324,7 +392,19 @@ export function CaptureEditor({ image, source, language, onCancel, onFinished }:
     }
   }
 
+  function cancelPointer(e: PointerEvent<HTMLDivElement>) {
+    if (drag.current?.id === e.pointerId) {
+      drag.current = null
+      setDraft(null)
+    }
+    if (drawing.current?.id === e.pointerId) {
+      drawing.current = null
+      queue()
+    }
+  }
+
   const show = crop && !draft && !peek && !hidden
+  const hint = !region && suggestion
   return (
     <div
       className="capture-stage"
@@ -339,15 +419,11 @@ export function CaptureEditor({ image, source, language, onCancel, onFinished }:
       onPointerUp={(e) => {
         update(e, true)
       }}
-      onLostPointerCapture={(e) => {
-        if (drag.current?.id === e.pointerId) {
-          drag.current = null
-          setDraft(null)
-        }
-        if (drawing.current?.id === e.pointerId) {
-          drawing.current = null
-          queue()
-        }
+      onLostPointerCapture={cancelPointer}
+      onPointerCancel={cancelPointer}
+      onClick={(e) => {
+        if (confirmationClick.current === 'pending') confirmationClick.current = 'blocked'
+        else if (e.detail === 1) confirmationClick.current = null
       }}
       onContextMenu={(e) => {
         if (
@@ -357,7 +433,12 @@ export function CaptureEditor({ image, source, language, onCancel, onFinished }:
           onCancel()
       }}
       onDoubleClick={(e) => {
+        if (confirmationClick.current) {
+          confirmationClick.current = null
+          return
+        }
         if (
+          !(e.target instanceof Element && e.target.closest('.capture-chrome')) &&
           visible &&
           tool === 'move' &&
           e.clientX >= visible.x &&
@@ -414,6 +495,13 @@ export function CaptureEditor({ image, source, language, onCancel, onFinished }:
               ))
             : null}
         </div>
+      ) : hint ? (
+        <div
+          aria-hidden="true"
+          className="capture-suggestion"
+          data-capture-suggestion=""
+          style={positionSelection(hint, image)}
+        />
       ) : (
         <div className="capture-shade" />
       )}
@@ -450,13 +538,18 @@ export function CaptureEditor({ image, source, language, onCancel, onFinished }:
           onColor={setColor}
           onUndo={undo}
           onRedo={redo}
+          onReselect={reselect}
           onOutput={(action) => {
             void finish(action)
           }}
           onCancel={onCancel}
         />
       ) : null}
-      {!region ? <span className="capture-hint">{copy.selectHint}</span> : null}
+      {!region ? (
+        <span className="capture-hint" role="status">
+          {hint ? copy.confirmHint : copy.selectHint}
+        </span>
+      ) : null}
       {hidden && !peek ? (
         <button
           type="button"

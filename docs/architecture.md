@@ -144,6 +144,8 @@ Wayland 下"记住目标窗口并自动回贴"受合成器限制。兜底方案�
 | 国际化 | i18next（前端）；托盘菜单等原生部分用简单的字符串表 |
 | 安全 | Tauri capability 白名单只开放必要命令；全局 CSP；HTML 在 Rust 端用 ammonia 清洗；密钥放在系统钥匙串 |
 
+Windows 打包版仅在 connect-src 中允许 http://ipc.localhost：这是 Tauri WebView2 内部的二进制 IPC，截图提交需要原始 PNG 与请求头。其它远程源仍禁止连接，截图窗口的命令白名单不变。
+
 ## 9. 仓库结构
 
 ```text

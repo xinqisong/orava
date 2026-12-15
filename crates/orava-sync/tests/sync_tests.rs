@@ -1048,3 +1048,113 @@ async fn restored_clip_never_records_future_pin_touch_or_delete() {
     }
     assert!(store.version_vector().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn manual_record_exchange_returns_before_slow_image_and_fetches_it_once() {
+    use orava_core::DeviceId;
+    use orava_sync::{BoxFuture, Session, TransportError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    struct GatedImage {
+        inner: Arc<dyn Transport>,
+        started: Notify,
+        released: Notify,
+        calls: AtomicUsize,
+    }
+
+    impl Transport for GatedImage {
+        fn local_id(&self) -> DeviceId {
+            self.inner.local_id()
+        }
+        fn connect(
+            &self,
+            peer: DeviceId,
+        ) -> BoxFuture<'_, Result<Box<dyn Session>, TransportError>> {
+            self.inner.connect(peer)
+        }
+        fn accept(&self) -> BoxFuture<'_, Result<Box<dyn Session>, TransportError>> {
+            self.inner.accept()
+        }
+        fn fetch_blob(
+            &self,
+            peer: DeviceId,
+            hash: ContentHash,
+        ) -> BoxFuture<'_, Result<Vec<u8>, TransportError>> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.started.notify_one();
+                self.released.notified().await;
+                self.inner.fetch_blob(peer, hash).await
+            })
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let net = MemoryNetwork::new();
+        let sender = TestNode::new("Sender", &net, SyncConfig::default());
+        let receiver = TestNode::new("Receiver", &net, SyncConfig::default());
+        pair_bidirectional(&sender, &receiver, 1_000).await;
+        let data = vec![0x5Au8; INLINE_THRESHOLD_BYTES + 2048];
+        let hash = ContentHash::compute(&data);
+        let raw = RawClip {
+            formats: vec![Format::new("image/png", data.clone())],
+            source_app: Some("Fixture".to_owned()),
+            is_sensitive: false,
+            captured_at_ms: 2_000,
+        };
+        let CaptureOutcome::New(prepared) = prepare(raw, &mut sender.capture_ctx.lock().unwrap())
+        else {
+            panic!("expected New");
+        };
+        sender
+            .engine
+            .store()
+            .insert(prepared.clone())
+            .await
+            .unwrap();
+        sender.engine.record_local_clip(&prepared).await.unwrap();
+
+        let transport = Arc::new(GatedImage {
+            inner: receiver.transport.clone(),
+            started: Notify::new(),
+            released: Notify::new(),
+            calls: AtomicUsize::new(0),
+        });
+        let peer = sender.engine.local_id();
+        for _ in 0..2 {
+            let result = tokio::join!(
+                receiver
+                    .engine
+                    .sync_records_with_peer(transport.clone(), peer),
+                sender.engine.accept_once(sender.transport.clone())
+            );
+            result.0.unwrap();
+            result.1.unwrap();
+            let (last, failed) = receiver.engine.peer_exchange(peer);
+            assert!(last.is_some() && !failed);
+            assert!(
+                receiver
+                    .engine
+                    .store()
+                    .read_blob(hash)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        transport.started.notified().await;
+        assert_eq!(transport.calls.load(Ordering::Relaxed), 1);
+        transport.released.notify_one();
+        loop {
+            if let Some(actual) = receiver.engine.store().read_blob(hash).await.unwrap() {
+                assert_eq!(actual, data);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}

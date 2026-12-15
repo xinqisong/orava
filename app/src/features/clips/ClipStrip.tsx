@@ -7,6 +7,7 @@ import { useTranslation } from 'react-i18next'
 import emptyHistoryUrl from '@/assets/empty-history.svg'
 import noResultsUrl from '@/assets/no-results.svg'
 import { GlassButton, GlassCard } from '@/components/glass'
+import { Skeleton } from '@/components/ui/Skeleton'
 import { ClipCard } from '@/features/clips/ClipCard'
 import { ClipTimeline } from '@/features/clips/ClipTimeline'
 import { buildTimeline } from '@/features/clips/timelineScale'
@@ -155,13 +156,13 @@ export function ClipStrip({
             key={idx}
             className="flex h-[var(--card-h)] w-[var(--card-w)] shrink-0 flex-col justify-between rounded-[var(--radius-card)] border border-border-subtle bg-surface-card p-[var(--space-3)]"
           >
-            <div className="h-4 w-24 animate-pulse rounded bg-surface-control" />
+            <Skeleton className="h-4 w-24" />
             <div className="flex flex-col gap-2">
-              <div className="h-3.5 w-full animate-pulse rounded bg-surface-control" />
-              <div className="h-3.5 w-4/5 animate-pulse rounded bg-surface-control" />
-              <div className="h-3.5 w-3/5 animate-pulse rounded bg-surface-control" />
+              <Skeleton className="h-3.5 w-full" />
+              <Skeleton className="h-3.5 w-4/5" />
+              <Skeleton className="h-3.5 w-3/5" />
             </div>
-            <div className="h-3 w-20 animate-pulse rounded bg-surface-control" />
+            <Skeleton className="h-3 w-20" />
           </div>
         ))}
       </div>

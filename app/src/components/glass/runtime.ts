@@ -7,6 +7,8 @@ const displayQuery =
 const display = matchMedia(displayQuery)
 const darkScheme = matchMedia('(prefers-color-scheme: dark)')
 const root = document.documentElement
+export const lightweight = '__ORAVA_LIGHT_GLASS__' in window
+if (lightweight) root.dataset.glassRenderer = 'lightweight'
 
 export function subscribe(update: () => void) {
   const observer = new MutationObserver(update)
@@ -21,7 +23,7 @@ export function subscribe(update: () => void) {
 export function snapshot() {
   const dark = root.dataset.theme ? root.dataset.theme === 'dark' : darkScheme.matches
   return [
-    display.matches ? 'solid' : 'glass',
+    display.matches ? 'solid' : lightweight ? 'lightweight' : 'glass',
     dark ? 'dark' : 'light',
     root.dataset.material === 'clear' ? 'clear' : 'frost',
   ].join('/')

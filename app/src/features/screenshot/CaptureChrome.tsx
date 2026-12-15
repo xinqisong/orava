@@ -8,7 +8,6 @@ import {
   EyeOffIcon,
   Grid3x3Icon,
   InformationCircleIcon,
-  LaptopPhoneSyncIcon,
   MinusSignIcon,
   PencilIcon,
   PinIcon,
@@ -47,7 +46,6 @@ const icons = {
   redo: Redo02Icon,
   copy: Copy01Icon,
   pin: PinIcon,
-  history: LaptopPhoneSyncIcon,
   crop: CropIcon,
 }
 type Icon = keyof typeof icons
@@ -72,6 +70,7 @@ type Props = {
   onColor: (color: Color) => void
   onUndo: () => void
   onRedo: () => void
+  onReselect: () => void
   onCancel: () => void
   onOutput: (action: CaptureAction) => void
 }
@@ -92,6 +91,7 @@ export function CaptureChrome({
   onColor,
   onUndo,
   onRedo,
+  onReselect,
   onCancel,
   onOutput,
 }: Props) {
@@ -238,6 +238,7 @@ export function CaptureChrome({
           },
           { pressed: tool === 'move' },
         )}
+        {button('crop', copy.again, 'S', onReselect)}
         {toolOrder.map((value, index) =>
           button(
             value,
@@ -265,15 +266,6 @@ export function CaptureChrome({
           },
           { output: 'pin' },
         )}
-        {button(
-          'history',
-          copy.actions.history,
-          'Control+Enter',
-          () => {
-            onOutput('history')
-          },
-          { output: 'history', title: copy.historyHint },
-        )}
         <i className="capture-divider" aria-hidden="true" />
         {button('close', copy.cancel, 'Escape', onCancel)}
         {button(
@@ -283,7 +275,7 @@ export function CaptureChrome({
           () => {
             onOutput('clipboard')
           },
-          { output: 'clipboard', keyName: 'Enter Control+C', title: copy.localHint },
+          { output: 'clipboard', keyName: 'Enter Control+C', title: copy.copyHint },
         )}
       </div>
       {active ? (

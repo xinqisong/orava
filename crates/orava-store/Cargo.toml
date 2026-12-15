@@ -7,7 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 orava-core = { workspace = true }
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, features = ["functions"] }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

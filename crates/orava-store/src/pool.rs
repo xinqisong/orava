@@ -27,6 +27,7 @@ impl ReadPool {
             )?;
             conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
             conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;")?;
+            crate::search_candidate::register(&conn)?;
             queue.push_back(conn);
         }
         Ok(Self {

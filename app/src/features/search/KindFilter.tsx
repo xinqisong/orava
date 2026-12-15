@@ -2,6 +2,8 @@ import { memo, useCallback, useLayoutEffect, useMemo, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { GlassSelect, GlassTabs } from '@/components/glass'
+import { LightKindSelect } from '@/features/search/LightKindSelect'
+import { lightweight } from '@/components/glass/runtime'
 import { isImeComposing } from '@/lib/time'
 import { FILTER_ORDER, useQueryStore } from '@/stores/query'
 
@@ -51,6 +53,13 @@ function useKindChoice() {
 
 export function KindSelect({ onPick }: { onPick: () => void }) {
   const choice = useKindChoice()
+  if (lightweight) {
+    return (
+      <div className="panel-kind-select" data-filtered={choice.value !== 'all'}>
+        <LightKindSelect {...choice} onPick={onPick} />
+      </div>
+    )
+  }
   return (
     <div
       className="panel-kind-select"

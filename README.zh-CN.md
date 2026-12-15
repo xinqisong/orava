@@ -24,7 +24,11 @@
 - [同步设计](./docs/sync-design.md)
 - [关键决策](./docs/decisions.md)
 
-## Windows x64 开发预览安装包
+## 安装包命名
+
+后续交付的应用统一显示为 **Orava**，开发或测试属性写在发布说明中，不加到产品名。Windows 安装包命名为 Orava-版本号.exe，例如 Orava-0.0.4.exe。升级只更改版本号，不因展示名称调整而切换已有安装标识、历史目录或配对凭据。
+
+## Windows x64 旧版开发预览构建（历史流程）
 
 在私有仓库打开 **Actions → Windows x64 Dev Preview → Run workflow**，选择 `main`。默认版本为 `0.0.1`。构建成功后从该次运行下载 artifact，内含未签名的 NSIS 安装包、`SHA256SUMS.txt` 和构建信息。此工作流不会创建 GitHub Release 或标签。
 

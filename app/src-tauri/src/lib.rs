@@ -85,7 +85,14 @@ pub fn run() -> Result<()> {
     let is_dev = is_dev_build();
     let app_ipc = specta.invoke_handler();
 
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    // 仅当前进程启用，不改写已保存的外观偏好。
+    if std::env::args_os().any(|arg| arg == "--light-glass") {
+        builder = builder.append_invoke_initialization_script(
+            ";Object.defineProperty(window, '__ORAVA_LIGHT_GLASS__', { value: true });",
+        );
+    }
+    builder
         .manage(panel::PanelWidth::default())
         .manage(screenshot::ScreenshotState::default())
         .manage(commands::backup::BackupBroker::default())

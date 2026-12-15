@@ -13,6 +13,7 @@ mod fallback;
 pub mod parse;
 pub mod screenshot;
 pub mod tray;
+pub mod window_selection;
 #[cfg(target_os = "windows")]
 mod windows;
 

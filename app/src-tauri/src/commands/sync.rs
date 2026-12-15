@@ -387,7 +387,7 @@ pub async fn sync_now(state: State<'_, AppState>) -> Result<SyncNowDto, IpcError
             for dev in devices {
                 summary.attempted += 1;
                 match engine
-                    .sync_once_with_peer(Arc::clone(&transport), dev.device_id)
+                    .sync_records_with_peer(Arc::clone(&transport), dev.device_id)
                     .await
                 {
                     Ok(_) => summary.exchanged += 1,

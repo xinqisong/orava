@@ -11,6 +11,12 @@
   color-scheme: light;
 
   /* 液态玻璃：动态表面与无透明度降级共用这套前景。 */
+  --lg-lite-base: #f5f4f2;
+  --lg-lite-clear: 0.73;
+  --lg-lite-frost: 0.92;
+  --lg-lite-line: rgb(45 40 36 / 0.14);
+  --lg-lite-glint: rgb(255 255 255 / 0.78);
+  --lg-lite-card: #fffefa;
   --lg-ink: #262521;
   --lg-muted: #54575b;
   --lg-line: #d4d6d9;
@@ -215,6 +221,12 @@
   :root:not([data-theme='light']) {
     color-scheme: dark;
 
+    --lg-lite-base: #292827;
+    --lg-lite-clear: 0.66;
+    --lg-lite-frost: 0.86;
+    --lg-lite-line: rgb(244 240 237 / 0.16);
+    --lg-lite-glint: rgb(255 255 255 / 0.15);
+    --lg-lite-card: #353432;
     --lg-ink: #eeedea;
     --lg-muted: #c8c5bd;
     --lg-line: #4a4f57;
@@ -295,6 +307,12 @@
 :root[data-theme='dark'] {
   color-scheme: dark;
 
+  --lg-lite-base: #292827;
+  --lg-lite-clear: 0.66;
+  --lg-lite-frost: 0.86;
+  --lg-lite-line: rgb(244 240 237 / 0.16);
+  --lg-lite-glint: rgb(255 255 255 / 0.15);
+  --lg-lite-card: #353432;
   --lg-ink: #eeedea;
   --lg-muted: #c8c5bd;
   --lg-line: #4a4f57;
@@ -485,4 +503,11 @@
   --card-foot-h: 30px;
   --panel-search-w: 272px;
   --panel-h: 248px;
+}
+
+:root[data-glass-renderer='lightweight'] {
+  --lg-lite-sidebar: color-mix(in srgb, var(--lg-lite-card) 52%, transparent);
+  --lg-lite-sheet: color-mix(in srgb, var(--lg-lite-card) 90%, transparent);
+  --lg-lite-control: color-mix(in srgb, var(--lg-lite-card) 80%, transparent);
+  --lg-lite-rail: color-mix(in srgb, var(--lg-ink) 7%, transparent);
 }

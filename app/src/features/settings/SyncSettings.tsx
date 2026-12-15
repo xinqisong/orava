@@ -90,7 +90,7 @@ function peerStatus(dev: SyncDeviceDto_Serialize, service: ServiceState) {
 function currentRoute(dev: SyncDeviceDto_Serialize, service: ServiceState, applying: boolean) {
   const path: unknown = dev.transportPath
   if (service || !dev.trusted || dev.syncMode === 'off' || path === undefined) return null
-  if (dev.state === 'idle' || dev.state === 'backoff') return null
+  if (dev.state === 'idle' || dev.state === 'backoff') return 'routeNoConnection'
   if (applying || dev.state !== 'live') return 'routePending'
   switch (path) {
     case 'direct':
@@ -135,6 +135,11 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
     null,
   )
   const [relaySaving, setRelaySaving] = useState(false)
+  const [checkingRoute, setCheckingRoute] = useState(false)
+  const [routeFeedback, setRouteFeedback] = useState<
+    'routeRefreshed' | 'routeRefreshFailed' | null
+  >(null)
+  const routeRead = useRef(false)
   const relayWrite = useRef(false)
   const relayControl = useRef<HTMLDivElement>(null)
   const returnRelayFocus = useRef(false)
@@ -161,13 +166,26 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
   const requestSeq = useRef(0)
   const refreshStatus = useCallback(async () => {
     const seq = ++requestSeq.current
+    let deadline: ReturnType<typeof setTimeout> | undefined
     try {
-      const next = await commands.syncStatus()
-      if (seq !== requestSeq.current) return
-      setStatus(next)
-      setStatusError(false)
+      const next = await Promise.race([
+        commands.syncStatus(),
+        new Promise<never>((_, reject) => {
+          deadline = setTimeout(() => {
+            reject(new Error('Sync state read timed out'))
+          }, 5000)
+        }),
+      ])
+      if (seq === requestSeq.current) {
+        setStatus(next)
+        setStatusError(false)
+      }
+      return true
     } catch {
       if (seq === requestSeq.current) setStatusError(true)
+      return false
+    } finally {
+      if (deadline !== undefined) clearTimeout(deadline)
     }
   }, [])
 
@@ -185,6 +203,7 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
     }).then((fn) => {
       if (active) {
         unlisten = fn
+        fetchStatus()
       } else {
         fn()
       }
@@ -260,6 +279,18 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
       })
   }
 
+  const handleRefreshRoute = () => {
+    if (routeRead.current) return
+    routeRead.current = true
+    setCheckingRoute(true)
+    setRouteFeedback(null)
+    void refreshStatus().then((ok) => {
+      setRouteFeedback(ok ? 'routeRefreshed' : 'routeRefreshFailed')
+      setCheckingRoute(false)
+      routeRead.current = false
+    })
+  }
+
   const handleSyncNow = () => {
     setOperation('sync')
     setManualResult(null)
@@ -268,14 +299,13 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
       .syncNow()
       .then((result) => {
         setManualResult(result)
-        return refreshStatus()
       })
       .catch(() => {
         onFeedback({ kind: 'err', text: t('settings.sync.syncActionError') })
-        return refreshStatus()
       })
       .finally(() => {
         setOperation(null)
+        void refreshStatus()
       })
   }
 
@@ -509,15 +539,38 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
       <GlassCard surface="group" className="settings-surface settings-block">
         <div className="settings-heading">
           <h2>{t('settings.sync.devicesTitle')}</h2>
-          <GlassButton
-            size="sm"
-            variant="secondary"
-            disabled={busy || !loaded || service !== null || peers.length === 0}
-            onClick={handleSyncNow}
-          >
-            {operation === 'sync' ? t('settings.sync.statusWorking') : t('settings.sync.' + action)}
-          </GlassButton>
+          <div className="settings-actions">
+            <GlassButton
+              size="sm"
+              variant="secondary"
+              disabled={!loaded || !syncEnabled || checkingRoute}
+              onClick={handleRefreshRoute}
+            >
+              {t(checkingRoute ? 'settings.sync.routeRefreshing' : 'settings.sync.refreshRoute')}
+            </GlassButton>
+            <GlassButton
+              size="sm"
+              variant="secondary"
+              disabled={busy || !loaded || service !== null || peers.length === 0}
+              onClick={handleSyncNow}
+            >
+              {operation === 'sync'
+                ? t('settings.sync.statusWorking')
+                : t('settings.sync.' + action)}
+            </GlassButton>
+          </div>
         </div>
+        {routeFeedback && syncEnabled ? (
+          <p
+            role="status"
+            className={cn(
+              'settings-note',
+              routeFeedback === 'routeRefreshFailed' && 'settings-error',
+            )}
+          >
+            {t('settings.sync.' + routeFeedback)}
+          </p>
+        ) : null}
         {manualResult && !service ? (
           <p role="status" className="settings-note">
             {manualResult.attempted

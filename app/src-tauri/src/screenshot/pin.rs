@@ -227,6 +227,7 @@ mod tests {
             Frame {
                 id: "a".to_owned(),
                 rect: SRC,
+                initial_selection: None,
                 image: Arc::from([]),
                 expires: None,
                 ready: false,

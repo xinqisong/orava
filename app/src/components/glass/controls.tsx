@@ -1,4 +1,4 @@
-import { useContext } from 'react'
+import { lazy, Suspense, useContext } from 'react'
 
 import { NativeButton, NativeCard, NativeSelect, NativeSwitch, NativeTabs } from './Native'
 import type { ButtonProps, CardProps, ChoiceProps, SwitchProps } from './props'
@@ -22,22 +22,18 @@ export function GlassTabs(props: ChoiceProps) {
   )
 }
 
+// 默认底部卡片只使用 Tabs。按需加载选择器，失败时仍可用同一份选项操作。
+const EnhancedSelect = lazy(() =>
+  import('../glass-upstream/select').catch(() => ({ default: NativeSelect })),
+)
+
 export function GlassSelect(props: ChoiceProps) {
   const api = useContext(GlassContext)?.api
-  const { value, items, label, onChange, className, disabled } = props
   if (!api) return <NativeSelect {...props} />
   return (
-    <api.GlassSelect
-      label={<span className="sr-only">{label}</span>}
-      options={[...items]}
-      placeholder={label}
-      className={['lg-select', className].join(' ')}
-      value={value}
-      disabled={disabled}
-      onValueChange={(next) => {
-        if (next !== null) onChange(next)
-      }}
-    />
+    <Suspense fallback={<NativeSelect {...props} />}>
+      <EnhancedSelect {...props} />
+    </Suspense>
   )
 }
 
