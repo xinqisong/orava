@@ -267,7 +267,7 @@
   border: var(--panel-stroke) solid var(--lg-line);
   border-radius: var(--radius-pill);
   background: var(--lg-card);
-  color: var(--lg-reference-detail);
+  color: var(--lg-interaction-accent);
   font-size: var(--text-xs);
   font-weight: var(--weight-lg);
   white-space: nowrap;
@@ -293,7 +293,8 @@
 }
 
 .clip-timeline-earlier:not([aria-disabled='true']):hover {
-  background: var(--lg-hover);
+  background: var(--lg-menu-hover-fill);
+  border-color: var(--lg-menu-hover-rim);
 }
 
 .clip-timeline-error {

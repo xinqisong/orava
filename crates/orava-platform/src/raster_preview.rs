@@ -90,11 +90,11 @@ mod tests {
         bmp[22..26].copy_from_slice(&height.to_le_bytes());
         bmp[26..28].copy_from_slice(&1_u16.to_le_bytes());
         bmp[28..30].copy_from_slice(&32_u16.to_le_bytes());
-        for (i, pixel) in bmp[54..].chunks_exact_mut(4).enumerate() {
+        for (i, pixel) in bmp[54..].as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let a = (i as u32 + 4123)
                 .wrapping_mul(2_654_435_761)
                 .rotate_right((i % 29) as u32);
-            pixel.copy_from_slice(&[(a >> 4) as u8, (a >> 13) as u8, (a >> 20) as u8, 255]);
+            *pixel = [(a >> 4) as u8, (a >> 13) as u8, (a >> 20) as u8, 255];
         }
         RustImageData::from_bytes(&bmp)
             .unwrap()

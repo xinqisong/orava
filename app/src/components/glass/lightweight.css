@@ -8,6 +8,7 @@
 }
 
 :root[data-glass-renderer='lightweight'][data-material='clear'] {
+  --lg-lite-base-default: var(--lg-lite-clear-base);
   --lg-lite-cover: var(--lg-tuned-opacity, var(--lg-lite-clear));
 }
 
@@ -40,21 +41,35 @@
     box-shadow: var(--lg-lite-relief);
   }
 
+  :root[data-glass-renderer='lightweight'][data-material='clear'] .lg-card.lg-dom.lg-clip {
+    background: var(--lg-lite-clear-clip);
+  }
+
   :root[data-glass-renderer='lightweight'] .lg-dom:is(.lg-search, .lg-button),
   :root[data-glass-renderer='lightweight'] .lg-dom.lg-select select {
     border-color: var(--lg-lite-line);
     background: var(--lg-lite-control);
     box-shadow: var(--lg-lite-relief);
-    transition:
-      background-color var(--duration-fast) var(--ease-standard),
-      border-color var(--duration-fast) var(--ease-standard),
-      transform var(--duration-instant) var(--ease-standard);
   }
 
   :root[data-glass-renderer='lightweight'] .lg-button.lg-dom:not(:disabled):hover,
   :root[data-glass-renderer='lightweight'] .lg-search.lg-dom:focus-within {
-    border-color: var(--lg-edge);
-    background: var(--lg-lite-card);
+    border-color: var(--lg-menu-hover-rim);
+    background: var(--lg-menu-hover-fill);
+  }
+
+  .lg-dom.lg-tabs[data-light-lens] {
+    background: var(--lg-lite-rail);
+  }
+}
+
+@media (forced-colors: none) and (prefers-contrast: no-preference) and (prefers-reduced-motion: no-preference) {
+  :root[data-glass-renderer='lightweight'] .lg-dom:is(.lg-search, .lg-button),
+  :root[data-glass-renderer='lightweight'] .lg-dom.lg-select select {
+    transition:
+      background-color var(--duration-fast) var(--ease-standard),
+      border-color var(--duration-fast) var(--ease-standard),
+      transform var(--duration-instant) var(--ease-standard);
   }
 
   :root[data-glass-renderer='lightweight'] .lg-button.lg-dom:not(:disabled):active {
@@ -74,7 +89,6 @@
   .lg-dom.lg-tabs[data-light-lens] {
     position: relative;
     isolation: isolate;
-    background: var(--lg-lite-rail);
   }
 
   .lg-dom.lg-tabs[data-light-lens]::before {

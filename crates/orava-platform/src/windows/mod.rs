@@ -366,16 +366,22 @@ impl WindowsPaster {
     pub fn paste_into_target(&self) -> Result<(), PlatformError> {
         let raw = self.target_hwnd.load(Ordering::SeqCst);
         if raw == 0 {
-            return Err(PlatformError::PasteFailed("no previous foreground window".to_owned()));
+            return Err(PlatformError::PasteFailed(
+                "no previous foreground window".to_owned(),
+            ));
         }
         let expected = HWND(raw as *mut _);
         // SAFETY: passive query plus best-effort focus of the remembered HWND. Failure sends no keys.
         if unsafe { GetForegroundWindow() } != expected {
-            unsafe { let _ = SetForegroundWindow(expected); }
+            unsafe {
+                let _ = SetForegroundWindow(expected);
+            }
             let started = std::time::Instant::now();
             while unsafe { GetForegroundWindow() } != expected {
                 if started.elapsed() >= Duration::from_millis(40) {
-                    return Err(PlatformError::PasteFailed("previous window did not regain focus".to_owned()));
+                    return Err(PlatformError::PasteFailed(
+                        "previous window did not regain focus".to_owned(),
+                    ));
                 }
                 thread::sleep(Duration::from_millis(4));
             }
@@ -390,7 +396,9 @@ impl WindowsPaster {
 
         // SAFETY: final foreground comparison immediately before injection.
         if unsafe { GetForegroundWindow() } != expected {
-            return Err(PlatformError::PasteFailed("foreground window changed before paste".to_owned()));
+            return Err(PlatformError::PasteFailed(
+                "foreground window changed before paste".to_owned(),
+            ));
         }
         // SAFETY: `inputs` 为合法的栈上固定数组，大小与 `INPUT` 结构体尺寸严格匹配。
         let sent = unsafe {

@@ -13,7 +13,8 @@
   /* 液态玻璃：动态表面与无透明度降级共用这套前景。 */
 
   /* Defaults shared by the renderer and the local glass tuning panel. */
-  --glass-lab-light-clear: 0.73;
+  --glass-lab-light-clear: 0.68;
+  --glass-lab-light-clear-base: #fff8ec;
   --glass-lab-light-frosted: 0.92;
   --glass-lab-light-line: 0.14;
   --glass-lab-light-glint: 0.78;
@@ -26,7 +27,8 @@
   --brand-ui-light: #8b3028;
   --brand-ui-dark: #f28c69;
   --glass-lab-light-selected: var(--brand-ui-light);
-  --glass-lab-dark-clear: 0.66;
+  --glass-lab-dark-clear: 0.63;
+  --glass-lab-dark-clear-base: #262320;
   --glass-lab-dark-frosted: 0.86;
   --glass-lab-dark-line: 0.16;
   --glass-lab-dark-glint: 0.15;
@@ -39,6 +41,7 @@
   --glass-lab-dark-selected: var(--brand-ui-dark);
   --lg-lite-base-default: var(--glass-lab-light-base);
   --lg-lite-clear: var(--glass-lab-light-clear);
+  --lg-lite-clear-base: var(--glass-lab-light-clear-base);
   --lg-lite-frost: var(--glass-lab-light-frosted);
   --lg-lite-line: rgb(
     var(--glass-lab-light-line-rgb) / var(--lg-tuned-line, var(--glass-lab-light-line))
@@ -253,6 +256,7 @@
 
     --lg-lite-base-default: var(--glass-lab-dark-base);
     --lg-lite-clear: var(--glass-lab-dark-clear);
+    --lg-lite-clear-base: var(--glass-lab-dark-clear-base);
     --lg-lite-frost: var(--glass-lab-dark-frosted);
     --lg-lite-line: rgb(
       var(--glass-lab-dark-line-rgb) / var(--lg-tuned-line, var(--glass-lab-dark-line))
@@ -343,6 +347,7 @@
 
   --lg-lite-base-default: var(--glass-lab-dark-base);
   --lg-lite-clear: var(--glass-lab-dark-clear);
+  --lg-lite-clear-base: var(--glass-lab-dark-clear-base);
   --lg-lite-frost: var(--glass-lab-dark-frosted);
   --lg-lite-line: rgb(
     var(--glass-lab-dark-line-rgb) / var(--lg-tuned-line, var(--glass-lab-dark-line))
@@ -497,6 +502,7 @@
 
   --settings-sidebar-w: 186px;
   --settings-max-w: 650px;
+  --settings-wide-main-w: 842px;
   --settings-brand-size: 30px;
   --settings-nav-h: 36px;
   --settings-title-h: 44px;
@@ -509,6 +515,8 @@
   --lg-interaction-accent: var(--lg-control-accent, var(--lg-selected));
   --lg-section-rim: 0.065;
   --lg-divider: color-mix(in srgb, var(--lg-line) 68%, transparent);
+  --lg-menu-hover-fill: color-mix(in srgb, var(--lg-interaction-accent) 10%, var(--lg-card));
+  --lg-menu-hover-rim: color-mix(in srgb, var(--lg-interaction-accent) 25%, var(--lg-line));
   --lg-nav-track: color-mix(in srgb, var(--lg-ink) 4%, transparent);
   --lg-nav-active: color-mix(in srgb, var(--lg-selected) 15%, var(--lg-card));
   --settings-preview-h: 84px;
@@ -523,6 +531,12 @@
   --glass-lab-scene-sand: #ffcb89;
   --glass-lab-scene-blue: #395a76;
   --lg-lite-sheet-cover: 0.9;
+  --lg-lite-clear-clip: color-mix(
+    in srgb,
+    var(--lg-lite-card) calc(var(--lg-lite-clear-clip-cover) * 100%),
+    transparent
+  );
+  --lg-lite-clear-clip-cover: 0.82;
   --settings-scene:
     radial-gradient(ellipse 50% 135% at 15% 110%, var(--glass-lab-scene-sand), transparent 84%),
     radial-gradient(ellipse 36% 145% at 80% 6%, #9686c7, transparent 86%),
@@ -604,7 +618,8 @@
     0 1px 3px rgb(var(--glass-sample-shadow-rgb) / var(--glass-sample-shadow));
   --glass-sample-content: color-mix(
     in srgb,
-    var(--glass-sample-card) calc(var(--lg-lite-sheet-cover) * 100%),
+    var(--glass-sample-card)
+      calc(var(--glass-sample-sheet-cover, var(--lg-lite-sheet-cover)) * 100%),
     transparent
   );
 }

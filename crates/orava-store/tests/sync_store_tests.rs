@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use std::collections::BTreeMap;
 
 use orava_core::{ClipId, ContentHash, DeviceId, Hlc, Kind};

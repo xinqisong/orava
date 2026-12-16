@@ -41,7 +41,12 @@ function defaultsFor(theme: GlassTheme, material: GlassMaterial) {
     selected,
     selectedBg: mixColor(selected, card, 0.15),
     controlAccent: selected,
-    glassBase: read('base'),
+    glassBase: read(material === 'clear' ? 'clear-base' : 'base'),
+    sheetCover: Number(
+      style.getPropertyValue(
+        material === 'clear' ? '--lg-lite-clear-clip-cover' : '--lg-lite-sheet-cover',
+      ),
+    ),
     card,
   }
 }
@@ -56,7 +61,6 @@ function resolved(draft: GlassDraft, defaults: Defaults): Defaults {
 
 function glassContrast(value: Defaults) {
   const cs = getComputedStyle(document.documentElement)
-  const sheetCover = Number(cs.getPropertyValue('--lg-lite-sheet-cover'))
   // Estimate the real two-layer compositing against the light/dark stops of the fixed sample scene.
   // An arbitrary desktop backdrop can differ; this is a warning, not a promise or a replacement.
   const backdrops = ['--glass-lab-scene-sand', '--glass-lab-scene-blue'].map((token) =>
@@ -65,7 +69,7 @@ function glassContrast(value: Defaults) {
   return Math.min(
     ...backdrops.flatMap((backdrop) => {
       const shell = mixColor(value.glassBase, backdrop, value.opacity / 100)
-      const sheet = mixColor(value.card, shell, sheetCover)
+      const sheet = mixColor(value.card, shell, value.sheetCover)
       return [
         contrastRatio(value.ink, shell),
         contrastRatio(value.ink, sheet),
@@ -93,6 +97,7 @@ function Sample({
 }) {
   const style = {
     '--glass-sample-base': value.glassBase,
+    '--glass-sample-sheet-cover': value.sheetCover,
     '--glass-sample-opacity': value.opacity / 100,
     '--glass-sample-line': value.line / 100,
     '--glass-sample-glint': value.glint / 100,
@@ -137,8 +142,12 @@ function PercentInput({
       max={max}
       value={editing ?? value}
       aria-label={label}
-      onFocus={() => { setEditing(String(value)); }}
-      onBlur={() => { setEditing(null); }}
+      onFocus={() => {
+        setEditing(String(value))
+      }}
+      onBlur={() => {
+        setEditing(null)
+      }}
       onKeyDown={(event) => {
         if (event.key === 'Enter') {
           event.preventDefault()
@@ -332,9 +341,7 @@ export function GlassLabSettings({
       <section aria-label={label('textHeading')}>
         <h2>{label('textHeading')}</h2>
         <p className="glass-lab-note">{label('textHint')}</p>
-        <div className="glass-lab-colors">
-          {COLOR_KEYS.map(renderColor)}
-        </div>
+        <div className="glass-lab-colors">{COLOR_KEYS.map(renderColor)}</div>
       </section>
       {invalid || accentBlocked || (touchedColors && ratio < 4.5) ? (
         <p className="glass-lab-warning" role="status">

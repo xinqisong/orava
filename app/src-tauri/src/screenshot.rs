@@ -14,10 +14,10 @@ use orava_core::{
     CaptureContext, CaptureOutcome, ContentHash, Format, PreparedClip, RawClip, prepare,
     source_is_ignored,
 };
-use orava_platform::window_selection::{FocusHistory, WindowTarget};
 use orava_platform::screenshot::{
     self as platform, PNG_MAX, ScreenFrame, ScreenRect, ScreenshotError,
 };
+use orava_platform::window_selection::{FocusHistory, WindowTarget};
 #[cfg(target_os = "windows")]
 type CapturePlacement = orava_platform::capture_placement::ParkedPanel;
 #[cfg(not(target_os = "windows"))]
@@ -90,8 +90,18 @@ pub struct ScreenshotSelection {
 
 impl From<ScreenRect> for ScreenshotSelection {
     fn from(rect: ScreenRect) -> Self {
-        let ScreenRect { x, y, width, height } = rect;
-        Self { x, y, width, height }
+        let ScreenRect {
+            x,
+            y,
+            width,
+            height,
+        } = rect;
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
     }
 }
 
@@ -238,7 +248,10 @@ pub(crate) fn remember_foreground(app: &AppHandle) {
 }
 
 pub(crate) fn remember_before_tray(app: &AppHandle) {
-    app.state::<ScreenshotState>().frames().focus.entering_tray();
+    app.state::<ScreenshotState>()
+        .frames()
+        .focus
+        .entering_tray();
 }
 
 fn selected_target(app: &AppHandle, tray: bool) -> Option<WindowTarget> {

@@ -518,7 +518,22 @@ fn path_listener(
     })
 }
 
+fn detect_device_name(is_dev: bool) -> String {
+    let host = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Orava Device".to_owned());
+    if is_dev {
+        format!("{host} (Dev)")
+    } else {
+        host
+    }
+}
+
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod path_tests {
     use super::*;
 
@@ -612,19 +627,5 @@ mod path_tests {
         })
         .await
         .unwrap();
-    }
-}
-
-fn detect_device_name(is_dev: bool) -> String {
-    let host = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Orava Device".to_owned());
-    if is_dev {
-        format!("{host} (Dev)")
-    } else {
-        host
     }
 }

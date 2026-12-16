@@ -399,8 +399,7 @@ function ImagePreview({
   const [ready, setReady] = useState(false)
   const [dimensions, setDimensions] = useState('')
   const [fallbackId, setFallbackId] = useState<string | null>(null)
-  const hasThumbnailRequest =
-    compact && '__ORAVA_COMPACT_PREVIEWS__' in window && fallbackId !== id
+  const hasThumbnailRequest = compact && '__ORAVA_COMPACT_PREVIEWS__' in window && fallbackId !== id
 
   // Mount only when the card may display pixels. No detail, hash or file path crosses IPC.
   useEffect(() => {
