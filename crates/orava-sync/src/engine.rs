@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,10 +17,10 @@ use orava_store::{
     SyncMode,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, broadcast, watch};
+use tokio::sync::{broadcast, watch};
 
 use crate::crypto::{DeviceIdentity, verify_device_added, verify_device_removed};
-use crate::error::SyncError;
+use crate::error::{SyncError, TransportError};
 use crate::protocol::{
     AUTO_FETCH_BLOB_MAX_BYTES, DeviceInfo, FormatManifest, MAX_OPS_BATCH_BYTES,
     MAX_OPS_BATCH_COUNT, MetaField, Op, OpEnvelope, SYNC_PROTO_VERSION, SyncMsg, VersionVector,
@@ -29,11 +30,12 @@ use crate::transport::{RegularPath, Session, Transport};
 /// 通用剪贴板默认自动写回窗口（30 秒，见 sync-design.md §6）。
 pub const DEFAULT_UNIVERSAL_CLIPBOARD_WINDOW_MS: u64 = 30_000;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const PING_PONG_TIMEOUT: Duration = Duration::from_secs(10);
 const MANUAL_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(45);
 const BACKGROUND_BLOB_BUDGET: Duration = Duration::from_secs(60);
 const LIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-const BACKOFF_INITIAL_SECS: u64 = 1;
-const BACKOFF_MAX_SECS: u64 = 300;
+/// 单设备独立退避阶梯（秒）：1s → 2s → 4s → 8s → 16s → 32s → 60s → 120s → 300s。
+const BACKOFF_SCHEDULE_SECS: &[u64] = &[1, 2, 4, 8, 16, 32, 60, 120, 300];
 
 /// 同步引擎运行配置。
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -160,15 +162,24 @@ pub struct SyncEngine {
     inner: Arc<EngineInner>,
 }
 
+struct LiveSessionSlot {
+    attempt_id: u64,
+    is_initiator: bool,
+    cancel_tx: watch::Sender<bool>,
+}
+
 #[derive(Default)]
 struct PeerStatus {
     next_id: u64,
     active: BTreeMap<u64, PeerConnectionState>,
     paths: BTreeMap<u64, RegularPath>,
+    live_session: Option<LiveSessionSlot>,
     terminal: Option<(u64, PeerConnectionState)>,
     exchange: Option<(u64, bool)>,
     last_ack_ms: Option<u64>,
     last_received_ms: Option<u64>,
+    last_rtt_ms: Option<u32>,
+    next_retry_ms: Option<u64>,
     diagnostic_alias: u32,
     diagnostic_rate: BTreeMap<&'static str, (Instant, u32)>,
 }
@@ -257,9 +268,21 @@ struct PeerAttempt {
     peer: DeviceId,
     id: u64,
     started: Instant,
+    reached_live: AtomicBool,
+}
+
+enum LiveExit {
+    Normal,
+    IdleClosed,
+    Superseded,
+    KeepaliveTimeout,
 }
 
 impl PeerAttempt {
+    fn has_reached_live(&self) -> bool {
+        self.reached_live.load(Ordering::Acquire)
+    }
+
     fn update(&self, f: impl FnOnce(&mut PeerStatus) -> bool) {
         let _ = self.permit.if_current(|| {
             let mut peers = self
@@ -304,6 +327,94 @@ impl PeerAttempt {
             s.paths.insert(self.id, path);
             false
         });
+    }
+
+    fn note_rtt(&self, rtt_ms: u32) {
+        self.update(|status| {
+            status.last_rtt_ms = Some(rtt_ms);
+            false
+        });
+    }
+
+    /// 尝试登记为该 peer 唯一的活跃 Live 会话，并执行双端同时建连赢家裁决：
+    /// - `local_id < peer_id` 优先保留出站（`is_initiator == true`）；
+    /// - `local_id > peer_id` 优先保留入站（`is_initiator == false`）；
+    /// - 同方向则保留最新会话并优雅关闭旧会话。
+    ///
+    /// 返回 `Some(cancel_rx)` 表示本会话成为唯一赢家；返回 `None` 表示本会话作为败者立即优雅退出。
+    fn enter_live(&self, is_initiator: bool) -> Result<Option<watch::Receiver<bool>>, SyncError> {
+        let preferred_initiator = self.engine.local_id() < self.peer;
+        let outcome = self.permit.if_current(|| {
+            let mut peers = self
+                .engine
+                .inner
+                .peer_status
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let status = peers.get_mut(&self.peer)?;
+            if !status.active.contains_key(&self.id) {
+                return None;
+            }
+            let previous = status.connection();
+            let path = status.regular_path();
+
+            let winner_rx = if let Some(existing) = status.live_session.as_ref() {
+                let incoming_wins = if existing.is_initiator == is_initiator {
+                    // 同方向：保留较新会话，优雅关闭旧会话
+                    self.id >= existing.attempt_id
+                } else {
+                    // 异方向：按设备 ID 字典序确定性裁决
+                    is_initiator == preferred_initiator
+                };
+
+                if incoming_wins {
+                    if let Some(old) = status.live_session.take() {
+                        let _ = old.cancel_tx.send(true);
+                        status.active.remove(&old.attempt_id);
+                        status.paths.remove(&old.attempt_id);
+                    }
+                    let (cancel_tx, cancel_rx) = watch::channel(false);
+                    status.live_session = Some(LiveSessionSlot {
+                        attempt_id: self.id,
+                        is_initiator,
+                        cancel_tx,
+                    });
+                    status.active.insert(self.id, PeerConnectionState::Live);
+                    status.next_retry_ms = None;
+                    self.reached_live.store(true, Ordering::Release);
+                    Some(cancel_rx)
+                } else {
+                    // 败者会话立即脱离 active，避免污染 terminal / exchange 或触发闪烁
+                    status.active.remove(&self.id);
+                    status.paths.remove(&self.id);
+                    None
+                }
+            } else {
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                status.live_session = Some(LiveSessionSlot {
+                    attempt_id: self.id,
+                    is_initiator,
+                    cancel_tx,
+                });
+                status.active.insert(self.id, PeerConnectionState::Live);
+                status.next_retry_ms = None;
+                self.reached_live.store(true, Ordering::Release);
+                Some(cancel_rx)
+            };
+
+            status.phase_log(previous);
+            self.engine
+                .emit_peer_change(self.peer, previous, status.connection());
+            if path != status.regular_path() {
+                let _ = self
+                    .engine
+                    .inner
+                    .event_tx
+                    .send(SyncEvent::RegularPathChanged);
+            }
+            winner_rx
+        });
+        outcome.ok_or(SyncError::Paused)
     }
 
     fn exchange(&self, success: bool) {
@@ -355,21 +466,108 @@ impl PeerAttempt {
     }
 
     fn finish(&self, phase: PeerConnectionState) {
+        let mut wake_peer = false;
         self.update(|status| {
             status.active.remove(&self.id);
             status.paths.remove(&self.id);
+            if status
+                .live_session
+                .as_ref()
+                .is_some_and(|slot| slot.attempt_id == self.id)
+            {
+                status.live_session = None;
+            }
+            if status.connection() != PeerConnectionState::Live {
+                status.last_rtt_ms = None;
+                wake_peer = true;
+            }
             if status.terminal.is_none_or(|(id, _)| self.id >= id) {
                 status.terminal = Some((self.id, phase));
             }
             false
         });
-        self.engine.inner.wake_notify.notify_waiters();
+        if wake_peer {
+            self.engine.wake_peer(self.peer, false);
+        }
+        self.engine.notify_supervisor();
     }
 }
 
 impl Drop for PeerAttempt {
     fn drop(&mut self) {
         self.finish(PeerConnectionState::Idle);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PeerWakeSignal {
+    wake_seq: u64,
+    reset_seq: u64,
+}
+
+struct PeerWaker {
+    tx: watch::Sender<PeerWakeSignal>,
+}
+
+impl Default for PeerWaker {
+    fn default() -> Self {
+        let (tx, _) = watch::channel(PeerWakeSignal::default());
+        Self { tx }
+    }
+}
+
+impl PeerWaker {
+    fn wake(&self, reset_backoff: bool) {
+        self.tx.send_modify(|sig| {
+            sig.wake_seq = sig.wake_seq.wrapping_add(1);
+            if reset_backoff {
+                sig.reset_seq = sig.reset_seq.wrapping_add(1);
+            }
+        });
+    }
+
+    fn subscribe(&self) -> watch::Receiver<PeerWakeSignal> {
+        self.tx.subscribe()
+    }
+}
+
+struct BlobJobState {
+    job_id: u64,
+    pending_rerun: bool,
+    transport: Arc<dyn Transport>,
+    permit: SyncPermit,
+}
+
+struct BlobJobGuard {
+    engine: SyncEngine,
+    peer: DeviceId,
+    job_id: u64,
+}
+
+impl Drop for BlobJobGuard {
+    fn drop(&mut self) {
+        let mut jobs = self
+            .engine
+            .inner
+            .blob_jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if jobs
+            .get(&self.peer)
+            .is_some_and(|j| j.job_id == self.job_id)
+        {
+            jobs.remove(&self.peer);
+        }
+    }
+}
+
+struct ManagedDialer {
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ManagedDialer {
+    fn drop(&mut self) {
+        self.handle.abort();
     }
 }
 
@@ -380,15 +578,18 @@ struct EngineInner {
     store: Store,
     clock: Arc<Mutex<HlcClock>>,
     config: Arc<RwLock<SyncConfig>>,
+    keepalive_timings: RwLock<(Duration, Duration)>,
     sync_switch: watch::Sender<SyncSwitch>,
     out_of_order: Mutex<BTreeMap<DeviceId, BTreeMap<u64, OpEnvelope>>>,
     local_append_lock: tokio::sync::Mutex<()>,
     peer_status: RwLock<BTreeMap<DeviceId, PeerStatus>>,
+    peer_wakers: Mutex<BTreeMap<DeviceId, Arc<PeerWaker>>>,
     local_op_tx: broadcast::Sender<OpEnvelope>,
     event_tx: broadcast::Sender<SyncEvent>,
     receive_activity: watch::Sender<u64>,
-    wake_notify: Notify,
-    blob_jobs: Mutex<BTreeSet<DeviceId>>,
+    supervisor_wake: watch::Sender<u64>,
+    blob_jobs: Mutex<BTreeMap<DeviceId, BlobJobState>>,
+    next_blob_job_id: AtomicU64,
 }
 
 impl SyncEngine {
@@ -403,6 +604,7 @@ impl SyncEngine {
         let (local_op_tx, _) = broadcast::channel(256);
         let (event_tx, _) = broadcast::channel(256);
         let (receive_activity, _) = watch::channel(0);
+        let (supervisor_wake, _) = watch::channel(0);
         let (sync_switch, _) = watch::channel(SyncSwitch {
             enabled: config.enabled,
             allow_relay: true,
@@ -416,15 +618,18 @@ impl SyncEngine {
                 store,
                 clock,
                 config: Arc::new(RwLock::new(config)),
+                keepalive_timings: RwLock::new((KEEPALIVE_INTERVAL, PING_PONG_TIMEOUT)),
                 sync_switch,
                 out_of_order: Mutex::new(BTreeMap::new()),
                 local_append_lock: tokio::sync::Mutex::new(()),
                 peer_status: RwLock::new(BTreeMap::new()),
+                peer_wakers: Mutex::new(BTreeMap::new()),
                 local_op_tx,
                 event_tx,
                 receive_activity,
-                wake_notify: Notify::new(),
-                blob_jobs: Mutex::new(BTreeSet::new()),
+                supervisor_wake,
+                blob_jobs: Mutex::new(BTreeMap::new()),
+                next_blob_job_id: AtomicU64::new(1),
             }),
         }
     }
@@ -488,6 +693,9 @@ impl SyncEngine {
                     let previous = status.connection();
                     status.active.clear();
                     status.paths.clear();
+                    status.live_session = None;
+                    status.last_rtt_ms = None;
+                    status.next_retry_ms = None;
                     status.terminal = None;
                     self.emit_peer_change(peer, previous, status.connection());
                 }
@@ -495,7 +703,7 @@ impl SyncEngine {
             });
         }
         drop(guard);
-        self.inner.wake_notify.notify_waiters();
+        self.notify_supervisor();
     }
 
     pub fn subscribe_sync_switch(&self) -> watch::Receiver<SyncSwitch> {
@@ -522,7 +730,217 @@ impl SyncEngine {
 
     /// 立即唤醒退避中的后台连接任务（例如局域网 mDNS 发现了对端或刚完成配对）。
     pub fn notify_peer_discovered(&self) {
-        self.inner.wake_notify.notify_waiters();
+        self.reconnect_all();
+    }
+
+    /// 单独唤醒某台受信任设备的拨号任务并清零其退避状态。
+    pub fn reconnect_peer(&self, peer: DeviceId) {
+        self.set_peer_next_retry(peer, None);
+        self.wake_peer(peer, true);
+        self.notify_supervisor();
+    }
+
+    /// 唤醒全部受信任设备的拨号任务并清零退避状态。
+    pub fn reconnect_all(&self) {
+        {
+            let mut peers = self
+                .inner
+                .peer_status
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for status in peers.values_mut() {
+                status.next_retry_ms = None;
+            }
+        }
+        let wakers: Vec<Arc<PeerWaker>> = {
+            let guard = self
+                .inner
+                .peer_wakers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.values().cloned().collect()
+        };
+        for waker in wakers {
+            waker.wake(true);
+        }
+        self.notify_supervisor();
+    }
+
+    /// 返回该对端最近一次心跳 `Ping`/`Pong` 测得的往返延迟（毫秒）。
+    pub fn peer_rtt_ms(&self, peer: DeviceId) -> Option<u32> {
+        self.inner
+            .peer_status
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&peer)
+            .and_then(|status| status.last_rtt_ms)
+    }
+
+    /// 返回该对端在 `Backoff` 期间的下一次重试 Unix 毫秒时间戳。
+    pub fn peer_next_retry_ms(&self, peer: DeviceId) -> Option<u64> {
+        self.inner
+            .peer_status
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&peer)
+            .and_then(|status| status.next_retry_ms)
+    }
+
+    /// 覆盖心跳间隔与超时阈值（生产环境保持默认 30s / 10s，仅用于确定性测试缩短等待窗口）。
+    #[doc(hidden)]
+    pub fn set_keepalive_timings(&self, interval: Duration, timeout: Duration) {
+        let mut guard = self
+            .inner
+            .keepalive_timings
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = (interval, timeout);
+    }
+
+    /// 检查某对端是否已记录指定类型的诊断事件（供确定性测试断言）。
+    #[doc(hidden)]
+    pub fn has_peer_diagnostic(&self, peer: DeviceId, kind: &str) -> bool {
+        self.inner
+            .peer_status
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&peer)
+            .is_some_and(|status| status.diagnostic_rate.contains_key(kind))
+    }
+
+    /// 返回某对端当前活跃 Live 会话数量与唯一主会话的发起方向（供确定性测试断言）。
+    #[doc(hidden)]
+    pub fn active_live_session_summary(&self, peer: DeviceId) -> (usize, Option<bool>) {
+        self.inner
+            .peer_status
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&peer)
+            .map_or((0, None), |status| {
+                let live_count = status
+                    .active
+                    .values()
+                    .filter(|phase| **phase == PeerConnectionState::Live)
+                    .count();
+                let is_initiator = status.live_session.as_ref().map(|slot| slot.is_initiator);
+                (live_count, is_initiator)
+            })
+    }
+
+    fn keepalive_timings(&self) -> (Duration, Duration) {
+        *self
+            .inner
+            .keepalive_timings
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn notify_supervisor(&self) {
+        self.inner
+            .supervisor_wake
+            .send_modify(|seq| *seq = seq.wrapping_add(1));
+    }
+
+    fn peer_waker(&self, peer: DeviceId) -> Arc<PeerWaker> {
+        let mut guard = self
+            .inner
+            .peer_wakers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .entry(peer)
+            .or_insert_with(|| Arc::new(PeerWaker::default()))
+            .clone()
+    }
+
+    fn wake_peer(&self, peer: DeviceId, reset_backoff: bool) {
+        let waker = self.peer_waker(peer);
+        waker.wake(reset_backoff);
+    }
+
+    fn wake_non_live_peers_reset(&self) {
+        let live_peers: BTreeSet<DeviceId> = {
+            let peers = self
+                .inner
+                .peer_status
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            peers
+                .iter()
+                .filter(|(_, status)| status.connection() == PeerConnectionState::Live)
+                .map(|(&peer, _)| peer)
+                .collect()
+        };
+        let wakers: Vec<Arc<PeerWaker>> = {
+            let guard = self
+                .inner
+                .peer_wakers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .iter()
+                .filter(|(peer, _)| !live_peers.contains(peer))
+                .map(|(_, waker)| Arc::clone(waker))
+                .collect()
+        };
+        for waker in wakers {
+            waker.wake(true);
+        }
+    }
+
+    fn is_peer_live(&self, peer: DeviceId) -> bool {
+        self.inner
+            .peer_status
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&peer)
+            .is_some_and(|status| status.connection() == PeerConnectionState::Live)
+    }
+
+    fn set_peer_next_retry(&self, peer: DeviceId, next_retry_ms: Option<u64>) {
+        let mut peers = self
+            .inner
+            .peer_status
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(status) = peers.get_mut(&peer) {
+            status.next_retry_ms = next_retry_ms;
+        } else if next_retry_ms.is_some() {
+            peers.insert(
+                peer,
+                PeerStatus {
+                    next_retry_ms,
+                    diagnostic_alias: rand::random(),
+                    ..PeerStatus::default()
+                },
+            );
+        }
+    }
+
+    fn cancel_peer_live_session(&self, peer: DeviceId) {
+        let mut peers = self
+            .inner
+            .peer_status
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(status) = peers.get_mut(&peer) {
+            let previous = status.connection();
+            let path = status.regular_path();
+            if let Some(slot) = status.live_session.take() {
+                let _ = slot.cancel_tx.send(true);
+                status.active.remove(&slot.attempt_id);
+                status.paths.remove(&slot.attempt_id);
+            }
+            status.next_retry_ms = None;
+            if status.connection() != PeerConnectionState::Live {
+                status.last_rtt_ms = None;
+            }
+            status.phase_log(previous);
+            self.emit_peer_change(peer, previous, status.connection());
+            if path != status.regular_path() {
+                let _ = self.inner.event_tx.send(SyncEvent::RegularPathChanged);
+            }
+        }
     }
 
     /// 返回当前所有对端的连接状态快照。
@@ -633,6 +1051,7 @@ impl SyncEngine {
                     peer,
                     id,
                     started: Instant::now(),
+                    reached_live: AtomicBool::new(false),
                 }
             })
             .ok_or(SyncError::Paused)
@@ -898,29 +1317,76 @@ impl SyncEngine {
         peer: DeviceId,
         permit: SyncPermit,
     ) {
-        if !self
-            .inner
-            .blob_jobs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(peer)
-        {
-            return;
-        }
-        let engine = self.clone();
-        tokio::spawn(async move {
-            let _ = permit
-                .run(tokio::time::timeout(
-                    BACKGROUND_BLOB_BUDGET,
-                    engine.fetch_missing_blobs_from(&transport, peer),
-                ))
-                .await;
-            engine
+        let job_id = {
+            let mut jobs = self
                 .inner
                 .blob_jobs
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&peer);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(job) = jobs.get_mut(&peer) {
+                job.pending_rerun = true;
+                job.transport = transport;
+                job.permit = permit;
+                return;
+            }
+            let job_id = self.inner.next_blob_job_id.fetch_add(1, Ordering::Relaxed);
+            jobs.insert(
+                peer,
+                BlobJobState {
+                    job_id,
+                    pending_rerun: false,
+                    transport: Arc::clone(&transport),
+                    permit: permit.clone(),
+                },
+            );
+            job_id
+        };
+
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let _guard = BlobJobGuard {
+                engine: engine.clone(),
+                peer,
+                job_id,
+            };
+            let mut cur_transport = transport;
+            let mut cur_permit = permit;
+
+            loop {
+                let _ = cur_permit
+                    .run(tokio::time::timeout(
+                        BACKGROUND_BLOB_BUDGET,
+                        engine.fetch_missing_blobs_from(&cur_transport, peer),
+                    ))
+                    .await;
+
+                let next = {
+                    let mut jobs = engine
+                        .inner
+                        .blob_jobs
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(job) = jobs.get_mut(&peer)
+                        && job.job_id == job_id
+                        && job.pending_rerun
+                    {
+                        job.pending_rerun = false;
+                        Some((Arc::clone(&job.transport), job.permit.clone()))
+                    } else {
+                        if jobs.get(&peer).is_some_and(|j| j.job_id == job_id) {
+                            jobs.remove(&peer);
+                        }
+                        None
+                    }
+                };
+                match next {
+                    Some((tr, pm)) if pm.is_current() => {
+                        cur_transport = tr;
+                        cur_permit = pm;
+                    }
+                    Some(_) | None => break,
+                }
+            }
         });
     }
 
@@ -950,8 +1416,15 @@ impl SyncEngine {
                     return Err(SyncError::UntrustedDevice(peer));
                 }
                 let attempt = self.begin_attempt(permit, peer, PeerConnectionState::Handshaking)?;
-                self.run_live_attempt(session, transport, is_initiator, &attempt)
-                    .await
+                match self
+                    .run_live_attempt(session, transport, is_initiator, &attempt)
+                    .await?
+                {
+                    LiveExit::KeepaliveTimeout => Err(SyncError::Transport(TransportError::Io(
+                        "keepalive timeout".to_owned(),
+                    ))),
+                    LiveExit::Normal | LiveExit::IdleClosed | LiveExit::Superseded => Ok(()),
+                }
             })
             .await?
     }
@@ -962,16 +1435,25 @@ impl SyncEngine {
         transport: Arc<dyn Transport>,
         is_initiator: bool,
         attempt: &PeerAttempt,
-    ) -> Result<(), SyncError> {
+    ) -> Result<LiveExit, SyncError> {
         let result = self
             .handle_active_session(session, transport, is_initiator, attempt)
             .await;
-        if result
-            .as_ref()
-            .is_err_and(|err| !matches!(err, SyncError::UntrustedDevice(_)))
-        {
-            attempt.exchange(false);
-            attempt.finish(PeerConnectionState::Backoff);
+        match &result {
+            Ok(LiveExit::Superseded) => {
+                // 败者会话已在赢家裁决时脱离 active，不触发 exchange(false) 或 Backoff
+            }
+            Ok(LiveExit::KeepaliveTimeout) => {
+                attempt.finish(PeerConnectionState::Backoff);
+                // 无论超时发生在出站还是入站会话，都立刻唤醒独立拨号任务并重置退避
+                self.wake_peer(attempt.peer, true);
+            }
+            Ok(LiveExit::Normal | LiveExit::IdleClosed) => {}
+            Err(err) if !matches!(err, SyncError::UntrustedDevice(_)) => {
+                attempt.exchange(false);
+                attempt.finish(PeerConnectionState::Backoff);
+            }
+            Err(_) => {}
         }
         result
     }
@@ -997,7 +1479,7 @@ impl SyncEngine {
         transport: Arc<dyn Transport>,
         is_initiator: bool,
         attempt: &PeerAttempt,
-    ) -> Result<(), SyncError> {
+    ) -> Result<LiveExit, SyncError> {
         let peer = session.peer_id();
         if !self.is_peer_trusted(peer).await? {
             return Err(SyncError::UntrustedDevice(peer));
@@ -1015,18 +1497,97 @@ impl SyncEngine {
         if let Some(rx) = path_rx.as_mut() {
             attempt.path(*rx.borrow_and_update());
         }
-        attempt.phase(PeerConnectionState::Live);
+        let Some(mut cancel_rx) = attempt.enter_live(is_initiator)? else {
+            return Ok(LiveExit::Superseded);
+        };
         if receives_images {
             self.queue_missing_blobs(transport.clone(), peer, attempt.permit.clone());
         }
         let mut local_rx = self.inner.local_op_tx.subscribe();
-        let mut ping_interval = tokio::time::interval(KEEPALIVE_INTERVAL);
+        let (keepalive_interval, ping_pong_timeout) = self.keepalive_timings();
+        let mut ping_interval = tokio::time::interval(keepalive_interval);
+        ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ping_interval.tick().await;
+        let mut pending_ping_sent: Option<Instant> = None;
+        let ping_deadline = tokio::time::sleep(ping_pong_timeout);
+        tokio::pin!(ping_deadline);
         let idle_deadline = tokio::time::sleep(LIVE_IDLE_TIMEOUT);
         tokio::pin!(idle_deadline);
 
         loop {
             tokio::select! {
+                biased;
+                changed = cancel_rx.changed() => {
+                    if !attempt.permit.is_current() {
+                        return Err(SyncError::Paused);
+                    }
+                    if changed.is_err() || *cancel_rx.borrow_and_update() {
+                        return Ok(LiveExit::Superseded);
+                    }
+                }
+                incoming = session.recv() => {
+                    let Some(msg) = incoming? else {
+                        return Ok(LiveExit::Normal);
+                    };
+                    idle_deadline.as_mut().reset(tokio::time::Instant::now() + LIVE_IDLE_TIMEOUT);
+                    match msg {
+                        SyncMsg::Push { op } => {
+                            // 收到合法业务帧同样证明链路存活，避免忙传输期间误判心跳超时
+                            pending_ping_sent = None;
+                            if self.peer_allows_recv(peer).await? {
+                                if let Err(err) = self.apply_received_clip_or_meta(attempt, op).await {
+                                    let _ = err;
+                                    self.log_peer_diagnostic(peer, "content_rejected");
+                                }
+                                self.queue_missing_blobs(
+                                    transport.clone(),
+                                    peer,
+                                    attempt.permit.clone(),
+                                );
+                            }
+                        }
+                        SyncMsg::Ops { ops, .. } => {
+                            pending_ping_sent = None;
+                            if self.peer_allows_recv(peer).await? {
+                                for op in ops {
+                                    if let Err(err) = self.apply_received_clip_or_meta(attempt, op).await {
+                                        let _ = err;
+                                        self.log_peer_diagnostic(peer, "content_rejected");
+                                    }
+                                }
+                                let vv = VersionVector::from_map(self.inner.store.version_vector().await?);
+                                session.send(SyncMsg::Ack { vv }).await?;
+                                self.queue_missing_blobs(
+                                    transport.clone(),
+                                    peer,
+                                    attempt.permit.clone(),
+                                );
+                            }
+                        }
+                        SyncMsg::Ack { vv } => {
+                            pending_ping_sent = None;
+                            if self.peer_allows_send(peer).await? {
+                                self.send_missing_ops(&mut *session, peer, &vv).await?;
+                            }
+                        }
+                        SyncMsg::Ping => {
+                            pending_ping_sent = None;
+                            session.send(SyncMsg::Pong).await?;
+                        }
+                        SyncMsg::Pong => {
+                            if let Some(sent_at) = pending_ping_sent.take() {
+                                let rtt_ms =
+                                    sent_at.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                                attempt.note_rtt(rtt_ms);
+                            }
+                        }
+                        SyncMsg::Hello { .. } => {}
+                    }
+                }
+                _ = &mut ping_deadline, if pending_ping_sent.is_some() => {
+                    self.log_peer_diagnostic(peer, "keepalive_timeout");
+                    return Ok(LiveExit::KeepaliveTimeout);
+                }
                 path = async {
                     let Some(rx) = path_rx.as_mut() else { return std::future::pending().await; };
                     if rx.changed().await.is_err() { return None; }
@@ -1036,11 +1597,15 @@ impl SyncEngine {
                     if path.is_none() { path_rx = None; }
                 }
                 _ = &mut idle_deadline => {
-                    self.log_peer_diagnostic(peer,"session_idle_close");
-                    return Ok(());
+                    self.log_peer_diagnostic(peer, "session_idle_close");
+                    return Ok(LiveExit::IdleClosed);
                 }
-                _ = ping_interval.tick() => {
+                _ = ping_interval.tick(), if pending_ping_sent.is_none() => {
                     session.send(SyncMsg::Ping).await?;
+                    pending_ping_sent = Some(Instant::now());
+                    ping_deadline
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + ping_pong_timeout);
                 }
                 local = local_rx.recv() => {
                     match local {
@@ -1058,52 +1623,13 @@ impl SyncEngine {
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
-                incoming = session.recv() => {
-                    let Some(msg) = incoming? else {
-                        return Ok(());
-                    };
-                    idle_deadline.as_mut().reset(tokio::time::Instant::now() + LIVE_IDLE_TIMEOUT);
-                    match msg {
-                        SyncMsg::Push { op } => {
-                            if self.peer_allows_recv(peer).await? {
-                                if let Err(err) = self.apply_received_clip_or_meta(attempt,op).await {
-                                    let _ = err;
-                                    self.log_peer_diagnostic(peer,"content_rejected");
-                                }
-                                let _ = self.fetch_missing_blobs_from(&transport, peer).await;
-                            }
-                        }
-                        SyncMsg::Ops { ops, .. } => {
-                            if self.peer_allows_recv(peer).await? {
-                                for op in ops {
-                                    if let Err(err) = self.apply_received_clip_or_meta(attempt,op).await {
-                                        let _ = err;
-                                        self.log_peer_diagnostic(peer,"content_rejected");
-                                    }
-                                }
-                                let vv = VersionVector::from_map(self.inner.store.version_vector().await?);
-                                session.send(SyncMsg::Ack { vv }).await?;
-                                let _ = self.fetch_missing_blobs_from(&transport, peer).await;
-                            }
-                        }
-                        SyncMsg::Ack { vv } => {
-                            if self.peer_allows_send(peer).await? {
-                                self.send_missing_ops(&mut *session, peer, &vv).await?;
-                            }
-                        }
-                        SyncMsg::Ping => {
-                            session.send(SyncMsg::Pong).await?;
-                        }
-                        SyncMsg::Pong | SyncMsg::Hello { .. } => {}
-                    }
-                }
             }
         }
 
-        Ok(())
+        Ok(LiveExit::Normal)
     }
 
-    /// 启动后台常驻同步任务：接收远端入站会话，并对已信任设备维护退避重连循环。
+    /// 启动后台常驻同步任务：接收远端入站会话，并由轻量监督任务为每台已信任设备维护独立拨号任务与独立退避。
     pub fn spawn_background(
         self,
         transport: Arc<dyn Transport>,
@@ -1140,106 +1666,93 @@ impl SyncEngine {
             }
         });
 
-        let dial_engine = self;
-        let dial_task = tokio::spawn(async move {
-            let mut backoff_secs = BACKOFF_INITIAL_SECS;
-            let mut local_rx = dial_engine.inner.local_op_tx.subscribe();
+        let supervisor_engine = self;
+        let supervisor_task = tokio::spawn(async move {
+            let mut dialers: BTreeMap<DeviceId, ManagedDialer> = BTreeMap::new();
+            let mut wake_rx = supervisor_engine.inner.supervisor_wake.subscribe();
+            let mut event_rx = supervisor_engine.inner.event_tx.subscribe();
 
             loop {
                 if !transport_permit.is_current() {
                     break;
                 }
+                // 先记录当前唤醒版本，再查库，杜绝查库期间丢失唤醒信号
+                let _ = wake_rx.borrow_and_update();
 
-                let devices = dial_engine
+                let devices = supervisor_engine
                     .inner
                     .store
                     .list_devices()
                     .await
                     .unwrap_or_default();
-                let mut any_attempted = false;
-                let mut any_succeeded = false;
+                let local_id = supervisor_engine.local_id();
+                let eligible: BTreeSet<DeviceId> = devices
+                    .into_iter()
+                    .filter(|dev| {
+                        dev.trusted && dev.sync_mode != SyncMode::Off && dev.device_id != local_id
+                    })
+                    .map(|dev| dev.device_id)
+                    .collect();
 
-                for dev in devices {
-                    if !dev.trusted
-                        || dev.sync_mode == SyncMode::Off
-                        || dev.device_id == dial_engine.local_id()
-                    {
-                        continue;
-                    }
-                    let current_state = dial_engine
-                        .peer_states()
-                        .get(&dev.device_id)
-                        .copied()
-                        .unwrap_or(PeerConnectionState::Idle);
-                    if current_state == PeerConnectionState::Live {
-                        continue;
-                    }
+                // 清理已被移除或切为 SyncMode::Off 的设备拨号任务与活跃会话
+                let to_remove: Vec<DeviceId> = dialers
+                    .keys()
+                    .copied()
+                    .filter(|peer| !eligible.contains(peer))
+                    .collect();
+                for peer in to_remove {
+                    dialers.remove(&peer);
+                    supervisor_engine
+                        .inner
+                        .peer_wakers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&peer);
+                    supervisor_engine.cancel_peer_live_session(peer);
+                }
 
-                    let permit = transport_permit.clone();
-                    if !permit.is_current() {
-                        break;
-                    }
-                    let Ok(attempt) = dial_engine.begin_attempt(
-                        &permit,
-                        dev.device_id,
-                        PeerConnectionState::Connecting,
-                    ) else {
-                        break;
-                    };
-                    any_attempted = true;
-                    match permit.run(transport.connect(dev.device_id)).await {
-                        Ok(Ok(session)) => {
-                            any_succeeded = true;
-                            let eng = dial_engine.clone();
-                            let tr = Arc::clone(&transport);
-                            tokio::spawn(async move {
-                                let peer = session.peer_id();
-                                if let Ok(Err(err)) = permit
-                                    .run(eng.run_live_attempt(session, tr, true, &attempt))
-                                    .await
-                                {
-                                    let _ = err;
-                                    eng.log_peer_diagnostic(peer, "session_ended");
-                                }
-                            });
-                        }
-                        Ok(Err(err)) => {
-                            let _ = err;
-                            dial_engine.log_peer_diagnostic(dev.device_id, "dial_failed");
-                            attempt.exchange(false);
-                            attempt.finish(PeerConnectionState::Backoff);
-                        }
-                        Err(_) => break,
+                // 为新增（或已退出）的受信任设备拉起独立拨号任务
+                for peer in eligible {
+                    let needs_spawn = dialers
+                        .get(&peer)
+                        .is_none_or(|managed| managed.handle.is_finished());
+                    if needs_spawn {
+                        let waker = supervisor_engine.peer_waker(peer);
+                        let eng = supervisor_engine.clone();
+                        let tr = Arc::clone(&transport);
+                        let permit = transport_permit.clone();
+                        let handle = tokio::spawn(async move {
+                            run_peer_dialer(eng, tr, permit, peer, waker).await;
+                        });
+                        dialers.insert(peer, ManagedDialer { handle });
                     }
                 }
 
-                if any_attempted {
-                    if any_succeeded {
-                        backoff_secs = BACKOFF_INITIAL_SECS;
-                    } else {
-                        backoff_secs = (backoff_secs * 2).min(BACKOFF_MAX_SECS);
-                    }
+                // 纯事件驱动等待设备列表变化或唤醒信号，保持 0% 空闲 CPU
+                loop {
                     tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
-                        _ = dial_engine.inner.wake_notify.notified() => {
-                            backoff_secs = BACKOFF_INITIAL_SECS;
+                        biased;
+                        _ = transport_permit.cancelled() => return,
+                        res = wake_rx.changed() => {
+                            if res.is_err() {
+                                return;
+                            }
+                            break;
                         }
-                        _ = local_rx.recv() => {
-                            backoff_secs = BACKOFF_INITIAL_SECS;
+                        ev = event_rx.recv() => {
+                            match ev {
+                                Ok(SyncEvent::DeviceListChanged)
+                                | Err(broadcast::error::RecvError::Lagged(_)) => break,
+                                Ok(_) => {}
+                                Err(broadcast::error::RecvError::Closed) => return,
+                            }
                         }
-                    }
-                } else {
-                    // 无待连接设备或所有已信任设备均已在线时纯事件驱动等待，保持 0% 空闲 CPU
-                    backoff_secs = BACKOFF_INITIAL_SECS;
-                    tokio::select! {
-                        _ = dial_engine.inner.wake_notify.notified() => {}
-                        _ = local_rx.recv() => {}
                     }
                 }
             }
         });
 
-        vec![accept_task, dial_task]
+        vec![accept_task, supervisor_task]
     }
 
     /// 供 `sync_once_with_peer` 对应的响应端单轮处理（主要供确定性测试使用）。
@@ -1587,7 +2100,8 @@ impl SyncEngine {
             .append_local_op(origin, hlc, encoded)
             .await?;
         let _ = self.inner.local_op_tx.send(env.clone());
-        self.inner.wake_notify.notify_waiters();
+        self.wake_non_live_peers_reset();
+        self.notify_supervisor();
         Ok(env)
     }
 
@@ -1759,7 +2273,7 @@ impl SyncEngine {
             AppliedRemoteOp::MetaApplied { won: false, .. } => {}
             AppliedRemoteOp::DeviceAdded(_) | AppliedRemoteOp::DeviceRemoved(_) => {
                 let _ = self.inner.event_tx.send(SyncEvent::DeviceListChanged);
-                self.inner.wake_notify.notify_waiters();
+                self.notify_supervisor();
             }
         }
 
@@ -1843,6 +2357,183 @@ impl SyncEngine {
             .tick(now_ms)
             .map_err(|e| SyncError::Clock(e.to_string()))
     }
+}
+
+async fn run_peer_dialer(
+    engine: SyncEngine,
+    transport: Arc<dyn Transport>,
+    permit: SyncPermit,
+    peer: DeviceId,
+    waker: Arc<PeerWaker>,
+) {
+    enum DialOutcome {
+        Cancelled,
+        CleanExit { idle_closed: bool },
+        KeepaliveTimeout,
+        Failed { reached_live: bool },
+    }
+
+    let mut backoff_idx: usize = 0;
+    let mut wake_rx = waker.subscribe();
+
+    loop {
+        if !permit.is_current() {
+            break;
+        }
+
+        // 先刷新已观察到的唤醒版本再检查 Live 状态，防止 Live 在检查间隙退出导致丢失唤醒
+        let before_check = *wake_rx.borrow_and_update();
+        if engine.is_peer_live(peer) {
+            backoff_idx = 0;
+            engine.set_peer_next_retry(peer, None);
+            tokio::select! {
+                biased;
+                _ = permit.cancelled() => break,
+                res = wake_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                    if wake_rx.borrow_and_update().reset_seq != before_check.reset_seq {
+                        backoff_idx = 0;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let allowed = match engine.inner.store.get_device(peer).await {
+            Ok(Some(dev)) => dev.trusted && dev.sync_mode != SyncMode::Off,
+            _ => false,
+        };
+        if !allowed {
+            break;
+        }
+
+        engine.set_peer_next_retry(peer, None);
+        let before_dial = *wake_rx.borrow_and_update();
+
+        let Ok(attempt) = engine.begin_attempt(&permit, peer, PeerConnectionState::Connecting)
+        else {
+            break;
+        };
+
+        let outcome = match permit.run(transport.connect(peer)).await {
+            Ok(Ok(session)) => {
+                match permit
+                    .run(engine.run_live_attempt(session, Arc::clone(&transport), true, &attempt))
+                    .await
+                {
+                    Ok(Ok(LiveExit::Normal)) => DialOutcome::CleanExit { idle_closed: false },
+                    Ok(Ok(LiveExit::IdleClosed)) => DialOutcome::CleanExit { idle_closed: true },
+                    Ok(Ok(LiveExit::Superseded)) => DialOutcome::CleanExit { idle_closed: false },
+                    Ok(Ok(LiveExit::KeepaliveTimeout)) => DialOutcome::KeepaliveTimeout,
+                    Ok(Err(err)) => {
+                        let _ = err;
+                        engine.log_peer_diagnostic(peer, "session_ended");
+                        DialOutcome::Failed {
+                            reached_live: attempt.has_reached_live(),
+                        }
+                    }
+                    Err(_) => DialOutcome::Cancelled,
+                }
+            }
+            Ok(Err(err)) => {
+                let _ = err;
+                engine.log_peer_diagnostic(peer, "dial_failed");
+                attempt.exchange(false);
+                attempt.finish(PeerConnectionState::Backoff);
+                DialOutcome::Failed {
+                    reached_live: false,
+                }
+            }
+            Err(_) => DialOutcome::Cancelled,
+        };
+
+        drop(attempt);
+
+        match outcome {
+            DialOutcome::Cancelled => break,
+            DialOutcome::KeepaliveTimeout => {
+                // 心跳超时后重置为初始退避并立刻重连一次
+                backoff_idx = 0;
+                engine.set_peer_next_retry(peer, None);
+                continue;
+            }
+            DialOutcome::CleanExit { idle_closed } => {
+                backoff_idx = 0;
+                engine.set_peer_next_retry(peer, None);
+                let before_wait = *wake_rx.borrow_and_update();
+                if engine.is_peer_live(peer) || idle_closed {
+                    tokio::select! {
+                        biased;
+                        _ = permit.cancelled() => break,
+                        res = wake_rx.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
+                            if wake_rx.borrow_and_update().reset_seq != before_wait.reset_seq {
+                                backoff_idx = 0;
+                            }
+                        }
+                    }
+                } else {
+                    let wait_secs = BACKOFF_SCHEDULE_SECS[0];
+                    let wait = Duration::from_secs(wait_secs);
+                    let retry_at = current_unix_ms().saturating_add(wait_secs * 1_000);
+                    engine.set_peer_next_retry(peer, Some(retry_at));
+                    tokio::select! {
+                        biased;
+                        _ = permit.cancelled() => break,
+                        res = wake_rx.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
+                            let _ = wake_rx.borrow_and_update();
+                        }
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                    engine.set_peer_next_retry(peer, None);
+                }
+            }
+            DialOutcome::Failed { reached_live } => {
+                if engine.is_peer_live(peer) {
+                    backoff_idx = 0;
+                    engine.set_peer_next_retry(peer, None);
+                    continue;
+                }
+                if reached_live {
+                    backoff_idx = 0;
+                }
+                let after_dial = *wake_rx.borrow_and_update();
+                if after_dial.reset_seq != before_dial.reset_seq {
+                    backoff_idx = 0;
+                    engine.set_peer_next_retry(peer, None);
+                    continue;
+                }
+                let wait_secs = BACKOFF_SCHEDULE_SECS[backoff_idx];
+                backoff_idx = (backoff_idx + 1).min(BACKOFF_SCHEDULE_SECS.len() - 1);
+                let wait = Duration::from_secs(wait_secs);
+                let retry_at = current_unix_ms().saturating_add(wait_secs * 1_000);
+                engine.set_peer_next_retry(peer, Some(retry_at));
+                tokio::select! {
+                    biased;
+                    _ = permit.cancelled() => break,
+                    res = wake_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        if wake_rx.borrow_and_update().reset_seq != after_dial.reset_seq {
+                            backoff_idx = 0;
+                        }
+                    }
+                    _ = tokio::time::sleep(wait) => {}
+                }
+                engine.set_peer_next_retry(peer, None);
+            }
+        }
+    }
+
+    engine.set_peer_next_retry(peer, None);
 }
 
 fn current_unix_ms() -> u64 {
