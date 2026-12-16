@@ -1,9 +1,12 @@
 #![allow(clippy::unwrap_used)]
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use iroh::endpoint::presets;
+use iroh::{Endpoint, RelayMode};
 use orava_core::{CaptureContext, CaptureOutcome, ContentHash, Format, HlcClock, RawClip, prepare};
-use orava_net::{BlobReaderFn, IrohTransport};
+use orava_net::{BLOB_ALPN, BlobReaderFn, IrohTransport};
 use orava_store::{INLINE_THRESHOLD_BYTES, PageQuery, Store, SyncMode};
 use orava_sync::{DeviceIdentity, GroupKey, PairingInvite, SyncConfig, SyncEngine, Transport};
 use tempfile::tempdir;
@@ -195,4 +198,89 @@ async fn two_iroh_nodes_pair_and_sync_clips_and_blobs_over_quic() {
 
     tr_a.close().await;
     tr_b.close().await;
+}
+
+#[tokio::test]
+async fn large_blob_survives_slow_reader_and_exits_promptly_on_normal_fetch() {
+    let payload = vec![0x5Au8; 2 * 1024 * 1024];
+    let expected_hash = ContentHash::compute(&payload);
+    let shared_payload = Arc::new(payload);
+
+    let id_a = DeviceIdentity::generate();
+    let id_b = DeviceIdentity::generate();
+
+    let payload_for_reader = Arc::clone(&shared_payload);
+    let blob_reader: BlobReaderFn = Arc::new(move |_peer, hash| {
+        let data = Arc::clone(&payload_for_reader);
+        Box::pin(async move {
+            if hash == expected_hash {
+                Some((*data).clone())
+            } else {
+                None
+            }
+        })
+    });
+
+    let tr_a = IrohTransport::bind(id_a.secret_bytes(), false, blob_reader)
+        .await
+        .unwrap();
+    let tr_b = IrohTransport::bind(
+        id_b.secret_bytes(),
+        false,
+        Arc::new(|_, _| Box::pin(async { None })),
+    )
+    .await
+    .unwrap();
+    tr_b.remember_peer_addr(tr_a.endpoint_addr());
+
+    // 1. 模拟跨网慢读：接收端在读取 2MB Blob 前停顿超过旧的 2s 刷盘超时，
+    //    验证发送端不会在 2s 提前断连，最终能完整收到并通过 blake3 校验。
+    let slow_client = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await
+        .unwrap();
+    let conn = slow_client
+        .connect(tr_a.endpoint_addr(), BLOB_ALPN)
+        .await
+        .unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(expected_hash.as_bytes()).await.unwrap();
+    send.finish().unwrap();
+
+    let mut status = [0u8; 1];
+    recv.read_exact(&mut status).await.unwrap();
+    assert_eq!(status[0], 1);
+
+    let mut len_buf = [0u8; 4];
+    recv.read_exact(&mut len_buf).await.unwrap();
+    let frame_len = u32::from_be_bytes(len_buf) as usize;
+    assert_eq!(frame_len, shared_payload.len());
+
+    // 故意慢读超过 2.5 秒，超过旧的 2 秒刷盘超时
+    tokio::time::sleep(Duration::from_millis(2600)).await;
+
+    let mut received = vec![0u8; frame_len];
+    recv.read_exact(&mut received).await.unwrap();
+    assert_eq!(ContentHash::compute(&received), expected_hash);
+    assert_eq!(received.len(), shared_payload.len());
+    conn.close(0_u32.into(), b"blob_received");
+    slow_client.close().await;
+
+    // 2. 验证正常 fetch_blob 读完后立刻优雅关闭，服务端不会等满 60 秒才退出
+    let started = Instant::now();
+    let fetched = tr_b
+        .fetch_blob(id_a.device_id(), expected_hash)
+        .await
+        .unwrap();
+    assert_eq!(fetched.len(), shared_payload.len());
+    assert_eq!(ContentHash::compute(&fetched), expected_hash);
+
+    tr_a.close().await;
+    tr_b.close().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "normal blob fetch and transport close took {:?}, expected prompt exit well under 60s",
+        started.elapsed()
+    );
 }

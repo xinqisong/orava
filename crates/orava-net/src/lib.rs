@@ -41,6 +41,8 @@ pub const BLOB_ALPN: &[u8] = b"orava-blob/1";
 /// 一次性邀请码 / 二维码配对 ALPN。
 pub const PAIR_ALPN: &[u8] = b"orava-pair/1";
 const PATH_PROBE_ALPN: &[u8] = b"orava-path-probe/1";
+const CONTROL_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+const BLOB_FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RelaySelection {
@@ -968,6 +970,7 @@ impl Transport for IrohTransport {
                     "blob blake3 mismatch: expected {hash}, got {actual}"
                 )));
             }
+            conn.close(0_u32.into(), b"blob_received");
             Ok(bytes)
         }))
     }
@@ -1169,19 +1172,43 @@ async fn handle_inbound_blob(conn: Connection, peer_id: DeviceId, blob_reader: B
         return;
     }
     let hash = ContentHash::from_bytes(hash_buf);
-    if let Some(bytes) = blob_reader(peer_id, hash).await {
-        if send.write_all(&[1u8]).await.is_ok() {
-            let _ = write_raw_frame(&mut send, &bytes, MAX_BLOB_FRAME_BYTES).await;
+    let blob_size = if let Some(bytes) = blob_reader(peer_id, hash).await {
+        let len = bytes.len();
+        if send.write_all(&[1u8]).await.is_ok()
+            && let Err(err) = write_raw_frame(&mut send, &bytes, MAX_BLOB_FRAME_BYTES).await
+        {
+            tracing::debug!(size = len, error = %err, "failed to write inbound blob frame");
         }
+        Some(len)
     } else {
         let _ = send.write_all(&[0u8]).await;
+        None
+    };
+    if let Err(status) = finish_and_flush_within(&mut send, BLOB_FLUSH_TIMEOUT).await {
+        tracing::debug!(
+            size = blob_size.unwrap_or(0),
+            status,
+            "inbound blob flush ended abnormally"
+        );
     }
-    finish_and_flush(&mut send).await;
 }
 
 async fn finish_and_flush(send: &mut SendStream) {
-    let _ = send.finish();
-    let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+    let _ = finish_and_flush_within(send, CONTROL_FLUSH_TIMEOUT).await;
+}
+
+async fn finish_and_flush_within(
+    send: &mut SendStream,
+    timeout: Duration,
+) -> Result<(), &'static str> {
+    if send.finish().is_err() {
+        return Err("finish_failed");
+    }
+    match tokio::time::timeout(timeout, send.stopped()).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(_)) => Err("stream_stopped_err"),
+        Err(_) => Err("flush_timeout"),
+    }
 }
 
 async fn handle_inbound_pairing(
