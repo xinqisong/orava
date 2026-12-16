@@ -193,6 +193,17 @@ enum WriteCmd {
         now_ms: u64,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
+    UpdateDeviceKnownAddrs {
+        device_id: DeviceId,
+        direct_addrs: Vec<String>,
+        relay_url: Option<String>,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    SetDeviceManualAddrs {
+        device_id: DeviceId,
+        manual_addrs: Vec<String>,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
 }
 
 struct StoreInner {
@@ -656,6 +667,36 @@ impl Store {
             .await
     }
 
+    /// 持久化对端最近探测到的直连地址与中继 URL（`relay_url = None` 时保留原有中继 URL，传 `Some("")` 视为清除）。
+    pub async fn update_device_known_addrs(
+        &self,
+        device_id: DeviceId,
+        direct_addrs: Vec<String>,
+        relay_url: Option<String>,
+    ) -> Result<(), StoreError> {
+        self.send_write(|reply| WriteCmd::UpdateDeviceKnownAddrs {
+            device_id,
+            direct_addrs,
+            relay_url,
+            reply,
+        })
+        .await
+    }
+
+    /// 设置用户为指定设备手填的固定直连地址（去重、去空白并最多保留 8 条）。
+    pub async fn set_device_manual_addrs(
+        &self,
+        device_id: DeviceId,
+        manual_addrs: Vec<String>,
+    ) -> Result<(), StoreError> {
+        self.send_write(|reply| WriteCmd::SetDeviceManualAddrs {
+            device_id,
+            manual_addrs,
+            reply,
+        })
+        .await
+    }
+
     async fn send_write<T>(
         &self,
         make_cmd: impl FnOnce(oneshot::Sender<Result<T, StoreError>>) -> WriteCmd,
@@ -770,6 +811,30 @@ fn run_writer_loop(mut conn: Connection, blobs_dir: PathBuf, rx: mpsc::Receiver<
             }
             WriteCmd::TouchDeviceSeen { id, now_ms, reply } => {
                 let _ = reply.send(sync::exec_touch_device_seen(&conn, id, now_ms));
+            }
+            WriteCmd::UpdateDeviceKnownAddrs {
+                device_id,
+                direct_addrs,
+                relay_url,
+                reply,
+            } => {
+                let _ = reply.send(sync::exec_update_device_known_addrs(
+                    &conn,
+                    device_id,
+                    &direct_addrs,
+                    relay_url.as_deref(),
+                ));
+            }
+            WriteCmd::SetDeviceManualAddrs {
+                device_id,
+                manual_addrs,
+                reply,
+            } => {
+                let _ = reply.send(sync::exec_set_device_manual_addrs(
+                    &conn,
+                    device_id,
+                    &manual_addrs,
+                ));
             }
         }
     }

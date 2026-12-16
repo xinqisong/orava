@@ -725,6 +725,9 @@ impl SyncEngine {
                 added_by: Some(self.local_id()),
                 added_hlc: Some(hlc),
                 last_seen_ms: Some(now_ms),
+                last_direct_addrs: Vec::new(),
+                last_relay_url: None,
+                manual_direct_addrs: Vec::new(),
             })
             .await?;
 
@@ -1701,6 +1704,9 @@ impl SyncEngine {
                     added_by: Some(*signer),
                     added_hlc: Some(env.hlc),
                     last_seen_ms: Some(now_ms),
+                    last_direct_addrs: Vec::new(),
+                    last_relay_url: None,
+                    manual_direct_addrs: Vec::new(),
                 },
             },
             Op::DeviceRemoved { device_id, .. } => RemoteOpMutation::DeviceRemoved {

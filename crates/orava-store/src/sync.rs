@@ -57,6 +57,9 @@ impl FromStr for SyncMode {
     }
 }
 
+/// 单台设备最多持久化的直连地址条数（自动探测与用户手填各自上限）。
+const MAX_DEVICE_ADDRS: usize = 8;
+
 /// 持久化在 `devices` 表中的设备记录。
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DeviceRecord {
@@ -68,6 +71,12 @@ pub struct DeviceRecord {
     pub added_by: Option<DeviceId>,
     pub added_hlc: Option<Hlc>,
     pub last_seen_ms: Option<u64>,
+    #[serde(default)]
+    pub last_direct_addrs: Vec<String>,
+    #[serde(default)]
+    pub last_relay_url: Option<String>,
+    #[serde(default)]
+    pub manual_direct_addrs: Vec<String>,
 }
 
 /// `oplog` 表中的单条持久化操作日志。
@@ -493,9 +502,16 @@ pub(crate) fn exec_upsert_device(
 }
 
 fn upsert_device_in_tx(conn: &Connection, device: &DeviceRecord) -> Result<(), StoreError> {
+    let last_direct_json = encode_addr_list(&device.last_direct_addrs)?;
+    let last_relay = normalize_relay_url(device.last_relay_url.as_deref());
+    let manual_direct_json = encode_addr_list(&device.manual_direct_addrs)?;
+
     conn.execute(
-        "INSERT INTO devices (device_id, name, platform, trusted, sync_mode, added_by, added_hlc, last_seen)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        "INSERT INTO devices (
+            device_id, name, platform, trusted, sync_mode, added_by, added_hlc, last_seen,
+            last_direct_addrs, last_relay_url, manual_direct_addrs
+         )
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT(device_id) DO UPDATE SET
            name = excluded.name,
            platform = excluded.platform,
@@ -503,7 +519,22 @@ fn upsert_device_in_tx(conn: &Connection, device: &DeviceRecord) -> Result<(), S
            sync_mode = excluded.sync_mode,
            added_by = COALESCE(excluded.added_by, devices.added_by),
            added_hlc = COALESCE(excluded.added_hlc, devices.added_hlc),
-           last_seen = COALESCE(excluded.last_seen, devices.last_seen)",
+           last_seen = COALESCE(excluded.last_seen, devices.last_seen),
+           last_direct_addrs = CASE
+             WHEN devices.last_direct_addrs IS NULL
+               OR TRIM(devices.last_direct_addrs) = ''
+               OR TRIM(devices.last_direct_addrs) = '[]'
+             THEN excluded.last_direct_addrs
+             ELSE devices.last_direct_addrs
+           END,
+           last_relay_url = COALESCE(NULLIF(TRIM(devices.last_relay_url), ''), excluded.last_relay_url),
+           manual_direct_addrs = CASE
+             WHEN devices.manual_direct_addrs IS NULL
+               OR TRIM(devices.manual_direct_addrs) = ''
+               OR TRIM(devices.manual_direct_addrs) = '[]'
+             THEN excluded.manual_direct_addrs
+             ELSE devices.manual_direct_addrs
+           END",
         params![
             device.device_id.as_bytes().as_slice(),
             device.name,
@@ -515,8 +546,53 @@ fn upsert_device_in_tx(conn: &Connection, device: &DeviceRecord) -> Result<(), S
             device
                 .last_seen_ms
                 .map(|ms| i64::try_from(ms).unwrap_or(i64::MAX)),
+            last_direct_json,
+            last_relay,
+            manual_direct_json,
         ],
     )?;
+    Ok(())
+}
+
+pub(crate) fn exec_update_device_known_addrs(
+    conn: &Connection,
+    device_id: DeviceId,
+    direct_addrs: &[String],
+    relay_url: Option<&str>,
+) -> Result<(), StoreError> {
+    let direct_json = encode_addr_list(direct_addrs)?;
+    let affected = match relay_url {
+        Some(raw) => {
+            let normalized = normalize_relay_url(Some(raw));
+            conn.execute(
+                "UPDATE devices SET last_direct_addrs = ?1, last_relay_url = ?2 WHERE device_id = ?3",
+                params![direct_json, normalized, device_id.as_bytes().as_slice()],
+            )?
+        }
+        None => conn.execute(
+            "UPDATE devices SET last_direct_addrs = ?1 WHERE device_id = ?2",
+            params![direct_json, device_id.as_bytes().as_slice()],
+        )?,
+    };
+    if affected == 0 {
+        return Err(StoreError::NotFound);
+    }
+    Ok(())
+}
+
+pub(crate) fn exec_set_device_manual_addrs(
+    conn: &Connection,
+    device_id: DeviceId,
+    manual_addrs: &[String],
+) -> Result<(), StoreError> {
+    let manual_json = encode_addr_list(manual_addrs)?;
+    let affected = conn.execute(
+        "UPDATE devices SET manual_direct_addrs = ?1 WHERE device_id = ?2",
+        params![manual_json, device_id.as_bytes().as_slice()],
+    )?;
+    if affected == 0 {
+        return Err(StoreError::NotFound);
+    }
     Ok(())
 }
 
@@ -625,7 +701,8 @@ pub(crate) fn query_ops_since(
 
 pub(crate) fn query_list_devices(conn: &Connection) -> Result<Vec<DeviceRecord>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT device_id, name, platform, trusted, sync_mode, added_by, added_hlc, last_seen
+        "SELECT device_id, name, platform, trusted, sync_mode, added_by, added_hlc, last_seen,
+                last_direct_addrs, last_relay_url, manual_direct_addrs
          FROM devices
          ORDER BY trusted DESC, last_seen DESC",
     )?;
@@ -642,7 +719,8 @@ pub(crate) fn query_get_device(
     id: DeviceId,
 ) -> Result<Option<DeviceRecord>, StoreError> {
     conn.query_row(
-        "SELECT device_id, name, platform, trusted, sync_mode, added_by, added_hlc, last_seen
+        "SELECT device_id, name, platform, trusted, sync_mode, added_by, added_hlc, last_seen,
+                last_direct_addrs, last_relay_url, manual_direct_addrs
          FROM devices WHERE device_id = ?1",
         params![id.as_bytes().as_slice()],
         row_to_device,
@@ -678,6 +756,9 @@ fn row_to_device(row: &Row<'_>) -> rusqlite::Result<DeviceRecord> {
     let added_by_raw: Option<Vec<u8>> = row.get(5)?;
     let added_hlc_raw: Option<i64> = row.get(6)?;
     let last_seen_raw: Option<i64> = row.get(7)?;
+    let last_direct_raw: Option<String> = row.get(8)?;
+    let last_relay_raw: Option<String> = row.get(9)?;
+    let manual_direct_raw: Option<String> = row.get(10)?;
 
     let device_id = parse_device_id(&id_raw).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Blob, Box::new(e))
@@ -712,7 +793,54 @@ fn row_to_device(row: &Row<'_>) -> rusqlite::Result<DeviceRecord> {
         added_by,
         added_hlc,
         last_seen_ms: last_seen_raw.and_then(|v| u64::try_from(v).ok()),
+        last_direct_addrs: parse_addr_list(last_direct_raw.as_deref(), "last_direct_addrs"),
+        last_relay_url: normalize_relay_url(last_relay_raw.as_deref()),
+        manual_direct_addrs: parse_addr_list(manual_direct_raw.as_deref(), "manual_direct_addrs"),
     })
+}
+
+fn normalize_addr_list(addrs: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(addrs.len().min(MAX_DEVICE_ADDRS));
+    for raw in addrs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || out.iter().any(|existing: &String| existing == trimmed) {
+            continue;
+        }
+        out.push(trimmed.to_owned());
+        if out.len() >= MAX_DEVICE_ADDRS {
+            break;
+        }
+    }
+    out
+}
+
+fn encode_addr_list(addrs: &[String]) -> Result<String, StoreError> {
+    let normalized = normalize_addr_list(addrs);
+    serde_json::to_string(&normalized)
+        .map_err(|e| StoreError::Corrupted(format!("failed to encode device address list: {e}")))
+}
+
+fn parse_addr_list(raw: Option<&str>, column: &'static str) -> Vec<String> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    match serde_json::from_str::<Vec<String>>(text) {
+        Ok(list) => normalize_addr_list(&list),
+        Err(err) => {
+            tracing::warn!(
+                column,
+                error = %err,
+                "failed to parse persisted device endpoint list; falling back to empty"
+            );
+            Vec::new()
+        }
+    }
+}
+
+fn normalize_relay_url(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 fn parse_device_id(raw: &[u8]) -> Result<DeviceId, StoreError> {

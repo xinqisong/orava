@@ -2,8 +2,10 @@ use std::collections::BTreeMap;
 
 use orava_core::{ClipId, ContentHash, DeviceId, Hlc, Kind};
 use orava_store::{
-    AppliedRemoteOp, DeviceRecord, PageQuery, RemoteFormat, RemoteOpMutation, Store, SyncMode,
+    AppliedRemoteOp, DeviceRecord, PageQuery, RemoteFormat, RemoteOpMutation, Store, StoreError,
+    SyncMode,
 };
+use rusqlite::{Connection, params};
 use tempfile::tempdir;
 
 #[tokio::test]
@@ -165,6 +167,9 @@ async fn store_sync_oplog_version_vector_and_idempotent_remote_apply() {
             added_by: Some(dev_a),
             added_hlc: Some(Hlc::new(1_000, 0).unwrap()),
             last_seen_ms: Some(5_000),
+            last_direct_addrs: Vec::new(),
+            last_relay_url: None,
+            manual_direct_addrs: Vec::new(),
         })
         .await
         .unwrap();
@@ -179,4 +184,307 @@ async fn store_sync_oplog_version_vector_and_idempotent_remote_apply() {
     );
     store.remove_device(dev_b).await.unwrap();
     assert!(!store.get_device(dev_b).await.unwrap().unwrap().trusted);
+}
+
+#[tokio::test]
+async fn migration_v5_to_v6_backfills_default_endpoint_columns() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("orava.db");
+    let legacy_dev = DeviceId::from_bytes([9; 32]);
+
+    // 模拟停留在 v5 schema 的旧库，并提前插入一条设备记录
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let migrations = [
+            include_str!("../migrations/0001_init.sql"),
+            include_str!("../migrations/0002_local_kind.sql"),
+            include_str!("../migrations/0003_sensitive.sql"),
+            include_str!("../migrations/0004_backup_local.sql"),
+            include_str!("../migrations/0005_detach_clip_meta.sql"),
+        ];
+        for (idx, sql) in migrations.iter().enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (idx + 1) as i32)
+                .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO devices (device_id, name, platform, trusted, sync_mode, last_seen)
+             VALUES (?1, 'Legacy PC', 'windows', 1, 'both', 12345)",
+            params![legacy_dev.as_bytes().as_slice()],
+        )
+        .unwrap();
+    }
+
+    // Store::open 应自动执行 v6 迁移，原有设备行默认带上空地址列表和 None 中继
+    let store = Store::open(dir.path()).unwrap();
+    let rec = store.get_device(legacy_dev).await.unwrap().unwrap();
+    assert_eq!(rec.name, "Legacy PC");
+    assert!(rec.last_direct_addrs.is_empty());
+    assert_eq!(rec.last_relay_url, None);
+    assert!(rec.manual_direct_addrs.is_empty());
+
+    let list = store.list_devices().await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0], rec);
+
+    // 确认 user_version 已推进至 6
+    let conn = Connection::open(&db_path).unwrap();
+    let version: i32 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 6);
+}
+
+#[tokio::test]
+async fn device_known_and_manual_addrs_normalize_limit_and_preserve_relay() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let dev_a = DeviceId::from_bytes([11; 32]);
+    let dev_missing = DeviceId::from_bytes([99; 32]);
+
+    // 未登记设备更新地址应返回 NotFound
+    assert!(matches!(
+        store
+            .update_device_known_addrs(dev_missing, vec!["10.0.0.1:4000".to_owned()], None)
+            .await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        store
+            .set_device_manual_addrs(dev_missing, vec!["10.0.0.1:4000".to_owned()])
+            .await,
+        Err(StoreError::NotFound)
+    ));
+
+    store
+        .upsert_device(DeviceRecord {
+            device_id: dev_a,
+            name: "Workstation".to_owned(),
+            platform: "linux".to_owned(),
+            trusted: true,
+            sync_mode: SyncMode::Both,
+            added_by: None,
+            added_hlc: None,
+            last_seen_ms: Some(1_000),
+            last_direct_addrs: Vec::new(),
+            last_relay_url: None,
+            manual_direct_addrs: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    // 1. update_device_known_addrs：去空白、去重、最多保留 8 条，并写入 relay_url
+    let raw_direct = vec![
+        "   ".to_owned(),
+        " 192.168.1.10:5000 ".to_owned(),
+        "192.168.1.10:5000".to_owned(),
+        "192.168.1.11:5000".to_owned(),
+        "192.168.1.12:5000".to_owned(),
+        "192.168.1.13:5000".to_owned(),
+        "192.168.1.14:5000".to_owned(),
+        "192.168.1.15:5000".to_owned(),
+        "192.168.1.16:5000".to_owned(),
+        "192.168.1.17:5000".to_owned(),
+        "192.168.1.18:5000".to_owned(),
+    ];
+    store
+        .update_device_known_addrs(
+            dev_a,
+            raw_direct,
+            Some(" https://relay.example.com ".to_owned()),
+        )
+        .await
+        .unwrap();
+
+    let rec = store.get_device(dev_a).await.unwrap().unwrap();
+    assert_eq!(rec.last_direct_addrs.len(), 8);
+    assert_eq!(
+        rec.last_direct_addrs,
+        vec![
+            "192.168.1.10:5000",
+            "192.168.1.11:5000",
+            "192.168.1.12:5000",
+            "192.168.1.13:5000",
+            "192.168.1.14:5000",
+            "192.168.1.15:5000",
+            "192.168.1.16:5000",
+            "192.168.1.17:5000",
+        ]
+    );
+    assert_eq!(
+        rec.last_relay_url.as_deref(),
+        Some("https://relay.example.com")
+    );
+
+    // 2. relay_url 传 None 时必须保留原有 last_relay_url
+    store
+        .update_device_known_addrs(dev_a, vec!["10.0.0.2:5000".to_owned()], None)
+        .await
+        .unwrap();
+    let rec = store.get_device(dev_a).await.unwrap().unwrap();
+    assert_eq!(rec.last_direct_addrs, vec!["10.0.0.2:5000"]);
+    assert_eq!(
+        rec.last_relay_url.as_deref(),
+        Some("https://relay.example.com")
+    );
+
+    // 3. relay_url 传 Some("") 时清除 last_relay_url
+    store
+        .update_device_known_addrs(dev_a, vec!["10.0.0.2:5000".to_owned()], Some(String::new()))
+        .await
+        .unwrap();
+    let rec = store.get_device(dev_a).await.unwrap().unwrap();
+    assert_eq!(rec.last_relay_url, None);
+
+    // 4. set_device_manual_addrs：去空白、去重、最多 8 条
+    let raw_manual = (1..=10)
+        .map(|i| format!(" 10.1.0.{i}:6000 "))
+        .chain(std::iter::once("10.1.0.1:6000".to_owned()))
+        .chain(std::iter::once("".to_owned()))
+        .collect();
+    store
+        .set_device_manual_addrs(dev_a, raw_manual)
+        .await
+        .unwrap();
+    let rec = store.get_device(dev_a).await.unwrap().unwrap();
+    assert_eq!(rec.manual_direct_addrs.len(), 8);
+    assert_eq!(rec.manual_direct_addrs[0], "10.1.0.1:6000");
+    assert_eq!(rec.manual_direct_addrs[7], "10.1.0.8:6000");
+}
+
+#[tokio::test]
+async fn upsert_and_remote_device_added_do_not_overwrite_persisted_endpoints() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let dev_a = DeviceId::from_bytes([21; 32]);
+    let dev_b = DeviceId::from_bytes([22; 32]);
+
+    store
+        .upsert_device(DeviceRecord {
+            device_id: dev_b,
+            name: "Laptop".to_owned(),
+            platform: "macos".to_owned(),
+            trusted: true,
+            sync_mode: SyncMode::Both,
+            added_by: Some(dev_a),
+            added_hlc: Some(Hlc::new(1_000, 0).unwrap()),
+            last_seen_ms: Some(1_000),
+            last_direct_addrs: Vec::new(),
+            last_relay_url: None,
+            manual_direct_addrs: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    store
+        .update_device_known_addrs(
+            dev_b,
+            vec!["192.168.2.5:7000".to_owned()],
+            Some("https://relay.orava.test".to_owned()),
+        )
+        .await
+        .unwrap();
+    store
+        .set_device_manual_addrs(dev_b, vec!["100.64.0.2:7000".to_owned()])
+        .await
+        .unwrap();
+
+    // 1. 再次 upsert_device（带空地址或不同地址）均不得清空/覆盖已有本地地址
+    store
+        .upsert_device(DeviceRecord {
+            device_id: dev_b,
+            name: "Laptop Renamed".to_owned(),
+            platform: "macos".to_owned(),
+            trusted: true,
+            sync_mode: SyncMode::Send,
+            added_by: Some(dev_a),
+            added_hlc: Some(Hlc::new(2_000, 0).unwrap()),
+            last_seen_ms: Some(2_000),
+            last_direct_addrs: Vec::new(),
+            last_relay_url: None,
+            manual_direct_addrs: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let after_upsert = store.get_device(dev_b).await.unwrap().unwrap();
+    assert_eq!(after_upsert.name, "Laptop Renamed");
+    assert_eq!(after_upsert.sync_mode, SyncMode::Send);
+    assert_eq!(after_upsert.last_direct_addrs, vec!["192.168.2.5:7000"]);
+    assert_eq!(
+        after_upsert.last_relay_url.as_deref(),
+        Some("https://relay.orava.test")
+    );
+    assert_eq!(after_upsert.manual_direct_addrs, vec!["100.64.0.2:7000"]);
+
+    // 2. 应用远端 DeviceAdded Op 也不得清空/覆盖本机已保存地址
+    let applied = store
+        .apply_remote_op(
+            dev_a,
+            1,
+            Hlc::new(3_000, 0).unwrap(),
+            b"device_added_raw".to_vec(),
+            RemoteOpMutation::DeviceAdded {
+                device: DeviceRecord {
+                    device_id: dev_b,
+                    name: "Laptop Remote".to_owned(),
+                    platform: "macos".to_owned(),
+                    trusted: true,
+                    sync_mode: SyncMode::Both,
+                    added_by: Some(dev_a),
+                    added_hlc: Some(Hlc::new(3_000, 0).unwrap()),
+                    last_seen_ms: Some(3_000),
+                    last_direct_addrs: vec!["203.0.113.1:9000".to_owned()],
+                    last_relay_url: Some("https://other.relay.test".to_owned()),
+                    manual_direct_addrs: vec!["203.0.113.2:9000".to_owned()],
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(applied, AppliedRemoteOp::DeviceAdded(id) if id == dev_b));
+
+    let after_remote = store.get_device(dev_b).await.unwrap().unwrap();
+    assert_eq!(after_remote.name, "Laptop Remote");
+    assert_eq!(after_remote.last_direct_addrs, vec!["192.168.2.5:7000"]);
+    assert_eq!(
+        after_remote.last_relay_url.as_deref(),
+        Some("https://relay.orava.test")
+    );
+    assert_eq!(after_remote.manual_direct_addrs, vec!["100.64.0.2:7000"]);
+}
+
+#[tokio::test]
+async fn corrupted_endpoint_json_falls_back_to_empty_vec() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let dev = DeviceId::from_bytes([33; 32]);
+
+    store
+        .upsert_device(DeviceRecord {
+            device_id: dev,
+            name: "BrokenJson".to_owned(),
+            platform: "windows".to_owned(),
+            trusted: true,
+            sync_mode: SyncMode::Both,
+            added_by: None,
+            added_hlc: None,
+            last_seen_ms: None,
+            last_direct_addrs: Vec::new(),
+            last_relay_url: None,
+            manual_direct_addrs: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let conn = Connection::open(dir.path().join("orava.db")).unwrap();
+    conn.execute(
+        "UPDATE devices SET last_direct_addrs = '{not-json', manual_direct_addrs = '123' WHERE device_id = ?1",
+        params![dev.as_bytes().as_slice()],
+    )
+    .unwrap();
+
+    let rec = store.get_device(dev).await.unwrap().unwrap();
+    assert!(rec.last_direct_addrs.is_empty());
+    assert!(rec.manual_direct_addrs.is_empty());
 }
