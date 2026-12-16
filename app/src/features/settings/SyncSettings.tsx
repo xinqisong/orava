@@ -1,6 +1,6 @@
 import { Delete02Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
-import { type KeyboardEvent, useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { GlassButton, GlassCard, GlassSwitch, GlassTabs } from '@/components/glass'
@@ -18,10 +18,11 @@ import {
   type SyncProbeDto,
   type SyncStatusDto_Serialize,
 } from '@/lib/ipc'
+import { isImeComposing } from '@/lib/time'
 import { useSettingsStore } from '@/stores/settings'
 
 interface SyncSettingsProps {
-  onApplySettings: (patch: Partial<AppSettings>) => Promise<void>
+  onApplySettings: (patch: Partial<AppSettings>) => Promise<boolean>
   onFeedback: (feedback: { kind: 'ok' | 'err'; text: string } | null) => void
 }
 
@@ -65,16 +66,44 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
-function isImeComposing(event: KeyboardEvent<HTMLInputElement>): boolean {
-  return event.nativeEvent.isComposing || event.key === 'Process'
+function useSaveFocus(saving: boolean) {
+  const restore = useRef<(() => void) | null>(null)
+  useLayoutEffect(() => {
+    if (saving || !restore.current) return
+    if (document.activeElement === document.body) restore.current()
+    restore.current = null
+  }, [saving])
+
+  return () => {
+    const active = document.activeElement
+    if (!(active instanceof HTMLElement)) return
+    const row = active.closest('.settings-sync-manual-box, .settings-row')
+    if (!row) return
+    // 禁用时玻璃分段控件会换成原生控件，保存后须重新查找选中项。
+    const tabs = active.closest('.lg-tabs')
+    restore.current = () => {
+      const target = tabs
+        ? row.querySelector<HTMLElement>('[aria-checked="true"], [aria-selected="true"]')
+        : active.isConnected && !active.matches(':disabled')
+          ? active
+          : row.querySelector<HTMLElement>('input, [role="switch"]')
+      target?.focus({ preventScroll: true })
+    }
+  }
 }
 
 function isValidCustomRelayUrl(raw: string): boolean {
-  const trimmed = raw.trim()
-  if (!trimmed.startsWith('https://') || trimmed.length > 256) return false
+  if (
+    !raw.startsWith('https://') ||
+    raw.length > 256 ||
+    new TextEncoder().encode(raw).length > 256 ||
+    /[\s\p{Cc}\\"<>^{}|#`]|%(?![\da-fA-F]{2})/u.test(raw)
+  )
+    return false
+  const authority = raw.slice('https://'.length).split(/[/?]/, 1)[0]
+  if (!authority || authority.includes('@')) return false
   try {
-    const parsed = new URL(trimmed)
-    return parsed.protocol === 'https:' && parsed.hostname.length > 0 && !parsed.username
+    return new URL(raw).hostname.length > 0
   } catch {
     return false
   }
@@ -89,6 +118,8 @@ function isValidDirectSocketAddr(raw: string): boolean {
     const host = trimmed.slice(1, closeIdx)
     const portStr = trimmed.slice(closeIdx + 2)
     if (!/^[0-9a-fA-F:]+$/.test(host) || !host.includes(':')) return false
+    const lower = host.toLowerCase()
+    if (lower === '::' || lower === '::1' || lower.startsWith('ff')) return false
     if (!/^\d+$/.test(portStr)) return false
     const port = Number(portStr)
     return Number.isInteger(port) && port >= 1 && port <= 65535
@@ -98,10 +129,21 @@ function isValidDirectSocketAddr(raw: string): boolean {
   const [host, portStr] = parts
   const octets = host.split('.')
   if (octets.length !== 4) return false
+  const nums: number[] = []
   for (const octet of octets) {
     if (!/^\d{1,3}$/.test(octet)) return false
     const value = Number(octet)
     if (value < 0 || value > 255) return false
+    nums.push(value)
+  }
+  const [o0, o1, o2, o3] = nums
+  if (
+    o0 === 127 ||
+    (o0 === 0 && o1 === 0 && o2 === 0 && o3 === 0) ||
+    (o0 >= 224 && o0 <= 239) ||
+    (o0 === 255 && o1 === 255 && o2 === 255 && o3 === 255)
+  ) {
+    return false
   }
   if (!/^\d+$/.test(portStr)) return false
   const port = Number(portStr)
@@ -172,7 +214,8 @@ function currentRoute(dev: SyncDeviceDto_Serialize, service: ServiceState, apply
   }
 }
 
-type ManualAddrFeedback = { kind: 'ok' | 'err'; text: string }
+type ManualAddrFeedback = { kind: 'ok' | 'err'; key: string }
+type RelayTest = { pending: true } | { pending: false; result: RelayTestDto_Serialize }
 
 export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps) {
   const { t, i18n } = useTranslation()
@@ -192,12 +235,18 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
     settings.relayMode ?? (settings.allowRelay === false ? 'disabled' : 'default')
   const savedCustomRelayUrl = settings.customRelayUrl ?? ''
   const savedSyncPortText = settings.syncPort != null ? String(settings.syncPort) : ''
+  const [relayTest, setRelayTest] = useState<RelayTest | null>(null)
+  const relayTesting = relayTest?.pending === true
+  const relayTestResult = relayTest && !relayTest.pending ? relayTest.result : null
+  const [customRelayError, setCustomRelayError] = useState<string | null>(null)
 
   const [relayModeDraft, setRelayModeDraft] = useState<RelayModeSetting>(savedRelayMode)
   const [prevSavedRelayMode, setPrevSavedRelayMode] = useState<RelayModeSetting>(savedRelayMode)
   if (prevSavedRelayMode !== savedRelayMode) {
     setPrevSavedRelayMode(savedRelayMode)
     setRelayModeDraft(savedRelayMode)
+    setRelayTest(null)
+    setCustomRelayError(null)
   }
 
   const [customRelayUrlDraft, setCustomRelayUrlDraft] = useState(savedCustomRelayUrl)
@@ -205,6 +254,8 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
   if (prevSavedCustomRelayUrl !== savedCustomRelayUrl) {
     setPrevSavedCustomRelayUrl(savedCustomRelayUrl)
     setCustomRelayUrlDraft(savedCustomRelayUrl)
+    setRelayTest(null)
+    setCustomRelayError(null)
   }
 
   const [portDraft, setPortDraft] = useState(savedSyncPortText)
@@ -215,9 +266,6 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
   }
 
   const [relaySaving, setRelaySaving] = useState(false)
-  const [relayTesting, setRelayTesting] = useState(false)
-  const [relayTestResult, setRelayTestResult] = useState<RelayTestDto_Serialize | null>(null)
-  const [customRelayError, setCustomRelayError] = useState<string | null>(null)
   const [lanSaving, setLanSaving] = useState(false)
   const [portSaving, setPortSaving] = useState(false)
   const [portError, setPortError] = useState<string | null>(null)
@@ -241,6 +289,9 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
   const relayWrite = useRef(false)
 
   const busy = operation !== null || relaySaving || lanSaving || portSaving
+  const rememberFocus = useSaveFocus(relaySaving || lanSaving || portSaving)
+  const rememberAddressFocus = useSaveFocus(manualAddrSaving !== null)
+  const rememberTestFocus = useSaveFocus(relayTesting)
   const syncEnabled = settings.syncEnabled ?? true
   const networkDisabled = !loaded || !syncEnabled
 
@@ -248,6 +299,7 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
   if (previousSyncEnabled !== syncEnabled) {
     setPreviousSyncEnabled(syncEnabled)
     setManualResult(null)
+    setRelayTest(null)
     if (!syncEnabled) setInviteToken(null)
   }
 
@@ -307,9 +359,17 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
     }
   }, [refreshStatus])
 
-  // 仅当存在处于退避倒计时的设备时才每秒刷新显示，空闲零定时器。
+  const service = serviceState(syncEnabled, status, statusError)
+  // 只为页面正在显示的未来重试时间计时，过期快照不能让计时器常驻。
   const hasActiveBackoff =
-    status?.devices.some((dev) => dev.state === 'backoff' && dev.nextRetryMs != null) ?? false
+    service === null &&
+    status?.devices.some(
+      (dev) =>
+        dev.syncMode !== 'off' &&
+        dev.state === 'backoff' &&
+        dev.nextRetryMs != null &&
+        dev.nextRetryMs > nowMs,
+    )
   useEffect(() => {
     if (!hasActiveBackoff) return
     const timer = setInterval(() => {
@@ -323,56 +383,65 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
   const handleRelayModeChange = (value: string) => {
     const nextMode = RELAY_MODES.find((item) => item.value === value)?.value
     if (!nextMode || relayWrite.current || busy) return
-    setRelayTestResult(null)
+    setRelayTest(null)
     setCustomRelayError(null)
     setRelayModeDraft(nextMode)
-    if (nextMode === 'custom') {
-      // 自建中继需先输入或确认合法 https:// URL 再点「应用」，避免未填 URL 时直接报校验错误。
-      return
-    }
+    if (nextMode === 'custom') return
+    rememberFocus()
     relayWrite.current = true
     setRelaySaving(true)
     setManualResult(null)
     void onApplySettings({
       relayMode: nextMode,
       allowRelay: nextMode !== 'disabled',
-    }).finally(() => {
-      void refreshStatus().finally(() => {
+    })
+      .then((saved) => {
+        if (saved) return refreshStatus()
+        setRelayModeDraft(savedRelayMode)
+      })
+      .finally(() => {
         relayWrite.current = false
         setRelaySaving(false)
       })
-    })
+  }
+
+  const changeRelayUrl = (value: string) => {
+    setCustomRelayUrlDraft(value)
+    setCustomRelayError(null)
+    setRelayTest(null)
   }
 
   const handleTestCustomRelay = () => {
-    const trimmed = customRelayUrlDraft.trim()
-    setRelayTestResult(null)
-    if (!isValidCustomRelayUrl(trimmed)) {
-      setCustomRelayError(t('settings.sync.customRelayInvalid'))
+    if (networkDisabled || busy || relayTesting) return
+    if (!isValidCustomRelayUrl(customRelayUrlDraft)) {
+      setCustomRelayError('customRelayInvalid')
       return
     }
+    rememberTestFocus()
     setCustomRelayError(null)
-    setRelayTesting(true)
+    // 每次测活使用独立对象，改回同一个地址也不能接收旧请求的结果。
+    const request: RelayTest = { pending: true }
+    setRelayTest(request)
     void commands
-      .syncTestRelay(trimmed)
-      .then((res) => {
-        setRelayTestResult(res)
-      })
-      .catch((err: unknown) => {
-        setCustomRelayError(errorMessage(err))
-      })
-      .finally(() => {
-        setRelayTesting(false)
+      .syncTestRelay(customRelayUrlDraft)
+      .catch((): RelayTestDto_Serialize => ({
+        reachable: false,
+        rttMs: null,
+        error: 'relay_unreachable',
+      }))
+      .then((result) => {
+        setRelayTest((current) => (current === request ? { pending: false, result } : current))
       })
   }
 
   const handleApplyCustomRelay = () => {
     if (relayWrite.current || busy) return
-    const trimmed = customRelayUrlDraft.trim()
-    if (!isValidCustomRelayUrl(trimmed)) {
-      setCustomRelayError(t('settings.sync.customRelayInvalid'))
+    setRelayTest(null)
+    if (!isValidCustomRelayUrl(customRelayUrlDraft)) {
+      setCustomRelayError('customRelayInvalid')
       return
     }
+    rememberFocus()
     setCustomRelayError(null)
     relayWrite.current = true
     setRelaySaving(true)
@@ -380,61 +449,56 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
     void onApplySettings({
       relayMode: 'custom',
       allowRelay: true,
-      customRelayUrl: trimmed,
+      customRelayUrl: customRelayUrlDraft,
     })
-      .then(() => {
+      .then((saved) => {
+        if (!saved) {
+          setCustomRelayError('relaySaveError')
+          return
+        }
         onFeedback({ kind: 'ok', text: t('settings.sync.customRelaySaved') })
-      })
-      .catch((err: unknown) => {
-        setCustomRelayError(errorMessage(err))
+        return refreshStatus()
       })
       .finally(() => {
-        void refreshStatus().finally(() => {
-          relayWrite.current = false
-          setRelaySaving(false)
-        })
+        relayWrite.current = false
+        setRelaySaving(false)
       })
   }
 
   const handleLanDiscovery = (lanDiscovery: boolean) => {
     if (busy) return
+    rememberFocus()
     setLanSaving(true)
-    void onApplySettings({ lanDiscovery }).finally(() => {
-      void refreshStatus().finally(() => {
+    void onApplySettings({ lanDiscovery })
+      .then((saved) => saved && refreshStatus())
+      .finally(() => {
         setLanSaving(false)
       })
-    })
   }
 
   const handleSavePort = () => {
     if (busy) return
     const trimmed = portDraft.trim()
-    let nextPort: number | null = null
-    if (trimmed !== '') {
-      if (!/^\d+$/.test(trimmed)) {
-        setPortError(t('settings.sync.syncPortInvalid'))
-        return
-      }
-      const parsed = Number(trimmed)
-      if (!Number.isInteger(parsed) || parsed < 1024 || parsed > 65535) {
-        setPortError(t('settings.sync.syncPortInvalid'))
-        return
-      }
-      nextPort = parsed
+    const nextPort = trimmed === '' ? null : Number(trimmed)
+    if (nextPort !== null && (!/^\d+$/.test(trimmed) || nextPort < 1024 || nextPort > 65535)) {
+      setPortError('syncPortInvalid')
+      return
     }
+    rememberFocus()
     setPortError(null)
     setPortSaving(true)
     void onApplySettings({ syncPort: nextPort })
-      .then(() => {
+      .then((saved) => {
+        if (!saved) {
+          setPortError('saveError')
+          return
+        }
+        setPortDraft(nextPort === null ? '' : String(nextPort))
         onFeedback({ kind: 'ok', text: t('settings.sync.syncPortSaved') })
-      })
-      .catch((err: unknown) => {
-        setPortError(errorMessage(err))
+        return refreshStatus()
       })
       .finally(() => {
-        void refreshStatus().finally(() => {
-          setPortSaving(false)
-        })
+        setPortSaving(false)
       })
   }
 
@@ -508,8 +572,8 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
         onFeedback({ kind: 'ok', text: t('settings.sync.reconnectAllTriggered') })
         return refreshStatus()
       })
-      .catch((err: unknown) => {
-        onFeedback({ kind: 'err', text: errorMessage(err) })
+      .catch(() => {
+        onFeedback({ kind: 'err', text: t('settings.sync.reconnectError') })
       })
       .finally(() => {
         setOperation(null)
@@ -529,8 +593,8 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
         })
         return refreshStatus()
       })
-      .catch((err: unknown) => {
-        onFeedback({ kind: 'err', text: errorMessage(err) })
+      .catch(() => {
+        onFeedback({ kind: 'err', text: t('settings.sync.reconnectError') })
       })
       .finally(() => {
         setReconnectingPeer(null)
@@ -601,78 +665,71 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
       })
   }
 
-  const handleAddManualAddr = (dev: SyncDeviceDto_Serialize) => {
-    if (manualAddrSaving !== null) return
-    const raw = (manualAddrInputs[dev.deviceId] ?? '').trim()
-    if (!isValidDirectSocketAddr(raw)) {
-      setManualAddrFeedback((prev) => ({
-        ...prev,
-        [dev.deviceId]: { kind: 'err', text: t('settings.sync.manualAddrsInvalid') },
-      }))
-      return
-    }
-    const existing = dev.manualDirectAddrs
-    if (existing.includes(raw)) {
-      setManualAddrFeedback((prev) => ({
-        ...prev,
-        [dev.deviceId]: { kind: 'err', text: t('settings.sync.manualAddrsDuplicate') },
-      }))
-      return
-    }
-    if (existing.length >= MAX_MANUAL_DIRECT_ADDRS) {
-      setManualAddrFeedback((prev) => ({
-        ...prev,
-        [dev.deviceId]: { kind: 'err', text: t('settings.sync.manualAddrsLimit') },
-      }))
-      return
-    }
-    setManualAddrSaving(dev.deviceId)
+  const saveManualAddrs = (deviceId: string, addrs: string[], adding: boolean) => {
+    rememberAddressFocus()
+    setManualAddrSaving(deviceId)
+    setManualAddrFeedback((prev) => ({ ...prev, [deviceId]: undefined }))
     void commands
-      .syncSetDeviceManualAddrs(dev.deviceId, [...existing, raw])
-      .then(() => {
-        setManualAddrInputs((prev) => ({ ...prev, [dev.deviceId]: '' }))
+      .syncSetDeviceManualAddrs(deviceId, addrs)
+      .then((normalized) => {
+        // 写命令返回规范化后的完整列表，即使重新读取状态失败也不能继续用旧列表覆盖它。
+        setStatus(
+          (prev) =>
+            prev && {
+              ...prev,
+              devices: prev.devices.map((dev) =>
+                dev.deviceId === deviceId ? { ...dev, manualDirectAddrs: normalized } : dev,
+              ),
+            },
+        )
+        if (adding) setManualAddrInputs((prev) => ({ ...prev, [deviceId]: '' }))
         setManualAddrFeedback((prev) => ({
           ...prev,
-          [dev.deviceId]: { kind: 'ok', text: t('settings.sync.manualAddrsSaved') },
+          [deviceId]: {
+            kind: 'ok',
+            key: adding ? 'manualAddrsSaved' : 'manualAddrsRemoved',
+          },
         }))
         return refreshStatus()
       })
-      .catch((err: unknown) => {
+      .catch(() => {
         setManualAddrFeedback((prev) => ({
           ...prev,
-          [dev.deviceId]: { kind: 'err', text: errorMessage(err) },
+          [deviceId]: { kind: 'err', key: 'manualAddrsSaveError' },
         }))
       })
       .finally(() => {
         setManualAddrSaving(null)
       })
+  }
+
+  const handleAddManualAddr = (dev: SyncDeviceDto_Serialize) => {
+    if (manualAddrSaving !== null) return
+    const raw = (manualAddrInputs[dev.deviceId] ?? '').trim()
+    const existing = dev.manualDirectAddrs
+    const error = !isValidDirectSocketAddr(raw)
+      ? 'manualAddrsInvalid'
+      : existing.includes(raw)
+        ? 'manualAddrsDuplicate'
+        : existing.length >= MAX_MANUAL_DIRECT_ADDRS
+          ? 'manualAddrsLimit'
+          : null
+    if (error) {
+      setManualAddrFeedback((prev) => ({
+        ...prev,
+        [dev.deviceId]: { kind: 'err', key: error },
+      }))
+      return
+    }
+    saveManualAddrs(dev.deviceId, [...existing, raw], true)
   }
 
   const handleRemoveManualAddr = (dev: SyncDeviceDto_Serialize, addrToRemove: string) => {
     if (manualAddrSaving !== null) return
     const nextAddrs = dev.manualDirectAddrs.filter((addr) => addr !== addrToRemove)
-    setManualAddrSaving(dev.deviceId)
-    void commands
-      .syncSetDeviceManualAddrs(dev.deviceId, nextAddrs)
-      .then(() => {
-        setManualAddrFeedback((prev) => ({
-          ...prev,
-          [dev.deviceId]: { kind: 'ok', text: t('settings.sync.manualAddrsRemoved') },
-        }))
-        return refreshStatus()
-      })
-      .catch((err: unknown) => {
-        setManualAddrFeedback((prev) => ({
-          ...prev,
-          [dev.deviceId]: { kind: 'err', text: errorMessage(err) },
-        }))
-      })
-      .finally(() => {
-        setManualAddrSaving(null)
-      })
+    saveManualAddrs(dev.deviceId, nextAddrs, false)
   }
 
-  const service = serviceState(syncEnabled, status, statusError)
   const effectiveRelayMode = status?.effectiveRelayMode ?? null
   const relayReady =
     service === null &&
@@ -763,12 +820,10 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
                     value={customRelayUrlDraft}
                     disabled={!loaded || busy}
                     onChange={(e) => {
-                      setCustomRelayUrlDraft(e.target.value)
-                      setCustomRelayError(null)
-                      setRelayTestResult(null)
+                      changeRelayUrl(e.target.value)
                     }}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter' && !isImeComposing(e)) {
+                      if (e.key === 'Enter' && !isImeComposing(e.nativeEvent)) {
                         e.preventDefault()
                         handleApplyCustomRelay()
                       }
@@ -777,7 +832,9 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
                   <GlassButton
                     size="sm"
                     variant="secondary"
-                    disabled={!loaded || busy || relayTesting || !customRelayUrlDraft.trim()}
+                    disabled={
+                      networkDisabled || busy || relayTesting || !customRelayUrlDraft.trim()
+                    }
                     onClick={handleTestCustomRelay}
                   >
                     {t(
@@ -801,7 +858,7 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
                 <p className="settings-note">{t('settings.sync.customRelayHint')}</p>
                 {customRelayError ? (
                   <p role="alert" className="settings-note settings-error">
-                    {customRelayError}
+                    {t('settings.sync.' + customRelayError)}
                   </p>
                 ) : null}
                 {relayTestResult ? (
@@ -856,7 +913,7 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
             <p className="settings-note">{t('settings.sync.syncPortDesc')}</p>
             {portError ? (
               <p role="alert" className="settings-note settings-error">
-                {portError}
+                {t('settings.sync.' + portError)}
               </p>
             ) : null}
           </div>
@@ -877,7 +934,7 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
                 setPortError(null)
               }}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !isImeComposing(e) && portChanged) {
+                if (e.key === 'Enter' && !isImeComposing(e.nativeEvent) && portChanged) {
                   e.preventDefault()
                   handleSavePort()
                 }
@@ -1043,7 +1100,7 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
             onKeyDown={(e) => {
               if (
                 e.key === 'Enter' &&
-                !isImeComposing(e) &&
+                !isImeComposing(e.nativeEvent) &&
                 !busy &&
                 !networkDisabled &&
                 joinToken.trim()
@@ -1336,7 +1393,11 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
                             )
                           }}
                           onKeyDown={(e) => {
-                            if (e.key === 'Enter' && !isImeComposing(e) && addrInput.trim()) {
+                            if (
+                              e.key === 'Enter' &&
+                              !isImeComposing(e.nativeEvent) &&
+                              addrInput.trim()
+                            ) {
                               e.preventDefault()
                               handleAddManualAddr(dev)
                             }
@@ -1367,7 +1428,7 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
                               : 'settings-sync-success',
                           )}
                         >
-                          {addrFeedback.text}
+                          {t('settings.sync.' + addrFeedback.key)}
                         </p>
                       ) : null}
 

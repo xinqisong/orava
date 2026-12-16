@@ -150,7 +150,9 @@ impl<'de> Deserialize<'de> for AppSettings {
         let value = serde_json::Value::deserialize(deserializer)?;
         let legacy_relay = value.get("relayMode").is_none();
         let legacy_flag_missing = value.get("allowRelay").is_none();
-        let mut settings = AppSettings::deserialize(value).map_err(serde::de::Error::custom)?;
+        let mut settings = AppSettings::deserialize(value)
+            .map_err(|_| serde::de::Error::custom("invalid application settings"))?;
+        settings.sync_port = settings.sync_port.filter(|port| *port != 0);
         if legacy_relay && !settings.allow_relay {
             settings.relay_mode = RelayModeSetting::Disabled;
         } else if legacy_flag_missing {
@@ -211,7 +213,7 @@ impl AppSettings {
                 .clone()
                 .filter(|_| self.relay_mode == RelayModeSetting::Custom),
             lan_discovery: self.lan_discovery,
-            preferred_port: self.sync_port,
+            preferred_port: self.sync_port.filter(|port| *port != 0),
         }
     }
 
@@ -641,6 +643,27 @@ mod tests {
         let stored = serde_json::to_value(loaded).unwrap();
         assert!(stored.get("manualSensitiveEnabled").is_none());
         assert_eq!(stored["allowRelay"], false);
+    }
+
+    #[test]
+    fn sync_port_zero_and_null_select_random_but_missing_keeps_default() {
+        let mut json = serde_json::to_value(AppSettings::default()).unwrap();
+        for port in [serde_json::json!(null), serde_json::json!(0)] {
+            json["syncPort"] = port;
+            let saved: AppSettings = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(saved.to_sync_transport_config().preferred_port, None);
+            assert_eq!(
+                serde_json::to_value(saved).unwrap()["syncPort"],
+                serde_json::Value::Null
+            );
+        }
+        json.as_object_mut().unwrap().remove("syncPort");
+        assert_eq!(
+            serde_json::from_value::<AppSettings>(json)
+                .unwrap()
+                .sync_port,
+            Some(41842)
+        );
     }
 
     #[test]

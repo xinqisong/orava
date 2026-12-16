@@ -6,7 +6,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use orava_core::DeviceId;
-use orava_store::SyncMode;
+use orava_store::{DeviceRecord, SyncMode};
 use orava_sync::{GroupKey, PairingInvite, PeerConnectionState, SyncError, Transport};
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -170,7 +170,7 @@ pub async fn sync_probe_device(
         .store
         .get_device(peer)
         .await
-        .map_err(|e| IpcError::Storage(e.to_string()))?
+        .map_err(sync_storage_error)?
     else {
         return Ok(SyncProbeDto::Undetermined);
     };
@@ -200,6 +200,27 @@ pub async fn sync_probe_device(
     })
 }
 
+fn sync_storage_error<E>(_: E) -> IpcError {
+    IpcError::Storage("sync device operation failed".into())
+}
+
+async fn paired_device(
+    engine: &orava_sync::SyncEngine,
+    peer: DeviceId,
+) -> Result<DeviceRecord, IpcError> {
+    let invalid = || IpcError::InvalidArgument("invalid paired device".into());
+    if peer == engine.local_id() {
+        return Err(invalid());
+    }
+    engine
+        .store()
+        .get_device(peer)
+        .await
+        .map_err(sync_storage_error)?
+        .filter(|d| d.trusted)
+        .ok_or_else(invalid)
+}
+
 fn paused_ipc_error(_: SyncError) -> IpcError {
     IpcError::Platform("synchronization is paused".to_owned())
 }
@@ -218,7 +239,7 @@ pub async fn sync_status(state: State<'_, AppState>) -> Result<SyncStatusDto, Ip
         .store
         .list_devices()
         .await
-        .map_err(|e| IpcError::Storage(e.to_string()))?;
+        .map_err(sync_storage_error)?;
 
     let mut online_count = 0u32;
     let mut devices = Vec::new();
@@ -325,7 +346,7 @@ pub async fn sync_create_invite(state: State<'_, AppState>) -> Result<PairingInv
 
     let token = invite
         .encode_token()
-        .map_err(|e| IpcError::Internal(e.to_string()))?;
+        .map_err(|_| IpcError::Internal("could not encode pairing token".into()))?;
 
     Ok(PairingInviteDto {
         token,
@@ -347,7 +368,7 @@ pub async fn sync_pair_with_token(
         ));
     }
     let invite = PairingInvite::decode_token(&token)
-        .map_err(|e| IpcError::InvalidArgument(e.to_string()))?;
+        .map_err(|_| IpcError::InvalidArgument("invalid pairing token".into()))?;
     if invite.is_expired(current_unix_ms()) {
         return Err(IpcError::InvalidArgument(
             "pairing invite has expired".to_owned(),
@@ -366,7 +387,7 @@ pub async fn sync_pair_with_token(
             let paired = transport
                 .pair_with_invite(&invite, local_info)
                 .await
-                .map_err(|e| IpcError::Platform(e.to_string()))?;
+                .map_err(|_| IpcError::Platform("pairing failed".into()))?;
 
             // 保存邀请方下发的组密钥，但不让旧启用周期在关闭后写入。
             permit
@@ -379,7 +400,7 @@ pub async fn sync_pair_with_token(
                 .engine
                 .record_device_added(inviter.clone(), current_unix_ms())
                 .await
-                .map_err(|e| IpcError::Storage(e.to_string()))?;
+                .map_err(sync_storage_error)?;
             state.sync.engine.notify_peer_discovered();
             Ok::<_, IpcError>(inviter)
         })
@@ -417,11 +438,21 @@ pub async fn sync_set_device_mode(
 ) -> Result<(), IpcError> {
     let peer = DeviceId::from_hex(&device_id)
         .ok_or_else(|| IpcError::InvalidArgument("invalid deviceId".to_owned()))?;
+    let mut updates = state.sync.address_updates.lock().await;
+    let mut device = paired_device(&state.sync.engine, peer).await?;
+    device.sync_mode = mode.into();
     state
         .store
-        .set_device_sync_mode(peer, mode.into())
+        .set_device_sync_mode(peer, device.sync_mode)
         .await
-        .map_err(|e| IpcError::Storage(e.to_string()))?;
+        .map_err(sync_storage_error)?;
+    if device.sync_mode == SyncMode::Off
+        && let Some(pending) = updates.get_mut(&peer)
+    {
+        *pending = Default::default();
+    }
+    state.sync.refresh_peer_addrs(&device);
+    drop(updates);
     state.sync.engine.notify_peer_discovered();
     let _ = app.emit("sync_changed", ());
     Ok(())
@@ -436,12 +467,20 @@ pub async fn sync_remove_device(
 ) -> Result<(), IpcError> {
     let peer = DeviceId::from_hex(&device_id)
         .ok_or_else(|| IpcError::InvalidArgument("invalid deviceId".to_owned()))?;
+    let mut updates = state.sync.address_updates.lock().await;
+    let mut device = paired_device(&state.sync.engine, peer).await?;
     state
         .sync
         .engine
         .record_device_removed(peer, current_unix_ms())
         .await
-        .map_err(|e| IpcError::Storage(e.to_string()))?;
+        .map_err(sync_storage_error)?;
+    device.trusted = false;
+    if let Some(pending) = updates.get_mut(&peer) {
+        *pending = Default::default();
+    }
+    state.sync.refresh_peer_addrs(&device);
+    drop(updates);
     state.sync.replace_group_key(GroupKey::generate());
     let _ = app.emit("sync_changed", ());
     Ok(())
@@ -458,7 +497,7 @@ pub async fn sync_now(state: State<'_, AppState>) -> Result<SyncNowDto, IpcError
                 .store
                 .list_devices()
                 .await
-                .map_err(|e| IpcError::Storage(e.to_string()))?;
+                .map_err(sync_storage_error)?;
             let mut summary = SyncNowDto {
                 attempted: 0,
                 exchanged: 0,
@@ -508,12 +547,18 @@ fn normalize_manual_direct_addrs(addrs: &[String]) -> Result<Vec<String>, IpcErr
         let trimmed = raw.trim();
         let addr = SocketAddr::from_str(trimmed)
             .map_err(|_| IpcError::InvalidArgument("invalid direct socket address".to_owned()))?;
-        if addr.port() == 0 {
+        if !orava_net::usable_direct(&addr) {
             return Err(IpcError::InvalidArgument(
-                "direct socket address port must be greater than 0".to_owned(),
+                "invalid direct socket address".to_owned(),
             ));
         }
-        let canonical = addr.to_string();
+        let canonical = match addr {
+            SocketAddr::V6(v6) if let Some(ip) = v6.ip().to_ipv4_mapped() => {
+                SocketAddr::from((ip, v6.port()))
+            }
+            other => other,
+        }
+        .to_string();
         if seen.insert(canonical.clone()) {
             normalized.push(canonical);
         }
@@ -531,18 +576,17 @@ pub async fn sync_set_device_manual_addrs(
 ) -> Result<Vec<String>, IpcError> {
     let peer = DeviceId::from_hex(&device_id)
         .ok_or_else(|| IpcError::InvalidArgument("invalid deviceId".to_owned()))?;
-    if peer == state.sync.engine.local_id() {
-        return Err(IpcError::InvalidArgument(
-            "cannot configure manual addresses for this device".to_owned(),
-        ));
-    }
     let normalized = normalize_manual_direct_addrs(&addrs)?;
+    let updates = state.sync.address_updates.lock().await;
+    let mut device = paired_device(&state.sync.engine, peer).await?;
     state
         .store
         .set_device_manual_addrs(peer, normalized.clone())
         .await
-        .map_err(|e| IpcError::Storage(e.to_string()))?;
-    state.sync.refresh_peer_addrs(peer).await;
+        .map_err(sync_storage_error)?;
+    device.manual_direct_addrs.clone_from(&normalized);
+    state.sync.refresh_peer_addrs(&device);
+    drop(updates);
     let _ = app.emit("sync_changed", ());
     Ok(normalized)
 }
@@ -554,19 +598,24 @@ pub async fn sync_reconnect_device(
     state: State<'_, AppState>,
     device_id: Option<String>,
 ) -> Result<(), IpcError> {
+    let permit = state.sync.engine.sync_permit().map_err(paused_ipc_error)?;
     match device_id {
         Some(hex) => {
             let peer = DeviceId::from_hex(&hex)
                 .ok_or_else(|| IpcError::InvalidArgument("invalid deviceId".to_owned()))?;
-            if peer == state.sync.engine.local_id() {
-                return Err(IpcError::InvalidArgument(
-                    "cannot reconnect this device to itself".to_owned(),
-                ));
+            let _updates = state.sync.address_updates.lock().await;
+            let device = paired_device(&state.sync.engine, peer).await?;
+            if device.sync_mode == SyncMode::Off {
+                return Err(IpcError::InvalidArgument("device sync is off".into()));
             }
-            state.sync.engine.reconnect_peer(peer);
+            permit
+                .if_current(|| state.sync.engine.reconnect_peer(peer))
+                .ok_or_else(|| paused_ipc_error(SyncError::Paused))?;
         }
         None => {
-            state.sync.engine.reconnect_all();
+            permit
+                .if_current(|| state.sync.engine.reconnect_all())
+                .ok_or_else(|| paused_ipc_error(SyncError::Paused))?;
         }
     }
     let _ = app.emit("sync_changed", ());
@@ -575,14 +624,21 @@ pub async fn sync_reconnect_device(
 
 /// 测试自建中继 URL（仅允许合法 `https://`）的可达性与握手耗时。
 #[tauri::command]
-pub async fn sync_test_relay(url: String) -> Result<RelayTestDto, IpcError> {
-    let trimmed = url.trim();
-    if trimmed.len() > 256 || orava_net::validate_relay_url(trimmed).is_err() {
-        return Err(IpcError::InvalidArgument(
-            "invalid custom relay URL".to_owned(),
-        ));
-    }
-    match orava_net::test_relay_url(trimmed).await {
+pub async fn sync_test_relay(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<RelayTestDto, IpcError> {
+    test_relay(&state.sync.engine, &url).await
+}
+
+async fn test_relay(engine: &orava_sync::SyncEngine, url: &str) -> Result<RelayTestDto, IpcError> {
+    super::settings::validate_custom_relay_url(url)?;
+    let permit = engine.sync_permit().map_err(paused_ipc_error)?;
+    match permit
+        .run(orava_net::test_relay_url(url))
+        .await
+        .map_err(paused_ipc_error)?
+    {
         Ok(rtt_ms) => Ok(RelayTestDto {
             reachable: true,
             rtt_ms: Some(rtt_ms),
@@ -608,17 +664,56 @@ pub async fn sync_test_relay(url: String) -> Result<RelayTestDto, IpcError> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn paused_relay_test_and_private_errors_do_not_disclose_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = orava_sync::SyncEngine::new(
+            orava_sync::DeviceIdentity::generate(),
+            "self",
+            "test",
+            orava_store::Store::open(dir.path()).unwrap(),
+            Arc::default(),
+            orava_sync::SyncConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        let url = "https://relay.example.com/private";
+        assert!(matches!(
+            test_relay(&engine, url).await,
+            Err(IpcError::Platform(_))
+        ));
+        let error = test_relay(&engine, &format!(" {url}")).await.unwrap_err();
+        assert!(matches!(error, IpcError::InvalidArgument(_)));
+        assert!(!error.to_string().contains("private"));
+        assert!(!sync_storage_error(url).to_string().contains("private"));
+        assert!(paired_device(&engine, engine.local_id()).await.is_err());
+        assert!(
+            paired_device(&engine, DeviceId::from_bytes([9; 32]))
+                .await
+                .is_err()
+        );
+    }
+
     #[test]
     fn normalizes_and_validates_manual_direct_addrs() {
         let normalized = normalize_manual_direct_addrs(&[
             " 192.168.1.10:41842 ".to_owned(),
             "192.168.1.10:41842".to_owned(),
-            "[::1]:41842".to_owned(),
+            "[fd00::1]:41842".to_owned(),
+            "[::ffff:192.168.1.10]:41842".to_owned(),
         ])
         .unwrap();
-        assert_eq!(normalized, vec!["192.168.1.10:41842", "[::1]:41842"]);
+        assert_eq!(normalized, vec!["192.168.1.10:41842", "[fd00::1]:41842"]);
+        assert!(normalize_manual_direct_addrs(&[]).unwrap().is_empty());
 
         for invalid in [
+            vec!["[::1]:41842".to_owned()],
+            vec!["[::ffff:127.0.0.1]:41842".to_owned()],
+            vec!["224.0.0.1:41842".to_owned()],
+            vec!["255.255.255.255:41842".to_owned()],
+            vec!["0.0.0.0:41842".to_owned()],
+            vec!["[::]:41842".to_owned()],
             vec!["192.168.1.10:0".to_owned()],
             vec!["192.168.1.10".to_owned()],
             vec!["https://example.com:443".to_owned()],

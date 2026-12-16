@@ -412,7 +412,7 @@ pub(crate) fn exec_apply_remote_op(
             }
         }
         RemoteOpMutation::DeviceAdded { device } => {
-            upsert_device_in_tx(&tx, &device)?;
+            upsert_device_in_tx(&tx, &device, DeviceWrite::Remote)?;
             AppliedRemoteOp::DeviceAdded(device.device_id)
         }
         RemoteOpMutation::DeviceRemoved { device_id } => {
@@ -496,15 +496,32 @@ pub(crate) fn exec_upsert_device(
     device: &DeviceRecord,
 ) -> Result<(), StoreError> {
     let tx = conn.transaction()?;
-    upsert_device_in_tx(&tx, device)?;
+    upsert_device_in_tx(&tx, device, DeviceWrite::Local)?;
     tx.commit()?;
     Ok(())
 }
 
-fn upsert_device_in_tx(conn: &Connection, device: &DeviceRecord) -> Result<(), StoreError> {
-    let last_direct_json = encode_addr_list(&device.last_direct_addrs)?;
-    let last_relay = normalize_relay_url(device.last_relay_url.as_deref());
-    let manual_direct_json = encode_addr_list(&device.manual_direct_addrs)?;
+enum DeviceWrite {
+    Local,
+    Remote,
+}
+
+fn upsert_device_in_tx(
+    conn: &Connection,
+    device: &DeviceRecord,
+    source: DeviceWrite,
+) -> Result<(), StoreError> {
+    // 仅本地首次插入可带地址。已有行的空值也可能是本机主动清除的结果。
+    // 远端成员变更不能覆盖本机选择的同步方向。
+    let (last_direct_json, last_relay, manual_direct_json, mode_on_conflict) = match source {
+        DeviceWrite::Local => (
+            encode_addr_list(&device.last_direct_addrs)?,
+            normalize_relay_url(device.last_relay_url.as_deref()),
+            encode_addr_list(&device.manual_direct_addrs)?,
+            Some(device.sync_mode.as_str()),
+        ),
+        DeviceWrite::Remote => ("[]".to_owned(), None, "[]".to_owned(), None),
+    };
 
     conn.execute(
         "INSERT INTO devices (
@@ -516,25 +533,10 @@ fn upsert_device_in_tx(conn: &Connection, device: &DeviceRecord) -> Result<(), S
            name = excluded.name,
            platform = excluded.platform,
            trusted = excluded.trusted,
-           sync_mode = excluded.sync_mode,
+           sync_mode = COALESCE(?12, devices.sync_mode),
            added_by = COALESCE(excluded.added_by, devices.added_by),
            added_hlc = COALESCE(excluded.added_hlc, devices.added_hlc),
-           last_seen = COALESCE(excluded.last_seen, devices.last_seen),
-           last_direct_addrs = CASE
-             WHEN devices.last_direct_addrs IS NULL
-               OR TRIM(devices.last_direct_addrs) = ''
-               OR TRIM(devices.last_direct_addrs) = '[]'
-             THEN excluded.last_direct_addrs
-             ELSE devices.last_direct_addrs
-           END,
-           last_relay_url = COALESCE(NULLIF(TRIM(devices.last_relay_url), ''), excluded.last_relay_url),
-           manual_direct_addrs = CASE
-             WHEN devices.manual_direct_addrs IS NULL
-               OR TRIM(devices.manual_direct_addrs) = ''
-               OR TRIM(devices.manual_direct_addrs) = '[]'
-             THEN excluded.manual_direct_addrs
-             ELSE devices.manual_direct_addrs
-           END",
+           last_seen = COALESCE(excluded.last_seen, devices.last_seen)",
         params![
             device.device_id.as_bytes().as_slice(),
             device.name,
@@ -549,6 +551,7 @@ fn upsert_device_in_tx(conn: &Connection, device: &DeviceRecord) -> Result<(), S
             last_direct_json,
             last_relay,
             manual_direct_json,
+            mode_on_conflict,
         ],
     )?;
     Ok(())
@@ -731,11 +734,16 @@ pub(crate) fn query_get_device(
 
 pub(crate) fn query_missing_blobs(
     conn: &Connection,
+    after: Option<ContentHash>,
     limit: usize,
 ) -> Result<Vec<(ContentHash, u64)>, StoreError> {
-    let mut stmt =
-        conn.prepare("SELECT hash, size FROM blobs WHERE present = 0 AND refcount > 0 LIMIT ?1")?;
-    let rows = stmt.query_map(params![i64::try_from(limit.max(1)).unwrap_or(64)], |row| {
+    let mut stmt = conn.prepare(
+        "SELECT hash, size FROM blobs WHERE present = 0 AND refcount > 0 AND hash > ?1
+         ORDER BY hash LIMIT ?2",
+    )?;
+    let cursor = after.as_ref().map_or(&[][..], |h| h.as_bytes().as_slice());
+    let limit = i64::try_from(limit.max(1)).unwrap_or(64);
+    let rows = stmt.query_map(params![cursor, limit], |row| {
         Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
     })?;
     let mut out = Vec::new();

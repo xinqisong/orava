@@ -259,7 +259,15 @@ impl Store {
         spawn_read(move || {
             pool.with_conn(|conn| {
                 let snapshot = conn.unchecked_transaction()?;
-                let summary = query_get(&snapshot, &blobs_dir, id, DetailAccess::Preview { show_sensitive: false })?.summary;
+                let summary = query_get(
+                    &snapshot,
+                    &blobs_dir,
+                    id,
+                    DetailAccess::Preview {
+                        show_sensitive: false,
+                    },
+                )?
+                .summary;
                 if summary.sensitive {
                     return Err(StoreError::SensitiveUnavailable);
                 }
@@ -267,7 +275,8 @@ impl Store {
                 snapshot.commit()?;
                 Ok(detail)
             })
-        }).await
+        })
+        .await
     }
 
     /// 打开或初始化数据目录：建目录、启用 WAL、跑迁移、启动唯一写线程与读连接池。
@@ -550,8 +559,18 @@ impl Store {
 
     /// 查询尚未拉取（`present = 0` 且 `refcount > 0`）的 Blob 列表。
     pub async fn missing_blobs(&self, limit: usize) -> Result<Vec<(ContentHash, u64)>, StoreError> {
+        self.missing_blobs_after(None, limit).await
+    }
+
+    /// 按哈希升序翻页，已完成项从结果中消失时不会跳过下一页。
+    pub async fn missing_blobs_after(
+        &self,
+        after: Option<ContentHash>,
+        limit: usize,
+    ) -> Result<Vec<(ContentHash, u64)>, StoreError> {
         let pool = Arc::clone(&self.inner.read_pool);
-        spawn_read(move || pool.with_conn(|conn| sync::query_missing_blobs(conn, limit))).await
+        spawn_read(move || pool.with_conn(|conn| sync::query_missing_blobs(conn, after, limit)))
+            .await
     }
 
     /// 追加一条本机产生的同步 Op 并分配单调递增的 `seq`。

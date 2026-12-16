@@ -42,6 +42,7 @@ pub enum DiagnosticEvent {
     SyncDialFailed,
     SyncSessionEnded,
     SyncSessionIdle,
+    SyncKeepaliveTimeout,
     SyncAttachmentApplied,
     SyncAttachmentFailed,
     SyncProbeReached,
@@ -211,6 +212,7 @@ fn diagnostic_kind(kind: &str) -> Option<DiagnosticEvent> {
         "dial_failed" => E::SyncDialFailed,
         "session_ended" => E::SyncSessionEnded,
         "session_idle_close" => E::SyncSessionIdle,
+        "keepalive_timeout" => E::SyncKeepaliveTimeout,
         "attachment_applied" => E::SyncAttachmentApplied,
         "attachment_failed" => E::SyncAttachmentFailed,
         "probe_reached" => E::SyncProbeReached,
@@ -450,6 +452,21 @@ mod tests {
 #[cfg(test)]
 mod redacted_sync_diagnostic_tests {
     use super::*;
+    #[test]
+    fn keepalive_timeout_exposes_only_safe_diagnostics() {
+        let line = r#"2026-12-16T05:30:02Z INFO orava.sync.diagnostic: sync diagnostic kind="keepalive_timeout" peer_trace=00A19c2D addr=10.1.2.3:4567 relay=https://private.example/token clipboard="do not show""#;
+        let entry = parse_entry(line).unwrap();
+        assert_eq!(
+            serde_json::to_value(&entry.event).unwrap(),
+            "syncKeepaliveTimeout"
+        );
+        assert_eq!(entry.peer_trace.as_deref(), Some("00A19c2D"));
+        let serialized = serde_json::to_string(&entry).unwrap();
+        for secret in ["10.1.2.3", "private.example", "token", "do not show"] {
+            assert!(!serialized.contains(secret));
+        }
+    }
+
     #[test]
     fn retains_only_the_allowlisted_fields_for_scoped_diagnostics() {
         let line = r#"2026-12-16T05:30:02Z INFO orava.sync.diagnostic: sync diagnostic kind="attachment_applied" phase="live" peer_trace=00A19c2D duration_ms=91 coalesced=4 device=123456789abcdef private_path=/anything clipboard="do not show""#;

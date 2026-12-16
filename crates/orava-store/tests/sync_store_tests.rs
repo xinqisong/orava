@@ -446,12 +446,105 @@ async fn upsert_and_remote_device_added_do_not_overwrite_persisted_endpoints() {
 
     let after_remote = store.get_device(dev_b).await.unwrap().unwrap();
     assert_eq!(after_remote.name, "Laptop Remote");
+    assert_eq!(after_remote.sync_mode, SyncMode::Send);
     assert_eq!(after_remote.last_direct_addrs, vec!["192.168.2.5:7000"]);
     assert_eq!(
         after_remote.last_relay_url.as_deref(),
         Some("https://relay.orava.test")
     );
     assert_eq!(after_remote.manual_direct_addrs, vec!["100.64.0.2:7000"]);
+}
+
+fn device_with_endpoints() -> DeviceRecord {
+    DeviceRecord {
+        device_id: DeviceId::from_bytes([42; 32]),
+        name: "Laptop".to_owned(),
+        platform: "linux".to_owned(),
+        trusted: true,
+        sync_mode: SyncMode::Both,
+        added_by: Some(DeviceId::from_bytes([41; 32])),
+        added_hlc: Some(Hlc::new(1_000, 0).unwrap()),
+        last_seen_ms: None,
+        last_direct_addrs: vec!["192.0.2.1:7000".to_owned()],
+        last_relay_url: Some("https://relay.example.com".to_owned()),
+        manual_direct_addrs: vec!["192.0.2.2:7000".to_owned()],
+    }
+}
+
+async fn clear_endpoints(store: &Store, id: DeviceId) {
+    store
+        .update_device_known_addrs(id, vec![], Some(String::new()))
+        .await
+        .unwrap();
+    store.set_device_manual_addrs(id, vec![]).await.unwrap();
+}
+
+async fn assert_no_endpoints(store: &Store, id: DeviceId, name: &str) {
+    let saved = store.get_device(id).await.unwrap().unwrap();
+    assert_eq!(saved.name, name);
+    assert!(saved.last_direct_addrs.is_empty());
+    assert_eq!(saved.last_relay_url, None);
+    assert!(saved.manual_direct_addrs.is_empty());
+}
+
+#[tokio::test]
+async fn stale_upsert_cannot_restore_cleared_endpoints() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let mut device = device_with_endpoints();
+    let id = device.device_id;
+    store.upsert_device(device.clone()).await.unwrap();
+    assert_eq!(store.get_device(id).await.unwrap().unwrap(), device);
+    clear_endpoints(&store, id).await;
+
+    device.name = "Renamed".to_owned();
+    store.upsert_device(device).await.unwrap();
+    assert_no_endpoints(&store, id, "Renamed").await;
+}
+
+async fn check_remote_device_added(local_mode: Option<SyncMode>) {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let mut device = device_with_endpoints();
+    let id = device.device_id;
+    if let Some(mode) = local_mode {
+        store.upsert_device(device.clone()).await.unwrap();
+        store.set_device_sync_mode(id, mode).await.unwrap();
+        clear_endpoints(&store, id).await;
+    }
+    device.name = "Remote".to_owned();
+    let applied = store
+        .apply_remote_op(
+            device.added_by.unwrap(),
+            1,
+            device.added_hlc.unwrap(),
+            b"device_added".to_vec(),
+            RemoteOpMutation::DeviceAdded { device },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(applied, AppliedRemoteOp::DeviceAdded(peer) if peer == id));
+    assert_no_endpoints(&store, id, "Remote").await;
+    assert_eq!(
+        store.get_device(id).await.unwrap().unwrap().sync_mode,
+        local_mode.unwrap_or(SyncMode::Both)
+    );
+}
+
+#[tokio::test]
+async fn remote_device_added_cannot_restore_cleared_endpoints() {
+    check_remote_device_added(Some(SyncMode::Both)).await;
+}
+
+#[tokio::test]
+async fn remote_device_added_preserves_local_sync_mode() {
+    check_remote_device_added(Some(SyncMode::Off)).await;
+    check_remote_device_added(Some(SyncMode::Recv)).await;
+}
+
+#[tokio::test]
+async fn remote_device_added_cannot_seed_endpoints() {
+    check_remote_device_added(None).await;
 }
 
 #[tokio::test]

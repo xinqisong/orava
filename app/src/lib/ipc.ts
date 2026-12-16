@@ -448,6 +448,7 @@ export type DiagnosticEvent =
   | 'syncDialFailed'
   | 'syncSessionEnded'
   | 'syncSessionIdle'
+  | 'syncKeepaliveTimeout'
   | 'syncAttachmentApplied'
   | 'syncAttachmentFailed'
   | 'syncProbeReached'

@@ -75,7 +75,11 @@ pub(crate) async fn update(
         if color_changed && crate::tray::set_color(app, prev.tray_color).await.is_err() {
             tracing::warn!("failed to restore tray color after settings write failed");
         }
-        return Err(error);
+        return Err(match error {
+            IpcError::Storage(_) => IpcError::Storage("failed to save settings".into()),
+            IpcError::Internal(_) => IpcError::Internal("failed to encode settings".into()),
+            other => other,
+        });
     }
 
     {
@@ -106,6 +110,15 @@ pub(crate) async fn update(
     Ok(next)
 }
 
+pub(super) fn validate_custom_relay_url(url: &str) -> Result<(), IpcError> {
+    if url.len() > 256 || orava_net::validate_relay_url(url).is_err() {
+        return Err(IpcError::InvalidArgument(
+            "invalid custom relay URL".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_sync_settings(prev: &AppSettings, next: &mut AppSettings) -> Result<(), IpcError> {
     // The existing frontend can change allowRelay while echoing the previous relayMode.
     if prev.relay_mode == next.relay_mode && prev.allow_relay != next.allow_relay {
@@ -116,24 +129,17 @@ fn validate_sync_settings(prev: &AppSettings, next: &mut AppSettings) -> Result<
         };
     }
     next.allow_relay = next.relay_mode != RelayModeSetting::Disabled;
-    next.custom_relay_url = next
-        .custom_relay_url
-        .take()
-        .map(|url| url.trim().to_owned())
-        .filter(|url| !url.is_empty());
-    if next
-        .custom_relay_url
-        .as_ref()
-        .is_some_and(|url| url.len() > 256 || orava_net::validate_relay_url(url).is_err())
-        || (next.relay_mode == RelayModeSetting::Custom && next.custom_relay_url.is_none())
-    {
+    if let Some(url) = &next.custom_relay_url {
+        validate_custom_relay_url(url)?;
+    } else if next.relay_mode == RelayModeSetting::Custom {
         return Err(IpcError::InvalidArgument(
             "invalid custom relay URL".to_owned(),
         ));
     }
-    if next.sync_port.is_some_and(|port| port != 0 && port < 1024) {
+    next.sync_port = next.sync_port.filter(|port| *port != 0);
+    if next.sync_port.is_some_and(|port| port < 1024) {
         return Err(IpcError::InvalidArgument(
-            "syncPort must be 0 or at least 1024".to_owned(),
+            "syncPort must be null, 0 or at least 1024".to_owned(),
         ));
     }
     Ok(())
@@ -182,7 +188,7 @@ mod tests {
             Err(IpcError::InvalidArgument(_))
         ));
 
-        next.custom_relay_url = Some(" https://relay.example.com ".into());
+        next.custom_relay_url = Some("https://relay.example.com".into());
         next.sync_port = Some(1023);
         assert!(matches!(
             validate_sync_settings(&prev, &mut next),
@@ -191,11 +197,37 @@ mod tests {
 
         next.sync_port = Some(0);
         validate_sync_settings(&prev, &mut next).unwrap();
+        assert_eq!(next.sync_port, None);
         assert_eq!(
             next.custom_relay_url.as_deref(),
             Some("https://relay.example.com")
         );
         assert!(next.allow_relay);
+    }
+
+    #[test]
+    fn validates_original_relay_bytes_before_parsing() {
+        let prev = AppSettings::default();
+        let prefix = "https://relay.example.com/";
+        let exact = format!("{prefix}{}", "a".repeat(256 - prefix.len()));
+        let mut next = AppSettings {
+            relay_mode: RelayModeSetting::Custom,
+            custom_relay_url: Some(exact.clone()),
+            ..prev.clone()
+        };
+        validate_sync_settings(&prev, &mut next).unwrap();
+        for invalid in [
+            format!(" {prefix}"),
+            format!("{prefix}\t"),
+            format!("{exact} "),
+            format!("{prefix}{}", "界".repeat(80)),
+        ] {
+            next.custom_relay_url = Some(invalid);
+            assert!(matches!(
+                validate_sync_settings(&prev, &mut next),
+                Err(IpcError::InvalidArgument(_))
+            ));
+        }
     }
 
     #[test]

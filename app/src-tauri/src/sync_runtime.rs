@@ -1,13 +1,15 @@
 //! 应用层同步运行时：桥接 `orava-sync`、`orava-net`（iroh）、系统钥匙串与前端事件。
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use orava_core::{CaptureContext, ClipboardSink, DeviceId, HlcClock, compute_primary_hash};
 use orava_net::{
     BlobReaderFn, IrohTransport, OnPeerPathLearnedFn, ProbeAuthorizer, RelaySelection,
     TransportOptions,
 };
-use orava_store::{DeviceRecord, Store};
+use orava_store::{DeviceRecord, Store, SyncMode};
 use orava_sync::{
     DeviceIdentity, GroupKey, MetaField, SyncConfig, SyncEngine, SyncEvent, SyncPermit, Transport,
 };
@@ -19,12 +21,15 @@ use crate::state::{
 };
 
 type ActiveTransport = Option<(SyncPermit, Arc<IrohTransport>)>;
+type AddressUpdates = Arc<tokio::sync::Mutex<HashMap<DeviceId, LearnedPath>>>;
+const PATH_WRITE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// 托管同步引擎、iroh P2P 传输与组密钥的共享运行时。
 #[derive(Clone)]
 pub struct SyncRuntime {
     pub engine: SyncEngine,
     transport: Arc<RwLock<ActiveTransport>>,
+    pub(crate) address_updates: AddressUpdates,
     failed_start: Arc<RwLock<Option<SyncPermit>>>,
     pub group_key: Arc<RwLock<GroupKey>>,
     pub is_dev: bool,
@@ -185,8 +190,9 @@ impl SyncRuntime {
             })
         });
         let mut sync_switch = net_engine.subscribe_sync_switch();
+        let address_updates = AddressUpdates::default();
+        let path_writer = Arc::clone(&address_updates);
         tauri::async_runtime::spawn(async move {
-            let path_writer = Arc::new(tokio::sync::Mutex::new(()));
             loop {
                 let enabled = sync_switch.borrow_and_update().enabled;
                 if enabled && let Ok(permit) = net_engine.sync_permit() {
@@ -202,8 +208,14 @@ impl SyncRuntime {
                     let network_engine = net_engine.clone();
                     let peer_permit = permit.clone();
                     let network_permit = permit.clone();
-                    let learned =
-                        path_listener(net_engine.store().clone(), Arc::clone(&path_writer));
+                    path_writer.lock().await.clear();
+                    let learned = path_listener(
+                        net_engine.store().clone(),
+                        Arc::clone(&path_writer),
+                        permit.clone(),
+                        net_engine.local_id(),
+                        PATH_WRITE_INTERVAL,
+                    );
                     let bind = IrohTransport::bind_probing(
                         secret_bytes,
                         relay,
@@ -228,25 +240,38 @@ impl SyncRuntime {
                     );
                     match permit.run(bind).await {
                         Ok(Ok(transport)) => {
+                            // 从读取快照到发布端点，手动更新须在同一把锁内完成落库与刷新。
+                            let updates = path_writer.lock().await;
                             match permit.run(net_engine.store().list_devices()).await {
                                 Ok(Ok(devices)) => {
-                                    for device in devices.iter().filter(|device| device.trusted) {
+                                    for device in devices
+                                        .iter()
+                                        .filter(|d| active_peer(d, net_engine.local_id()))
+                                    {
                                         set_known_addrs(&transport, device);
                                     }
                                 }
-                                Ok(Err(err)) => {
-                                    tracing::warn!(error = %err, "failed to load saved peer addresses")
+                                Ok(Err(_)) => {
+                                    tracing::warn!("failed to load saved peer addresses")
                                 }
                                 Err(_) => {
+                                    drop(updates);
                                     transport.close().await;
                                     continue;
                                 }
                             }
-                            {
+                            let published = {
                                 let mut slot = net_slot
                                     .write()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                *slot = Some((permit.clone(), Arc::clone(&transport)));
+                                permit.if_current(|| {
+                                    *slot = Some((permit.clone(), Arc::clone(&transport)))
+                                })
+                            };
+                            drop(updates);
+                            if published.is_none() {
+                                transport.close().await;
+                                continue;
                             }
                             let dyn_transport: Arc<dyn Transport> = transport.clone();
                             let handles = net_engine
@@ -288,6 +313,7 @@ impl SyncRuntime {
         Self {
             engine,
             transport: transport_slot,
+            address_updates,
             failed_start,
             group_key: group_key_lock,
             is_dev,
@@ -330,16 +356,14 @@ impl SyncRuntime {
             .map_or_else(Vec::new, |transport| transport.local_direct_addrs())
     }
 
-    pub async fn refresh_peer_addrs(&self, peer: DeviceId) {
-        match self.engine.store().get_device(peer).await {
-            Ok(Some(device)) if device.trusted => {
-                if let Some(transport) = self.current_transport() {
-                    set_known_addrs(&transport, &device);
-                    self.engine.reconnect_peer(peer);
-                }
+    pub fn refresh_peer_addrs(&self, device: &DeviceRecord) {
+        if let Some(transport) = self.current_transport() {
+            if active_peer(device, self.engine.local_id()) {
+                set_known_addrs(&transport, device);
+                self.engine.reconnect_peer(device.device_id);
+            } else {
+                transport.set_peer_known_addrs(device.device_id, &[], None);
             }
-            Ok(_) => {}
-            Err(err) => tracing::warn!(error = %err, "failed to refresh saved peer addresses"),
         }
     }
 
@@ -371,6 +395,10 @@ impl SyncRuntime {
     }
 }
 
+fn active_peer(device: &DeviceRecord, local_id: DeviceId) -> bool {
+    device.device_id != local_id && device.trusted && device.sync_mode != SyncMode::Off
+}
+
 fn set_known_addrs(transport: &IrohTransport, device: &DeviceRecord) {
     let mut seen = std::collections::BTreeSet::new();
     let addrs = device
@@ -383,36 +411,208 @@ fn set_known_addrs(transport: &IrohTransport, device: &DeviceRecord) {
     transport.set_peer_known_addrs(device.device_id, &addrs, device.last_relay_url.as_deref());
 }
 
-fn path_listener(store: Store, writer: Arc<tokio::sync::Mutex<()>>) -> OnPeerPathLearnedFn {
-    Arc::new(move |peer, mut direct, relay| {
-        let store = store.clone();
-        let writer = writer.clone();
-        Box::pin(async move {
-            let _writer = writer.lock().await;
-            let device = match store.get_device(peer).await {
-                Ok(Some(device)) if device.trusted => device,
-                Ok(_) => return,
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to read peer before saving path");
-                    return;
-                }
-            };
-            for addr in &device.last_direct_addrs {
-                if !direct.contains(addr) {
-                    direct.push(addr.clone());
+#[derive(Default)]
+pub(crate) struct LearnedPath {
+    direct: Vec<String>,
+    relay: Option<String>,
+}
+
+impl LearnedPath {
+    fn merge(&mut self, direct: Vec<String>, relay: Option<String>) {
+        let mut latest = Vec::new();
+        for addr in direct.into_iter().chain(self.direct.drain(..)) {
+            if !latest.contains(&addr) {
+                latest.push(addr);
+                if latest.len() == 8 {
+                    break;
                 }
             }
-            direct.truncate(8);
-            if direct == device.last_direct_addrs
-                && (relay.is_none() || relay == device.last_relay_url)
+        }
+        self.direct = latest;
+        if relay.is_some() {
+            self.relay = relay;
+        }
+    }
+
+    async fn persist(self, store: &Store, peer: DeviceId, local_id: DeviceId) -> bool {
+        let device = match store.get_device(peer).await {
+            Ok(Some(device)) if active_peer(&device, local_id) => device,
+            Ok(_) => return false,
+            Err(_) => {
+                tracing::warn!("failed to read peer before saving path");
+                return false;
+            }
+        };
+        let mut path = Self {
+            direct: device.last_direct_addrs.clone(),
+            relay: None,
+        };
+        path.merge(self.direct, self.relay);
+        if path.direct == device.last_direct_addrs
+            && (path.relay.is_none() || path.relay == device.last_relay_url)
+        {
+            return true;
+        }
+        if store
+            .update_device_known_addrs(peer, path.direct, path.relay)
+            .await
+            .is_err()
+        {
+            tracing::warn!("failed to persist learned peer path");
+            return false;
+        }
+        true
+    }
+}
+
+fn path_listener(
+    store: Store,
+    writer: AddressUpdates,
+    permit: SyncPermit,
+    local_id: DeviceId,
+    interval: Duration,
+) -> OnPeerPathLearnedFn {
+    Arc::new(move |peer, direct, relay| {
+        let store = store.clone();
+        let writer = writer.clone();
+        let permit = permit.clone();
+        Box::pin(async move {
+            let mut paths = writer.lock().await;
+            if !permit.is_current() || peer == local_id {
+                return;
+            }
+            if let Some(pending) = paths.get_mut(&peer) {
+                pending.merge(direct, relay);
+                return;
+            }
+            // 首条立即写，每台设备只保留一个定时任务，窗口结束时合并写回最后的有效路径。
+            if !(LearnedPath { direct, relay })
+                .persist(&store, peer, local_id)
+                .await
             {
                 return;
             }
-            if let Err(err) = store.update_device_known_addrs(peer, direct, relay).await {
-                tracing::warn!(error = %err, "failed to persist learned peer path");
-            }
+            paths.insert(peer, LearnedPath::default());
+            drop(paths);
+            tokio::spawn(async move {
+                let _ = permit
+                    .run(async {
+                        loop {
+                            tokio::time::sleep(interval).await;
+                            let mut paths = writer.lock().await;
+                            let Some(pending) = paths.remove(&peer) else {
+                                break;
+                            };
+                            if pending.direct.is_empty() && pending.relay.is_none() {
+                                break;
+                            }
+                            if !pending.persist(&store, peer, local_id).await {
+                                break;
+                            }
+                            paths.insert(peer, LearnedPath::default());
+                        }
+                    })
+                    .await;
+            });
         })
     })
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    async fn setup(
+        mode: orava_store::SyncMode,
+    ) -> (
+        tempfile::TempDir,
+        Store,
+        DeviceId,
+        OnPeerPathLearnedFn,
+        SyncEngine,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let peer = DeviceIdentity::generate().device_id();
+        store
+            .upsert_device(DeviceRecord {
+                device_id: peer,
+                name: "peer".into(),
+                platform: "test".into(),
+                trusted: true,
+                sync_mode: mode,
+                added_by: None,
+                added_hlc: None,
+                last_seen_ms: None,
+                last_direct_addrs: vec![],
+                last_relay_url: None,
+                manual_direct_addrs: vec!["10.0.0.5:5000".into()],
+            })
+            .await
+            .unwrap();
+        let engine = SyncEngine::new(
+            DeviceIdentity::generate(),
+            "self",
+            "test",
+            store.clone(),
+            Arc::default(),
+            SyncConfig::default(),
+        );
+        let listener = path_listener(
+            store.clone(),
+            AddressUpdates::default(),
+            engine.sync_permit().unwrap(),
+            engine.local_id(),
+            Duration::from_millis(100),
+        );
+        (dir, store, peer, listener, engine)
+    }
+
+    #[tokio::test]
+    async fn off_peer_does_not_learn_paths() {
+        let (_dir, store, peer, learned, _engine) = setup(orava_store::SyncMode::Off).await;
+        learned(
+            peer,
+            vec!["10.0.0.1:5000".into()],
+            Some("https://relay.example.com".into()),
+        )
+        .await;
+        let saved = store.get_device(peer).await.unwrap().unwrap();
+        assert!(saved.last_direct_addrs.is_empty());
+        assert_eq!(saved.last_relay_url, None);
+    }
+
+    #[tokio::test]
+    async fn rapid_path_changes_are_coalesced_per_peer() {
+        let (_dir, store, peer, learned, _engine) = setup(orava_store::SyncMode::Both).await;
+        learned(peer, vec!["10.0.0.1:5000".into()], None).await;
+        learned(peer, vec!["10.0.0.2:5000".into()], None).await;
+        let saved = store.get_device(peer).await.unwrap().unwrap();
+        assert_eq!(saved.last_direct_addrs, ["10.0.0.1:5000"]);
+        assert_eq!(saved.manual_direct_addrs, ["10.0.0.5:5000"]);
+        learned(peer, vec![], Some("https://relay.example.com".into())).await;
+        learned(peer, vec!["10.0.0.3:5000".into()], None).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let saved = store.get_device(peer).await.unwrap().unwrap();
+                if saved
+                    .last_direct_addrs
+                    .first()
+                    .is_some_and(|addr| addr == "10.0.0.3:5000")
+                {
+                    assert_eq!(
+                        saved.last_relay_url.as_deref(),
+                        Some("https://relay.example.com")
+                    );
+                    assert_eq!(saved.manual_direct_addrs, ["10.0.0.5:5000"]);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
 }
 
 fn detect_device_name(is_dev: bool) -> String {

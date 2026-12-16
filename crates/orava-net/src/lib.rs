@@ -5,8 +5,7 @@ mod framing;
 mod lan_discovery;
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr};
-use std::str::FromStr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -27,6 +26,7 @@ use orava_sync::{
 };
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 use tokio_stream::StreamExt;
 
 use crate::framing::{
@@ -60,6 +60,9 @@ impl From<bool> for RelaySelection {
 }
 
 pub fn validate_relay_url(raw: &str) -> Result<RelayUrl, NetError> {
+    if raw.len() > 256 {
+        return Err(NetError::InvalidRelayUrl);
+    }
     let authority = raw
         .strip_prefix("https://")
         .and_then(|rest| rest.split(['/', '?', '#']).next())
@@ -79,7 +82,16 @@ pub fn validate_relay_url(raw: &str) -> Result<RelayUrl, NetError> {
     {
         return Err(NetError::InvalidRelayUrl);
     }
-    raw.parse().map_err(|_| NetError::InvalidRelayUrl)
+    let url = raw
+        .parse::<RelayUrl>()
+        .map_err(|_| NetError::InvalidRelayUrl)?;
+    if url
+        .host_str()
+        .is_none_or(|host| host.trim_end_matches('.').is_empty())
+    {
+        return Err(NetError::InvalidRelayUrl);
+    }
+    Ok(url)
 }
 
 /// Measures the elapsed time until the custom relay connection comes online.
@@ -90,12 +102,23 @@ pub async fn test_relay_url(raw_url: &str) -> Result<u32, NetError> {
         .bind()
         .await
         .map_err(|err| NetError::Bind(err.to_string()))?;
-    let start = std::time::Instant::now();
-    let online = tokio::time::timeout(Duration::from_secs(4), ep.online()).await;
-    let elapsed = start.elapsed();
-    ep.close().await;
-    online.map_err(|_| NetError::RelayTimeout)?;
-    Ok(u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX))
+    // 调用方取消测试时也要等临时端点关闭。
+    let (mut tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let start = std::time::Instant::now();
+        let result = tokio::select! {
+            _ = tx.closed() => None,
+            online = tokio::time::timeout(Duration::from_secs(4), ep.online()) => Some(
+                online.map(|_| u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX))
+                    .map_err(|_| NetError::RelayTimeout)
+            ),
+        };
+        ep.close().await;
+        if let Some(result) = result {
+            let _ = tx.send(result);
+        }
+    });
+    rx.await.map_err(|_| NetError::RelayTimeout)?
 }
 
 pub type OnPeerPathLearnedFn =
@@ -114,6 +137,8 @@ pub struct TransportOptions {
 struct PeerAddresses {
     peers: Arc<RwLock<BTreeMap<DeviceId, PeerAddressEntry>>>,
     lookup: MemoryLookup,
+    allow_relay: bool,
+    loopback_only: bool,
 }
 
 #[derive(Default)]
@@ -133,14 +158,36 @@ impl PeerAddressEntry {
 }
 
 impl PeerAddresses {
+    fn filter(&self, addr: EndpointAddr) -> EndpointAddr {
+        let mut filtered = EndpointAddr::new(addr.id);
+        for ip in addr.ip_addrs().copied().map(canonical_addr) {
+            if usable_direct(&ip) || (self.loopback_only && ip.ip().is_loopback() && ip.port() != 0)
+            {
+                filtered = filtered.with_ip_addr(ip);
+            }
+        }
+        if self.allow_relay {
+            for relay in addr.relay_urls() {
+                filtered = filtered.with_relay_url(relay.clone());
+            }
+        }
+        filtered
+    }
+
     fn update(&self, addr: EndpointAddr, merge: bool) {
+        let addr = self.filter(addr);
         let peer = DeviceId::from_bytes(*addr.id.as_bytes());
         let mut peers = self
             .peers
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = peers.entry(peer).or_default();
         let id = addr.id;
+        if !merge && addr.addrs.is_empty() {
+            peers.remove(&peer);
+            self.lookup.remove_endpoint_info(id);
+            return;
+        }
+        let entry = peers.entry(peer).or_default();
         if merge && let Some(known) = &mut entry.known {
             known.addrs.extend(addr.addrs);
         } else {
@@ -216,9 +263,7 @@ pub struct IrohTransport {
     peer_addrs: PeerAddresses,
     pending_invite: Arc<Mutex<Option<PendingInvite>>>,
     inbound_sync_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Box<dyn Session>>>,
-    accept_task: tokio::task::JoinHandle<()>,
-    network_task: tokio::task::JoinHandle<()>,
-    discovery_task: Option<tokio::task::JoinHandle<()>>,
+    tasks: tokio::sync::Mutex<JoinSet<()>>,
     on_peer_path_learned: Option<OnPeerPathLearnedFn>,
 }
 
@@ -339,7 +384,11 @@ impl IrohTransport {
         if probe_authorizer.is_some() {
             alpns.push(PATH_PROBE_ALPN.to_vec());
         }
-        let peer_addrs = PeerAddresses::default();
+        let peer_addrs = PeerAddresses {
+            allow_relay: relay != RelaySelection::Disabled,
+            loopback_only,
+            ..Default::default()
+        };
         let relay_mode = match &relay {
             RelaySelection::Custom(raw) => {
                 RelayMode::Custom(RelayMap::from(validate_relay_url(raw)?))
@@ -375,19 +424,28 @@ impl IrohTransport {
                 .await
                 .map_err(|err| NetError::Bind(err.to_string()))?
         } else if let Some(port) = options.preferred_port.filter(|port| *port >= 1024) {
-            let addr = SocketAddr::from(([0, 0, 0, 0], port));
-            let fixed = builder()
-                .bind_addr(addr)
-                .map_err(|err| NetError::Bind(err.to_string()))?;
-            match fixed.bind().await {
-                Ok(endpoint) => endpoint,
-                Err(err) => {
-                    tracing::warn!(port, error = %err, "preferred sync port unavailable; using an automatic port");
-                    builder()
-                        .bind()
-                        .await
-                        .map_err(|err| NetError::Bind(err.to_string()))?
+            // 一个地址族端口冲突时，另一个仍优先使用指定端口。
+            let mut bound = None;
+            for (v4, v6) in [(port, port), (port, 0), (0, port)] {
+                let fixed = builder()
+                    .clear_ip_transports()
+                    .bind_addr((Ipv4Addr::UNSPECIFIED, v4))
+                    .and_then(|builder| builder.bind_addr((Ipv6Addr::UNSPECIFIED, v6)));
+                if let Ok(fixed) = fixed
+                    && let Ok(ep) = fixed.bind().await
+                {
+                    bound = Some(ep);
+                    break;
                 }
+            }
+            if let Some(endpoint) = bound {
+                endpoint
+            } else {
+                tracing::warn!("preferred sync port unavailable; using an automatic port");
+                builder()
+                    .bind()
+                    .await
+                    .map_err(|err| NetError::Bind(err.to_string()))?
             }
         } else {
             builder()
@@ -398,30 +456,27 @@ impl IrohTransport {
 
         let local_id = DeviceId::from_bytes(*endpoint.id().as_bytes());
         let (network_tx, network_rx) = watch::channel(());
-        let network_task = tokio::spawn(watch_network(
-            endpoint.clone(),
-            network_tx,
-            options.on_network_changed,
+        let mut tasks = JoinSet::new();
+        tasks.spawn(run_until_revoked(
+            permit.clone(),
+            watch_network(endpoint.clone(), network_tx, options.on_network_changed),
         ));
-        let discovery_task = if options.lan_discovery && !loopback_only {
-            endpoint
-                .bound_sockets()
-                .into_iter()
-                .find(SocketAddr::is_ipv4)
-                .zip(probe_authorizer.clone())
-                .map(|(addr, authorize)| {
-                    tokio::spawn(lan_discovery::run(
-                        local_id,
-                        addr.port(),
-                        network_rx,
-                        authorize,
-                        peer_addrs.clone(),
-                        options.on_peer_discovered,
-                    ))
-                })
-        } else {
-            None
-        };
+        if options.lan_discovery
+            && !loopback_only
+            && let Some(authorize) = probe_authorizer.clone()
+        {
+            tasks.spawn(run_until_revoked(
+                permit.clone(),
+                lan_discovery::run(
+                    endpoint.clone(),
+                    secret_key,
+                    network_rx,
+                    authorize,
+                    peer_addrs.clone(),
+                    options.on_peer_discovered,
+                ),
+            ));
+        }
         let pending_invite = Arc::new(Mutex::new(None));
         let (inbound_sync_tx, inbound_sync_rx) = mpsc::unbounded_channel();
 
@@ -430,7 +485,7 @@ impl IrohTransport {
         let inbound_learned = options.on_peer_path_learned.clone();
         let accept_pending = Arc::clone(&pending_invite);
         let inbound_permit = permit.clone();
-        let accept_task = tokio::spawn(async move {
+        tasks.spawn(run_until_revoked(permit.clone(), async move {
             run_accept_router(
                 accept_ep,
                 accept_addrs,
@@ -441,7 +496,7 @@ impl IrohTransport {
                 (probe_authorizer, inbound_learned),
             )
             .await;
-        });
+        }));
 
         Ok(Arc::new(Self {
             endpoint,
@@ -450,9 +505,7 @@ impl IrohTransport {
             peer_addrs,
             pending_invite,
             inbound_sync_rx: tokio::sync::Mutex::new(inbound_sync_rx),
-            accept_task,
-            network_task,
-            discovery_task,
+            tasks: tokio::sync::Mutex::new(tasks),
             on_peer_path_learned: options.on_peer_path_learned,
         }))
     }
@@ -500,9 +553,7 @@ impl IrohTransport {
             .iter()
             .filter_map(|raw| raw.trim().parse::<SocketAddr>().ok())
         {
-            if direct.port() != 0 && !direct.ip().is_unspecified() {
-                addr = addr.with_ip_addr(direct);
-            }
+            addr = addr.with_ip_addr(direct);
         }
         if let Some(url) = relay_url.and_then(|url| validate_relay_url(url).ok()) {
             addr = addr.with_relay_url(url);
@@ -527,7 +578,7 @@ impl IrohTransport {
         let addr = self.endpoint.addr();
         let relay_url = addr.relay_urls().next().map(ToString::to_string);
         let mut direct_addrs = self.local_direct_addrs();
-        if direct_addrs.is_empty() {
+        if direct_addrs.is_empty() && self.peer_addrs.loopback_only {
             direct_addrs.extend(addr.ip_addrs().map(ToString::to_string));
         }
 
@@ -572,7 +623,7 @@ impl IrohTransport {
         invite: &PairingInvite,
         local_info: DeviceInfo,
     ) -> Result<PairingResult, NetError> {
-        let inviter_addr = invite_to_endpoint_addr(invite)?;
+        let inviter_addr = self.peer_addrs.filter(invite_to_endpoint_addr(invite)?);
         self.remember_peer_addr(inviter_addr.clone());
 
         let conn = self
@@ -631,16 +682,8 @@ impl IrohTransport {
 
     /// 优雅关闭 QUIC 端点与接收路由任务。
     pub async fn close(&self) {
-        self.abort_tasks();
+        self.tasks.lock().await.shutdown().await;
         self.endpoint.close().await;
-    }
-
-    fn abort_tasks(&self) {
-        self.accept_task.abort();
-        self.network_task.abort();
-        if let Some(task) = &self.discovery_task {
-            task.abort();
-        }
     }
 
     pub fn local_listen_addrs(&self) -> Vec<SocketAddr> {
@@ -661,18 +704,40 @@ impl IrohTransport {
     }
 }
 
-impl Drop for IrohTransport {
-    fn drop(&mut self) {
-        self.abort_tasks();
+async fn run_until_revoked(permit: Option<orava_sync::SyncPermit>, task: impl Future<Output = ()>) {
+    if let Some(permit) = permit {
+        let _ = permit.run(task).await;
+    } else {
+        task.await;
     }
 }
 
-fn usable_direct(addr: &SocketAddr) -> bool {
-    !addr.ip().is_loopback() && !addr.ip().is_unspecified() && addr.port() != 0
+fn canonical_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) if let Some(v4) = v6.ip().to_ipv4_mapped() => {
+            SocketAddr::from((v4, addr.port()))
+        }
+        _ => addr,
+    }
+}
+
+/// 手动输入、地址缓存与路径学习共用的直连地址检查。
+pub fn usable_direct(addr: &SocketAddr) -> bool {
+    let ip = addr.ip().to_canonical();
+    addr.port() != 0
+        && !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
 }
 
 fn direct_addrs(addr: &EndpointAddr) -> Vec<SocketAddr> {
-    let mut addrs: Vec<_> = addr.ip_addrs().copied().filter(usable_direct).collect();
+    let mut addrs: Vec<_> = addr
+        .ip_addrs()
+        .copied()
+        .map(canonical_addr)
+        .filter(usable_direct)
+        .collect();
     addrs.sort_unstable_by_key(|addr| {
         let lan = match addr.ip() {
             IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
@@ -728,7 +793,7 @@ fn watch_peer_paths(
                     for addr in &paths {
                         match addr {
                             TransportAddr::Ip(addr) if usable_direct(addr) => {
-                                direct.push(addr.to_string())
+                                direct.push(canonical_addr(*addr).to_string())
                             }
                             TransportAddr::Relay(url) => relay = Some(url.to_string()),
                             _ => {}
@@ -852,7 +917,7 @@ impl Transport for IrohTransport {
                 _conn: conn,
                 permit: self.permit.clone(),
                 send,
-                recv,
+                pending_frame: framing::next_control_frame(recv),
             }) as Box<dyn Session>)
         }))
     }
@@ -914,7 +979,7 @@ struct IrohSession {
     _conn: Connection,
     path_task: Option<tokio::task::JoinHandle<()>>,
     send: SendStream,
-    recv: RecvStream,
+    pending_frame: BoxFuture<'static, (RecvStream, framing::ControlFrameResult)>,
 }
 
 impl Drop for IrohSession {
@@ -980,11 +1045,12 @@ impl Session for IrohSession {
     }
 
     fn recv(&mut self) -> BoxFuture<'_, Result<Option<SyncMsg>, TransportError>> {
-        Box::pin(guarded(
-            &self.permit,
-            TransportError::Closed,
-            read_frame(&mut self.recv, MAX_CONTROL_FRAME_BYTES),
-        ))
+        let pending = &mut self.pending_frame;
+        Box::pin(guarded(&self.permit, TransportError::Closed, async move {
+            let (recv, result) = pending.as_mut().await;
+            *pending = framing::next_control_frame(recv);
+            result
+        }))
     }
 }
 
@@ -1018,8 +1084,8 @@ async fn run_accept_router(
             };
             let conn = match accepted {
                 Ok(c) => c,
-                Err(err) => {
-                    tracing::debug!(error = %err, "failed to accept incoming iroh connection");
+                Err(_) => {
+                    tracing::debug!("failed to accept incoming iroh connection");
                     return;
                 }
             };
@@ -1044,12 +1110,12 @@ async fn run_accept_router(
                                 _conn: conn,
                                 permit: session_permit,
                                 send,
-                                recv,
+                                pending_frame: framing::next_control_frame(recv),
                             });
                             let _ = inbound_sync_tx.send(session);
                         }
-                        Err(err) => {
-                            tracing::debug!(peer = %peer_id, error = %err, "failed to accept sync bi stream");
+                        Err(_) => {
+                            tracing::debug!("failed to accept sync bi stream");
                         }
                     }
                 } else if alpn == BLOB_ALPN {
@@ -1245,12 +1311,12 @@ fn invite_to_endpoint_addr(invite: &PairingInvite) -> Result<EndpointAddr, NetEr
         .map_err(|e| NetError::InvalidPeerId(e.to_string()))?;
     let mut addr = EndpointAddr::new(pk);
     if let Some(relay) = invite.relay_url.as_deref()
-        && let Ok(url) = RelayUrl::from_str(relay)
+        && let Ok(url) = validate_relay_url(relay)
     {
         addr = addr.with_relay_url(url);
     }
     for raw_ip in &invite.direct_addrs {
-        if let Ok(sock) = SocketAddr::from_str(raw_ip) {
+        if let Ok(sock) = raw_ip.parse::<SocketAddr>() {
             addr = addr.with_ip_addr(sock);
         }
     }

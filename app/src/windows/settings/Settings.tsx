@@ -76,7 +76,7 @@ export function Settings() {
   const [maxItemsDraft, setMaxItemsDraft] = useState(String(settings.maxItems))
   const [maxAgeDraft, setMaxAgeDraft] = useState(String(settings.maxAgeDays))
   const [ignoredDraft, setIgnoredDraft] = useState(settings.ignoredApps.join('\n'))
-  const saves = useRef(Promise.resolve())
+  const saves = useRef(Promise.resolve(true))
   const [pendingSaves, setPendingSaves] = useState(0)
   const [savingSensitivePreview, setSavingSensitivePreview] = useState(false)
   const previewControl = useRef<HTMLDivElement>(null)
@@ -157,6 +157,7 @@ export function Settings() {
           setAppInfo((info) => info && { ...info, screenshotShortcutError: null })
         }
         setFeedback({ kind: 'ok', text: t('toast.saved') })
+        return true
       } catch (err) {
         const msg =
           typeof err === 'object' &&
@@ -165,6 +166,11 @@ export function Settings() {
           typeof err.message === 'string'
             ? err.message
             : String(err)
+        const syncSetting =
+          patch.syncPort !== undefined ||
+          patch.lanDiscovery !== undefined ||
+          patch.syncEnabled !== undefined ||
+          patch.universalClipboard !== undefined
         setFeedback({
           kind: 'err',
           text: patch.shortcut
@@ -177,8 +183,11 @@ export function Settings() {
                   ? t('settings.privacy.sensitivePreviewSaveError')
                   : patch.trayColor !== undefined
                     ? t('settings.general.tray.error')
-                    : msg,
+                    : syncSetting
+                      ? t('settings.sync.saveError')
+                      : msg,
         })
+        return false
       } finally {
         setPendingSaves((n) => n - 1)
       }

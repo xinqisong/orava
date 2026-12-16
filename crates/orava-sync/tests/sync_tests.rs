@@ -1734,6 +1734,251 @@ async fn simultaneous_connect_converges_to_single_live_session() {
     .unwrap();
 }
 
+mod live_regressions {
+    use super::*;
+    use orava_store::SyncMode;
+    use orava_sync::{SYNC_PROTO_VERSION, Session, SyncMsg, VersionVector};
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    async fn paired() -> (TestNode, TestNode) {
+        let net = MemoryNetwork::new();
+        let a = TestNode::new("a", &net, SyncConfig::default());
+        let b = TestNode::new("b", &net, SyncConfig::default());
+        pair_bidirectional(&a, &b, 1000).await;
+        sync_pair(&a, &b).await;
+        (a, b)
+    }
+
+    async fn incoming(
+        a: &TestNode,
+        b: &TestNode,
+    ) -> (
+        Box<dyn Session>,
+        tokio::task::JoinHandle<Result<(), SyncError>>,
+    ) {
+        let wire = b.transport.connect(a.engine.local_id()).await.unwrap();
+        let session = a.transport.accept().await.unwrap();
+        let engine = a.engine.clone();
+        let transport = a.transport.clone();
+        let task =
+            tokio::spawn(async move { engine.handle_session(session, transport, false).await });
+        (wire, task)
+    }
+
+    async fn handshake(wire: &mut dyn Session, b: &TestNode) -> VersionVector {
+        let vv = VersionVector::from_map(b.engine.store().version_vector().await.unwrap());
+        wire.send(SyncMsg::Hello {
+            device_id: b.engine.local_id(),
+            proto_ver: SYNC_PROTO_VERSION,
+            vv: vv.clone(),
+            device_name: "b".into(),
+            platform: "test".into(),
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            wire.recv().await.unwrap(),
+            Some(SyncMsg::Hello { .. })
+        ));
+        wire.send(SyncMsg::Ops {
+            ops: vec![],
+            has_more: false,
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            wire.recv().await.unwrap(),
+            Some(SyncMsg::Ops { .. })
+        ));
+        assert!(matches!(
+            wire.recv().await.unwrap(),
+            Some(SyncMsg::Ack { .. })
+        ));
+        vv
+    }
+
+    #[tokio::test]
+    async fn regression_off_rejects_inbound_before_hello() {
+        let (a, b) = paired().await;
+        a.engine
+            .store()
+            .set_device_sync_mode(b.engine.local_id(), SyncMode::Off)
+            .await
+            .unwrap();
+        let (_wire, task) = incoming(&a, &b).await;
+        assert!(
+            timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn regression_removed_before_final_ack_cannot_enter_live() {
+        let (a, b) = paired().await;
+        let (mut wire, task) = incoming(&a, &b).await;
+        let vv = handshake(&mut *wire, &b).await;
+        a.engine
+            .record_device_removed(b.engine.local_id(), 2000)
+            .await
+            .unwrap();
+        let _ = wire.send(SyncMsg::Ack { vv }).await;
+        timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            a.engine.active_live_session_summary(b.engine.local_id()).0,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn regression_live_ack_and_empty_ops_quiesce() {
+        let (a, b) = paired().await;
+        let (mut wire, task) = incoming(&a, &b).await;
+        let vv = handshake(&mut *wire, &b).await;
+        wire.send(SyncMsg::Ack { vv: vv.clone() }).await.unwrap();
+        wire.send(SyncMsg::Ack { vv }).await.unwrap();
+        wire.send(SyncMsg::Ops {
+            ops: vec![],
+            has_more: false,
+        })
+        .await
+        .unwrap();
+        wire.send(SyncMsg::Ping).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), wire.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            Some(SyncMsg::Pong)
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn regression_blob_queue_advances_past_slow_failed_page_once() {
+        use orava_core::DeviceId;
+        use orava_sync::{BoxFuture, TransportError};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct PartialSource {
+            inner: Arc<dyn Transport>,
+            calls: AtomicUsize,
+        }
+        impl Transport for PartialSource {
+            fn local_id(&self) -> DeviceId {
+                self.inner.local_id()
+            }
+            fn connect(
+                &self,
+                peer: DeviceId,
+            ) -> BoxFuture<'_, Result<Box<dyn Session>, TransportError>> {
+                self.inner.connect(peer)
+            }
+            fn accept(&self) -> BoxFuture<'_, Result<Box<dyn Session>, TransportError>> {
+                self.inner.accept()
+            }
+            fn fetch_blob(
+                &self,
+                peer: DeviceId,
+                hash: ContentHash,
+            ) -> BoxFuture<'_, Result<Vec<u8>, TransportError>> {
+                Box::pin(async move {
+                    if self.calls.fetch_add(1, Ordering::Relaxed) < 32 {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                        return Err(TransportError::BlobNotFound);
+                    }
+                    self.inner.fetch_blob(peer, hash).await
+                })
+            }
+        }
+        let (a, b) = paired().await;
+        for i in 0..67 {
+            let raw = RawClip {
+                formats: vec![Format::new(
+                    "image/png",
+                    vec![i; INLINE_THRESHOLD_BYTES + 1],
+                )],
+                source_app: None,
+                is_sensitive: false,
+                captured_at_ms: 3000 + u64::from(i),
+            };
+            let CaptureOutcome::New(clip) = prepare(raw, &mut b.capture_ctx.lock().unwrap()) else {
+                panic!("expected image")
+            };
+            b.engine.store().insert(clip.clone()).await.unwrap();
+            b.engine.record_local_clip(&clip).await.unwrap();
+        }
+        let partial = Arc::new(PartialSource {
+            inner: a.transport.clone(),
+            calls: AtomicUsize::new(0),
+        });
+        let (recv, send) = tokio::join!(
+            a.engine
+                .sync_records_with_peer(partial.clone(), b.engine.local_id()),
+            b.engine.accept_once(b.transport.clone())
+        );
+        assert_eq!(recv.unwrap(), 67);
+        send.unwrap();
+        timeout(Duration::from_secs(4), async {
+            while a.engine.store().missing_blobs(100).await.unwrap().len() > 32 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(partial.calls.load(Ordering::Relaxed), 67);
+        assert_eq!(a.engine.store().missing_blobs(100).await.unwrap().len(), 32);
+    }
+
+    #[tokio::test]
+    async fn regression_crossed_ping_and_push_do_not_replace_pong() {
+        let (a, b) = paired().await;
+        a.engine
+            .set_keepalive_timings(Duration::from_millis(30), Duration::from_millis(100));
+        let (mut wire, task) = incoming(&a, &b).await;
+        let vv = handshake(&mut *wire, &b).await;
+        wire.send(SyncMsg::Ack { vv }).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), wire.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            Some(SyncMsg::Ping)
+        );
+        wire.send(SyncMsg::Ping).await.unwrap();
+        assert_eq!(wire.recv().await.unwrap(), Some(SyncMsg::Pong));
+        wire.send(SyncMsg::Pong).await.unwrap();
+        assert_eq!(wire.recv().await.unwrap(), Some(SyncMsg::Ping));
+        assert!(a.engine.peer_rtt_ms(b.engine.local_id()).is_some());
+        let op = b
+            .engine
+            .store()
+            .ops_since(&BTreeMap::new(), 1, 65536)
+            .await
+            .unwrap();
+        let op = orava_sync::OpEnvelope::decode(&op[0].payload).unwrap();
+        for _ in 0..30 {
+            if wire.send(SyncMsg::Push { op: op.clone() }).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            a.engine
+                .has_peer_diagnostic(b.engine.local_id(), "keepalive_timeout")
+        );
+        assert!(task.await.unwrap().is_err());
+    }
+}
+
 #[tokio::test]
 async fn slow_blob_fetch_does_not_block_control_stream_or_keepalive() {
     use orava_sync::{PeerConnectionState, SYNC_PROTO_VERSION, SyncMsg, VersionVector};

@@ -28,6 +28,11 @@ fn make_engine(store: Store) -> SyncEngine {
 
 #[test]
 fn validates_only_https_relay_urls() {
+    let limit = format!("https://relay.example/{}", "a".repeat(234));
+    assert_eq!(limit.len(), 256);
+    assert!(validate_relay_url(&limit).is_ok());
+    assert!(validate_relay_url(&format!("{limit}a")).is_err());
+    assert!(validate_relay_url(&format!("{}é", &limit[..255])).is_err());
     for url in ["https://relay.example.com", "https://[::1]:8443/relay"] {
         assert!(validate_relay_url(url).is_ok(), "{url}");
     }
@@ -39,6 +44,8 @@ fn validates_only_https_relay_urls() {
         "https://relay.example.com/%XX",
         "https://relay.example.com/#fragment",
         "https://user@relay.example.com",
+        "https://:443/",
+        "https://./",
     ] {
         assert!(validate_relay_url(url).is_err(), "{url}");
     }
@@ -72,9 +79,17 @@ async fn occupied_preferred_port_falls_back_and_can_be_reused_after_release() {
             .any(|addr| addr.is_ipv4() && addr.port() != port)
     );
     fallback.close().await;
+    drop(fallback);
 
     drop(occupied);
     let fixed = bind().await.unwrap();
+    for addr in fixed.local_listen_addrs() {
+        assert!(
+            addr.port() == port,
+            "preferred port missed for IPv6={}",
+            addr.is_ipv6()
+        );
+    }
     assert!(
         fixed
             .local_listen_addrs()
@@ -85,22 +100,15 @@ async fn occupied_preferred_port_falls_back_and_can_be_reused_after_release() {
 }
 
 #[tokio::test]
-async fn addresses_read_from_sqlite_enable_direct_dial() {
+async fn sqlite_cache_supplies_sync_blob_and_probe_independently() {
     let dir = tempfile::tempdir().unwrap();
     let remote_dir = tempfile::tempdir().unwrap();
     let engine = make_engine(Store::open(dir.path()).unwrap());
     let remote = make_engine(Store::open(remote_dir.path()).unwrap());
-    let a = IrohTransport::bind_loopback_for_test(
-        engine.identity().secret_bytes(),
-        blob_reader(),
-        None,
-    )
-    .await
-    .unwrap();
-    let b = IrohTransport::bind_loopback_for_test(
+    let b = IrohTransport::bind_direct_probe_for_test(
         remote.identity().secret_bytes(),
-        blob_reader(),
-        None,
+        Arc::new(|_, _| Box::pin(async { Some(b"test blob".to_vec()) })),
+        Arc::new(|_| Box::pin(async { true })),
     )
     .await
     .unwrap();
@@ -124,19 +132,79 @@ async fn addresses_read_from_sqlite_enable_direct_dial() {
     let device = engine.store().get_device(peer).await.unwrap().unwrap();
     let mut direct_addrs = device.manual_direct_addrs;
     direct_addrs.extend(device.last_direct_addrs);
-    a.set_peer_known_addrs(peer, &direct_addrs, device.last_relay_url.as_deref());
-
-    let known = a.known_peer_addrs();
-    assert_eq!(known.len(), 1);
-    assert_eq!(known[0].ip_addrs().count(), 1);
-    assert_eq!(known[0].relay_urls().count(), 1);
-    let session = tokio::time::timeout(Duration::from_secs(4), a.connect(peer))
+    // 每次新建拨号端，避免先前成功的 QUIC 路径掩盖地址加载回归。
+    for alpn in [
+        orava_net::SYNC_ALPN,
+        orava_net::BLOB_ALPN,
+        b"orava-path-probe/1",
+    ] {
+        let a = IrohTransport::bind_direct_probe_for_test(
+            DeviceIdentity::generate().secret_bytes(),
+            blob_reader(),
+            Arc::new(|_| Box::pin(async { false })),
+        )
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(session.peer_id(), peer);
-    a.close().await;
+        a.set_peer_known_addrs(peer, &direct_addrs, device.last_relay_url.as_deref());
+        let known = a.known_peer_addrs();
+        assert_eq!(known.len(), 1);
+        assert_eq!(known[0].ip_addrs().count(), 1);
+        assert_eq!(known[0].relay_urls().count(), 0);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            match alpn {
+                orava_net::SYNC_ALPN => assert_eq!(a.connect(peer).await.unwrap().peer_id(), peer),
+                orava_net::BLOB_ALPN => {
+                    let hash = orava_core::ContentHash::compute(b"test blob");
+                    assert_eq!(a.fetch_blob(peer, hash).await.unwrap(), b"test blob");
+                }
+                _ => assert_eq!(
+                    a.probe_path(peer).await,
+                    orava_net::PathProbeResult::Reached(orava_sync::RegularPath::Direct)
+                ),
+            }
+        })
+        .await
+        .unwrap();
+        a.set_peer_known_addrs(peer, &[], None);
+        assert!(a.known_peer_addrs().is_empty());
+        a.close().await;
+    }
     b.close().await;
+}
+
+#[tokio::test]
+async fn production_cache_filters_non_unicast_and_mapped_addresses() {
+    let tr = IrohTransport::bind(
+        DeviceIdentity::generate().secret_bytes(),
+        false,
+        blob_reader(),
+    )
+    .await
+    .unwrap();
+    let peer = DeviceIdentity::generate().device_id();
+    let addresses = [
+        "127.0.0.1:1",
+        "[::1]:1",
+        "0.0.0.0:1",
+        "[::]:1",
+        "192.168.0.2:0",
+        "224.0.0.1:1",
+        "[ff02::1]:1",
+        "255.255.255.255:1",
+        "[::ffff:127.0.0.1]:1",
+        "[::ffff:0.0.0.0]:1",
+        "[::ffff:224.0.0.1]:1",
+        "[::ffff:255.255.255.255]:1",
+        "[::ffff:192.168.0.2]:12",
+        "192.168.0.2:12",
+        "[fd00::2]:12",
+    ]
+    .map(str::to_owned);
+    tr.set_peer_known_addrs(peer, &addresses, None);
+    let known = tr.known_peer_addrs();
+    let ips: Vec<_> = known[0].ip_addrs().map(ToString::to_string).collect();
+    assert_eq!(ips, ["192.168.0.2:12", "[fd00::2]:12"]);
+    tr.close().await;
 }
 
 #[test]
