@@ -58,10 +58,30 @@ impl Default for SyncConfig {
 }
 
 /// 本机同步开关和代际。开关翻转后，之前取得的许可永久失效。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SyncTransportConfig {
+    pub allow_relay: bool,
+    pub custom_relay_url: Option<String>,
+    pub lan_discovery: bool,
+    pub preferred_port: Option<u16>,
+}
+
+impl Default for SyncTransportConfig {
+    fn default() -> Self {
+        Self {
+            allow_relay: true,
+            custom_relay_url: None,
+            lan_discovery: true,
+            preferred_port: Some(41842),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SyncSwitch {
     pub enabled: bool,
     pub allow_relay: bool,
+    transport: SyncTransportConfig,
     generation: u64,
 }
 
@@ -69,16 +89,20 @@ pub struct SyncSwitch {
 #[derive(Clone, Debug)]
 pub struct SyncPermit {
     state: watch::Receiver<SyncSwitch>,
-    allow_relay: bool,
+    transport: SyncTransportConfig,
     generation: u64,
 }
 
 impl SyncPermit {
     pub fn allow_relay(&self) -> bool {
-        self.allow_relay
+        self.transport.allow_relay
+    }
+
+    pub fn transport_config(&self) -> &SyncTransportConfig {
+        &self.transport
     }
     pub fn is_current(&self) -> bool {
-        let now = *self.state.borrow();
+        let now = self.state.borrow();
         now.enabled && now.generation == self.generation
     }
 
@@ -608,6 +632,7 @@ impl SyncEngine {
         let (sync_switch, _) = watch::channel(SyncSwitch {
             enabled: config.enabled,
             allow_relay: true,
+            transport: SyncTransportConfig::default(),
             generation: 0,
         });
         Self {
@@ -667,14 +692,30 @@ impl SyncEngine {
     }
 
     pub fn set_config_and_relay(&self, config: SyncConfig, relay: Option<bool>) {
+        self.update_config(config, |transport| {
+            if let Some(relay) = relay {
+                transport.allow_relay = relay;
+                if !relay {
+                    transport.custom_relay_url = None;
+                }
+            }
+        });
+    }
+
+    pub fn set_config_and_transport(&self, config: SyncConfig, transport: SyncTransportConfig) {
+        self.update_config(config, |current| *current = transport);
+    }
+
+    fn update_config(&self, config: SyncConfig, update: impl FnOnce(&mut SyncTransportConfig)) {
         let mut guard = self
             .inner
             .config
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let prior_relay = self.inner.sync_switch.borrow().allow_relay;
-        let new_relay = relay.unwrap_or(prior_relay);
-        let toggled = guard.enabled != config.enabled || prior_relay != new_relay;
+        let prior_transport = self.inner.sync_switch.borrow().transport.clone();
+        let mut new_transport = prior_transport.clone();
+        update(&mut new_transport);
+        let toggled = guard.enabled != config.enabled || prior_transport != new_transport;
         let enabled = config.enabled;
         *guard = config;
         if toggled {
@@ -682,7 +723,8 @@ impl SyncEngine {
             // Lock order is also switch then peer_status in PeerAttempt::update.
             self.inner.sync_switch.send_modify(|state| {
                 state.enabled = enabled;
-                state.allow_relay = new_relay;
+                state.allow_relay = new_transport.allow_relay;
+                state.transport = new_transport;
                 state.generation = state.generation.wrapping_add(1);
                 let mut peers = self
                     .inner
@@ -712,14 +754,14 @@ impl SyncEngine {
 
     pub fn sync_permit(&self) -> Result<SyncPermit, SyncError> {
         let state = self.subscribe_sync_switch();
-        let now = *state.borrow();
+        let now = state.borrow().clone();
         if !now.enabled {
             return Err(SyncError::Paused);
         }
         Ok(SyncPermit {
             state,
             generation: now.generation,
-            allow_relay: now.allow_relay,
+            transport: now.transport,
         })
     }
 

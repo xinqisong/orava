@@ -4,7 +4,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::error::IpcError;
 use crate::hotkey;
-use crate::state::{AppSettings, AppState, StorageStatsDto};
+use crate::state::{AppSettings, AppState, RelayModeSetting, StorageStatsDto};
 
 /// 读取当前应用设置。
 #[tauri::command]
@@ -39,7 +39,8 @@ pub(crate) async fn update(
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let next = change(&prev);
+    let mut next = change(&prev);
+    validate_sync_settings(&prev, &mut next)?;
     if next.max_items > 100_000 {
         return Err(IpcError::InvalidArgument(
             "maxItems exceeds limit".to_owned(),
@@ -97,12 +98,45 @@ pub(crate) async fn update(
     state
         .sync
         .engine
-        .set_config_and_relay(next.to_sync_config(), Some(next.allow_relay));
+        .set_config_and_transport(next.to_sync_config(), next.to_sync_transport_config());
 
     crate::tray::refresh_labels(app, &next);
     let _ = app.emit("settings_changed", &next);
     let _ = app.emit("sync_changed", ());
     Ok(next)
+}
+
+fn validate_sync_settings(prev: &AppSettings, next: &mut AppSettings) -> Result<(), IpcError> {
+    // The existing frontend can change allowRelay while echoing the previous relayMode.
+    if prev.relay_mode == next.relay_mode && prev.allow_relay != next.allow_relay {
+        next.relay_mode = if next.allow_relay {
+            RelayModeSetting::Default
+        } else {
+            RelayModeSetting::Disabled
+        };
+    }
+    next.allow_relay = next.relay_mode != RelayModeSetting::Disabled;
+    next.custom_relay_url = next
+        .custom_relay_url
+        .take()
+        .map(|url| url.trim().to_owned())
+        .filter(|url| !url.is_empty());
+    if next
+        .custom_relay_url
+        .as_ref()
+        .is_some_and(|url| url.len() > 256 || orava_net::validate_relay_url(url).is_err())
+        || (next.relay_mode == RelayModeSetting::Custom && next.custom_relay_url.is_none())
+    {
+        return Err(IpcError::InvalidArgument(
+            "invalid custom relay URL".to_owned(),
+        ));
+    }
+    if next.sync_port.is_some_and(|port| port != 0 && port < 1024) {
+        return Err(IpcError::InvalidArgument(
+            "syncPort must be 0 or at least 1024".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// 查询当前本地存储条数、磁盘占用与数据目录位置。
@@ -124,4 +158,61 @@ pub async fn storage_stats(state: State<'_, AppState>) -> Result<StorageStatsDto
         total_bytes: total_bytes as f64,
         data_dir: state.data_dir.display().to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_and_normalizes_sync_transport_settings() {
+        let prev = AppSettings::default();
+        let mut next = AppSettings {
+            relay_mode: RelayModeSetting::Custom,
+            ..prev.clone()
+        };
+        assert!(matches!(
+            validate_sync_settings(&prev, &mut next),
+            Err(IpcError::InvalidArgument(_))
+        ));
+
+        next.custom_relay_url = Some(" http://relay.example.com ".into());
+        assert!(matches!(
+            validate_sync_settings(&prev, &mut next),
+            Err(IpcError::InvalidArgument(_))
+        ));
+
+        next.custom_relay_url = Some(" https://relay.example.com ".into());
+        next.sync_port = Some(1023);
+        assert!(matches!(
+            validate_sync_settings(&prev, &mut next),
+            Err(IpcError::InvalidArgument(_))
+        ));
+
+        next.sync_port = Some(0);
+        validate_sync_settings(&prev, &mut next).unwrap();
+        assert_eq!(
+            next.custom_relay_url.as_deref(),
+            Some("https://relay.example.com")
+        );
+        assert!(next.allow_relay);
+    }
+
+    #[test]
+    fn legacy_toggle_and_explicit_relay_mode_keep_the_boolean_consistent() {
+        let prev = AppSettings::default();
+        let mut next = AppSettings {
+            allow_relay: false,
+            ..prev.clone()
+        };
+        validate_sync_settings(&prev, &mut next).unwrap();
+        assert_eq!(next.relay_mode, RelayModeSetting::Disabled);
+
+        let mut explicit = AppSettings {
+            relay_mode: RelayModeSetting::Default,
+            ..next.clone()
+        };
+        validate_sync_settings(&next, &mut explicit).unwrap();
+        assert!(explicit.allow_relay);
+    }
 }

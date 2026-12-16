@@ -86,8 +86,21 @@ fn default_true() -> bool {
 }
 
 /// 持久化在 SQLite `settings` 表中的应用配置。
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "lowercase")]
+pub enum RelayModeSetting {
+    #[default]
+    Default,
+    Custom,
+    Disabled,
+}
+
+fn default_sync_port() -> Option<u16> {
+    Some(41842)
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, Type)]
-#[serde(rename_all = "camelCase")]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub struct AppSettings {
     pub theme: ThemeMode,
     #[serde(default)]
@@ -113,9 +126,38 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub allow_relay: bool,
     #[serde(default)]
+    pub relay_mode: RelayModeSetting,
+    #[serde(default)]
+    pub custom_relay_url: Option<String>,
+    #[serde(default = "default_true")]
+    pub lan_discovery: bool,
+    #[serde(default = "default_sync_port")]
+    pub sync_port: Option<u16>,
+    #[serde(default)]
     pub universal_clipboard: bool,
     #[serde(default)]
     pub show_sensitive_previews: bool,
+}
+
+impl Serialize for AppSettings {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        AppSettings::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for AppSettings {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let legacy_relay = value.get("relayMode").is_none();
+        let legacy_flag_missing = value.get("allowRelay").is_none();
+        let mut settings = AppSettings::deserialize(value).map_err(serde::de::Error::custom)?;
+        if legacy_relay && !settings.allow_relay {
+            settings.relay_mode = RelayModeSetting::Disabled;
+        } else if legacy_flag_missing {
+            settings.allow_relay = settings.relay_mode != RelayModeSetting::Disabled;
+        }
+        Ok(settings)
+    }
 }
 
 impl Default for AppSettings {
@@ -135,6 +177,10 @@ impl Default for AppSettings {
             ignored_apps: Vec::new(),
             sync_enabled: true,
             allow_relay: true,
+            relay_mode: RelayModeSetting::default(),
+            custom_relay_url: None,
+            lan_discovery: true,
+            sync_port: default_sync_port(),
             universal_clipboard: false,
             show_sensitive_previews: false,
         }
@@ -154,6 +200,18 @@ impl AppSettings {
             max_items: (self.max_items > 0).then_some(self.max_items as usize),
             max_age_ms: (self.max_age_days > 0)
                 .then_some(u64::from(self.max_age_days) * 24 * 60 * 60 * 1_000),
+        }
+    }
+
+    pub fn to_sync_transport_config(&self) -> orava_sync::engine::SyncTransportConfig {
+        orava_sync::engine::SyncTransportConfig {
+            allow_relay: self.relay_mode != RelayModeSetting::Disabled,
+            custom_relay_url: self
+                .custom_relay_url
+                .clone()
+                .filter(|_| self.relay_mode == RelayModeSetting::Custom),
+            lan_discovery: self.lan_discovery,
+            preferred_port: self.sync_port,
         }
     }
 
@@ -589,6 +647,9 @@ mod tests {
     fn relay_preference_is_backward_compatible_and_explicit_off_round_trips() {
         let mut legacy = serde_json::to_value(AppSettings::default()).unwrap();
         legacy.as_object_mut().unwrap().remove("allowRelay");
+        for key in ["relayMode", "customRelayUrl", "lanDiscovery", "syncPort"] {
+            legacy.as_object_mut().unwrap().remove(key);
+        }
         assert!(
             serde_json::from_value::<AppSettings>(legacy.clone())
                 .unwrap()
@@ -597,7 +658,12 @@ mod tests {
         legacy["allowRelay"] = serde_json::json!(false);
         let saved: AppSettings = serde_json::from_value(legacy).unwrap();
         assert!(!saved.allow_relay);
-        assert_eq!(serde_json::to_value(saved).unwrap()["allowRelay"], false);
+        assert_eq!(saved.relay_mode, RelayModeSetting::Disabled);
+        assert!(saved.lan_discovery);
+        assert_eq!(saved.sync_port, Some(41842));
+        let json = serde_json::to_value(saved).unwrap();
+        assert_eq!(json["allowRelay"], false);
+        assert_eq!(json["relayMode"], "disabled");
     }
     #[test]
     fn legacy_preferences_keep_theme_and_default_to_frosted() {

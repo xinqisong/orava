@@ -2,16 +2,21 @@
 
 use std::sync::{Arc, Mutex, RwLock};
 
-use orava_core::{CaptureContext, ClipboardSink, HlcClock, compute_primary_hash};
-use orava_net::{BlobReaderFn, IrohTransport, ProbeAuthorizer};
-use orava_store::Store;
+use orava_core::{CaptureContext, ClipboardSink, DeviceId, HlcClock, compute_primary_hash};
+use orava_net::{
+    BlobReaderFn, IrohTransport, OnPeerPathLearnedFn, ProbeAuthorizer, RelaySelection,
+    TransportOptions,
+};
+use orava_store::{DeviceRecord, Store};
 use orava_sync::{
     DeviceIdentity, GroupKey, MetaField, SyncConfig, SyncEngine, SyncEvent, SyncPermit, Transport,
 };
 use tauri::{AppHandle, Emitter};
 
 use crate::secrets;
-use crate::state::{ClipsChangedEvent, ClipsRemovedEvent, ClipsUpdatedEvent, current_unix_ms};
+use crate::state::{
+    ClipsChangedEvent, ClipsRemovedEvent, ClipsUpdatedEvent, RelayModeSetting, current_unix_ms,
+};
 
 type ActiveTransport = Option<(SyncPermit, Arc<IrohTransport>)>;
 
@@ -40,7 +45,10 @@ impl SyncRuntime {
         settings: Arc<RwLock<crate::state::AppSettings>>,
         is_dev: bool,
     ) -> Self {
-        let allow_relay = settings.read().is_ok_and(|s| s.allow_relay);
+        let transport_config = settings
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .to_sync_transport_config();
         let device_name = detect_device_name(is_dev);
         let platform = orava_platform::platform_name();
         let secret_bytes = identity.secret_bytes();
@@ -53,7 +61,7 @@ impl SyncRuntime {
             clock,
             config.clone(),
         );
-        engine.set_config_and_relay(config, Some(allow_relay));
+        engine.set_config_and_transport(config, transport_config);
         let transport_slot: Arc<RwLock<ActiveTransport>> = Arc::new(RwLock::new(None));
         let failed_start: Arc<RwLock<Option<SyncPermit>>> = Arc::new(RwLock::new(None));
         let net_failure = Arc::clone(&failed_start);
@@ -88,28 +96,26 @@ impl SyncRuntime {
                         clip_id,
                         field,
                         value,
-                    }) => {
-                        match field {
-                            MetaField::Pinned => {
-                                let _ = ev_app.emit(
-                                    "clips_updated",
-                                    ClipsUpdatedEvent {
-                                        id: clip_id.to_string(),
-                                        pinned: value.as_slice() == [1u8],
-                                    },
-                                );
-                            }
-                            MetaField::Deleted if value.as_slice() == [1u8] => {
-                                let _ = ev_app.emit(
-                                    "clips_removed",
-                                    ClipsRemovedEvent {
-                                        id: clip_id.to_string(),
-                                    },
-                                );
-                            }
-                            _ => {}
+                    }) => match field {
+                        MetaField::Pinned => {
+                            let _ = ev_app.emit(
+                                "clips_updated",
+                                ClipsUpdatedEvent {
+                                    id: clip_id.to_string(),
+                                    pinned: value.as_slice() == [1u8],
+                                },
+                            );
                         }
-                    }
+                        MetaField::Deleted if value.as_slice() == [1u8] => {
+                            let _ = ev_app.emit(
+                                "clips_removed",
+                                ClipsRemovedEvent {
+                                    id: clip_id.to_string(),
+                                },
+                            );
+                        }
+                        _ => {}
+                    },
                     Ok(SyncEvent::UniversalClipboardWrite {
                         content_hash,
                         formats,
@@ -180,21 +186,61 @@ impl SyncRuntime {
         });
         let mut sync_switch = net_engine.subscribe_sync_switch();
         tauri::async_runtime::spawn(async move {
-            let mut known_peer_addrs = Vec::new();
+            let path_writer = Arc::new(tokio::sync::Mutex::new(()));
             loop {
                 let enabled = sync_switch.borrow_and_update().enabled;
                 if enabled && let Ok(permit) = net_engine.sync_permit() {
+                    let config = permit.transport_config();
+                    let relay = if !config.allow_relay {
+                        RelaySelection::Disabled
+                    } else if let Some(url) = &config.custom_relay_url {
+                        RelaySelection::Custom(url.clone())
+                    } else {
+                        RelaySelection::Default
+                    };
+                    let peer_engine = net_engine.clone();
+                    let network_engine = net_engine.clone();
+                    let peer_permit = permit.clone();
+                    let network_permit = permit.clone();
+                    let learned =
+                        path_listener(net_engine.store().clone(), Arc::clone(&path_writer));
                     let bind = IrohTransport::bind_probing(
                         secret_bytes,
-                        permit.allow_relay(),
+                        relay,
                         Arc::clone(&blob_reader),
                         permit.clone(),
                         Arc::clone(&authorize_probe),
+                        TransportOptions {
+                            preferred_port: config.preferred_port,
+                            lan_discovery: config.lan_discovery,
+                            on_peer_path_learned: Some(learned),
+                            on_peer_discovered: Some(Arc::new(move |peer| {
+                                if peer_permit.is_current() {
+                                    peer_engine.reconnect_peer(peer);
+                                }
+                            })),
+                            on_network_changed: Some(Arc::new(move || {
+                                if network_permit.is_current() {
+                                    network_engine.reconnect_all();
+                                }
+                            })),
+                        },
                     );
                     match permit.run(bind).await {
                         Ok(Ok(transport)) => {
-                            for addr in known_peer_addrs.drain(..) {
-                                transport.remember_peer_addr(addr);
+                            match permit.run(net_engine.store().list_devices()).await {
+                                Ok(Ok(devices)) => {
+                                    for device in devices.iter().filter(|device| device.trusted) {
+                                        set_known_addrs(&transport, device);
+                                    }
+                                }
+                                Ok(Err(err)) => {
+                                    tracing::warn!(error = %err, "failed to load saved peer addresses")
+                                }
+                                Err(_) => {
+                                    transport.close().await;
+                                    continue;
+                                }
                             }
                             {
                                 let mut slot = net_slot
@@ -220,7 +266,6 @@ impl SyncRuntime {
                                 handle.abort();
                             }
                             // 同一密钥重新绑定；关闭端点会释放旧邀请、连接和传输中的数据。
-                            known_peer_addrs = transport.known_peer_addrs();
                             transport.close().await;
                             let _ = net_app.emit("sync_changed", ());
                         }
@@ -258,12 +303,44 @@ impl SyncRuntime {
     }
 
     pub fn effective_allow_relay(&self) -> Option<bool> {
-        self.transport
-            .read()
-            .ok()?
-            .as_ref()
-            .filter(|(permit, _)| permit.is_current())
-            .map(|(permit, _)| permit.allow_relay())
+        self.effective_relay_mode()
+            .map(|mode| mode != RelayModeSetting::Disabled)
+    }
+
+    pub fn effective_relay_mode(&self) -> Option<RelayModeSetting> {
+        let slot = self.transport.read().ok()?;
+        let (permit, _) = slot.as_ref().filter(|(permit, _)| permit.is_current())?;
+        Some(if !permit.allow_relay() {
+            RelayModeSetting::Disabled
+        } else if permit.transport_config().custom_relay_url.is_some() {
+            RelayModeSetting::Custom
+        } else {
+            RelayModeSetting::Default
+        })
+    }
+
+    pub fn effective_custom_relay_url(&self) -> Option<String> {
+        let slot = self.transport.read().ok()?;
+        let (permit, _) = slot.as_ref().filter(|(permit, _)| permit.is_current())?;
+        permit.transport_config().custom_relay_url.clone()
+    }
+
+    pub fn local_direct_addrs(&self) -> Vec<String> {
+        self.current_transport()
+            .map_or_else(Vec::new, |transport| transport.local_direct_addrs())
+    }
+
+    pub async fn refresh_peer_addrs(&self, peer: DeviceId) {
+        match self.engine.store().get_device(peer).await {
+            Ok(Some(device)) if device.trusted => {
+                if let Some(transport) = self.current_transport() {
+                    set_known_addrs(&transport, &device);
+                    self.engine.reconnect_peer(peer);
+                }
+            }
+            Ok(_) => {}
+            Err(err) => tracing::warn!(error = %err, "failed to refresh saved peer addresses"),
+        }
     }
 
     pub fn current_transport(&self) -> Option<Arc<IrohTransport>> {
@@ -292,6 +369,50 @@ impl SyncRuntime {
         }
         secrets::store_group_key(self.is_dev, &next);
     }
+}
+
+fn set_known_addrs(transport: &IrohTransport, device: &DeviceRecord) {
+    let mut seen = std::collections::BTreeSet::new();
+    let addrs = device
+        .manual_direct_addrs
+        .iter()
+        .chain(&device.last_direct_addrs)
+        .filter(|addr| seen.insert(addr.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    transport.set_peer_known_addrs(device.device_id, &addrs, device.last_relay_url.as_deref());
+}
+
+fn path_listener(store: Store, writer: Arc<tokio::sync::Mutex<()>>) -> OnPeerPathLearnedFn {
+    Arc::new(move |peer, mut direct, relay| {
+        let store = store.clone();
+        let writer = writer.clone();
+        Box::pin(async move {
+            let _writer = writer.lock().await;
+            let device = match store.get_device(peer).await {
+                Ok(Some(device)) if device.trusted => device,
+                Ok(_) => return,
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to read peer before saving path");
+                    return;
+                }
+            };
+            for addr in &device.last_direct_addrs {
+                if !direct.contains(addr) {
+                    direct.push(addr.clone());
+                }
+            }
+            direct.truncate(8);
+            if direct == device.last_direct_addrs
+                && (relay.is_none() || relay == device.last_relay_url)
+            {
+                return;
+            }
+            if let Err(err) = store.update_device_known_addrs(peer, direct, relay).await {
+                tracing::warn!(error = %err, "failed to persist learned peer path");
+            }
+        })
+    })
 }
 
 fn detect_device_name(is_dev: bool) -> String {
