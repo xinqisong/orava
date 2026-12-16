@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use orava_core::{ClipId, ClipSummary, ContentHash, DeviceId, Format, Hlc, HlcClock, PreparedClip};
 use orava_store::{
@@ -168,9 +168,53 @@ struct PeerStatus {
     terminal: Option<(u64, PeerConnectionState)>,
     exchange: Option<(u64, bool)>,
     last_ack_ms: Option<u64>,
+    last_received_ms: Option<u64>,
+    diagnostic_alias: u32,
+    diagnostic_rate: BTreeMap<&'static str, (Instant, u32)>,
 }
 
 impl PeerStatus {
+    fn diagnostic(&mut self, event: &'static str, phase: &'static str, duration_ms: Option<u64>) {
+        let now = Instant::now();
+        let mut coalesced = 0;
+        if let Some((last, total)) = self.diagnostic_rate.get_mut(event) {
+            if now.duration_since(*last) < Duration::from_secs(10) {
+                *total = total.saturating_add(1);
+                return;
+            }
+            coalesced = *total;
+        }
+        self.diagnostic_rate.insert(event, (now, 0));
+        tracing::info!(
+            target:"orava.sync.diagnostic", kind=event, phase=phase,
+            peer_trace=%format_args!("{:08x}",self.diagnostic_alias),
+            duration_ms=duration_ms.map_or(0,|ms|ms.min(60_000)), coalesced,
+            "sync diagnostic"
+        );
+    }
+
+    fn phase_log(&mut self, old: PeerConnectionState) {
+        let next = self.connection();
+        if old == next {
+            return;
+        }
+        let phase = match next {
+            PeerConnectionState::Idle => "idle",
+            PeerConnectionState::Connecting => "connecting",
+            PeerConnectionState::Handshaking => "handshaking",
+            PeerConnectionState::CatchingUp => "catching_up",
+            PeerConnectionState::Live => "live",
+            PeerConnectionState::Backoff => "backoff",
+        };
+        let kind = match next {
+            PeerConnectionState::Handshaking => "handshake_started",
+            PeerConnectionState::Live => "session_ready",
+            PeerConnectionState::Backoff => "reconnect_waiting",
+            _ => "phase_changed",
+        };
+        self.diagnostic(kind, phase, None);
+    }
+
     fn regular_path(&self) -> RegularPath {
         let mut result = None;
         for (&id, phase) in &self.active {
@@ -212,6 +256,7 @@ struct PeerAttempt {
     permit: SyncPermit,
     peer: DeviceId,
     id: u64,
+    started: Instant,
 }
 
 impl PeerAttempt {
@@ -234,6 +279,7 @@ impl PeerAttempt {
             if f(status) {
                 let _ = self.engine.inner.event_tx.send(SyncEvent::ExchangeChanged);
             }
+            status.phase_log(previous);
             self.engine
                 .emit_peer_change(self.peer, previous, status.connection());
             if path != status.regular_path() {
@@ -276,8 +322,35 @@ impl PeerAttempt {
             {
                 status.exchange = Some((self.id, !success));
             }
+            status.diagnostic(
+                if success {
+                    "exchange_confirmed"
+                } else {
+                    "exchange_failed"
+                },
+                "none",
+                Some(self.started.elapsed().as_millis().min(60_000) as u64),
+            );
             status.last_ack_ms != previous_ack
                 || status.exchange.is_some_and(|(_, failed)| failed) != previous_failed
+        });
+    }
+
+    fn note_receive(&self, when_ms: u64) {
+        self.update(|status| {
+            if status
+                .last_received_ms
+                .is_none_or(|previous| previous < when_ms)
+            {
+                status.last_received_ms = Some(when_ms);
+                status.diagnostic("content_applied", "none", None);
+                self.engine
+                    .inner
+                    .receive_activity
+                    .send_modify(|notice| *notice = notice.wrapping_add(1));
+            }
+            // This is not a handshake acknowledgement or proven outbound delivery.
+            false
         });
     }
 
@@ -313,6 +386,7 @@ struct EngineInner {
     peer_status: RwLock<BTreeMap<DeviceId, PeerStatus>>,
     local_op_tx: broadcast::Sender<OpEnvelope>,
     event_tx: broadcast::Sender<SyncEvent>,
+    receive_activity: watch::Sender<u64>,
     wake_notify: Notify,
     blob_jobs: Mutex<BTreeSet<DeviceId>>,
 }
@@ -328,6 +402,7 @@ impl SyncEngine {
     ) -> Self {
         let (local_op_tx, _) = broadcast::channel(256);
         let (event_tx, _) = broadcast::channel(256);
+        let (receive_activity, _) = watch::channel(0);
         let (sync_switch, _) = watch::channel(SyncSwitch {
             enabled: config.enabled,
             allow_relay: true,
@@ -347,6 +422,7 @@ impl SyncEngine {
                 peer_status: RwLock::new(BTreeMap::new()),
                 local_op_tx,
                 event_tx,
+                receive_activity,
                 wake_notify: Notify::new(),
                 blob_jobs: Mutex::new(BTreeSet::new()),
             }),
@@ -463,6 +539,52 @@ impl SyncEngine {
             })
     }
 
+    pub fn peer_diagnostic_alias(&self, peer: DeviceId) -> Option<String> {
+        self.inner
+            .peer_status
+            .read()
+            .ok()?
+            .get(&peer)
+            .map(|p| format!("{:08x}", p.diagnostic_alias))
+    }
+
+    fn log_peer_diagnostic(&self, peer: DeviceId, kind: &'static str) {
+        if let Ok(mut peers) = self.inner.peer_status.write() {
+            peers
+                .entry(peer)
+                .or_insert_with(|| PeerStatus {
+                    diagnostic_alias: rand::random(),
+                    ..PeerStatus::default()
+                })
+                .diagnostic(kind, "none", None);
+        }
+    }
+
+    pub fn note_probe_diagnostic(&self, peer: DeviceId, result: Option<bool>) {
+        self.log_peer_diagnostic(
+            peer,
+            match result {
+                Some(true) => "probe_reached",
+                Some(false) => "probe_unsupported",
+                None => "probe_undetermined",
+            },
+        );
+    }
+
+    pub fn peer_last_received(&self, peer: DeviceId) -> Option<u64> {
+        self.inner
+            .peer_status
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&peer)
+            .and_then(|status| status.last_received_ms)
+    }
+
+    /// Coalesced state-only notifications; never clones payload bytes into the settings path.
+    pub fn subscribe_receive_activity(&self) -> watch::Receiver<u64> {
+        self.inner.receive_activity.subscribe()
+    }
+
     pub fn peer_regular_path(&self, peer: DeviceId) -> RegularPath {
         self.inner
             .peer_status
@@ -495,17 +617,22 @@ impl SyncEngine {
                     .peer_status
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let status = peers.entry(peer).or_default();
+                let status = peers.entry(peer).or_insert_with(|| PeerStatus {
+                    diagnostic_alias: rand::random(),
+                    ..PeerStatus::default()
+                });
                 let previous = status.connection();
                 status.next_id += 1;
                 let id = status.next_id;
                 status.active.insert(id, phase);
+                status.phase_log(previous);
                 self.emit_peer_change(peer, previous, status.connection());
                 PeerAttempt {
                     engine: self.clone(),
                     permit: permit.clone(),
                     peer,
                     id,
+                    started: Instant::now(),
                 }
             })
             .ok_or(SyncError::Paused)
@@ -684,7 +811,8 @@ impl SyncEngine {
                 break;
             };
             if let Err(err) = self.verify_envelope_trust(&queued).await {
-                tracing::warn!(origin = %origin, seq = next_seq, error = %err, "dropped buffered untrusted op");
+                let _ = err;
+                tracing::warn!("dropped buffered untrusted op");
                 break;
             }
             self.apply_in_order(queued, now_ms).await?;
@@ -845,6 +973,21 @@ impl SyncEngine {
         result
     }
 
+    async fn apply_received_clip_or_meta(
+        &self,
+        attempt: &PeerAttempt,
+        op: OpEnvelope,
+    ) -> Result<ApplyOutcome, SyncError> {
+        let self_contained = matches!(&op.op, Op::ClipAdded{formats,..}
+            if !formats.is_empty() && formats.iter().all(|fmt|matches!(fmt,FormatManifest::Inline{bytes,..} if !bytes.is_empty())));
+        let when = current_unix_ms();
+        let result = self.apply_envelope(op, when).await?;
+        if self_contained && result == ApplyOutcome::Applied {
+            attempt.note_receive(when);
+        }
+        Ok(result)
+    }
+
     async fn handle_active_session(
         &self,
         mut session: Box<dyn Session>,
@@ -890,7 +1033,7 @@ impl SyncEngine {
                     if path.is_none() { path_rx = None; }
                 }
                 _ = &mut idle_deadline => {
-                    tracing::debug!(peer = %peer, "closing idle live sync session after 10m");
+                    self.log_peer_diagnostic(peer,"session_idle_close");
                     return Ok(());
                 }
                 _ = ping_interval.tick() => {
@@ -920,8 +1063,9 @@ impl SyncEngine {
                     match msg {
                         SyncMsg::Push { op } => {
                             if self.peer_allows_recv(peer).await? {
-                                if let Err(err) = self.apply_envelope(op, current_unix_ms()).await {
-                                    tracing::warn!(peer = %peer, error = %err, "failed to apply pushed op");
+                                if let Err(err) = self.apply_received_clip_or_meta(attempt,op).await {
+                                    let _ = err;
+                                    self.log_peer_diagnostic(peer,"content_rejected");
                                 }
                                 let _ = self.fetch_missing_blobs_from(&transport, peer).await;
                             }
@@ -929,8 +1073,9 @@ impl SyncEngine {
                         SyncMsg::Ops { ops, .. } => {
                             if self.peer_allows_recv(peer).await? {
                                 for op in ops {
-                                    if let Err(err) = self.apply_envelope(op, current_unix_ms()).await {
-                                        tracing::warn!(peer = %peer, error = %err, "failed to apply op in live mode");
+                                    if let Err(err) = self.apply_received_clip_or_meta(attempt,op).await {
+                                        let _ = err;
+                                        self.log_peer_diagnostic(peer,"content_rejected");
                                     }
                                 }
                                 let vv = VersionVector::from_map(self.inner.store.version_vector().await?);
@@ -940,7 +1085,7 @@ impl SyncEngine {
                         }
                         SyncMsg::Ack { vv } => {
                             if self.peer_allows_send(peer).await? {
-                                self.send_missing_ops(&mut *session, &vv).await?;
+                                self.send_missing_ops(&mut *session, peer, &vv).await?;
                             }
                         }
                         SyncMsg::Ping => {
@@ -977,13 +1122,15 @@ impl SyncEngine {
                                 .handle_session_with_permit(session, tr, false, &permit)
                                 .await
                             {
-                                tracing::debug!(peer = %peer, error = %err, "inbound sync session ended");
+                                let _ = err;
+                                eng.log_peer_diagnostic(peer, "session_ended");
                             }
                         });
                     }
                     Err(_) => break,
                     Ok(Err(err)) => {
-                        tracing::warn!(error = %err, "sync transport accept loop ended");
+                        let _ = err;
+                        tracing::warn!("sync transport accept loop ended");
                         break;
                     }
                 }
@@ -1048,12 +1195,14 @@ impl SyncEngine {
                                     .run(eng.run_live_attempt(session, tr, true, &attempt))
                                     .await
                                 {
-                                    tracing::debug!(peer = %peer, error = %err, "outbound sync session ended");
+                                    let _ = err;
+                                    eng.log_peer_diagnostic(peer, "session_ended");
                                 }
                             });
                         }
                         Ok(Err(err)) => {
-                            tracing::debug!(peer = %dev.device_id, error = %err, "failed to connect to peer");
+                            let _ = err;
+                            dial_engine.log_peer_diagnostic(dev.device_id, "dial_failed");
                             attempt.exchange(false);
                             attempt.finish(PeerConnectionState::Backoff);
                         }
@@ -1161,7 +1310,7 @@ impl SyncEngine {
         let mut applied_count = 0usize;
         if is_initiator {
             if allow_send {
-                self.send_missing_ops(session, &remote_vv).await?;
+                self.send_missing_ops(session, peer, &remote_vv).await?;
             } else {
                 session
                     .send(SyncMsg::Ops {
@@ -1170,11 +1319,15 @@ impl SyncEngine {
                     })
                     .await?;
             }
-            applied_count += self.recv_ops_batches(session, allow_recv).await?;
+            applied_count += self
+                .recv_ops_batches(session, peer, allow_recv, attempt)
+                .await?;
         } else {
-            applied_count += self.recv_ops_batches(session, allow_recv).await?;
+            applied_count += self
+                .recv_ops_batches(session, peer, allow_recv, attempt)
+                .await?;
             if allow_send {
-                self.send_missing_ops(session, &remote_vv).await?;
+                self.send_missing_ops(session, peer, &remote_vv).await?;
             } else {
                 session
                     .send(SyncMsg::Ops {
@@ -1219,6 +1372,7 @@ impl SyncEngine {
     async fn send_missing_ops(
         &self,
         session: &mut dyn Session,
+        peer: DeviceId,
         remote_vv: &VersionVector,
     ) -> Result<(), SyncError> {
         let mut cursor_vv = remote_vv.entries.clone();
@@ -1229,7 +1383,7 @@ impl SyncEngine {
                 .ops_since(&cursor_vv, MAX_OPS_BATCH_COUNT, MAX_OPS_BATCH_BYTES)
                 .await?;
 
-            if batch.is_empty() {
+            if batch.is_empty() || !self.peer_allows_send(peer).await? {
                 session
                     .send(SyncMsg::Ops {
                         ops: Vec::new(),
@@ -1248,7 +1402,8 @@ impl SyncEngine {
                 match OpEnvelope::decode(&stored.payload) {
                     Ok(env) => envelopes.push(env),
                     Err(err) => {
-                        tracing::warn!(origin = %stored.origin, seq = stored.seq, error = %err, "failed to decode stored op");
+                        let _ = err;
+                        self.log_peer_diagnostic(peer, "content_rejected");
                     }
                 }
             }
@@ -1259,6 +1414,16 @@ impl SyncEngine {
                 .ops_since(&cursor_vv, 1, MAX_OPS_BATCH_BYTES)
                 .await?;
             let has_more = !probe.is_empty();
+            // A direction change can occur while the database batch is loading.
+            if !self.peer_allows_send(peer).await? {
+                session
+                    .send(SyncMsg::Ops {
+                        ops: Vec::new(),
+                        has_more: false,
+                    })
+                    .await?;
+                break;
+            }
             session
                 .send(SyncMsg::Ops {
                     ops: envelopes,
@@ -1275,7 +1440,9 @@ impl SyncEngine {
     async fn recv_ops_batches(
         &self,
         session: &mut dyn Session,
+        peer: DeviceId,
         allow_recv: bool,
+        attempt: &PeerAttempt,
     ) -> Result<usize, SyncError> {
         const MAX_DEFERRED_UNTRUSTED: usize = 4096;
 
@@ -1291,7 +1458,10 @@ impl SyncEngine {
                 SyncMsg::Ops { ops, has_more } => {
                     if allow_recv {
                         for env in ops {
-                            match self.apply_envelope(env.clone(), current_unix_ms()).await {
+                            if !self.peer_allows_recv(peer).await? {
+                                break;
+                            }
+                            match self.apply_received_clip_or_meta(attempt, env.clone()).await {
                                 Ok(ApplyOutcome::Applied) => applied += 1,
                                 Ok(ApplyOutcome::AlreadyApplied | ApplyOutcome::Buffered) => {}
                                 Err(SyncError::UntrustedDevice(_))
@@ -1300,7 +1470,8 @@ impl SyncEngine {
                                     deferred_untrusted.push(env);
                                 }
                                 Err(err) => {
-                                    tracing::warn!(error = %err, "rejected remote op during catchup");
+                                    let _ = err;
+                                    self.log_peer_diagnostic(peer, "content_rejected");
                                 }
                             }
                         }
@@ -1323,7 +1494,10 @@ impl SyncEngine {
             let mut next_deferred = Vec::new();
             let mut progressed = false;
             for env in deferred_untrusted {
-                match self.apply_envelope(env.clone(), current_unix_ms()).await {
+                if !self.peer_allows_recv(peer).await? {
+                    return Ok(applied);
+                }
+                match self.apply_received_clip_or_meta(attempt, env.clone()).await {
                     Ok(ApplyOutcome::Applied) => {
                         applied += 1;
                         progressed = true;
@@ -1335,7 +1509,8 @@ impl SyncEngine {
                         next_deferred.push(env);
                     }
                     Err(err) => {
-                        tracing::warn!(error = %err, "rejected deferred remote op during catchup");
+                        let _ = err;
+                        self.log_peer_diagnostic(peer, "content_rejected");
                     }
                 }
             }
@@ -1369,12 +1544,18 @@ impl SyncEngine {
             }
             match transport.fetch_blob(peer, hash).await {
                 Ok(bytes) => {
-                    if let Err(err) = self.inner.store.put_blob(hash, bytes).await {
-                        tracing::warn!(hash = %hash, error = %err, "fetched blob failed verification or write");
+                    if !self.peer_allows_recv(peer).await? {
+                        break;
+                    }
+                    if self.inner.store.put_blob(hash, bytes).await.is_err() {
+                        self.log_peer_diagnostic(peer, "attachment_failed");
+                    } else {
+                        self.log_peer_diagnostic(peer, "attachment_applied");
                     }
                 }
                 Err(err) => {
-                    tracing::debug!(peer = %peer, hash = %hash, error = %err, "peer did not have missing blob");
+                    let _ = err;
+                    self.log_peer_diagnostic(peer, "attachment_failed");
                 }
             }
         }
@@ -1617,6 +1798,15 @@ impl SyncEngine {
             .get_device(peer)
             .await?
             .is_some_and(|d| d.trusted))
+    }
+
+    /// Return a clipboard blob only to an approved recipient allowed to receive from us.
+    pub async fn read_shared_blob(&self, peer: DeviceId, hash: ContentHash) -> Option<Vec<u8>> {
+        if !self.peer_allows_send(peer).await.ok()? {
+            return None;
+        }
+        let bytes = self.inner.store.read_blob(hash).await.ok()??;
+        self.peer_allows_send(peer).await.ok()?.then_some(bytes)
     }
 
     async fn peer_allows_send(&self, peer: DeviceId) -> Result<bool, SyncError> {

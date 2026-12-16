@@ -10,7 +10,7 @@ export const commands = {
   appInfo: (options?: InvokeOptions) =>
     __TAURI_INVOKE<AppInfo_Serialize>('app_info', undefined, options),
   supportDiagnostics: (options?: InvokeOptions) =>
-    __TAURI_INVOKE<DiagnosticEntry[]>('support_diagnostics', undefined, options),
+    __TAURI_INVOKE<DiagnosticEntry_Serialize[]>('support_diagnostics', undefined, options),
   supportOpenIssue: (options?: InvokeOptions) =>
     __TAURI_INVOKE<null>('support_open_issue', undefined, options),
   screenshotStart: (options?: InvokeOptions) =>
@@ -142,6 +142,8 @@ export const commands = {
   /** 查询当前同步状态、本机设备 ID 与已配对设备列表。 */
   syncStatus: (options?: InvokeOptions) =>
     __TAURI_INVOKE<SyncStatusDto_Serialize>('sync_status', undefined, options),
+  syncProbeDevice: (deviceId: string, options?: InvokeOptions) =>
+    __TAURI_INVOKE<SyncProbeDto>('sync_probe_device', { deviceId }, options),
   /** 生成一次性 5 分钟有效配对邀请码（含本机公钥、直连地址、中继 URL 与 128-bit 随机秘钥）。 */
   syncCreateInvite: (options?: InvokeOptions) =>
     __TAURI_INVOKE<PairingInviteDto>('sync_create_invite', undefined, options),
@@ -392,10 +394,26 @@ export type ClipsPageDto_Serialize = {
 
 export type DensityMode = 'auto' | 'standard' | 'compact'
 
-export type DiagnosticEntry = {
+export type DiagnosticEntry = DiagnosticEntry_Serialize | DiagnosticEntry_Deserialize
+
+export type DiagnosticEntry_Deserialize = {
   at: string
   level: DiagnosticLevel
   event: DiagnosticEvent
+  peerTrace?: string | null
+  phase?: string | null
+  durationMs?: number | null
+  coalesced?: number | null
+}
+
+export type DiagnosticEntry_Serialize = {
+  at: string
+  level: DiagnosticLevel
+  event: DiagnosticEvent
+  peerTrace: string | null
+  phase: string | null
+  durationMs: number | null
+  coalesced: number | null
 }
 
 export type DiagnosticEvent =
@@ -405,6 +423,22 @@ export type DiagnosticEvent =
   | 'relayThrottled'
   | 'syncRejected'
   | 'syncFailed'
+  | 'syncHandshakeStarted'
+  | 'syncSessionReady'
+  | 'syncReconnectWaiting'
+  | 'syncPhaseChanged'
+  | 'syncExchangeConfirmed'
+  | 'syncExchangeFailed'
+  | 'syncContentApplied'
+  | 'syncContentRejected'
+  | 'syncDialFailed'
+  | 'syncSessionEnded'
+  | 'syncSessionIdle'
+  | 'syncAttachmentApplied'
+  | 'syncAttachmentFailed'
+  | 'syncProbeReached'
+  | 'syncProbeUnsupported'
+  | 'syncProbeUndetermined'
   | 'pasteFallback'
   | 'historyWriteFailed'
   | 'captureFailed'
@@ -494,6 +528,8 @@ export type SyncDeviceDto_Deserialize = {
   state: PeerStateDto
   lastSeenMs?: number | null
   lastExchangeMs?: number | null
+  lastReceivedMs?: number | null
+  diagnosticAlias?: string | null
   exchangeFailed: boolean
   transportPath: TransportPathDto
 }
@@ -507,6 +543,8 @@ export type SyncDeviceDto_Serialize = {
   state: PeerStateDto
   lastSeenMs: number | null
   lastExchangeMs: number | null
+  lastReceivedMs: number | null
+  diagnosticAlias: string | null
   exchangeFailed: boolean
   transportPath: TransportPathDto
 }
@@ -517,6 +555,11 @@ export type SyncNowDto = {
   attempted: number
   exchanged: number
 }
+
+export type SyncProbeDto =
+  | { status: 'reached'; path: TransportPathDto }
+  | { status: 'unsupported' }
+  | { status: 'undetermined' }
 
 export type SyncStatusDto = SyncStatusDto_Serialize | SyncStatusDto_Deserialize
 

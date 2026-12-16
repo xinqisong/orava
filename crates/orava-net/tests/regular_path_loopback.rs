@@ -34,7 +34,7 @@ async fn selected_loopback_path_and_relay_policy_generations() {
     b.record_device_added(a.local_device_info(), 2)
         .await
         .unwrap();
-    let blob: BlobReaderFn = Arc::new(|_| Box::pin(async { None }));
+    let blob: BlobReaderFn = Arc::new(|_, _| Box::pin(async { None }));
     let ta = IrohTransport::bind_loopback_for_test(
         a_id.secret_bytes(),
         blob.clone(),
@@ -149,7 +149,7 @@ async fn selected_loopback_path_and_relay_policy_generations() {
 #[tokio::test]
 async fn retired_private_text_alpn_is_not_negotiated() {
     let identity = DeviceIdentity::generate();
-    let blob: BlobReaderFn = Arc::new(|_| Box::pin(async { None }));
+    let blob: BlobReaderFn = Arc::new(|_, _| Box::pin(async { None }));
     let orava = IrohTransport::bind_loopback_for_test(identity.secret_bytes(), blob, None)
         .await
         .unwrap();

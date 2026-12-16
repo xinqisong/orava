@@ -76,6 +76,7 @@ fn specta_builder() -> Builder<tauri::Wry> {
         commands::settings::settings_set,
         commands::settings::storage_stats,
         commands::sync::sync_status,
+        commands::sync::sync_probe_device,
         commands::sync::sync_create_invite,
         commands::sync::sync_pair_with_token,
         commands::sync::sync_set_device_mode,
@@ -247,9 +248,6 @@ pub fn run() -> Result<()> {
                     .unwrap_or(env!("CARGO_PKG_NAME")),
                 version = env!("CARGO_PKG_VERSION"),
                 is_dev,
-                device_id = %local_device_id,
-                data_dir = %data_dir.display(),
-                shortcut = %loaded_settings.shortcut,
                 "Orava initialized"
             );
 

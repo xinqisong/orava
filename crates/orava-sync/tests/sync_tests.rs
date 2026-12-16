@@ -1158,3 +1158,146 @@ async fn manual_record_exchange_returns_before_slow_image_and_fetches_it_once() 
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn qa_device_pause_during_catchup_skips_pending_ops_and_preserves_pairing() {
+    use orava_store::SyncMode;
+    use orava_sync::{OpEnvelope, SYNC_PROTO_VERSION, SyncMsg, VersionVector};
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        let net = MemoryNetwork::new();
+        let a = TestNode::new("A", &net, SyncConfig::default());
+        let b = TestNode::new("B", &net, SyncConfig::default());
+        let peer = b.engine.local_id();
+        pair_bidirectional(&a, &b, 1000).await;
+        sync_pair(&a, &b).await;
+        let before = a.engine.store().version_vector().await.unwrap();
+        b.copy_text("paused-in-flight-test", 2000).await.unwrap();
+        let entries = b
+            .engine
+            .store()
+            .ops_since(&before, 32, 65536)
+            .await
+            .unwrap();
+        let ops: Vec<_> = entries
+            .iter()
+            .map(|op| OpEnvelope::decode(&op.payload).unwrap())
+            .collect();
+        assert_eq!(ops.len(), 1);
+        let e = a.engine.clone();
+        let transport = a.transport.clone();
+        let pending = tokio::spawn(async move { e.sync_once_with_peer(transport, peer).await });
+        let mut wire = b.transport.accept().await.unwrap();
+        assert!(matches!(
+            wire.recv().await.unwrap(),
+            Some(SyncMsg::Hello { .. })
+        ));
+        let vv = VersionVector::from_map(before.clone());
+        wire.send(SyncMsg::Hello {
+            device_id: peer,
+            proto_ver: SYNC_PROTO_VERSION,
+            vv: vv.clone(),
+            device_name: "B".into(),
+            platform: "test".into(),
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            wire.recv().await.unwrap(),
+            Some(SyncMsg::Ops {
+                has_more: false,
+                ..
+            })
+        ));
+        a.engine
+            .store()
+            .set_device_sync_mode(peer, SyncMode::Off)
+            .await
+            .unwrap();
+        wire.send(SyncMsg::Ops {
+            ops,
+            has_more: false,
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            wire.recv().await.unwrap(),
+            Some(SyncMsg::Ack { .. })
+        ));
+        wire.send(SyncMsg::Ack { vv }).await.unwrap();
+        pending.await.unwrap().unwrap();
+        assert!(!qa_has_text(&a, "paused-in-flight-test").await);
+        assert_eq!(a.engine.store().version_vector().await.unwrap(), before);
+        let paired = a.engine.store().get_device(peer).await.unwrap().unwrap();
+        assert!(paired.trusted);
+        a.engine
+            .store()
+            .set_device_sync_mode(peer, SyncMode::Both)
+            .await
+            .unwrap();
+        sync_pair(&a, &b).await;
+        assert!(qa_has_text(&a, "paused-in-flight-test").await);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn qa_ready_incoming_inline_clip_notifies_settings_without_claiming_a_later_exchange() {
+    let net = MemoryNetwork::new();
+    let a = TestNode::new("test source", &net, SyncConfig::default());
+    let b = TestNode::new("test receiver", &net, SyncConfig::default());
+    pair_bidirectional(&a, &b, 1000).await;
+    let ae = a.engine.clone();
+    let be = b.engine.clone();
+    let at = a.transport.clone();
+    let bt = b.transport.clone();
+    let aid = a.engine.local_id();
+    let bid = b.engine.local_id();
+    let left = tokio::spawn(async move {
+        let s = at.connect(bid).await.unwrap();
+        ae.handle_session(s, at, true).await
+    });
+    let right = tokio::spawn(async move {
+        let s = bt.accept().await.unwrap();
+        be.handle_session(s, bt, false).await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if b.engine.peer_states().get(&aid) == Some(&orava_sync::PeerConnectionState::Live) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let baseline_ack = b.engine.peer_exchange(aid);
+    assert!(baseline_ack.0.is_some());
+    assert_eq!(b.engine.peer_last_received(aid), None);
+    let mut activity = b.engine.subscribe_receive_activity();
+    let clip = a
+        .copy_text("synthetic-inline-test-activity", 2000)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), activity.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(qa_has_text(&b, "synthetic-inline-test-activity").await);
+    assert!(b.engine.peer_last_received(aid).is_some());
+    assert_eq!(b.engine.peer_exchange(aid), baseline_ack);
+    let marked = b.engine.peer_last_received(aid);
+    a.set_pinned(clip, true, 2100).await;
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), activity.changed())
+            .await
+            .is_err()
+    );
+    assert_eq!(b.engine.peer_last_received(aid), marked);
+    assert_eq!(
+        b.engine.peer_states().get(&aid),
+        Some(&orava_sync::PeerConnectionState::Live)
+    );
+    left.abort();
+    right.abort();
+}

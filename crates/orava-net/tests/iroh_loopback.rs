@@ -4,14 +4,14 @@ use std::sync::{Arc, Mutex};
 
 use orava_core::{CaptureContext, CaptureOutcome, ContentHash, Format, HlcClock, RawClip, prepare};
 use orava_net::{BlobReaderFn, IrohTransport};
-use orava_store::{INLINE_THRESHOLD_BYTES, PageQuery, Store};
+use orava_store::{INLINE_THRESHOLD_BYTES, PageQuery, Store, SyncMode};
 use orava_sync::{DeviceIdentity, GroupKey, PairingInvite, SyncConfig, SyncEngine, Transport};
 use tempfile::tempdir;
 
-fn make_blob_reader(store: Store) -> BlobReaderFn {
-    Arc::new(move |hash| {
-        let store = store.clone();
-        Box::pin(async move { store.read_blob(hash).await.ok().flatten() })
+fn make_blob_reader(engine: SyncEngine) -> BlobReaderFn {
+    Arc::new(move |peer, hash| {
+        let engine = engine.clone();
+        Box::pin(async move { engine.read_shared_blob(peer, hash).await })
     })
 }
 
@@ -45,14 +45,14 @@ async fn two_iroh_nodes_pair_and_sync_clips_and_blobs_over_quic() {
     let tr_a = IrohTransport::bind(
         id_a.secret_bytes(),
         false,
-        make_blob_reader(store_a.clone()),
+        make_blob_reader(engine_a.clone()),
     )
     .await
     .unwrap();
     let tr_b = IrohTransport::bind(
         id_b.secret_bytes(),
         false,
-        make_blob_reader(store_b.clone()),
+        make_blob_reader(engine_b.clone()),
     )
     .await
     .unwrap();
@@ -162,6 +162,36 @@ async fn two_iroh_nodes_pair_and_sync_clips_and_blobs_over_quic() {
     );
     assert!(store_b.missing_blobs(10).await.unwrap().is_empty());
     assert_eq!(store_b.read_blob(big_hash).await.unwrap(), Some(big_png));
+
+    store_a
+        .set_device_sync_mode(engine_b.local_id(), SyncMode::Off)
+        .await
+        .unwrap();
+    assert!(
+        tr_b.fetch_blob(engine_a.local_id(), big_hash)
+            .await
+            .is_err()
+    );
+    let paired = store_a
+        .get_device(engine_b.local_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(paired.trusted);
+    store_a
+        .set_device_sync_mode(engine_b.local_id(), SyncMode::Recv)
+        .await
+        .unwrap();
+    assert!(
+        tr_b.fetch_blob(engine_a.local_id(), big_hash)
+            .await
+            .is_err()
+    );
+    store_a
+        .set_device_sync_mode(engine_b.local_id(), SyncMode::Send)
+        .await
+        .unwrap();
+    assert!(tr_b.fetch_blob(engine_a.local_id(), big_hash).await.is_ok());
 
     tr_a.close().await;
     tr_b.close().await;

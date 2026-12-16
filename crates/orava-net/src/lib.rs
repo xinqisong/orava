@@ -9,7 +9,10 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
+use iroh::endpoint::{
+    ConnectError, ConnectingError, Connection, ConnectionError, RecvStream, SendStream,
+    TransportErrorCode, presets,
+};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayUrl, SecretKey};
 use orava_core::{ContentHash, DeviceId};
 use orava_sync::{
@@ -32,6 +35,7 @@ pub const SYNC_ALPN: &[u8] = b"orava-sync/1";
 pub const BLOB_ALPN: &[u8] = b"orava-blob/1";
 /// 一次性邀请码 / 二维码配对 ALPN。
 pub const PAIR_ALPN: &[u8] = b"orava-pair/1";
+const PATH_PROBE_ALPN: &[u8] = b"orava-path-probe/1";
 
 #[derive(Debug, Error)]
 pub enum NetError {
@@ -45,9 +49,18 @@ pub enum NetError {
 
 /// 异步 Blob 读取回调：供 `orava-blob/1` 入站请求从 `orava-store` 读取本地已落盘的 Blob。
 pub type BlobReaderFn =
-    Arc<dyn Fn(ContentHash) -> BoxFuture<'static, Option<Vec<u8>>> + Send + Sync>;
+    Arc<dyn Fn(DeviceId, ContentHash) -> BoxFuture<'static, Option<Vec<u8>>> + Send + Sync>;
 
 /// 邀请方收到新设备成功配对时的回调（上层可在此写入签名的 `DeviceAdded` Op）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PathProbeResult {
+    Reached(RegularPath),
+    Unsupported,
+    Undetermined,
+}
+
+pub type ProbeAuthorizer = Arc<dyn Fn(DeviceId) -> BoxFuture<'static, bool> + Send + Sync>;
+
 pub type OnPairedFn =
     Arc<dyn Fn(DeviceInfo) -> BoxFuture<'static, Result<(), SyncError>> + Send + Sync>;
 
@@ -87,7 +100,15 @@ impl IrohTransport {
         enable_n0_relay: bool,
         blob_reader: BlobReaderFn,
     ) -> Result<Arc<Self>, NetError> {
-        Self::bind_inner(secret_bytes, enable_n0_relay, blob_reader, None, false).await
+        Self::bind_inner(
+            secret_bytes,
+            enable_n0_relay,
+            blob_reader,
+            None,
+            false,
+            None,
+        )
+        .await
     }
 
     /// 应用运行时只让当前启用周期的端点处理数据或邀请码。
@@ -103,6 +124,7 @@ impl IrohTransport {
             blob_reader,
             Some(permit),
             false,
+            None,
         )
         .await
     }
@@ -114,7 +136,42 @@ impl IrohTransport {
         blob_reader: BlobReaderFn,
         permit: Option<orava_sync::SyncPermit>,
     ) -> Result<Arc<Self>, NetError> {
-        Self::bind_inner(secret_bytes, false, blob_reader, permit, true).await
+        Self::bind_inner(secret_bytes, false, blob_reader, permit, true, None).await
+    }
+
+    pub async fn bind_probing(
+        secret_bytes: [u8; 32],
+        enable_n0_relay: bool,
+        blob_reader: BlobReaderFn,
+        permit: orava_sync::SyncPermit,
+        probe_authorizer: ProbeAuthorizer,
+    ) -> Result<Arc<Self>, NetError> {
+        Self::bind_inner(
+            secret_bytes,
+            enable_n0_relay && permit.allow_relay(),
+            blob_reader,
+            Some(permit),
+            false,
+            Some(probe_authorizer),
+        )
+        .await
+    }
+
+    #[doc(hidden)]
+    pub async fn bind_direct_probe_for_test(
+        secret_bytes: [u8; 32],
+        blob_reader: BlobReaderFn,
+        probe_authorizer: ProbeAuthorizer,
+    ) -> Result<Arc<Self>, NetError> {
+        Self::bind_inner(
+            secret_bytes,
+            false,
+            blob_reader,
+            None,
+            true,
+            Some(probe_authorizer),
+        )
+        .await
     }
 
     async fn bind_inner(
@@ -123,9 +180,13 @@ impl IrohTransport {
         blob_reader: BlobReaderFn,
         permit: Option<orava_sync::SyncPermit>,
         loopback_only: bool,
+        probe_authorizer: Option<ProbeAuthorizer>,
     ) -> Result<Arc<Self>, NetError> {
         let secret_key = SecretKey::from_bytes(&secret_bytes);
-        let alpns = vec![SYNC_ALPN.to_vec(), BLOB_ALPN.to_vec(), PAIR_ALPN.to_vec()];
+        let mut alpns = vec![SYNC_ALPN.to_vec(), BLOB_ALPN.to_vec(), PAIR_ALPN.to_vec()];
+        if probe_authorizer.is_some() {
+            alpns.push(PATH_PROBE_ALPN.to_vec());
+        }
 
         let endpoint = if loopback_only {
             Endpoint::builder(presets::Minimal)
@@ -179,6 +240,7 @@ impl IrohTransport {
                 blob_reader,
                 inbound_sync_tx,
                 inbound_permit,
+                probe_authorizer,
             )
             .await;
         });
@@ -369,6 +431,64 @@ async fn guarded<T, E>(
     }
 }
 
+impl IrohTransport {
+    /// Dedicated one-byte echo, never falls back to sync on an older endpoint.
+    pub async fn probe_path(&self, peer: DeviceId) -> PathProbeResult {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            guarded(&self.permit, TransportError::Closed, async move {
+                let conn = self
+                    .endpoint
+                    .connect(self.resolve_peer_addr(peer)?, PATH_PROBE_ALPN)
+                    .await;
+                let conn = match conn {
+                    Ok(conn) => conn,
+                    Err(err) if path_probe_unsupported(&err) => {
+                        return Ok(PathProbeResult::Unsupported);
+                    }
+                    Err(_) => return Err(TransportError::Unreachable(peer)),
+                };
+                let (mut send, mut recv) =
+                    conn.open_bi().await.map_err(|_| TransportError::Closed)?;
+                send.write_all(&[0x51])
+                    .await
+                    .map_err(|_| TransportError::Closed)?;
+                let _ = send.finish();
+                let mut byte = [0u8; 1];
+                recv.read_exact(&mut byte)
+                    .await
+                    .map_err(|_| TransportError::Closed)?;
+                if byte != [0x41] {
+                    return Err(TransportError::Closed);
+                }
+                Ok(PathProbeResult::Reached(selected_regular_path(&conn)))
+            }),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(PathProbeResult::Undetermined)
+    }
+}
+
+fn path_probe_unsupported(error: &ConnectError) -> bool {
+    let conn = match error {
+        ConnectError::Connection { source, .. }
+        | ConnectError::Connecting {
+            source: ConnectingError::ConnectionError { source, .. },
+            ..
+        } => source,
+        _ => return false,
+    };
+    // TLS no_application_protocol (120), encoded as a QUIC CRYPTO_ERROR.
+    let no_alpn = TransportErrorCode::crypto(120);
+    match conn {
+        ConnectionError::TransportError(e) => e.code == no_alpn,
+        ConnectionError::ConnectionClosed(e) => e.error_code == no_alpn,
+        _ => false,
+    }
+}
+
 impl Transport for IrohTransport {
     fn local_id(&self) -> DeviceId {
         self.local_id
@@ -525,12 +645,14 @@ async fn run_accept_router(
     blob_reader: BlobReaderFn,
     inbound_sync_tx: mpsc::UnboundedSender<Box<dyn Session>>,
     permit: Option<orava_sync::SyncPermit>,
+    probe_authorizer: Option<ProbeAuthorizer>,
 ) {
     while let Some(incoming) = endpoint.accept().await {
         let peer_addrs = Arc::clone(&peer_addrs);
         let pending_invite = Arc::clone(&pending_invite);
         let blob_reader = Arc::clone(&blob_reader);
         let inbound_sync_tx = inbound_sync_tx.clone();
+        let probe_authorizer = probe_authorizer.clone();
         let permit = permit.clone();
 
         tokio::spawn(async move {
@@ -575,7 +697,15 @@ async fn run_accept_router(
                         }
                     }
                 } else if alpn == BLOB_ALPN {
-                    handle_inbound_blob(conn, blob_reader).await;
+                    handle_inbound_blob(conn, peer_id, blob_reader).await;
+                } else if alpn == PATH_PROBE_ALPN {
+                    if let Some(authorize) = probe_authorizer {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(3),
+                            answer_path_probe(conn, peer_id, authorize),
+                        )
+                        .await;
+                    }
                 } else if alpn == PAIR_ALPN {
                     handle_inbound_pairing(conn, peer_id, peer_addrs, pending_invite).await;
                 }
@@ -591,7 +721,24 @@ async fn run_accept_router(
     }
 }
 
-async fn handle_inbound_blob(conn: Connection, blob_reader: BlobReaderFn) {
+async fn answer_path_probe(conn: Connection, peer: DeviceId, authorize: ProbeAuthorizer) {
+    if !authorize(peer).await {
+        return;
+    }
+    let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+        return;
+    };
+    let mut byte = [0u8; 1];
+    if recv.read_exact(&mut byte).await.is_ok()
+        && byte == [0x51]
+        && authorize(peer).await
+        && send.write_all(&[0x41]).await.is_ok()
+    {
+        finish_and_flush(&mut send).await;
+    }
+}
+
+async fn handle_inbound_blob(conn: Connection, peer_id: DeviceId, blob_reader: BlobReaderFn) {
     let Ok((mut send, mut recv)) = conn.accept_bi().await else {
         return;
     };
@@ -600,7 +747,7 @@ async fn handle_inbound_blob(conn: Connection, blob_reader: BlobReaderFn) {
         return;
     }
     let hash = ContentHash::from_bytes(hash_buf);
-    if let Some(bytes) = blob_reader(hash).await {
+    if let Some(bytes) = blob_reader(peer_id, hash).await {
         if send.write_all(&[1u8]).await.is_ok() {
             let _ = write_raw_frame(&mut send, &bytes, MAX_BLOB_FRAME_BYTES).await;
         }

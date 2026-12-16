@@ -125,13 +125,31 @@ function DiagnosticRows({ logs }: { logs: Diagnostics }) {
   })
   return (
     <ol className="about-log" tabIndex={0} aria-label={t('settings.about.diagnostics')}>
-      {logs.map(({ at, level, event }, i) => (
+      {logs.map(({ at, level, event, peerTrace, phase, durationMs, coalesced }, i) => (
         <li key={i}>
           <div>
             <time dateTime={at}>{localTime.format(new Date(at))}</time>
             <span data-level={level}>{t('settings.about.level.' + level)}</span>
           </div>
           {t('settings.about.event.' + event)}
+          {peerTrace ? (
+            <span className="settings-note">
+              {t('settings.about.diagnosticPeer', { id: peerTrace })}
+            </span>
+          ) : null}
+          {phase ? (
+            <span className="settings-note">{t('settings.about.phase.' + phase)}</span>
+          ) : null}
+          {durationMs != null ? (
+            <span className="settings-note">
+              {t('settings.about.diagnosticDuration', { ms: durationMs })}
+            </span>
+          ) : null}
+          {coalesced != null ? (
+            <span className="settings-note">
+              {t('settings.about.diagnosticCoalesced', { count: coalesced })}
+            </span>
+          ) : null}
         </li>
       ))}
     </ol>

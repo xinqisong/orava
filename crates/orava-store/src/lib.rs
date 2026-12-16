@@ -224,6 +224,41 @@ pub struct Store {
 }
 
 impl Store {
+    /// Observe an existing profile without migration, writer, or creation of a database.
+    /// SQLite continues to honor the live WAL; do not use immutable mode.
+    pub fn open_read_only(dir: &Path) -> Result<Self, StoreError> {
+        let db_path = dir.join("orava.db");
+        let read_pool = Arc::new(ReadPool::open(&db_path, 1)?);
+        Ok(Self {
+            inner: Arc::new(StoreInner {
+                db_path,
+                blobs_dir: dir.join("blobs"),
+                read_pool,
+                writer_tx: Mutex::new(None),
+                writer_thread: Mutex::new(None),
+            }),
+        })
+    }
+
+    /// Read copy formats only when the item is not currently marked sensitive.
+    /// Selection and format reads share a database snapshot.
+    pub async fn get_for_unmasked_copy(&self, id: ClipId) -> Result<ClipDetail, StoreError> {
+        let pool = Arc::clone(&self.inner.read_pool);
+        let blobs_dir = self.inner.blobs_dir.clone();
+        spawn_read(move || {
+            pool.with_conn(|conn| {
+                let snapshot = conn.unchecked_transaction()?;
+                let summary = query_get(&snapshot, &blobs_dir, id, DetailAccess::Preview { show_sensitive: false })?.summary;
+                if summary.sensitive {
+                    return Err(StoreError::SensitiveUnavailable);
+                }
+                let detail = query_get(&snapshot, &blobs_dir, id, DetailAccess::Full)?;
+                snapshot.commit()?;
+                Ok(detail)
+            })
+        }).await
+    }
+
     /// 打开或初始化数据目录：建目录、启用 WAL、跑迁移、启动唯一写线程与读连接池。
     pub fn open(dir: &Path) -> Result<Self, StoreError> {
         fs::create_dir_all(dir)?;

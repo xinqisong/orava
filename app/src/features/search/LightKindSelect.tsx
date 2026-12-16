@@ -13,7 +13,7 @@ import {
   Tick02Icon,
 } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon, type IconSvgElement } from '@hugeicons/react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 
 import { GlassSelect } from '@/components/glass'
 import { isImeComposing } from '@/lib/time'
@@ -33,19 +33,33 @@ const icons: Record<FilterKey, IconSvgElement> = {
   pinned: PinIcon,
 }
 
-interface LightKindSelectProps {
-  value: FilterKey
-  items: { value: FilterKey; label: string }[]
+interface LightKindSelectProps<T extends string = FilterKey> {
+  value: T
+  items: { value: T; label: string }[]
   label: string
   onChange: (value: string) => void
-  onPick: () => void
+  onPick?: () => void
+  renderIcon?: (value: T) => ReactNode
+  disabled?: boolean
 }
 
 function KindIcon({ kind }: { kind: FilterKey }) {
   return <HugeiconsIcon icon={icons[kind]} strokeWidth={1.9} aria-hidden="true" />
 }
 
-export function LightKindSelect({ value, items, label, onChange, onPick }: LightKindSelectProps) {
+export function LightKindSelect(props: LightKindSelectProps) {
+  return <LightSelect {...props} renderIcon={(value) => <KindIcon kind={value} />} />
+}
+
+export function LightSelect<T extends string>({
+  value,
+  items,
+  label,
+  onChange,
+  onPick,
+  renderIcon,
+  disabled,
+}: LightKindSelectProps<T>) {
   const actions = useRef<SelectParts.Root.Actions>(null)
   const [Select, setSelect] = useState<typeof SelectParts | null>()
   const [pendingOpen, setPendingOpen] = useState(false)
@@ -78,10 +92,10 @@ export function LightKindSelect({ value, items, label, onChange, onPick }: Light
     }
   }, [])
 
-  if (Select === null) return <GlassSelect {...{ label, value, items, onChange }} />
+  if (Select === null) return <GlassSelect {...{ label, value, items, onChange, disabled }} />
   const face = (
     <>
-      <KindIcon kind={value} />
+      {renderIcon?.(value)}
       <span data-slot="select-value">{items.find((item) => item.value === value)?.label}</span>
       <HugeiconsIcon icon={ArrowDown01Icon} strokeWidth={1.9} aria-hidden="true" />
     </>
@@ -96,6 +110,7 @@ export function LightKindSelect({ value, items, label, onChange, onPick }: Light
           aria-label={label}
           aria-expanded={false}
           aria-busy="true"
+          disabled={disabled}
           onPointerDown={(e) => {
             if (e.button === 0) setPendingOpen(true)
           }}
@@ -121,6 +136,7 @@ export function LightKindSelect({ value, items, label, onChange, onPick }: Light
     >
       <Select.Root
         actionsRef={actions}
+        disabled={disabled}
         defaultOpen={pendingOpen}
         items={items}
         value={value}
@@ -145,7 +161,7 @@ export function LightKindSelect({ value, items, label, onChange, onPick }: Light
               data-glass-popup=""
               finalFocus={() => {
                 if (!document.hasFocus()) return false
-                if (!picked.current) return true
+                if (!picked.current || !onPick) return true
                 onPick()
                 return false
               }}
@@ -153,9 +169,9 @@ export function LightKindSelect({ value, items, label, onChange, onPick }: Light
               <Select.List aria-label={label}>
                 {items.map((item) => (
                   <Select.Item key={item.value} value={item.value} label={item.label}>
-                    <KindIcon kind={item.value} />
+                    {renderIcon?.(item.value)}
                     <Select.ItemText>{item.label}</Select.ItemText>
-                    <Select.ItemIndicator>
+                    <Select.ItemIndicator className="panel-kind-indicator">
                       <HugeiconsIcon icon={Tick02Icon} strokeWidth={1.9} aria-hidden="true" />
                     </Select.ItemIndicator>
                   </Select.Item>

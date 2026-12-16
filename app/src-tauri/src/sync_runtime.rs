@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex, RwLock};
 
 use orava_core::{CaptureContext, ClipboardSink, HlcClock, compute_primary_hash};
-use orava_net::{BlobReaderFn, IrohTransport};
+use orava_net::{BlobReaderFn, IrohTransport, ProbeAuthorizer};
 use orava_store::Store;
 use orava_sync::{
     DeviceIdentity, GroupKey, MetaField, SyncConfig, SyncEngine, SyncEvent, SyncPermit, Transport,
@@ -59,6 +59,14 @@ impl SyncRuntime {
         let net_failure = Arc::clone(&failed_start);
         let group_key_lock = Arc::new(RwLock::new(group_key));
 
+        let mut activity = engine.subscribe_receive_activity();
+        let status_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            while activity.changed().await.is_ok() {
+                let _ = status_app.emit("sync_changed", ());
+            }
+        });
+
         // 1. 订阅同步事件：刷新前端列表、触发通用剪贴板防回环写回
         let mut events_rx = engine.subscribe_events();
         let ev_app = app.clone();
@@ -80,26 +88,28 @@ impl SyncRuntime {
                         clip_id,
                         field,
                         value,
-                    }) => match field {
-                        MetaField::Pinned => {
-                            let _ = ev_app.emit(
-                                "clips_updated",
-                                ClipsUpdatedEvent {
-                                    id: clip_id.to_string(),
-                                    pinned: value.as_slice() == [1u8],
-                                },
-                            );
+                    }) => {
+                        match field {
+                            MetaField::Pinned => {
+                                let _ = ev_app.emit(
+                                    "clips_updated",
+                                    ClipsUpdatedEvent {
+                                        id: clip_id.to_string(),
+                                        pinned: value.as_slice() == [1u8],
+                                    },
+                                );
+                            }
+                            MetaField::Deleted if value.as_slice() == [1u8] => {
+                                let _ = ev_app.emit(
+                                    "clips_removed",
+                                    ClipsRemovedEvent {
+                                        id: clip_id.to_string(),
+                                    },
+                                );
+                            }
+                            _ => {}
                         }
-                        MetaField::Deleted if value.as_slice() == [1u8] => {
-                            let _ = ev_app.emit(
-                                "clips_removed",
-                                ClipsRemovedEvent {
-                                    id: clip_id.to_string(),
-                                },
-                            );
-                        }
-                        _ => {}
-                    },
+                    }
                     Ok(SyncEvent::UniversalClipboardWrite {
                         content_hash,
                         formats,
@@ -121,7 +131,8 @@ impl SyncRuntime {
                                     }
                                 }
                                 if let Err(err) = cb.write(&formats) {
-                                    tracing::warn!(error = %err, "universal clipboard write-back failed");
+                                    let _ = err;
+                                    tracing::warn!("universal clipboard write-back failed");
                                 }
                             });
                         })
@@ -149,9 +160,23 @@ impl SyncRuntime {
         let net_slot = Arc::clone(&transport_slot);
         let net_engine = engine.clone();
         let net_app = app;
-        let blob_reader: BlobReaderFn = Arc::new(move |hash| {
-            let store = store.clone();
-            Box::pin(async move { store.read_blob(hash).await.ok().flatten() })
+        let blob_engine = engine.clone();
+        let blob_reader: BlobReaderFn = Arc::new(move |peer, hash| {
+            let engine = blob_engine.clone();
+            Box::pin(async move { engine.read_shared_blob(peer, hash).await })
+        });
+        let probe_engine = engine.clone();
+        let authorize_probe: ProbeAuthorizer = Arc::new(move |peer| {
+            let engine = probe_engine.clone();
+            Box::pin(async move {
+                engine
+                    .store()
+                    .get_device(peer)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|dev| dev.trusted && dev.sync_mode != orava_store::SyncMode::Off)
+            })
         });
         let mut sync_switch = net_engine.subscribe_sync_switch();
         tauri::async_runtime::spawn(async move {
@@ -159,11 +184,12 @@ impl SyncRuntime {
             loop {
                 let enabled = sync_switch.borrow_and_update().enabled;
                 if enabled && let Ok(permit) = net_engine.sync_permit() {
-                    let bind = IrohTransport::bind_guarded(
+                    let bind = IrohTransport::bind_probing(
                         secret_bytes,
                         permit.allow_relay(),
                         Arc::clone(&blob_reader),
                         permit.clone(),
+                        Arc::clone(&authorize_probe),
                     );
                     match permit.run(bind).await {
                         Ok(Ok(transport)) => {

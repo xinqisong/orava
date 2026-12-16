@@ -324,6 +324,30 @@
   gap: var(--space-3);
 }
 
+@media (width >= 1120px) {
+  .settings-window.settings-integrated {
+    grid-template-columns:
+      minmax(0, 1fr)
+      var(--settings-sidebar-w)
+      minmax(0, var(--settings-wide-main-w))
+      minmax(0, 1fr);
+  }
+
+  .settings-integrated .settings-sidebar {
+    grid-column: 2;
+  }
+
+  .settings-integrated .settings-main {
+    grid-column: 3;
+    grid-row: 2;
+    padding-inline-end: var(--space-2);
+  }
+
+  .settings-integrated .settings-content {
+    max-width: none;
+  }
+}
+
 .settings-content {
   max-width: var(--settings-max-w);
   margin-inline: auto;
@@ -536,6 +560,60 @@ textarea.settings-field {
   gap: var(--space-3);
 }
 
+.settings-device-compact {
+  align-items: stretch;
+  flex-direction: column;
+}
+
+.settings-device-status-row,
+.settings-device-status-label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.settings-device-status-row {
+  justify-content: space-between;
+}
+
+.settings-device-details {
+  flex: 1;
+  min-width: 0;
+}
+
+.settings-device-details summary {
+  color: var(--lg-ink);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.settings-device-details summary:focus-visible {
+  outline: var(--panel-stroke) solid var(--lg-interaction-accent);
+  outline-offset: var(--space-1);
+  border-radius: var(--radius-card-inset);
+}
+
+.settings-device-name,
+.settings-device-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.settings-device-name {
+  margin-inline-end: var(--space-2);
+}
+
+.settings-device-extra {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
+  padding-block-start: var(--space-2);
+}
+
 .settings-row + .settings-row,
 .settings-row + .settings-block,
 .settings-device + .settings-device {
@@ -565,6 +643,10 @@ textarea.settings-field {
   color: var(--lg-muted);
   background: var(--lg-paper);
   border-radius: var(--radius-pill);
+}
+
+.settings-device-badges .settings-badge {
+  margin-inline-start: 0;
 }
 
 .settings-active {

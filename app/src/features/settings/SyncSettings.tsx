@@ -3,7 +3,8 @@ import { HugeiconsIcon } from '@hugeicons/react'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { GlassButton, GlassCard, GlassSelect, GlassSwitch } from '@/components/glass'
+import { GlassButton, GlassCard, GlassSwitch } from '@/components/glass'
+import { LightSelect } from '@/features/search/LightKindSelect'
 import { cn } from '@/lib/cn'
 import { onSyncChanged } from '@/lib/events'
 import {
@@ -11,6 +12,7 @@ import {
   commands,
   type SyncDeviceDto_Serialize,
   type SyncModeDto,
+  type SyncProbeDto,
   type SyncNowDto,
   type SyncStatusDto_Serialize,
 } from '@/lib/ipc'
@@ -20,6 +22,13 @@ interface SyncSettingsProps {
   onApplySettings: (patch: Partial<AppSettings>) => Promise<void>
   onFeedback: (feedback: { kind: 'ok' | 'err'; text: string } | null) => void
 }
+
+const PROBE_PATH = {
+  direct: 'routeDirect',
+  relay: 'routeRelay',
+  mixed: 'routeMixed',
+  unknown: 'probePathUnknown',
+} as const
 
 const SYNC_MODES: readonly { value: SyncModeDto; labelKey: string }[] = [
   { value: 'both', labelKey: 'settings.sync.modeBoth' },
@@ -104,23 +113,6 @@ function currentRoute(dev: SyncDeviceDto_Serialize, service: ServiceState, apply
   }
 }
 
-function overview(peers: ReturnType<typeof peerStatus>[], syncing: boolean) {
-  if (peers.some((peer) => peer.data === 'exchangeFailed')) return 'statusFailed'
-  if (syncing || peers.some((peer) => peer.data === 'exchangeWorking')) return 'statusWorking'
-  if (
-    peers.some((peer) => peer.connection === 'stateBackoff' || peer.data === 'exchangeRecovering')
-  )
-    return 'statusRecovering'
-  if (
-    peers.some(
-      (peer) => peer.connection === 'stateConnecting' || peer.connection === 'stateHandshaking',
-    )
-  )
-    return 'statusConnecting'
-  if (peers.some((peer) => peer.connection === 'stateOffline')) return 'statusOffline'
-  return peers.every((peer) => peer.data === 'exchangeDone') ? 'exchangeDone' : 'statusWaiting'
-}
-
 export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps) {
   const { t, i18n } = useTranslation()
   const settings = useSettingsStore((s) => s.settings)
@@ -136,9 +128,10 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
   )
   const [relaySaving, setRelaySaving] = useState(false)
   const [checkingRoute, setCheckingRoute] = useState(false)
-  const [routeFeedback, setRouteFeedback] = useState<
-    'routeRefreshed' | 'routeRefreshFailed' | null
-  >(null)
+  const [routeFeedback, setRouteFeedback] = useState<'routeRefreshFailed' | null>(null)
+  const [probing, setProbing] = useState<string | null>(null)
+  const [probeResults, setProbeResults] = useState<Record<string, SyncProbeDto>>({})
+  const probingRef = useRef(false)
   const routeRead = useRef(false)
   const relayWrite = useRef(false)
   const relayControl = useRef<HTMLDivElement>(null)
@@ -198,6 +191,7 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
     }
 
     fetchStatus()
+    window.addEventListener('focus', fetchStatus)
     void onSyncChanged(() => {
       fetchStatus()
     }).then((fn) => {
@@ -212,6 +206,7 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
     return () => {
       active = false
       requestSeq.current += 1
+      window.removeEventListener('focus', fetchStatus)
       unlisten?.()
     }
   }, [refreshStatus])
@@ -285,10 +280,28 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
     setCheckingRoute(true)
     setRouteFeedback(null)
     void refreshStatus().then((ok) => {
-      setRouteFeedback(ok ? 'routeRefreshed' : 'routeRefreshFailed')
+      setRouteFeedback(ok ? null : 'routeRefreshFailed')
       setCheckingRoute(false)
       routeRead.current = false
     })
+  }
+
+  const handleProbe = (deviceId: string, trigger: HTMLButtonElement) => {
+    const details = trigger.closest('.settings-device')?.querySelector('details')
+    if (details) details.open = true
+    if (probingRef.current) return
+    probingRef.current = true
+    setProbing(deviceId)
+    void commands
+      .syncProbeDevice(deviceId)
+      .catch((): SyncProbeDto => ({ status: 'undetermined' }))
+      .then((result) => {
+        setProbeResults((results) => ({ ...results, [deviceId]: result }))
+      })
+      .finally(() => {
+        probingRef.current = false
+        setProbing(null)
+      })
   }
 
   const handleSyncNow = () => {
@@ -370,16 +383,6 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
       route: currentRoute(dev, service, relaySaving || !relayReady),
     })) ?? []
   const peers = devices.filter(({ dev }) => dev.syncMode !== 'off')
-  const statusKey =
-    service ??
-    (!devices.length
-      ? 'statusUnpaired'
-      : !peers.length
-        ? 'statusNoEnabled'
-        : overview(peers, operation === 'sync'))
-  const retry = statusKey === 'statusFailed'
-  const action =
-    peers.length > 1 ? (retry ? 'syncRetryAll' : 'syncNowAll') : retry ? 'syncRetry' : 'syncNow'
   return (
     <>
       <GlassCard className="settings-surface" surface="group">
@@ -439,19 +442,10 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
             <div className="settings-label" data-glass-skip="">
               <p>
                 {t('settings.sync.thisDevice')}: {status.deviceName}
-                <span
-                  className={cn(
-                    'settings-badge',
-                    statusKey === 'exchangeDone' && 'settings-active',
-                    (retry || statusKey === 'statusStartFailed') && 'settings-error',
-                  )}
-                >
-                  {t('settings.sync.' + statusKey)}
-                </span>
+                {service ? (
+                  <span className="settings-badge">{t('settings.sync.' + service)}</span>
+                ) : null}
               </p>
-              {statusKey === 'exchangeDone' ? (
-                <p className="settings-note">{t('settings.sync.exchangeDetail')}</p>
-              ) : null}
               <p className="settings-note settings-id">{status.localDeviceId}</p>
             </div>
             <GlassButton
@@ -548,49 +542,70 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
             >
               {t(checkingRoute ? 'settings.sync.routeRefreshing' : 'settings.sync.refreshRoute')}
             </GlassButton>
-            <GlassButton
-              size="sm"
-              variant="secondary"
-              disabled={busy || !loaded || service !== null || peers.length === 0}
-              onClick={handleSyncNow}
-            >
-              {operation === 'sync'
-                ? t('settings.sync.statusWorking')
-                : t('settings.sync.' + action)}
-            </GlassButton>
           </div>
         </div>
-        {routeFeedback && syncEnabled ? (
-          <p
-            role="status"
-            className={cn(
-              'settings-note',
-              routeFeedback === 'routeRefreshFailed' && 'settings-error',
-            )}
+        <div className="settings-device-status-row" data-sync-global-data="">
+          <strong>{t('settings.sync.dataGroup')}</strong>
+          <GlassButton
+            size="sm"
+            variant="secondary"
+            disabled={busy || !loaded || service !== null || peers.length === 0}
+            onClick={handleSyncNow}
           >
+            {operation === 'sync'
+              ? t('settings.sync.statusWorking')
+              : t('settings.sync.syncAllExplicit')}
+          </GlassButton>
+        </div>
+        {routeFeedback && syncEnabled ? (
+          <p role="status" className="settings-note settings-error">
             {t('settings.sync.' + routeFeedback)}
           </p>
         ) : null}
         {manualResult && !service ? (
-          <p role="status" className="settings-note">
-            {manualResult.attempted
-              ? t('settings.sync.syncResult', {
-                  attempted: manualResult.attempted,
-                  exchanged: manualResult.exchanged,
-                })
-              : t('settings.sync.syncNoTargets')}
-          </p>
-        ) : null}
-        {devices.some(({ route }) => route !== null) ? (
-          <p className="settings-note">{t('settings.sync.routeScope')}</p>
+          <>
+            <span className="sr-only" role="status">
+              {t('settings.sync.manualRunFinished')}
+            </span>
+            <details className="settings-device-details">
+              <summary>{t('settings.sync.lastManualRun')}</summary>
+              <p className="settings-note">
+                {manualResult.attempted
+                  ? t('settings.sync.syncResult', {
+                      attempted: manualResult.attempted,
+                      exchanged: manualResult.exchanged,
+                    })
+                  : t('settings.sync.syncNoTargets')}
+              </p>
+            </details>
+          </>
         ) : null}
         {devices.length ? (
           devices.map(({ dev, connection, data, route }) => {
+            const probe =
+              dev.syncMode !== 'off' && service === null ? probeResults[dev.deviceId] : undefined
+
+            const lastEvidence =
+              dev.lastReceivedMs != null
+                ? { label: 'receivedLast', value: dev.lastReceivedMs }
+                : dev.lastExchangeMs != null
+                  ? { label: 'exchangeLast', value: dev.lastExchangeMs }
+                  : null
+            const formatEvidenceTime = (value: number) =>
+              new Intl.DateTimeFormat(i18n.language, {
+                dateStyle: 'short',
+                timeStyle: 'medium',
+              }).format(value)
+
             return (
-              <div key={dev.deviceId} className="settings-device">
-                <div className="settings-label" data-glass-skip="">
-                  <p>
-                    {dev.name} <span className="settings-note">{dev.platform}</span>
+              <div key={dev.deviceId} className="settings-device settings-device-compact">
+                <div className="settings-device-name">
+                  <strong>{dev.name}</strong>
+                  <span className="settings-note">{dev.platform}</span>
+                </div>
+                <div className="settings-device-status-row" data-sync-connection="">
+                  <div className="settings-device-status-label">
+                    <strong>{t('settings.sync.connectionGroup')}</strong>
                     <span
                       className={cn(
                         'settings-badge',
@@ -599,53 +614,109 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
                     >
                       {t('settings.sync.' + connection)}
                     </span>
-                  </p>
-                  {data ? (
-                    <p
-                      className={cn('settings-note', data === 'exchangeFailed' && 'settings-error')}
-                    >
-                      {t('settings.sync.' + data)}
-                    </p>
-                  ) : null}
-                  {route ? (
-                    <p className="settings-note" data-sync-route="">
-                      {t('settings.sync.currentRoute', { route: t('settings.sync.' + route) })}
-                    </p>
-                  ) : null}
-                  {dev.lastExchangeMs ? (
-                    <p className="settings-note">
-                      {t('settings.sync.exchangeLast', {
-                        time: new Intl.DateTimeFormat(i18n.language, {
-                          dateStyle: 'short',
-                          timeStyle: 'medium',
-                        }).format(dev.lastExchangeMs),
-                      })}
-                    </p>
-                  ) : null}
-                </div>
-                <div className="settings-actions">
-                  <GlassSelect
-                    label={t('settings.sync.syncMode')}
-                    items={SYNC_MODES.map(({ value, labelKey }) => ({ value, label: t(labelKey) }))}
-                    value={dev.syncMode}
-                    disabled={busy}
-                    onChange={(value) => {
-                      const mode = SYNC_MODES.find((m) => m.value === value)
-                      if (mode) handleChangeMode(dev.deviceId, mode.value)
-                    }}
-                  />
+                  </div>
                   <GlassButton
-                    variant="destructive"
                     size="sm"
-                    disabled={busy}
-                    onClick={() => {
-                      handleRemoveDevice(dev.deviceId)
+                    variant="secondary"
+                    disabled={
+                      busy || service !== null || dev.syncMode === 'off' || probing !== null
+                    }
+                    onClick={(event) => {
+                      handleProbe(dev.deviceId, event.currentTarget)
                     }}
                   >
-                    <HugeiconsIcon icon={Delete02Icon} strokeWidth={1.9} aria-hidden="true" />
-                    {t('settings.sync.remove')}
+                    {t(
+                      probing === dev.deviceId
+                        ? 'settings.sync.probeWorking'
+                        : 'settings.sync.probeDevice',
+                    )}
                   </GlassButton>
                 </div>
+                <div className="settings-device-status-row" data-sync-data="">
+                  <div className="settings-device-status-label">
+                    <strong>{t('settings.sync.dataGroup')}</strong>
+                    <span
+                      className="settings-note"
+                      data-sync-evidence={lastEvidence ? '' : undefined}
+                    >
+                      {lastEvidence
+                        ? t('settings.sync.' + lastEvidence.label, {
+                            time: formatEvidenceTime(lastEvidence.value),
+                          })
+                        : t('settings.sync.dataUnverified')}
+                    </span>
+                  </div>
+                </div>
+                <details className="settings-device-details">
+                  <summary aria-label={t('settings.sync.deviceDetails', { name: dev.name })}>
+                    {t('settings.sync.detailsLabel')}
+                  </summary>
+                  <div className="settings-device-extra">
+                    <p className="settings-note">
+                      {t('settings.sync.peerIdentity', { id: dev.deviceId.slice(-8) })}
+                    </p>
+                    {dev.diagnosticAlias ? (
+                      <p className="settings-note">
+                        {t('settings.about.diagnosticPeer', { id: dev.diagnosticAlias })}
+                      </p>
+                    ) : null}
+                    {data && data !== 'exchangeWaiting' && data !== 'exchangeDone' ? (
+                      <p className="settings-note">{t('settings.sync.' + data)}</p>
+                    ) : null}
+                    {route ? (
+                      <p className="settings-note" data-sync-route="">
+                        {t('settings.sync.pathBadge', { state: t('settings.sync.' + route) })}
+                      </p>
+                    ) : null}
+                    {probe && probing !== dev.deviceId ? (
+                      <p className="settings-note" role="status">
+                        {probe.status === 'reached'
+                          ? t('settings.sync.probeResult', {
+                              path: t('settings.sync.' + PROBE_PATH[probe.path]),
+                            })
+                          : t(
+                              'settings.sync.' +
+                                (probe.status === 'unsupported'
+                                  ? 'probeUnsupported'
+                                  : 'probeUndetermined'),
+                            )}
+                      </p>
+                    ) : null}
+                    {dev.lastReceivedMs != null && dev.lastExchangeMs != null ? (
+                      <p className="settings-note">
+                        {t('settings.sync.exchangeLast', {
+                          time: formatEvidenceTime(dev.lastExchangeMs),
+                        })}
+                      </p>
+                    ) : null}
+                    <div className="settings-actions">
+                      <LightSelect
+                        label={t('settings.sync.syncMode')}
+                        items={SYNC_MODES.map(({ value, labelKey }) => ({
+                          value,
+                          label: t(labelKey),
+                        }))}
+                        value={dev.syncMode}
+                        disabled={busy}
+                        onChange={(value) => {
+                          const mode = SYNC_MODES.find((item) => item.value === value)
+                          if (mode) handleChangeMode(dev.deviceId, mode.value)
+                        }}
+                      />
+                      <GlassButton
+                        variant="destructive"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => {
+                          handleRemoveDevice(dev.deviceId)
+                        }}
+                      >
+                        <HugeiconsIcon icon={Delete02Icon} strokeWidth={1.9} aria-hidden="true" />
+                        {t('settings.sync.remove')}
+                      </GlassButton>
+                    </div>
+                  </div>
+                </details>
               </div>
             )
           })

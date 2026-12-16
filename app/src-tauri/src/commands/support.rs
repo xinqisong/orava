@@ -31,6 +31,22 @@ pub enum DiagnosticEvent {
     RelayThrottled,
     SyncRejected,
     SyncFailed,
+    SyncHandshakeStarted,
+    SyncSessionReady,
+    SyncReconnectWaiting,
+    SyncPhaseChanged,
+    SyncExchangeConfirmed,
+    SyncExchangeFailed,
+    SyncContentApplied,
+    SyncContentRejected,
+    SyncDialFailed,
+    SyncSessionEnded,
+    SyncSessionIdle,
+    SyncAttachmentApplied,
+    SyncAttachmentFailed,
+    SyncProbeReached,
+    SyncProbeUnsupported,
+    SyncProbeUndetermined,
     PasteFallback,
     HistoryWriteFailed,
     CaptureFailed,
@@ -51,6 +67,10 @@ pub struct DiagnosticEntry {
     at: String,
     level: DiagnosticLevel,
     event: DiagnosticEvent,
+    peer_trace: Option<String>,
+    phase: Option<String>,
+    duration_ms: Option<u32>,
+    coalesced: Option<u32>,
 }
 
 fn settings_only(label: &str) -> Result<(), IpcError> {
@@ -167,6 +187,35 @@ fn timestamp(raw: &str) -> Option<String> {
     Some(format!("{time}Z"))
 }
 
+fn diagnostic_field<'a>(message: &'a str, name: &str) -> Option<&'a str> {
+    message
+        .split_whitespace()
+        .filter_map(|token| token.split_once('='))
+        .find_map(|(key, value)| (key == name).then_some(value.trim_matches('"')))
+}
+fn diagnostic_kind(kind: &str) -> Option<DiagnosticEvent> {
+    use DiagnosticEvent as E;
+    Some(match kind {
+        "handshake_started" => E::SyncHandshakeStarted,
+        "session_ready" => E::SyncSessionReady,
+        "reconnect_waiting" => E::SyncReconnectWaiting,
+        "phase_changed" => E::SyncPhaseChanged,
+        "exchange_confirmed" => E::SyncExchangeConfirmed,
+        "exchange_failed" => E::SyncExchangeFailed,
+        "content_applied" => E::SyncContentApplied,
+        "content_rejected" => E::SyncContentRejected,
+        "dial_failed" => E::SyncDialFailed,
+        "session_ended" => E::SyncSessionEnded,
+        "session_idle_close" => E::SyncSessionIdle,
+        "attachment_applied" => E::SyncAttachmentApplied,
+        "attachment_failed" => E::SyncAttachmentFailed,
+        "probe_reached" => E::SyncProbeReached,
+        "probe_unsupported" => E::SyncProbeUnsupported,
+        "probe_undetermined" => E::SyncProbeUndetermined,
+        _ => return None,
+    })
+}
+
 fn parse_entry(line: &str) -> Option<DiagnosticEntry> {
     use DiagnosticEvent as Event;
     use DiagnosticLevel as Level;
@@ -180,6 +229,35 @@ fn parse_entry(line: &str) -> Option<DiagnosticEntry> {
         _ => return None,
     };
     // 正向匹配稳定的事件类别。原始 fields、span、网络地址及未知消息一律不外传。
+    if target == "orava.sync.diagnostic" && message.starts_with("sync diagnostic ") {
+        let event = diagnostic_kind(diagnostic_field(message, "kind")?)?;
+        let peer_trace = diagnostic_field(message, "peer_trace")
+            .filter(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_owned);
+        let phase = diagnostic_field(message, "phase")
+            .filter(|s| {
+                matches!(
+                    *s,
+                    "idle" | "connecting" | "handshaking" | "catching_up" | "live" | "backoff"
+                )
+            })
+            .map(str::to_owned);
+        let duration_ms = diagnostic_field(message, "duration_ms")
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|v| (1..=60_000).contains(v));
+        let coalesced = diagnostic_field(message, "coalesced")
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|v| *v > 0);
+        return Some(DiagnosticEntry {
+            at: timestamp(time)?,
+            level,
+            event,
+            peer_trace,
+            phase,
+            duration_ms,
+            coalesced,
+        });
+    }
     let event = match target {
         "orava_lib" if message.starts_with("Orava initialized") => Event::Started,
         "orava_lib::sync_runtime" if message.starts_with("iroh P2P sync transport started") => {
@@ -236,6 +314,10 @@ fn parse_entry(line: &str) -> Option<DiagnosticEntry> {
         at: timestamp(time)?,
         level,
         event,
+        peer_trace: None,
+        phase: None,
+        duration_ms: None,
+        coalesced: None,
     })
 }
 
@@ -358,5 +440,33 @@ mod tests {
         ] {
             assert!(settings_only(label).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod redacted_sync_diagnostic_tests {
+    use super::*;
+    #[test]
+    fn retains_only_the_allowlisted_fields_for_scoped_diagnostics() {
+        let line = r#"2026-12-16T05:30:02Z INFO orava.sync.diagnostic: sync diagnostic kind="attachment_applied" phase="live" peer_trace=00A19c2D duration_ms=91 coalesced=4 device=123456789abcdef private_path=/anything clipboard="do not show""#;
+        let entry = parse_entry(line).unwrap();
+        assert!(matches!(
+            entry.event,
+            DiagnosticEvent::SyncAttachmentApplied
+        ));
+        assert_eq!(entry.peer_trace.as_deref(), Some("00A19c2D"));
+        assert_eq!(entry.phase.as_deref(), Some("live"));
+        assert_eq!(entry.duration_ms, Some(91));
+        assert_eq!(entry.coalesced, Some(4));
+        let serialized = serde_json::to_string(&entry).unwrap();
+        for secret in ["123456789abcdef", "/anything", "do not show"] {
+            assert!(!serialized.contains(secret));
+        }
+        let forged = line
+            .replace("peer_trace=00A19c2D", "peer_trace=long_private_raw")
+            .replace("duration_ms=91", "duration_ms=600001");
+        let entry = parse_entry(&forged).unwrap();
+        assert!(entry.peer_trace.is_none() && entry.duration_ms.is_none());
+        assert!(parse_entry(&line.replace("attachment_applied", "unknown_kind")).is_none());
     }
 }

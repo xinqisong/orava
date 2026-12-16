@@ -88,6 +88,14 @@ impl From<orava_sync::RegularPath> for TransportPathDto {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Type)]
+#[serde(tag = "status", content = "path", rename_all = "camelCase")]
+pub enum SyncProbeDto {
+    Reached(TransportPathDto),
+    Unsupported,
+    Undetermined,
+}
+
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncDeviceDto {
@@ -99,6 +107,8 @@ pub struct SyncDeviceDto {
     pub state: PeerStateDto,
     pub last_seen_ms: Option<f64>,
     pub last_exchange_ms: Option<f64>,
+    pub last_received_ms: Option<f64>,
+    pub diagnostic_alias: Option<String>,
     pub exchange_failed: bool,
     pub transport_path: TransportPathDto,
 }
@@ -128,6 +138,48 @@ pub struct SyncNowDto {
 pub struct PairingInviteDto {
     pub token: String,
     pub expires_at_ms: f64,
+}
+
+#[tauri::command]
+pub async fn sync_probe_device(
+    state: State<'_, AppState>,
+    device_id: String,
+) -> Result<SyncProbeDto, IpcError> {
+    let peer = DeviceId::from_hex(&device_id)
+        .ok_or_else(|| IpcError::InvalidArgument("invalid deviceId".to_owned()))?;
+    let permit = state.sync.engine.sync_permit().map_err(paused_ipc_error)?;
+    let Some(device) = state
+        .store
+        .get_device(peer)
+        .await
+        .map_err(|e| IpcError::Storage(e.to_string()))?
+    else {
+        return Ok(SyncProbeDto::Undetermined);
+    };
+    if peer == state.sync.engine.local_id() || !device.trusted || device.sync_mode == SyncMode::Off
+    {
+        return Ok(SyncProbeDto::Undetermined);
+    }
+    let Some(transport) = state.sync.current_transport() else {
+        return Ok(SyncProbeDto::Undetermined);
+    };
+    let result = permit
+        .run(transport.probe_path(peer))
+        .await
+        .map_err(paused_ipc_error)?;
+    state.sync.engine.note_probe_diagnostic(
+        peer,
+        match result {
+            orava_net::PathProbeResult::Reached(_) => Some(true),
+            orava_net::PathProbeResult::Unsupported => Some(false),
+            orava_net::PathProbeResult::Undetermined => None,
+        },
+    );
+    Ok(match result {
+        orava_net::PathProbeResult::Reached(path) => SyncProbeDto::Reached(path.into()),
+        orava_net::PathProbeResult::Unsupported => SyncProbeDto::Unsupported,
+        orava_net::PathProbeResult::Undetermined => SyncProbeDto::Undetermined,
+    })
 }
 
 fn paused_ipc_error(_: SyncError) -> IpcError {
@@ -177,7 +229,13 @@ pub async fn sync_status(state: State<'_, AppState>) -> Result<SyncStatusDto, Ip
             state: st.into(),
             last_seen_ms: rec.last_seen_ms.map(|v| v as f64),
             last_exchange_ms: exchange_ms.map(|v| v as f64),
+            last_received_ms: state
+                .sync
+                .engine
+                .peer_last_received(rec.device_id)
+                .map(|v| v as f64),
             exchange_failed,
+            diagnostic_alias: state.sync.engine.peer_diagnostic_alias(rec.device_id),
             transport_path: state.sync.engine.peer_regular_path(rec.device_id).into(),
         });
     }
@@ -309,6 +367,8 @@ pub async fn sync_pair_with_token(
         state: PeerStateDto::Connecting,
         last_seen_ms: Some(current_unix_ms() as f64),
         last_exchange_ms: None,
+        last_received_ms: None,
+        diagnostic_alias: None,
         exchange_failed: false,
         transport_path: TransportPathDto::Unknown,
     })
