@@ -1301,3 +1301,638 @@ async fn qa_ready_incoming_inline_clip_notifies_settings_without_claiming_a_late
     left.abort();
     right.abort();
 }
+
+#[tokio::test]
+async fn independent_per_peer_dialers_do_not_block_each_other() {
+    use orava_store::SyncMode;
+    use orava_sync::PeerConnectionState;
+    use std::time::{Duration, Instant};
+
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let net = MemoryNetwork::new();
+        let local = TestNode::new("Local", &net, SyncConfig::default());
+        let peer_a = TestNode::new("PeerA", &net, SyncConfig::default());
+        let peer_b = TestNode::new("PeerB", &net, SyncConfig::default());
+        let local_id = local.engine.local_id();
+        let a_id = peer_a.engine.local_id();
+        let b_id = peer_b.engine.local_id();
+
+        pair_bidirectional(&local, &peer_a, 1_000).await;
+        pair_bidirectional(&local, &peer_b, 1_010).await;
+
+        local
+            .copy_text("fast-sync-for-peer-b", 2_000)
+            .await
+            .unwrap();
+
+        // Peer A 拨号故意卡住 5 秒；Peer B 仅被动 accept，保证必须由 Local 独立拨号打通
+        net.set_connect_delay(local_id, a_id, Some(Duration::from_secs(5)));
+
+        let b_accept = {
+            let eng = peer_b.engine.clone();
+            let tr = Arc::clone(&peer_b.transport);
+            tokio::spawn(async move {
+                while let Ok(session) = tr.accept().await {
+                    let e = eng.clone();
+                    let t = Arc::clone(&tr);
+                    tokio::spawn(async move {
+                        let _ = e.handle_session(session, t, false).await;
+                    });
+                }
+            })
+        };
+
+        let permit = local.engine.sync_permit().unwrap();
+        let started = Instant::now();
+        let local_handles = local
+            .engine
+            .clone()
+            .spawn_background(Arc::clone(&local.transport), permit);
+
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while local.engine.peer_states().get(&b_id) != Some(&PeerConnectionState::Live)
+                || !qa_has_text(&peer_b, "fast-sync-for-peer-b").await
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Peer B must connect, handshake, and sync within 500ms while Peer A stalls");
+
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(
+            local.engine.peer_states().get(&a_id),
+            Some(&PeerConnectionState::Connecting)
+        );
+        assert_eq!(local.engine.peer_next_retry_ms(b_id), None);
+
+        // 验证独立退避记录 next_retry_ms 与单设备唤醒 reconnect_peer 立即清零重连
+        net.set_connect_delay(local_id, a_id, None);
+        net.set_partition(local_id, a_id, true);
+        // 切 Off 再切回 Both 让 Peer A 的卡死拨号立刻重启并进入快速失败退避
+        local
+            .engine
+            .store()
+            .set_device_sync_mode(a_id, SyncMode::Off)
+            .await
+            .unwrap();
+        local.engine.notify_peer_discovered();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        local
+            .engine
+            .store()
+            .set_device_sync_mode(a_id, SyncMode::Both)
+            .await
+            .unwrap();
+        local.engine.reconnect_peer(a_id);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while local.engine.peer_states().get(&a_id) != Some(&PeerConnectionState::Backoff)
+                || local.engine.peer_next_retry_ms(a_id).is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // Peer A 退避期间 Peer B 始终保持在线不受影响
+        assert_eq!(
+            local.engine.peer_states().get(&b_id),
+            Some(&PeerConnectionState::Live)
+        );
+
+        let a_accept = {
+            let eng = peer_a.engine.clone();
+            let tr = Arc::clone(&peer_a.transport);
+            tokio::spawn(async move {
+                while let Ok(session) = tr.accept().await {
+                    let e = eng.clone();
+                    let t = Arc::clone(&tr);
+                    tokio::spawn(async move {
+                        let _ = e.handle_session(session, t, false).await;
+                    });
+                }
+            })
+        };
+
+        net.set_partition(local_id, a_id, false);
+        let wake_start = Instant::now();
+        local.engine.reconnect_peer(a_id);
+        tokio::time::timeout(Duration::from_millis(400), async {
+            while local.engine.peer_states().get(&a_id) != Some(&PeerConnectionState::Live)
+                || !qa_has_text(&peer_a, "fast-sync-for-peer-b").await
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("reconnect_peer must reset backoff and reconnect immediately");
+        assert!(wake_start.elapsed() < Duration::from_millis(400));
+        assert_eq!(local.engine.peer_next_retry_ms(a_id), None);
+
+        for h in local_handles {
+            h.abort();
+        }
+        a_accept.abort();
+        b_accept.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn keepalive_timeout_evicts_stale_session_and_triggers_reconnect() {
+    use orava_core::DeviceId;
+    use orava_sync::{BoxFuture, PeerConnectionState, Session, SyncMsg, TransportError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct SwallowPingSession {
+        inner: Box<dyn Session>,
+    }
+
+    impl Session for SwallowPingSession {
+        fn peer_id(&self) -> DeviceId {
+            self.inner.peer_id()
+        }
+        fn send(&mut self, msg: SyncMsg) -> BoxFuture<'_, Result<(), TransportError>> {
+            if matches!(msg, SyncMsg::Ping) {
+                return Box::pin(async { Ok(()) });
+            }
+            self.inner.send(msg)
+        }
+        fn recv(&mut self) -> BoxFuture<'_, Result<Option<SyncMsg>, TransportError>> {
+            self.inner.recv()
+        }
+    }
+
+    struct FirstSessionSwallowsPingTransport {
+        inner: Arc<dyn Transport>,
+        connect_attempts: Arc<AtomicUsize>,
+    }
+
+    impl Transport for FirstSessionSwallowsPingTransport {
+        fn local_id(&self) -> DeviceId {
+            self.inner.local_id()
+        }
+        fn connect(
+            &self,
+            peer: DeviceId,
+        ) -> BoxFuture<'_, Result<Box<dyn Session>, TransportError>> {
+            Box::pin(async move {
+                let attempt = self.connect_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                let session = self.inner.connect(peer).await?;
+                if attempt == 1 {
+                    Ok(Box::new(SwallowPingSession { inner: session }) as Box<dyn Session>)
+                } else {
+                    Ok(session)
+                }
+            })
+        }
+        fn accept(&self) -> BoxFuture<'_, Result<Box<dyn Session>, TransportError>> {
+            self.inner.accept()
+        }
+        fn fetch_blob(
+            &self,
+            peer: DeviceId,
+            hash: ContentHash,
+        ) -> BoxFuture<'_, Result<Vec<u8>, TransportError>> {
+            self.inner.fetch_blob(peer, hash)
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let net = MemoryNetwork::new();
+        let a = TestNode::new("A", &net, SyncConfig::default());
+        let b = TestNode::new("B", &net, SyncConfig::default());
+        let b_id = b.engine.local_id();
+        pair_bidirectional(&a, &b, 1_000).await;
+
+        // 缩短测试心跳间隔与超时窗口（生产默认仍严格为 30s / 10s）
+        a.engine
+            .set_keepalive_timings(Duration::from_millis(60), Duration::from_millis(120));
+
+        let connect_attempts = Arc::new(AtomicUsize::new(0));
+        let wrapped_a: Arc<dyn Transport> = Arc::new(FirstSessionSwallowsPingTransport {
+            inner: Arc::clone(&a.transport),
+            connect_attempts: Arc::clone(&connect_attempts),
+        });
+
+        let b_accept = {
+            let eng = b.engine.clone();
+            let tr = Arc::clone(&b.transport);
+            tokio::spawn(async move {
+                while let Ok(session) = tr.accept().await {
+                    let e = eng.clone();
+                    let t = Arc::clone(&tr);
+                    tokio::spawn(async move {
+                        let _ = e.handle_session(session, t, false).await;
+                    });
+                }
+            })
+        };
+
+        let permit = a.engine.sync_permit().unwrap();
+        let a_handles = a.engine.clone().spawn_background(wrapped_a, permit);
+
+        // 1. 首次建连进入 Live，此时尚未收到 Pong
+        while a.engine.peer_states().get(&b_id) != Some(&PeerConnectionState::Live) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(connect_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(a.engine.peer_rtt_ms(b_id), None);
+
+        // 2. 假死会话吞掉 Ping 不回 Pong -> 超时踢除、记录 keepalive_timeout 诊断并立即重连恢复
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let reconnected = connect_attempts.load(Ordering::SeqCst) >= 2;
+                let diagnosed = a.engine.has_peer_diagnostic(b_id, "keepalive_timeout");
+                let live = a.engine.peer_states().get(&b_id) == Some(&PeerConnectionState::Live);
+                let has_rtt = a.engine.peer_rtt_ms(b_id).is_some();
+                if reconnected && diagnosed && live && has_rtt {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect(
+            "keepalive timeout must evict stale session, log diagnostic, and recover via reconnect",
+        );
+
+        // 3. 验证重连后的新会话可正常实时同步
+        a.copy_text("recovered-after-keepalive-timeout", 2_000)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !qa_has_text(&b, "recovered-after-keepalive-timeout").await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        for h in a_handles {
+            h.abort();
+        }
+        b_accept.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn simultaneous_connect_converges_to_single_live_session() {
+    use orava_core::DeviceId;
+    use orava_sync::{BoxFuture, PeerConnectionState, Session, SyncMsg, TransportError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::Barrier;
+
+    struct CountingRecvSession {
+        inner: Box<dyn Session>,
+        push_recv_count: Arc<AtomicUsize>,
+    }
+
+    impl Session for CountingRecvSession {
+        fn peer_id(&self) -> DeviceId {
+            self.inner.peer_id()
+        }
+        fn send(&mut self, msg: SyncMsg) -> BoxFuture<'_, Result<(), TransportError>> {
+            self.inner.send(msg)
+        }
+        fn recv(&mut self) -> BoxFuture<'_, Result<Option<SyncMsg>, TransportError>> {
+            Box::pin(async move {
+                let msg = self.inner.recv().await?;
+                if matches!(msg, Some(SyncMsg::Push { .. })) {
+                    self.push_recv_count.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(msg)
+            })
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let net = MemoryNetwork::new();
+        let n1 = TestNode::new("N1", &net, SyncConfig::default());
+        let n2 = TestNode::new("N2", &net, SyncConfig::default());
+        let (low, high) = if n1.engine.local_id() < n2.engine.local_id() {
+            (n1, n2)
+        } else {
+            (n2, n1)
+        };
+        let low_id = low.engine.local_id();
+        let high_id = high.engine.local_id();
+        assert!(low_id < high_id);
+        pair_bidirectional(&low, &high, 1_000).await;
+
+        let low_push_recvs = Arc::new(AtomicUsize::new(0));
+        let high_push_recvs = Arc::new(AtomicUsize::new(0));
+
+        // 双方并发互相 connect + accept（模拟同时上线双端互拨）
+        let barrier = Arc::new(Barrier::new(2));
+        let low_dial = {
+            let b = Arc::clone(&barrier);
+            let tr = Arc::clone(&low.transport);
+            tokio::spawn(async move {
+                b.wait().await;
+                tr.connect(high_id).await.unwrap()
+            })
+        };
+        let high_dial = {
+            let b = Arc::clone(&barrier);
+            let tr = Arc::clone(&high.transport);
+            tokio::spawn(async move {
+                b.wait().await;
+                tr.connect(low_id).await.unwrap()
+            })
+        };
+        let (low_out_raw, high_out_raw) = tokio::join!(low_dial, high_dial);
+        let low_out_session: Box<dyn Session> = Box::new(CountingRecvSession {
+            inner: low_out_raw.unwrap(),
+            push_recv_count: Arc::clone(&low_push_recvs),
+        });
+        let high_out_session: Box<dyn Session> = Box::new(CountingRecvSession {
+            inner: high_out_raw.unwrap(),
+            push_recv_count: Arc::clone(&high_push_recvs),
+        });
+        let low_in_session: Box<dyn Session> = Box::new(CountingRecvSession {
+            inner: low.transport.accept().await.unwrap(),
+            push_recv_count: Arc::clone(&low_push_recvs),
+        });
+        let high_in_session: Box<dyn Session> = Box::new(CountingRecvSession {
+            inner: high.transport.accept().await.unwrap(),
+            push_recv_count: Arc::clone(&high_push_recvs),
+        });
+
+        let low_out_task = {
+            let e = low.engine.clone();
+            let t = Arc::clone(&low.transport);
+            tokio::spawn(async move { e.handle_session(low_out_session, t, true).await })
+        };
+        let low_in_task = {
+            let e = low.engine.clone();
+            let t = Arc::clone(&low.transport);
+            tokio::spawn(async move { e.handle_session(low_in_session, t, false).await })
+        };
+        let high_out_task = {
+            let e = high.engine.clone();
+            let t = Arc::clone(&high.transport);
+            tokio::spawn(async move { e.handle_session(high_out_session, t, true).await })
+        };
+        let high_in_task = {
+            let e = high.engine.clone();
+            let t = Arc::clone(&high.transport);
+            tokio::spawn(async move { e.handle_session(high_in_session, t, false).await })
+        };
+
+        // 败者会话（low 的入站、high 的出站）必须干净退出返回 Ok(())
+        assert!(low_in_task.await.unwrap().is_ok());
+        assert!(high_out_task.await.unwrap().is_ok());
+
+        // 赢家会话（low 的出站、high 的入站）稳定收敛为唯一主会话
+        while low.engine.active_live_session_summary(high_id) != (1, Some(true))
+            || high.engine.active_live_session_summary(low_id) != (1, Some(false))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            low.engine.peer_states().get(&high_id),
+            Some(&PeerConnectionState::Live)
+        );
+        assert_eq!(
+            high.engine.peer_states().get(&low_id),
+            Some(&PeerConnectionState::Live)
+        );
+        // 绝无 exchange_failed 误报
+        assert!(!low.engine.peer_exchange(high_id).1);
+        assert!(!high.engine.peer_exchange(low_id).1);
+        assert!(!low.engine.has_peer_diagnostic(high_id, "exchange_failed"));
+        assert!(!high.engine.has_peer_diagnostic(low_id, "exchange_failed"));
+
+        // 后续双向 Push 各自严格单次送达
+        low.copy_text("single-push-from-low", 2_000).await.unwrap();
+        while !qa_has_text(&high, "single-push-from-low").await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(high_push_recvs.load(Ordering::SeqCst), 1);
+
+        high.copy_text("single-push-from-high", 2_100)
+            .await
+            .unwrap();
+        while !qa_has_text(&low, "single-push-from-high").await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(low_push_recvs.load(Ordering::SeqCst), 1);
+
+        low_out_task.abort();
+        high_in_task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn slow_blob_fetch_does_not_block_control_stream_or_keepalive() {
+    use orava_sync::{PeerConnectionState, SYNC_PROTO_VERSION, SyncMsg, VersionVector};
+    use std::time::{Duration, Instant};
+
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let net = MemoryNetwork::new();
+        let sender = TestNode::new("Sender", &net, SyncConfig::default());
+        let receiver = TestNode::new("Receiver", &net, SyncConfig::default());
+        let sender_id = sender.engine.local_id();
+        let receiver_id = receiver.engine.local_id();
+        pair_bidirectional(&sender, &receiver, 1_000).await;
+
+        // 先完成基线同步（把 DeviceAdded 等元数据对齐）
+        sync_pair(&sender, &receiver).await;
+
+        // Mock Transport 的 fetch_blob 故意 sleep 1.5 秒
+        net.set_fetch_blob_delay(receiver_id, sender_id, Some(Duration::from_millis(1_500)));
+
+        // 建立直连会话：receiver 跑完整 handle_session，sender 端手工驱动协议帧精确测量延迟
+        let mut sender_wire = sender.transport.connect(receiver_id).await.unwrap();
+        let recv_session = receiver.transport.accept().await.unwrap();
+        let recv_task = {
+            let e = receiver.engine.clone();
+            let t = Arc::clone(&receiver.transport);
+            tokio::spawn(async move { e.handle_session(recv_session, t, false).await })
+        };
+
+        // 握手进入 Live
+        let baseline_vv =
+            VersionVector::from_map(sender.engine.store().version_vector().await.unwrap());
+        sender_wire
+            .send(SyncMsg::Hello {
+                device_id: sender_id,
+                proto_ver: SYNC_PROTO_VERSION,
+                vv: baseline_vv.clone(),
+                device_name: "Sender".into(),
+                platform: "test".into(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            sender_wire.recv().await.unwrap(),
+            Some(SyncMsg::Hello { .. })
+        ));
+        sender_wire
+            .send(SyncMsg::Ops {
+                ops: Vec::new(),
+                has_more: false,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            sender_wire.recv().await.unwrap(),
+            Some(SyncMsg::Ops {
+                has_more: false,
+                ..
+            })
+        ));
+        sender_wire
+            .send(SyncMsg::Ack {
+                vv: baseline_vv.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            sender_wire.recv().await.unwrap(),
+            Some(SyncMsg::Ack { .. })
+        ));
+
+        while receiver.engine.peer_states().get(&sender_id) != Some(&PeerConnectionState::Live) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 在 sender 本地构造两张大图与一条纯文本（仅生成 OpEnvelope，经手工 wire 发送）
+        let img1_bytes = vec![0xA1u8; INLINE_THRESHOLD_BYTES + 4096];
+        let img1_hash = ContentHash::compute(&img1_bytes);
+        let CaptureOutcome::New(img1_prep) = prepare(
+            RawClip {
+                formats: vec![Format::new("image/png", img1_bytes.clone())],
+                source_app: Some("Snap1".into()),
+                is_sensitive: false,
+                captured_at_ms: 3_000,
+            },
+            &mut sender.capture_ctx.lock().unwrap(),
+        ) else {
+            panic!("expected New for img1");
+        };
+        sender
+            .engine
+            .store()
+            .insert(img1_prep.clone())
+            .await
+            .unwrap();
+        let img1_env = sender.engine.record_local_clip(&img1_prep).await.unwrap();
+
+        let CaptureOutcome::New(text_prep) = prepare(
+            RawClip {
+                formats: vec![Format::text("fast-text-behind-slow-blob")],
+                source_app: Some("Notes".into()),
+                is_sensitive: false,
+                captured_at_ms: 3_010,
+            },
+            &mut sender.capture_ctx.lock().unwrap(),
+        ) else {
+            panic!("expected New for text");
+        };
+        sender
+            .engine
+            .store()
+            .insert(text_prep.clone())
+            .await
+            .unwrap();
+        let text_env = sender.engine.record_local_clip(&text_prep).await.unwrap();
+
+        let img2_bytes = vec![0xB2u8; INLINE_THRESHOLD_BYTES + 4096];
+        let img2_hash = ContentHash::compute(&img2_bytes);
+        let CaptureOutcome::New(img2_prep) = prepare(
+            RawClip {
+                formats: vec![Format::new("image/png", img2_bytes.clone())],
+                source_app: Some("Snap2".into()),
+                is_sensitive: false,
+                captured_at_ms: 3_020,
+            },
+            &mut sender.capture_ctx.lock().unwrap(),
+        ) else {
+            panic!("expected New for img2");
+        };
+        sender
+            .engine
+            .store()
+            .insert(img2_prep.clone())
+            .await
+            .unwrap();
+        let img2_env = sender.engine.record_local_clip(&img2_prep).await.unwrap();
+
+        // 连续发送：大图 Push -> 纯文本 Push -> Ping
+        let t0 = Instant::now();
+        sender_wire
+            .send(SyncMsg::Push { op: img1_env })
+            .await
+            .unwrap();
+        sender_wire
+            .send(SyncMsg::Push { op: text_env })
+            .await
+            .unwrap();
+        sender_wire.send(SyncMsg::Ping).await.unwrap();
+
+        // 等待 Pong，验证控制流绝未被 1.5s fetch_blob 阻塞
+        tokio::time::timeout(Duration::from_millis(200), async {
+            loop {
+                match sender_wire.recv().await.unwrap() {
+                    Some(SyncMsg::Pong) => break,
+                    Some(SyncMsg::Ping) => {
+                        sender_wire.send(SyncMsg::Pong).await.unwrap();
+                    }
+                    other => panic!("unexpected wire frame while waiting Pong: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("text Push and Ping/Pong must complete within 200ms even with 1.5s slow blob");
+
+        assert!(t0.elapsed() < Duration::from_millis(200));
+        assert!(qa_has_text(&receiver, "fast-text-behind-slow-blob").await);
+        // 此时第一张大图仍在后台下载中，尚未落盘
+        assert!(
+            receiver
+                .engine
+                .store()
+                .read_blob(img1_hash)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 第一张大图仍在拉取时再推第二张大图，验证 queue_missing_blobs 的 pending_rerun 不会漏图
+        sender_wire
+            .send(SyncMsg::Push { op: img2_env })
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let got1 = receiver.engine.store().read_blob(img1_hash).await.unwrap();
+                let got2 = receiver.engine.store().read_blob(img2_hash).await.unwrap();
+                if got1.as_deref() == Some(img1_bytes.as_slice())
+                    && got2.as_deref() == Some(img2_bytes.as_slice())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("both background blob fetches (including pending_rerun) must complete");
+
+        recv_task.abort();
+    })
+    .await
+    .unwrap();
+}
