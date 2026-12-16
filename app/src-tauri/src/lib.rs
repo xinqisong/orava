@@ -82,6 +82,9 @@ fn specta_builder() -> Builder<tauri::Wry> {
         commands::sync::sync_set_device_mode,
         commands::sync::sync_remove_device,
         commands::sync::sync_now,
+        commands::sync::sync_set_device_manual_addrs,
+        commands::sync::sync_reconnect_device,
+        commands::sync::sync_test_relay,
     ])
 }
 

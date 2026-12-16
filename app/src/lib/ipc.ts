@@ -158,6 +158,15 @@ export const commands = {
     __TAURI_INVOKE<null>('sync_remove_device', { deviceId }, options),
   /** 立即向所有已信任设备触发一次差量同步，返回本次成功同步的对端数量。 */
   syncNow: (options?: InvokeOptions) => __TAURI_INVOKE<SyncNowDto>('sync_now', undefined, options),
+  /** 为指定已配对设备保存固定直连地址（`IP:端口`），并立即刷新传输地址与触发直连重连。 */
+  syncSetDeviceManualAddrs: (deviceId: string, addrs: string[], options?: InvokeOptions) =>
+    __TAURI_INVOKE<string[]>('sync_set_device_manual_addrs', { deviceId, addrs }, options),
+  /** 立即唤醒指定已配对设备或全部已配对设备进行重连，跳过当前退避倒计时。 */
+  syncReconnectDevice: (deviceId: string | null, options?: InvokeOptions) =>
+    __TAURI_INVOKE<null>('sync_reconnect_device', { deviceId }, options),
+  /** 测试自建中继 URL（仅允许合法 `https://`）的可达性与握手耗时。 */
+  syncTestRelay: (url: string, options?: InvokeOptions) =>
+    __TAURI_INVOKE<RelayTestDto_Serialize>('sync_test_relay', { url }, options),
 }
 
 /** Built-in Tauri events */
@@ -233,10 +242,8 @@ export type AppInfo_Serialize = {
   aboutSupportAvailable: boolean
 }
 
-/**  持久化在 SQLite `settings` 表中的应用配置。 */
 export type AppSettings = AppSettings_Serialize | AppSettings_Deserialize
 
-/**  持久化在 SQLite `settings` 表中的应用配置。 */
 export type AppSettings_Deserialize = {
   theme: ThemeMode
   glassMaterial?: GlassMaterial
@@ -254,11 +261,14 @@ export type AppSettings_Deserialize = {
   ignoredApps: string[]
   syncEnabled?: boolean
   allowRelay?: boolean
+  relayMode?: RelayModeSetting
+  customRelayUrl?: string | null
+  lanDiscovery?: boolean
+  syncPort?: number | null
   universalClipboard?: boolean
   showSensitivePreviews?: boolean
 }
 
-/**  持久化在 SQLite `settings` 表中的应用配置。 */
 export type AppSettings_Serialize = {
   theme: ThemeMode
   glassMaterial: GlassMaterial
@@ -276,6 +286,10 @@ export type AppSettings_Serialize = {
   ignoredApps: string[]
   syncEnabled: boolean
   allowRelay: boolean
+  relayMode: RelayModeSetting
+  customRelayUrl: string | null
+  lanDiscovery: boolean
+  syncPort: number | null
   universalClipboard: boolean
   showSensitivePreviews: boolean
 }
@@ -410,10 +424,10 @@ export type DiagnosticEntry_Serialize = {
   at: string
   level: DiagnosticLevel
   event: DiagnosticEvent
-  peerTrace: string | null
-  phase: string | null
-  durationMs: number | null
-  coalesced: number | null
+  peerTrace?: string
+  phase?: string
+  durationMs?: number
+  coalesced?: number
 }
 
 export type DiagnosticEvent =
@@ -485,6 +499,23 @@ export type PasteResultDto = {
 export type PeerStateDto =
   'idle' | 'connecting' | 'handshaking' | 'catching_up' | 'live' | 'backoff'
 
+/**  持久化在 SQLite `settings` 表中的应用配置。 */
+export type RelayModeSetting = 'default' | 'custom' | 'disabled'
+
+export type RelayTestDto = RelayTestDto_Serialize | RelayTestDto_Deserialize
+
+export type RelayTestDto_Deserialize = {
+  reachable: boolean
+  rttMs?: number | null
+  error?: string | null
+}
+
+export type RelayTestDto_Serialize = {
+  reachable: boolean
+  rttMs: number | null
+  error: string | null
+}
+
 /**  Only frame-local pixel coordinates cross IPC, never native handles or titles. */
 export type ScreenshotSelection = {
   x: number
@@ -532,6 +563,10 @@ export type SyncDeviceDto_Deserialize = {
   diagnosticAlias?: string | null
   exchangeFailed: boolean
   transportPath: TransportPathDto
+  rttMs?: number | null
+  nextRetryMs?: number | null
+  lastDirectAddrs: string[]
+  manualDirectAddrs: string[]
 }
 
 export type SyncDeviceDto_Serialize = {
@@ -547,6 +582,10 @@ export type SyncDeviceDto_Serialize = {
   diagnosticAlias: string | null
   exchangeFailed: boolean
   transportPath: TransportPathDto
+  rttMs: number | null
+  nextRetryMs: number | null
+  lastDirectAddrs: string[]
+  manualDirectAddrs: string[]
 }
 
 export type SyncModeDto = 'both' | 'send' | 'recv' | 'off'
@@ -568,6 +607,9 @@ export type SyncStatusDto_Deserialize = {
   universalClipboard: boolean
   transportReady: boolean
   effectiveAllowRelay?: boolean | null
+  effectiveRelayMode?: RelayModeSetting | null
+  effectiveCustomRelayUrl?: string | null
+  localDirectAddrs: string[]
   transportStartFailed: boolean
   localDeviceId: string
   deviceName: string
@@ -580,6 +622,9 @@ export type SyncStatusDto_Serialize = {
   universalClipboard: boolean
   transportReady: boolean
   effectiveAllowRelay: boolean | null
+  effectiveRelayMode: RelayModeSetting | null
+  effectiveCustomRelayUrl: string | null
+  localDirectAddrs: string[]
   transportStartFailed: boolean
   localDeviceId: string
   deviceName: string

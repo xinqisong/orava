@@ -1,5 +1,8 @@
 //! 跨设备同步与配对相关的 IPC Command。
 
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use orava_core::DeviceId;
@@ -10,7 +13,7 @@ use specta::Type;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::error::IpcError;
-use crate::state::{AppState, current_unix_ms};
+use crate::state::{AppState, RelayModeSetting, current_unix_ms};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "lowercase")]
@@ -111,6 +114,10 @@ pub struct SyncDeviceDto {
     pub diagnostic_alias: Option<String>,
     pub exchange_failed: bool,
     pub transport_path: TransportPathDto,
+    pub rtt_ms: Option<u32>,
+    pub next_retry_ms: Option<f64>,
+    pub last_direct_addrs: Vec<String>,
+    pub manual_direct_addrs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Type)]
@@ -120,11 +127,22 @@ pub struct SyncStatusDto {
     pub universal_clipboard: bool,
     pub transport_ready: bool,
     pub effective_allow_relay: Option<bool>,
+    pub effective_relay_mode: Option<RelayModeSetting>,
+    pub effective_custom_relay_url: Option<String>,
+    pub local_direct_addrs: Vec<String>,
     pub transport_start_failed: bool,
     pub local_device_id: String,
     pub device_name: String,
     pub online_count: u32,
     pub devices: Vec<SyncDeviceDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayTestDto {
+    pub reachable: bool,
+    pub rtt_ms: Option<u32>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Type)]
@@ -237,6 +255,14 @@ pub async fn sync_status(state: State<'_, AppState>) -> Result<SyncStatusDto, Ip
             exchange_failed,
             diagnostic_alias: state.sync.engine.peer_diagnostic_alias(rec.device_id),
             transport_path: state.sync.engine.peer_regular_path(rec.device_id).into(),
+            rtt_ms: state.sync.engine.peer_rtt_ms(rec.device_id),
+            next_retry_ms: state
+                .sync
+                .engine
+                .peer_next_retry_ms(rec.device_id)
+                .map(|v| v as f64),
+            last_direct_addrs: rec.last_direct_addrs,
+            manual_direct_addrs: rec.manual_direct_addrs,
         });
     }
 
@@ -246,6 +272,9 @@ pub async fn sync_status(state: State<'_, AppState>) -> Result<SyncStatusDto, Ip
         universal_clipboard: cfg.universal_clipboard,
         transport_ready: effective_allow_relay.is_some(),
         effective_allow_relay,
+        effective_relay_mode: state.sync.effective_relay_mode(),
+        effective_custom_relay_url: state.sync.effective_custom_relay_url(),
+        local_direct_addrs: state.sync.local_direct_addrs(),
         transport_start_failed: state.sync.transport_start_failed(),
         local_device_id: local_info.device_id.to_hex(),
         device_name: local_info.name,
@@ -371,6 +400,10 @@ pub async fn sync_pair_with_token(
         diagnostic_alias: None,
         exchange_failed: false,
         transport_path: TransportPathDto::Unknown,
+        rtt_ms: None,
+        next_retry_ms: None,
+        last_direct_addrs: Vec::new(),
+        manual_direct_addrs: Vec::new(),
     })
 }
 
@@ -459,4 +492,143 @@ pub async fn sync_now(state: State<'_, AppState>) -> Result<SyncNowDto, IpcError
         })
         .await
         .map_err(paused_ipc_error)?
+}
+
+const MAX_MANUAL_DIRECT_ADDRS: usize = 8;
+
+fn normalize_manual_direct_addrs(addrs: &[String]) -> Result<Vec<String>, IpcError> {
+    if addrs.len() > MAX_MANUAL_DIRECT_ADDRS {
+        return Err(IpcError::InvalidArgument(
+            "too many manual direct addresses".to_owned(),
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    let mut normalized = Vec::with_capacity(addrs.len());
+    for raw in addrs {
+        let trimmed = raw.trim();
+        let addr = SocketAddr::from_str(trimmed)
+            .map_err(|_| IpcError::InvalidArgument("invalid direct socket address".to_owned()))?;
+        if addr.port() == 0 {
+            return Err(IpcError::InvalidArgument(
+                "direct socket address port must be greater than 0".to_owned(),
+            ));
+        }
+        let canonical = addr.to_string();
+        if seen.insert(canonical.clone()) {
+            normalized.push(canonical);
+        }
+    }
+    Ok(normalized)
+}
+
+/// 为指定已配对设备保存固定直连地址（`IP:端口`），并立即刷新传输地址与触发直连重连。
+#[tauri::command]
+pub async fn sync_set_device_manual_addrs(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    device_id: String,
+    addrs: Vec<String>,
+) -> Result<Vec<String>, IpcError> {
+    let peer = DeviceId::from_hex(&device_id)
+        .ok_or_else(|| IpcError::InvalidArgument("invalid deviceId".to_owned()))?;
+    if peer == state.sync.engine.local_id() {
+        return Err(IpcError::InvalidArgument(
+            "cannot configure manual addresses for this device".to_owned(),
+        ));
+    }
+    let normalized = normalize_manual_direct_addrs(&addrs)?;
+    state
+        .store
+        .set_device_manual_addrs(peer, normalized.clone())
+        .await
+        .map_err(|e| IpcError::Storage(e.to_string()))?;
+    state.sync.refresh_peer_addrs(peer).await;
+    let _ = app.emit("sync_changed", ());
+    Ok(normalized)
+}
+
+/// 立即唤醒指定已配对设备或全部已配对设备进行重连，跳过当前退避倒计时。
+#[tauri::command]
+pub async fn sync_reconnect_device(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    device_id: Option<String>,
+) -> Result<(), IpcError> {
+    match device_id {
+        Some(hex) => {
+            let peer = DeviceId::from_hex(&hex)
+                .ok_or_else(|| IpcError::InvalidArgument("invalid deviceId".to_owned()))?;
+            if peer == state.sync.engine.local_id() {
+                return Err(IpcError::InvalidArgument(
+                    "cannot reconnect this device to itself".to_owned(),
+                ));
+            }
+            state.sync.engine.reconnect_peer(peer);
+        }
+        None => {
+            state.sync.engine.reconnect_all();
+        }
+    }
+    let _ = app.emit("sync_changed", ());
+    Ok(())
+}
+
+/// 测试自建中继 URL（仅允许合法 `https://`）的可达性与握手耗时。
+#[tauri::command]
+pub async fn sync_test_relay(url: String) -> Result<RelayTestDto, IpcError> {
+    let trimmed = url.trim();
+    if trimmed.len() > 256 || orava_net::validate_relay_url(trimmed).is_err() {
+        return Err(IpcError::InvalidArgument(
+            "invalid custom relay URL".to_owned(),
+        ));
+    }
+    match orava_net::test_relay_url(trimmed).await {
+        Ok(rtt_ms) => Ok(RelayTestDto {
+            reachable: true,
+            rtt_ms: Some(rtt_ms),
+            error: None,
+        }),
+        Err(orava_net::NetError::InvalidRelayUrl) => Err(IpcError::InvalidArgument(
+            "invalid custom relay URL".to_owned(),
+        )),
+        Err(orava_net::NetError::RelayTimeout) => Ok(RelayTestDto {
+            reachable: false,
+            rtt_ms: None,
+            error: Some("relay_timeout".to_owned()),
+        }),
+        Err(_) => Ok(RelayTestDto {
+            reachable: false,
+            rtt_ms: None,
+            error: Some("relay_unreachable".to_owned()),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_and_validates_manual_direct_addrs() {
+        let normalized = normalize_manual_direct_addrs(&[
+            " 192.168.1.10:41842 ".to_owned(),
+            "192.168.1.10:41842".to_owned(),
+            "[::1]:41842".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(normalized, vec!["192.168.1.10:41842", "[::1]:41842"]);
+
+        for invalid in [
+            vec!["192.168.1.10:0".to_owned()],
+            vec!["192.168.1.10".to_owned()],
+            vec!["https://example.com:443".to_owned()],
+            vec!["".to_owned()],
+            (1..=9).map(|i| format!("192.168.1.{i}:41842")).collect(),
+        ] {
+            assert!(matches!(
+                normalize_manual_direct_addrs(&invalid),
+                Err(IpcError::InvalidArgument(_))
+            ));
+        }
+    }
 }

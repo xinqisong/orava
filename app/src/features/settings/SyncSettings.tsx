@@ -1,19 +1,21 @@
 import { Delete02Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { type KeyboardEvent, useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { GlassButton, GlassCard, GlassSwitch } from '@/components/glass'
+import { GlassButton, GlassCard, GlassSwitch, GlassTabs } from '@/components/glass'
 import { LightSelect } from '@/features/search/LightKindSelect'
 import { cn } from '@/lib/cn'
 import { onSyncChanged } from '@/lib/events'
 import {
   type AppSettings,
   commands,
+  type RelayModeSetting,
+  type RelayTestDto_Serialize,
   type SyncDeviceDto_Serialize,
   type SyncModeDto,
-  type SyncProbeDto,
   type SyncNowDto,
+  type SyncProbeDto,
   type SyncStatusDto_Serialize,
 } from '@/lib/ipc'
 import { useSettingsStore } from '@/stores/settings'
@@ -37,6 +39,20 @@ const SYNC_MODES: readonly { value: SyncModeDto; labelKey: string }[] = [
   { value: 'off', labelKey: 'settings.sync.modeOff' },
 ]
 
+const RELAY_MODES: readonly { value: RelayModeSetting; labelKey: string }[] = [
+  { value: 'default', labelKey: 'settings.sync.relayModeDefault' },
+  { value: 'custom', labelKey: 'settings.sync.relayModeCustom' },
+  { value: 'disabled', labelKey: 'settings.sync.relayModeDisabled' },
+]
+
+const RELAY_MODE_LABEL: Record<RelayModeSetting, string> = {
+  default: 'settings.sync.relayModeDefault',
+  custom: 'settings.sync.relayModeCustom',
+  disabled: 'settings.sync.relayModeDisabled',
+}
+
+const MAX_MANUAL_DIRECT_ADDRS = 8
+
 function errorMessage(err: unknown): string {
   if (
     typeof err === 'object' &&
@@ -47,6 +63,49 @@ function errorMessage(err: unknown): string {
     return err.message
   }
   return err instanceof Error ? err.message : String(err)
+}
+
+function isImeComposing(event: KeyboardEvent<HTMLInputElement>): boolean {
+  return event.nativeEvent.isComposing || event.key === 'Process'
+}
+
+function isValidCustomRelayUrl(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed.startsWith('https://') || trimmed.length > 256) return false
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === 'https:' && parsed.hostname.length > 0 && !parsed.username
+  } catch {
+    return false
+  }
+}
+
+function isValidDirectSocketAddr(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed) return false
+  if (trimmed.startsWith('[')) {
+    const closeIdx = trimmed.indexOf(']:')
+    if (closeIdx <= 1) return false
+    const host = trimmed.slice(1, closeIdx)
+    const portStr = trimmed.slice(closeIdx + 2)
+    if (!/^[0-9a-fA-F:]+$/.test(host) || !host.includes(':')) return false
+    if (!/^\d+$/.test(portStr)) return false
+    const port = Number(portStr)
+    return Number.isInteger(port) && port >= 1 && port <= 65535
+  }
+  const parts = trimmed.split(':')
+  if (parts.length !== 2) return false
+  const [host, portStr] = parts
+  const octets = host.split('.')
+  if (octets.length !== 4) return false
+  for (const octet of octets) {
+    if (!/^\d{1,3}$/.test(octet)) return false
+    const value = Number(octet)
+    if (value < 0 || value > 255) return false
+  }
+  if (!/^\d+$/.test(portStr)) return false
+  const port = Number(portStr)
+  return Number.isInteger(port) && port >= 1 && port <= 65535
 }
 
 type ServiceState = 'paused' | 'starting' | 'statusStartFailed' | 'statusUnknown' | null
@@ -81,7 +140,7 @@ function peerStatus(dev: SyncDeviceDto_Serialize, service: ServiceState) {
         data: dev.exchangeFailed ? 'exchangeRetry' : 'exchangeBackoff',
       }
     case 'catching_up':
-      return { connection: 'stateLive', data: 'exchangeWorking' }
+      return { connection: 'stateCatchingUp', data: 'exchangeWorking' }
     case 'idle':
     case 'live':
       return {
@@ -113,39 +172,75 @@ function currentRoute(dev: SyncDeviceDto_Serialize, service: ServiceState, apply
   }
 }
 
+type ManualAddrFeedback = { kind: 'ok' | 'err'; text: string }
+
 export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps) {
   const { t, i18n } = useTranslation()
   const settings = useSettingsStore((s) => s.settings)
-
   const loaded = useSettingsStore((s) => s.loaded)
+
   const [statusError, setStatusError] = useState(false)
   const [status, setStatus] = useState<SyncStatusDto_Serialize | null>(null)
   const [manualResult, setManualResult] = useState<SyncNowDto | null>(null)
   const [inviteToken, setInviteToken] = useState<string | null>(null)
   const [joinToken, setJoinToken] = useState('')
-  const [operation, setOperation] = useState<'invite' | 'pair' | 'sync' | 'mode' | 'remove' | null>(
-    null,
-  )
+  const [operation, setOperation] = useState<
+    'invite' | 'pair' | 'sync' | 'mode' | 'remove' | 'reconnect' | null
+  >(null)
+
+  const savedRelayMode: RelayModeSetting =
+    settings.relayMode ?? (settings.allowRelay === false ? 'disabled' : 'default')
+  const savedCustomRelayUrl = settings.customRelayUrl ?? ''
+  const savedSyncPortText = settings.syncPort != null ? String(settings.syncPort) : ''
+
+  const [relayModeDraft, setRelayModeDraft] = useState<RelayModeSetting>(savedRelayMode)
+  const [prevSavedRelayMode, setPrevSavedRelayMode] = useState<RelayModeSetting>(savedRelayMode)
+  if (prevSavedRelayMode !== savedRelayMode) {
+    setPrevSavedRelayMode(savedRelayMode)
+    setRelayModeDraft(savedRelayMode)
+  }
+
+  const [customRelayUrlDraft, setCustomRelayUrlDraft] = useState(savedCustomRelayUrl)
+  const [prevSavedCustomRelayUrl, setPrevSavedCustomRelayUrl] = useState(savedCustomRelayUrl)
+  if (prevSavedCustomRelayUrl !== savedCustomRelayUrl) {
+    setPrevSavedCustomRelayUrl(savedCustomRelayUrl)
+    setCustomRelayUrlDraft(savedCustomRelayUrl)
+  }
+
+  const [portDraft, setPortDraft] = useState(savedSyncPortText)
+  const [prevSavedSyncPortText, setPrevSavedSyncPortText] = useState(savedSyncPortText)
+  if (prevSavedSyncPortText !== savedSyncPortText) {
+    setPrevSavedSyncPortText(savedSyncPortText)
+    setPortDraft(savedSyncPortText)
+  }
+
   const [relaySaving, setRelaySaving] = useState(false)
+  const [relayTesting, setRelayTesting] = useState(false)
+  const [relayTestResult, setRelayTestResult] = useState<RelayTestDto_Serialize | null>(null)
+  const [customRelayError, setCustomRelayError] = useState<string | null>(null)
+  const [lanSaving, setLanSaving] = useState(false)
+  const [portSaving, setPortSaving] = useState(false)
+  const [portError, setPortError] = useState<string | null>(null)
+
   const [checkingRoute, setCheckingRoute] = useState(false)
   const [routeFeedback, setRouteFeedback] = useState<'routeRefreshFailed' | null>(null)
   const [probing, setProbing] = useState<string | null>(null)
   const [probeResults, setProbeResults] = useState<Record<string, SyncProbeDto>>({})
+  const [reconnectingPeer, setReconnectingPeer] = useState<string | null>(null)
+
+  const [manualAddrInputs, setManualAddrInputs] = useState<Record<string, string>>({})
+  const [manualAddrSaving, setManualAddrSaving] = useState<string | null>(null)
+  const [manualAddrFeedback, setManualAddrFeedback] = useState<
+    Record<string, ManualAddrFeedback | undefined>
+  >({})
+
+  const [nowMs, setNowMs] = useState(() => Date.now())
+
   const probingRef = useRef(false)
   const routeRead = useRef(false)
   const relayWrite = useRef(false)
-  const relayControl = useRef<HTMLDivElement>(null)
-  const returnRelayFocus = useRef(false)
-  useLayoutEffect(() => {
-    if (relaySaving || !returnRelayFocus.current) return
-    returnRelayFocus.current = false
-    if (document.activeElement === document.body) {
-      relayControl.current
-        ?.querySelector<HTMLElement>('[role="switch"]')
-        ?.focus({ preventScroll: true })
-    }
-  }, [relaySaving])
-  const busy = operation !== null || relaySaving
+
+  const busy = operation !== null || relaySaving || lanSaving || portSaving
   const syncEnabled = settings.syncEnabled ?? true
   const networkDisabled = !loaded || !syncEnabled
 
@@ -172,6 +267,7 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
       if (seq === requestSeq.current) {
         setStatus(next)
         setStatusError(false)
+        setNowMs(Date.now())
       }
       return true
     } catch {
@@ -211,19 +307,135 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
     }
   }, [refreshStatus])
 
-  const handleRelay = (allowRelay: boolean) => {
-    if (relayWrite.current || busy) return
+  // 仅当存在处于退避倒计时的设备时才每秒刷新显示，空闲零定时器。
+  const hasActiveBackoff =
+    status?.devices.some((dev) => dev.state === 'backoff' && dev.nextRetryMs != null) ?? false
+  useEffect(() => {
+    if (!hasActiveBackoff) return
+    const timer = setInterval(() => {
+      setNowMs(Date.now())
+    }, 1000)
+    return () => {
+      clearInterval(timer)
+    }
+  }, [hasActiveBackoff])
+
+  const handleRelayModeChange = (value: string) => {
+    const nextMode = RELAY_MODES.find((item) => item.value === value)?.value
+    if (!nextMode || relayWrite.current || busy) return
+    setRelayTestResult(null)
+    setCustomRelayError(null)
+    setRelayModeDraft(nextMode)
+    if (nextMode === 'custom') {
+      // 自建中继需先输入或确认合法 https:// URL 再点「应用」，避免未填 URL 时直接报校验错误。
+      return
+    }
     relayWrite.current = true
-    returnRelayFocus.current = relayControl.current?.contains(document.activeElement) ?? false
     setRelaySaving(true)
     setManualResult(null)
-    // Apply the persisted preference, then reread effective policy from the current endpoint.
-    void onApplySettings({ allowRelay }).finally(() => {
+    void onApplySettings({
+      relayMode: nextMode,
+      allowRelay: nextMode !== 'disabled',
+    }).finally(() => {
       void refreshStatus().finally(() => {
         relayWrite.current = false
         setRelaySaving(false)
       })
     })
+  }
+
+  const handleTestCustomRelay = () => {
+    const trimmed = customRelayUrlDraft.trim()
+    setRelayTestResult(null)
+    if (!isValidCustomRelayUrl(trimmed)) {
+      setCustomRelayError(t('settings.sync.customRelayInvalid'))
+      return
+    }
+    setCustomRelayError(null)
+    setRelayTesting(true)
+    void commands
+      .syncTestRelay(trimmed)
+      .then((res) => {
+        setRelayTestResult(res)
+      })
+      .catch((err: unknown) => {
+        setCustomRelayError(errorMessage(err))
+      })
+      .finally(() => {
+        setRelayTesting(false)
+      })
+  }
+
+  const handleApplyCustomRelay = () => {
+    if (relayWrite.current || busy) return
+    const trimmed = customRelayUrlDraft.trim()
+    if (!isValidCustomRelayUrl(trimmed)) {
+      setCustomRelayError(t('settings.sync.customRelayInvalid'))
+      return
+    }
+    setCustomRelayError(null)
+    relayWrite.current = true
+    setRelaySaving(true)
+    setManualResult(null)
+    void onApplySettings({
+      relayMode: 'custom',
+      allowRelay: true,
+      customRelayUrl: trimmed,
+    })
+      .then(() => {
+        onFeedback({ kind: 'ok', text: t('settings.sync.customRelaySaved') })
+      })
+      .catch((err: unknown) => {
+        setCustomRelayError(errorMessage(err))
+      })
+      .finally(() => {
+        void refreshStatus().finally(() => {
+          relayWrite.current = false
+          setRelaySaving(false)
+        })
+      })
+  }
+
+  const handleLanDiscovery = (lanDiscovery: boolean) => {
+    if (busy) return
+    setLanSaving(true)
+    void onApplySettings({ lanDiscovery }).finally(() => {
+      void refreshStatus().finally(() => {
+        setLanSaving(false)
+      })
+    })
+  }
+
+  const handleSavePort = () => {
+    if (busy) return
+    const trimmed = portDraft.trim()
+    let nextPort: number | null = null
+    if (trimmed !== '') {
+      if (!/^\d+$/.test(trimmed)) {
+        setPortError(t('settings.sync.syncPortInvalid'))
+        return
+      }
+      const parsed = Number(trimmed)
+      if (!Number.isInteger(parsed) || parsed < 1024 || parsed > 65535) {
+        setPortError(t('settings.sync.syncPortInvalid'))
+        return
+      }
+      nextPort = parsed
+    }
+    setPortError(null)
+    setPortSaving(true)
+    void onApplySettings({ syncPort: nextPort })
+      .then(() => {
+        onFeedback({ kind: 'ok', text: t('settings.sync.syncPortSaved') })
+      })
+      .catch((err: unknown) => {
+        setPortError(errorMessage(err))
+      })
+      .finally(() => {
+        void refreshStatus().finally(() => {
+          setPortSaving(false)
+        })
+      })
   }
 
   const handleCreateInvite = () => {
@@ -284,6 +496,45 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
       setCheckingRoute(false)
       routeRead.current = false
     })
+  }
+
+  const handleReconnectAll = () => {
+    if (busy) return
+    setOperation('reconnect')
+    onFeedback(null)
+    void commands
+      .syncReconnectDevice(null)
+      .then(() => {
+        onFeedback({ kind: 'ok', text: t('settings.sync.reconnectAllTriggered') })
+        return refreshStatus()
+      })
+      .catch((err: unknown) => {
+        onFeedback({ kind: 'err', text: errorMessage(err) })
+      })
+      .finally(() => {
+        setOperation(null)
+      })
+  }
+
+  const handleReconnectPeer = (deviceId: string, deviceName: string) => {
+    if (busy || reconnectingPeer !== null) return
+    setReconnectingPeer(deviceId)
+    onFeedback(null)
+    void commands
+      .syncReconnectDevice(deviceId)
+      .then(() => {
+        onFeedback({
+          kind: 'ok',
+          text: t('settings.sync.reconnectTriggered', { name: deviceName }),
+        })
+        return refreshStatus()
+      })
+      .catch((err: unknown) => {
+        onFeedback({ kind: 'err', text: errorMessage(err) })
+      })
+      .finally(() => {
+        setReconnectingPeer(null)
+      })
   }
 
   const handleProbe = (deviceId: string, trigger: HTMLButtonElement) => {
@@ -350,32 +601,100 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
       })
   }
 
+  const handleAddManualAddr = (dev: SyncDeviceDto_Serialize) => {
+    if (manualAddrSaving !== null) return
+    const raw = (manualAddrInputs[dev.deviceId] ?? '').trim()
+    if (!isValidDirectSocketAddr(raw)) {
+      setManualAddrFeedback((prev) => ({
+        ...prev,
+        [dev.deviceId]: { kind: 'err', text: t('settings.sync.manualAddrsInvalid') },
+      }))
+      return
+    }
+    const existing = dev.manualDirectAddrs
+    if (existing.includes(raw)) {
+      setManualAddrFeedback((prev) => ({
+        ...prev,
+        [dev.deviceId]: { kind: 'err', text: t('settings.sync.manualAddrsDuplicate') },
+      }))
+      return
+    }
+    if (existing.length >= MAX_MANUAL_DIRECT_ADDRS) {
+      setManualAddrFeedback((prev) => ({
+        ...prev,
+        [dev.deviceId]: { kind: 'err', text: t('settings.sync.manualAddrsLimit') },
+      }))
+      return
+    }
+    setManualAddrSaving(dev.deviceId)
+    void commands
+      .syncSetDeviceManualAddrs(dev.deviceId, [...existing, raw])
+      .then(() => {
+        setManualAddrInputs((prev) => ({ ...prev, [dev.deviceId]: '' }))
+        setManualAddrFeedback((prev) => ({
+          ...prev,
+          [dev.deviceId]: { kind: 'ok', text: t('settings.sync.manualAddrsSaved') },
+        }))
+        return refreshStatus()
+      })
+      .catch((err: unknown) => {
+        setManualAddrFeedback((prev) => ({
+          ...prev,
+          [dev.deviceId]: { kind: 'err', text: errorMessage(err) },
+        }))
+      })
+      .finally(() => {
+        setManualAddrSaving(null)
+      })
+  }
+
+  const handleRemoveManualAddr = (dev: SyncDeviceDto_Serialize, addrToRemove: string) => {
+    if (manualAddrSaving !== null) return
+    const nextAddrs = dev.manualDirectAddrs.filter((addr) => addr !== addrToRemove)
+    setManualAddrSaving(dev.deviceId)
+    void commands
+      .syncSetDeviceManualAddrs(dev.deviceId, nextAddrs)
+      .then(() => {
+        setManualAddrFeedback((prev) => ({
+          ...prev,
+          [dev.deviceId]: { kind: 'ok', text: t('settings.sync.manualAddrsRemoved') },
+        }))
+        return refreshStatus()
+      })
+      .catch((err: unknown) => {
+        setManualAddrFeedback((prev) => ({
+          ...prev,
+          [dev.deviceId]: { kind: 'err', text: errorMessage(err) },
+        }))
+      })
+      .finally(() => {
+        setManualAddrSaving(null)
+      })
+  }
+
   const service = serviceState(syncEnabled, status, statusError)
-  const savedRelay: unknown = settings.allowRelay
-  const effectiveRelay: unknown = status?.effectiveAllowRelay
-  const allowRelay = typeof savedRelay === 'boolean' ? savedRelay : true
-  const relaySupported =
-    typeof savedRelay === 'boolean' &&
-    (typeof effectiveRelay === 'boolean' || effectiveRelay === null)
+  const effectiveRelayMode = status?.effectiveRelayMode ?? null
   const relayReady =
-    relaySupported && service === null && status?.effectiveAllowRelay === allowRelay
+    service === null &&
+    effectiveRelayMode === savedRelayMode &&
+    (savedRelayMode !== 'custom' || status?.effectiveCustomRelayUrl === savedCustomRelayUrl)
+
   const relayHint = relaySaving
     ? 'relaySaving'
-    : !relaySupported
-      ? status && loaded
-        ? 'relayUnsupported'
-        : null
-      : !syncEnabled
-        ? 'relayPaused'
-        : statusError
-          ? 'relayUnconfirmed'
-          : status?.transportStartFailed
-            ? 'relayFailed'
-            : !relayReady
-              ? 'relayApplying'
-              : allowRelay
-                ? null
-                : 'relayDirectOnly'
+    : !syncEnabled
+      ? 'relayPaused'
+      : statusError
+        ? 'relayUnconfirmed'
+        : status?.transportStartFailed
+          ? 'relayFailed'
+          : !relayReady
+            ? 'relayApplying'
+            : savedRelayMode === 'disabled'
+              ? 'relayDirectOnly'
+              : null
+
+  const portChanged = portDraft.trim() !== savedSyncPortText
+  const localDirectAddrs = status?.localDirectAddrs ?? []
   const devices =
     status?.devices.map((dev) => ({
       dev,
@@ -383,6 +702,7 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
       route: currentRoute(dev, service, relaySaving || !relayReady),
     })) ?? []
   const peers = devices.filter(({ dev }) => dev.syncMode !== 'off')
+
   return (
     <>
       <GlassCard className="settings-surface" surface="group">
@@ -395,15 +715,117 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
             label={t('settings.sync.enabled')}
             checked={syncEnabled}
             disabled={!loaded}
-            onChange={(syncEnabled) => {
-              void onApplySettings({ syncEnabled })
+            onChange={(nextEnabled) => {
+              void onApplySettings({ syncEnabled: nextEnabled })
             }}
           />
         </div>
-        <div className="settings-row" data-sync-relay="" ref={relayControl}>
-          <div className="settings-label">
-            <p>{t('settings.sync.relayAllowed')}</p>
-            <p className="settings-note">{t('settings.sync.relayDesc')}</p>
+
+        <div className="settings-row" data-sync-relay="">
+          <div className="settings-sync-stack">
+            <div className="settings-device-status-row">
+              <div className="settings-label">
+                <p>
+                  {t('settings.sync.relayPolicy')}
+                  {effectiveRelayMode && service === null ? (
+                    <span className="settings-badge settings-active">
+                      {t('settings.sync.relayEffective', {
+                        mode: t(RELAY_MODE_LABEL[effectiveRelayMode]),
+                      })}
+                    </span>
+                  ) : null}
+                </p>
+                <p className="settings-note">{t('settings.sync.relayPolicyDesc')}</p>
+              </div>
+              <GlassTabs
+                label={t('settings.sync.relayPolicy')}
+                items={RELAY_MODES.map(({ value, labelKey }) => ({
+                  value,
+                  label: t(labelKey),
+                }))}
+                value={relayModeDraft}
+                disabled={!loaded || busy}
+                onChange={handleRelayModeChange}
+              />
+            </div>
+
+            {relayModeDraft === 'custom' ? (
+              <div className="settings-sync-stack">
+                <div className="settings-sync-inline">
+                  <input
+                    type="url"
+                    data-glass-skip=""
+                    className="settings-field settings-sync-input"
+                    aria-label={t('settings.sync.customRelayUrl')}
+                    placeholder={t('settings.sync.customRelayPlaceholder')}
+                    spellCheck={false}
+                    autoComplete="off"
+                    value={customRelayUrlDraft}
+                    disabled={!loaded || busy}
+                    onChange={(e) => {
+                      setCustomRelayUrlDraft(e.target.value)
+                      setCustomRelayError(null)
+                      setRelayTestResult(null)
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !isImeComposing(e)) {
+                        e.preventDefault()
+                        handleApplyCustomRelay()
+                      }
+                    }}
+                  />
+                  <GlassButton
+                    size="sm"
+                    variant="secondary"
+                    disabled={!loaded || busy || relayTesting || !customRelayUrlDraft.trim()}
+                    onClick={handleTestCustomRelay}
+                  >
+                    {t(
+                      relayTesting
+                        ? 'settings.sync.customRelayTesting'
+                        : 'settings.sync.customRelayTest',
+                    )}
+                  </GlassButton>
+                  <GlassButton
+                    size="sm"
+                    disabled={!loaded || busy || !customRelayUrlDraft.trim()}
+                    onClick={handleApplyCustomRelay}
+                  >
+                    {t(
+                      relaySaving
+                        ? 'settings.sync.customRelayApplying'
+                        : 'settings.sync.customRelayApply',
+                    )}
+                  </GlassButton>
+                </div>
+                <p className="settings-note">{t('settings.sync.customRelayHint')}</p>
+                {customRelayError ? (
+                  <p role="alert" className="settings-note settings-error">
+                    {customRelayError}
+                  </p>
+                ) : null}
+                {relayTestResult ? (
+                  <p
+                    role="status"
+                    className={cn(
+                      'settings-note',
+                      relayTestResult.reachable ? 'settings-sync-success' : 'settings-error',
+                    )}
+                  >
+                    {relayTestResult.reachable
+                      ? t('settings.sync.customRelayReachable', {
+                          rtt: relayTestResult.rttMs ?? 0,
+                        })
+                      : t(
+                          relayTestResult.error === 'relay_timeout'
+                            ? 'settings.sync.customRelayTimeout'
+                            : 'settings.sync.customRelayUnreachable',
+                        )}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
+
             {relayHint ? (
               <p
                 role={relayHint === 'relayFailed' ? 'alert' : 'status'}
@@ -413,16 +835,65 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
               </p>
             ) : null}
           </div>
+        </div>
+
+        <div className="settings-row">
+          <div className="settings-label">
+            <p>{t('settings.sync.lanDiscovery')}</p>
+            <p className="settings-note">{t('settings.sync.lanDiscoveryDesc')}</p>
+          </div>
           <GlassSwitch
-            // The vendor switch has optimistic internal state. Recreate this instance at the
-            // transaction boundary so it always reflects the actual saved preference.
-            key={relaySaving ? 'saving' : 'settled'}
-            label={t('settings.sync.relayAllowed')}
-            checked={allowRelay}
-            disabled={!loaded || !relaySupported || busy}
-            onChange={handleRelay}
+            label={t('settings.sync.lanDiscovery')}
+            checked={settings.lanDiscovery ?? true}
+            disabled={!loaded || busy}
+            onChange={handleLanDiscovery}
           />
         </div>
+
+        <div className="settings-row">
+          <div className="settings-label">
+            <p>{t('settings.sync.syncPort')}</p>
+            <p className="settings-note">{t('settings.sync.syncPortDesc')}</p>
+            {portError ? (
+              <p role="alert" className="settings-note settings-error">
+                {portError}
+              </p>
+            ) : null}
+          </div>
+          <div className="settings-actions">
+            <input
+              type="text"
+              inputMode="numeric"
+              data-glass-skip=""
+              className="settings-field settings-sync-port-input"
+              aria-label={t('settings.sync.syncPort')}
+              placeholder={t('settings.sync.syncPortPlaceholder')}
+              spellCheck={false}
+              autoComplete="off"
+              value={portDraft}
+              disabled={!loaded || busy}
+              onChange={(e) => {
+                setPortDraft(e.target.value)
+                setPortError(null)
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !isImeComposing(e) && portChanged) {
+                  e.preventDefault()
+                  handleSavePort()
+                }
+              }}
+            />
+            <GlassButton
+              size="sm"
+              variant="secondary"
+              disabled={!loaded || busy || !portChanged}
+              onClick={handleSavePort}
+            >
+              {t(portSaving ? 'settings.sync.syncPortSaving' : 'settings.sync.syncPortSave')}
+            </GlassButton>
+          </div>
+        </div>
+
         <div className="settings-row">
           <div className="settings-label">
             <p>{t('settings.sync.universalClipboard')}</p>
@@ -437,8 +908,9 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
             }}
           />
         </div>
+
         {status ? (
-          <div className="settings-row">
+          <div className="settings-row settings-sync-local-row">
             <div className="settings-label" data-glass-skip="">
               <p>
                 {t('settings.sync.thisDevice')}: {status.deviceName}
@@ -447,18 +919,65 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
                 ) : null}
               </p>
               <p className="settings-note settings-id">{status.localDeviceId}</p>
+              <div className="settings-sync-local-addrs">
+                <p className="settings-note">
+                  {t('settings.sync.localDirectAddrs')}:{' '}
+                  {localDirectAddrs.length > 0 ? (
+                    <span className="settings-sync-addr-chip">{localDirectAddrs[0]}</span>
+                  ) : (
+                    t('settings.sync.localDirectAddrsEmpty')
+                  )}
+                </p>
+                {localDirectAddrs.length > 1 ? (
+                  <details className="settings-device-details settings-sync-local-details">
+                    <summary>
+                      {t('settings.sync.moreDirectAddrs', { count: localDirectAddrs.length })}
+                    </summary>
+                    <div className="settings-sync-local-list">
+                      {localDirectAddrs.map((addr) => (
+                        <div key={addr} className="settings-sync-local-item">
+                          <span className="settings-sync-addr-chip">{addr}</span>
+                          <GlassButton
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => {
+                              void copyValue(addr, t('settings.sync.directAddrCopied'))
+                            }}
+                          >
+                            {t('settings.sync.copyDirectAddr')}
+                          </GlassButton>
+                        </div>
+                      ))}
+                    </div>
+                  </details>
+                ) : null}
+              </div>
             </div>
-            <GlassButton
-              size="sm"
-              variant="secondary"
-              onClick={() => {
-                void copyValue(status.localDeviceId, t('toast.copied'))
-              }}
-            >
-              {t('settings.sync.copyId')}
-            </GlassButton>
+            <div className="settings-actions">
+              {localDirectAddrs.length > 0 ? (
+                <GlassButton
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    void copyValue(localDirectAddrs[0], t('settings.sync.directAddrCopied'))
+                  }}
+                >
+                  {t('settings.sync.copyDirectAddr')}
+                </GlassButton>
+              ) : null}
+              <GlassButton
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  void copyValue(status.localDeviceId, t('toast.copied'))
+                }}
+              >
+                {t('settings.sync.copyId')}
+              </GlassButton>
+            </div>
           </div>
         ) : null}
+
         {statusError ? (
           <div className="settings-row">
             <p role="alert" className="settings-error">
@@ -476,6 +995,7 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
           </div>
         ) : null}
       </GlassCard>
+
       <GlassCard surface="group" className="settings-surface settings-block">
         <div className="settings-label">
           <h2>{t('settings.sync.pairTitle')}</h2>
@@ -520,6 +1040,18 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
             onChange={(e) => {
               setJoinToken(e.target.value)
             }}
+            onKeyDown={(e) => {
+              if (
+                e.key === 'Enter' &&
+                !isImeComposing(e) &&
+                !busy &&
+                !networkDisabled &&
+                joinToken.trim()
+              ) {
+                e.preventDefault()
+                handlePair()
+              }
+            }}
           />
           <GlassButton
             size="sm"
@@ -530,6 +1062,7 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
           </GlassButton>
         </div>
       </GlassCard>
+
       <GlassCard surface="group" className="settings-surface settings-block">
         <div className="settings-heading">
           <h2>{t('settings.sync.devicesTitle')}</h2>
@@ -541,6 +1074,18 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
               onClick={handleRefreshRoute}
             >
               {t(checkingRoute ? 'settings.sync.routeRefreshing' : 'settings.sync.refreshRoute')}
+            </GlassButton>
+            <GlassButton
+              size="sm"
+              variant="secondary"
+              disabled={busy || !loaded || service !== null || peers.length === 0}
+              onClick={handleReconnectAll}
+            >
+              {t(
+                operation === 'reconnect'
+                  ? 'settings.sync.reconnectingAll'
+                  : 'settings.sync.reconnectAll',
+              )}
             </GlassButton>
           </div>
         </div>
@@ -597,6 +1142,34 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
                 timeStyle: 'medium',
               }).format(value)
 
+            const retrySeconds =
+              connection === 'stateBackoff' && dev.nextRetryMs != null
+                ? Math.max(0, Math.ceil((dev.nextRetryMs - nowMs) / 1000))
+                : null
+
+            const connectionLabel =
+              retrySeconds != null && retrySeconds > 0
+                ? t('settings.sync.stateBackoffCountdown', { seconds: retrySeconds })
+                : t('settings.sync.' + connection)
+
+            const showRouteRttBadge =
+              dev.state === 'live' &&
+              service === null &&
+              (route === 'routeDirect' || route === 'routeRelay' || route === 'routeMixed')
+
+            const routeRttLabel = showRouteRttBadge
+              ? dev.rttMs != null
+                ? t('settings.sync.routeWithRtt', {
+                    route: t('settings.sync.' + route),
+                    rtt: dev.rttMs,
+                  })
+                : t('settings.sync.' + route)
+              : null
+
+            const addrInput = manualAddrInputs[dev.deviceId] ?? ''
+            const addrFeedback = manualAddrFeedback[dev.deviceId]
+            const addrBusy = manualAddrSaving === dev.deviceId
+
             return (
               <div key={dev.deviceId} className="settings-device settings-device-compact">
                 <div className="settings-device-name">
@@ -609,28 +1182,55 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
                     <span
                       className={cn(
                         'settings-badge',
-                        connection === 'stateLive' && 'settings-active',
+                        (connection === 'stateLive' || connection === 'stateCatchingUp') &&
+                          'settings-active',
                       )}
                     >
-                      {t('settings.sync.' + connection)}
+                      {connectionLabel}
                     </span>
+                    {routeRttLabel ? (
+                      <span className="settings-badge" data-sync-route-rtt="">
+                        {routeRttLabel}
+                      </span>
+                    ) : null}
                   </div>
-                  <GlassButton
-                    size="sm"
-                    variant="secondary"
-                    disabled={
-                      busy || service !== null || dev.syncMode === 'off' || probing !== null
-                    }
-                    onClick={(event) => {
-                      handleProbe(dev.deviceId, event.currentTarget)
-                    }}
-                  >
-                    {t(
-                      probing === dev.deviceId
-                        ? 'settings.sync.probeWorking'
-                        : 'settings.sync.probeDevice',
-                    )}
-                  </GlassButton>
+                  <div className="settings-actions">
+                    <GlassButton
+                      size="sm"
+                      variant="secondary"
+                      disabled={
+                        busy || service !== null || dev.syncMode === 'off' || probing !== null
+                      }
+                      onClick={(event) => {
+                        handleProbe(dev.deviceId, event.currentTarget)
+                      }}
+                    >
+                      {t(
+                        probing === dev.deviceId
+                          ? 'settings.sync.probeWorking'
+                          : 'settings.sync.probeDevice',
+                      )}
+                    </GlassButton>
+                    <GlassButton
+                      size="sm"
+                      variant="secondary"
+                      disabled={
+                        busy ||
+                        service !== null ||
+                        dev.syncMode === 'off' ||
+                        reconnectingPeer !== null
+                      }
+                      onClick={() => {
+                        handleReconnectPeer(dev.deviceId, dev.name)
+                      }}
+                    >
+                      {t(
+                        reconnectingPeer === dev.deviceId
+                          ? 'settings.sync.reconnectingDevice'
+                          : 'settings.sync.reconnectDevice',
+                      )}
+                    </GlassButton>
+                  </div>
                 </div>
                 <div className="settings-device-status-row" data-sync-data="">
                   <div className="settings-device-status-label">
@@ -689,6 +1289,106 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
                         })}
                       </p>
                     ) : null}
+
+                    <div className="settings-sync-manual-box">
+                      <p className="settings-sync-manual-title">
+                        {t('settings.sync.manualAddrsTitle')}
+                      </p>
+                      <p className="settings-note">{t('settings.sync.manualAddrsDesc')}</p>
+                      {dev.manualDirectAddrs.length > 0 ? (
+                        <div className="settings-sync-addr-chips">
+                          {dev.manualDirectAddrs.map((addr) => (
+                            <span key={addr} className="settings-sync-addr-chip">
+                              <span>{addr}</span>
+                              <button
+                                type="button"
+                                className="settings-sync-addr-remove"
+                                aria-label={t('settings.sync.manualAddrsRemove', { addr })}
+                                disabled={addrBusy}
+                                onClick={() => {
+                                  handleRemoveManualAddr(dev, addr)
+                                }}
+                              >
+                                ×
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="settings-note">{t('settings.sync.manualAddrsEmpty')}</p>
+                      )}
+                      <div className="settings-sync-inline">
+                        <input
+                          type="text"
+                          data-glass-skip=""
+                          className="settings-field settings-sync-input"
+                          aria-label={t('settings.sync.manualAddrsTitle')}
+                          placeholder={t('settings.sync.manualAddrsPlaceholder')}
+                          spellCheck={false}
+                          autoComplete="off"
+                          value={addrInput}
+                          disabled={addrBusy}
+                          onChange={(e) => {
+                            const val = e.target.value
+                            setManualAddrInputs((prev) => ({ ...prev, [dev.deviceId]: val }))
+                            setManualAddrFeedback((prev) =>
+                              prev[dev.deviceId] ? { ...prev, [dev.deviceId]: undefined } : prev,
+                            )
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && !isImeComposing(e) && addrInput.trim()) {
+                              e.preventDefault()
+                              handleAddManualAddr(dev)
+                            }
+                          }}
+                        />
+                        <GlassButton
+                          size="sm"
+                          variant="secondary"
+                          disabled={addrBusy || !addrInput.trim()}
+                          onClick={() => {
+                            handleAddManualAddr(dev)
+                          }}
+                        >
+                          {t(
+                            addrBusy
+                              ? 'settings.sync.manualAddrsSaving'
+                              : 'settings.sync.manualAddrsAdd',
+                          )}
+                        </GlassButton>
+                      </div>
+                      {addrFeedback ? (
+                        <p
+                          role={addrFeedback.kind === 'err' ? 'alert' : 'status'}
+                          className={cn(
+                            'settings-note',
+                            addrFeedback.kind === 'err'
+                              ? 'settings-error'
+                              : 'settings-sync-success',
+                          )}
+                        >
+                          {addrFeedback.text}
+                        </p>
+                      ) : null}
+
+                      {dev.lastDirectAddrs.length > 0 ? (
+                        <div className="settings-sync-stack">
+                          <p className="settings-note">{t('settings.sync.lastDirectAddrsTitle')}</p>
+                          <div className="settings-sync-addr-chips">
+                            {dev.lastDirectAddrs.map((addr) => (
+                              <span
+                                key={addr}
+                                className="settings-sync-addr-chip settings-sync-addr-chip-muted"
+                              >
+                                {addr}
+                              </span>
+                            ))}
+                          </div>
+                          <p className="settings-note">{t('settings.sync.lastDirectAddrsHint')}</p>
+                        </div>
+                      ) : null}
+                    </div>
+
                     <div className="settings-actions">
                       <LightSelect
                         label={t('settings.sync.syncMode')}

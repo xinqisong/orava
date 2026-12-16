@@ -17,6 +17,10 @@ const DEFAULT_SETTINGS: AppSettings = {
   ignoredApps: [],
   syncEnabled: true,
   allowRelay: true,
+  relayMode: 'default',
+  customRelayUrl: null,
+  lanDiscovery: true,
+  syncPort: 41842,
   universalClipboard: false,
 }
 

@@ -67,9 +67,13 @@ pub struct DiagnosticEntry {
     at: String,
     level: DiagnosticLevel,
     event: DiagnosticEvent,
+    #[serde(skip_serializing_if = "Option::is_none")]
     peer_trace: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     phase: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     duration_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     coalesced: Option<u32>,
 }
 
