@@ -26,7 +26,10 @@ export function DockClipItem({ item, masked, busy, onPaste, onTogglePin }: DockC
       : ''
 
   return (
-    <article className="dock-clip" data-pinned={item.pinned ? 'true' : undefined}>
+    <article
+      className="dock-clip lg-card lg-dom lg-clip"
+      data-pinned={item.pinned ? 'true' : undefined}
+    >
       <button
         type="button"
         className="paste"

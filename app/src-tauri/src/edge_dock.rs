@@ -87,6 +87,7 @@ pub fn allows(label: &str, command: &str) -> bool {
             command,
             "app_info"
                 | "settings_get"
+                | "settings_open"
                 | "clips_page"
                 | "clips_set_pinned"
                 | "panel_show"
@@ -674,6 +675,7 @@ mod tests {
         assert!(!allows(LABEL, "settings_set"));
         assert!(!allows(LABEL, "clips_delete"));
         assert!(allows(LABEL, "app_info"));
+        assert!(allows(LABEL, "settings_open"));
         assert!(allows(LABEL, "edge_dock_expand"));
         assert!(allows(LABEL, "edge_dock_drag_start"));
         assert!(!allows("panel", "edge_dock_paste"));

@@ -134,5 +134,7 @@
    - 松手瞬间自动吸附到对应一侧的桌面最外侧边缘（左选最左屏左缘、右选最右屏右缘，避开双屏中间拼缝），并将垂直位置钳制在 `15..=85` 安全区间；一次性持久化新的 `edge_dock_edge` 与 `edge_dock_vertical_pct`，通过 `settings_changed` 同步刷新设置页单选状态与悬浮窗布局。
 2. **弹出抽屉与右键菜单视觉及动效对齐主面板**：
    - 悬浮窗入口接入 `<GlassRoot>` 与开发版实验室调参授权（`authorizeGlassTuning(info.isDev)`），同步响应亮暗主题、卡片密度、`glassMaterial`（薄磨砂 / 清透）与 `liquidGlassEffect`（实验室液态玻璃开关）。
-   - 抽屉外壳与右键菜单改用 Orava 原生玻璃组件（`GlassCard`、`GlassTabs`、`GlassButton`）：关闭液态玻璃动效时呈现主面板同款的薄磨砂（`--glass-frosted` + `backdrop-filter: blur(var(--lg-frost-blur))`）与清透（`--glass-clear` + `backdrop-filter: blur(var(--lg-clear-blur))`）半透明表面，配 `--panel-rim` 与 `--shadow-panel` 且在透明窗口外侧预留阴影留边防裁切；开启液态玻璃动效时实时切换为 WebGL 折射动效，剪贴列表内容区保留 `data-glass-skip` 确保清晰可读；收起态不挂载玻璃外壳与 WebGL 采样。
-   - 抽屉内剪贴卡片视觉对齐主面板层级（`--surface-card` / `--surface-card-hover` / `--border-subtle` / `--radius-card`），头部展示类型彩色图标、来源应用名、置顶标记与相对时间，代码/颜色/图片按类型差异化呈现，悬停浮出「仅复制 / 置顶」操作芯片。
+   - 抽屉外壳、找回提示条与右键菜单复用 Orava 原生玻璃组件（`GlassCard surface="shell"`、`GlassTabs`、`GlassButton`），与主面板 `.orava-panel-shell` 共享同一套材质变量：关闭液态玻璃动效时走 `lightweight.css` 的 `--lg-lite-base` + `--lg-lite-cover` + `--lg-lite-line` + `--lg-lite-relief`，非轻量降级走 `--lg-solid` + `--panel-shell-tint`（清透取 `--lg-clear-tint`）+ `--lg-solid-rim`；开启液态玻璃动效时实时切换为 WebGL 折射动效，剪贴列表内容区保留 `data-glass-skip` 确保清晰可读；收起态不挂载玻璃外壳与 WebGL 采样。
+   - 抽屉内剪贴卡片与骨架卡片复用主面板卡片表面体系（`lg-card lg-dom lg-clip`，轻量渲染下走 `--lg-lite-sheet` / `--lg-lite-clear-clip` + `--lg-lite-relief`，降级走 `--lg-card` + `--lg-solid-rim`），头部展示类型彩色图标、来源应用名、置顶标记与相对时间，代码/颜色/图片按类型差异化呈现，悬停浮出「仅复制 / 置顶」操作芯片。
+3. **抽屉顶栏提供「设置」齿轮入口**：
+   - 在抽屉顶栏「打开完整面板」与「关闭桌面悬浮条」按钮之间提供齿轮「设置」入口，点击后先收起抽屉再打开设置窗口（`settings_open`）。

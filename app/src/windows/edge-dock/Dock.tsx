@@ -1,4 +1,9 @@
-import { ArrowExpand01Icon, Cancel01Icon, PinIcon } from '@hugeicons/core-free-icons'
+import {
+  ArrowExpand01Icon,
+  Cancel01Icon,
+  PinIcon,
+  Settings01Icon,
+} from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { animate, motion, useReducedMotion } from 'motion/react'
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -484,6 +489,22 @@ export function Dock() {
                     size="icon"
                     variant="ghost"
                     className="dock-header-btn"
+                    title={t('settings.title')}
+                    aria-label={t('settings.title')}
+                    disabled={busy}
+                    onClick={() =>
+                      void closeSurface()
+                        .then(() => commands.settingsOpen())
+                        .catch(showError)
+                    }
+                  >
+                    <HugeiconsIcon icon={Settings01Icon} size={15} strokeWidth={1.9} />
+                  </GlassButton>
+                  <GlassButton
+                    type="button"
+                    size="icon"
+                    variant="ghost"
+                    className="dock-header-btn"
                     title={t('dock.disable')}
                     aria-label={t('dock.disable')}
                     disabled={busy}
@@ -516,7 +537,7 @@ export function Dock() {
                   {items === null ? (
                     <div className="skeleton-list" role="status" aria-label={t('dock.loading')}>
                       {SKELETON_ROWS.map((row) => (
-                        <div key={row} className="skeleton-card">
+                        <div key={row} className="skeleton-card lg-card lg-dom lg-clip">
                           <Skeleton className="h-3.5 w-3/4" />
                           <Skeleton className="mt-2 h-3 w-1/2" />
                         </div>

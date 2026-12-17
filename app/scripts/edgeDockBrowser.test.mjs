@@ -28,8 +28,10 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
    return {items:Array.from({length:21},(_,i)=>({id:String(i),kind:i===2?'code':i===3?'color':i===4?'link':'text',previewText:i===1?'secret sample':i===2?'const x = 1':i===3?'#a54623':i===4?'https://example.com/docs/edge-dock':'Note '+i,sensitive:i===1,sourceApp:i===0?'VeryLongSourceApplicationName.exe':'Notes.exe',sortAtMs:Date.now()-60_000,pinned:i===0})),nextCursor:null}
  }
  globalThis.pastes=[]
+ globalThis.settingsOpened=0
  commands.edgeDockPaste=async(id,plain,copy)=>{globalThis.pastes.push([id,plain,copy]);return {copied:true,pasted:!plain}}
  commands.edgeDockAction=async action=>{if(action==='disable')globalThis.change({edgeDockEnabled:false})}
+ commands.settingsOpen=async()=>{globalThis.settingsOpened++}
  await import('/windows/edge-dock/main.tsx')
  </script>`,
             )
@@ -141,7 +143,8 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
   await page.locator('[data-skeleton]').first().waitFor()
   const first = page.getByText('Note 0', { exact: true })
   await first.waitFor()
-  assert.equal(await page.locator('header button').count(), 3)
+  assert.equal(await page.locator('header button').count(), 4)
+  assert.equal(await page.getByRole('button', { name: 'Orava Settings' }).count(), 1)
   assert.equal(await page.locator('article').count(), 20)
   assert.equal(await page.getByText('secret sample').count(), 0)
   assert.equal(await page.locator('[data-glass-skip] article').count(), 20)
@@ -188,18 +191,45 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
           assert.ok(await page.evaluate(() => globalThis.draws > 0))
         } else {
           await page.locator('.dock-shell.lg-dom').waitFor()
-          const style = await shell.evaluate((el) => {
-            const css = globalThis.getComputedStyle(el)
-            const reference = el.ownerDocument.createElement('div')
-            reference.style.boxShadow = 'var(--shadow-panel)'
-            el.append(reference)
-            const expected = globalThis.getComputedStyle(reference).boxShadow
-            reference.remove()
-            return [css.backdropFilter, css.boxShadow, expected]
-          })
-          assert.equal(style[0], glassMaterial === 'frosted' ? 'blur(12px)' : 'blur(2px)')
-          assert.notEqual(style[1], 'none')
-          assert.equal(style[1], style[2])
+          const tokens = await page.evaluate((material) => {
+            const shellEl = globalThis.document.querySelector('.dock-shell.lg-dom')
+            const clipEl = globalThis.document.querySelector('.dock-clip')
+            const shellCss = globalThis.getComputedStyle(shellEl)
+            const shellBefore = globalThis.getComputedStyle(shellEl, '::before')
+            const clipCss = globalThis.getComputedStyle(clipEl)
+            const ref = globalThis.document.createElement('div')
+            ref.style.backgroundColor = 'var(--lg-lite-base)'
+            ref.style.opacity = 'var(--lg-lite-cover)'
+            ref.style.borderTop = '1px solid var(--lg-lite-line)'
+            ref.style.boxShadow = 'var(--lg-lite-relief)'
+            shellEl.append(ref)
+            const refCss = globalThis.getComputedStyle(ref)
+            const clipRef = globalThis.document.createElement('div')
+            clipRef.style.backgroundColor =
+              material === 'clear' ? 'var(--lg-lite-clear-clip)' : 'var(--lg-lite-sheet)'
+            shellEl.append(clipRef)
+            const clipRefCss = globalThis.getComputedStyle(clipRef)
+            const result = {
+              shellBg: shellBefore.backgroundColor,
+              expectedShellBg: refCss.backgroundColor,
+              shellOpacity: shellBefore.opacity,
+              expectedShellOpacity: refCss.opacity,
+              shellBorder: shellCss.borderTopColor,
+              expectedShellBorder: refCss.borderTopColor,
+              shellShadow: shellCss.boxShadow,
+              expectedShellShadow: refCss.boxShadow,
+              clipBg: clipCss.backgroundColor,
+              expectedClipBg: clipRefCss.backgroundColor,
+            }
+            ref.remove()
+            clipRef.remove()
+            return result
+          }, glassMaterial)
+          assert.equal(tokens.shellBg, tokens.expectedShellBg)
+          assert.equal(tokens.shellOpacity, tokens.expectedShellOpacity)
+          assert.equal(tokens.shellBorder, tokens.expectedShellBorder)
+          assert.equal(tokens.shellShadow, tokens.expectedShellShadow)
+          assert.equal(tokens.clipBg, tokens.expectedClipBg)
         }
         assert.equal(await page.locator('.history canvas').count(), 0)
         const ok = await page
@@ -246,13 +276,20 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
   await handle.hover()
   await first.waitFor()
   assert.equal(await shell.evaluate((el) => globalThis.getComputedStyle(el).backdropFilter), 'none')
-  assert.equal(await page.locator('header button[aria-label]').count(), 3)
+  assert.equal(await page.locator('header button[aria-label]').count(), 4)
   await first.click({ modifiers: ['Shift'] })
   await page.getByText('Copied. Press Ctrl+V to paste.').waitFor()
   assert.deepEqual(await page.evaluate(() => globalThis.pastes), [
     ['0', false, false],
     ['0', true, false],
   ])
+
+  // 顶栏齿轮「设置」入口：点击先收起抽屉再调用 settingsOpen
+  await page.getByRole('button', { name: 'Orava Settings' }).click()
+  await shell.waitFor({ state: 'detached' })
+  assert.equal(await page.evaluate(() => globalThis.settingsOpened), 1)
+  await handle.hover()
+  await first.waitFor()
 
   // 框边一键关闭 + 找回提示（高对比下退化实底无 blur）+ 恢复显示
   await page.getByRole('button', { name: 'Turn off desktop edge dock' }).click()

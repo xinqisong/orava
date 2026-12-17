@@ -143,52 +143,79 @@ main[data-dragging='true'] .handle {
 
 /* 抽屉与右键菜单玻璃外壳：与主面板共享薄磨砂 / 清透和液态玻璃层次 */
 .dock-shell {
+  position: relative;
   width: 100%;
   height: 100%;
   border-radius: var(--radius-panel);
   color: var(--lg-ink);
 }
 
+.dock-restore {
+  width: min(100vw, var(--dock-w));
+  height: auto;
+  padding: var(--space-3) var(--space-4);
+  text-align: center;
+  color: var(--lg-ink);
+  background: var(--lg-solid);
+  border: var(--panel-stroke) solid var(--lg-solid-rim);
+  border-radius: var(--radius-panel);
+  box-shadow: var(--lg-surface-shadow);
+}
+
+/* 透明度由用户选择的材质决定，与主面板外壳保持一致；lightweight 渲染器下由 lightweight.css 接管。 */
 @media not ((forced-colors: active) or (prefers-contrast: more) or (prefers-reduced-motion: reduce) or (prefers-reduced-transparency: reduce)) {
-  :root[data-glass-renderer] .dock-shell.lg-card.lg-dom.lg-shell {
-    position: relative;
+  .dock-shell.lg-dom.lg-shell {
+    --panel-shell-tint: var(--lg-frost-tint);
+
     isolation: isolate;
     background: transparent;
-    border: var(--panel-stroke) solid;
-    border-color: var(--panel-rim);
-    box-shadow: var(--shadow-panel);
-    backdrop-filter: blur(var(--lg-frost-blur));
   }
 
-  :root[data-glass-renderer] .dock-shell.lg-card.lg-dom.lg-shell::before {
+  .dock-shell.lg-dom.lg-shell::before {
     position: absolute;
     z-index: -1;
     inset: 0;
     border-radius: inherit;
-    background: var(--panel-glass);
-    opacity: var(--lg-tuned-opacity, 1);
+    background: var(--lg-solid);
+    opacity: var(--panel-shell-tint);
     pointer-events: none;
     content: '';
   }
 
-  :root[data-material='clear'][data-glass-renderer] .dock-shell.lg-card.lg-dom.lg-shell {
-    backdrop-filter: blur(var(--lg-clear-blur));
-  }
-
-  :root[data-glass-renderer='lightweight'][data-glass-tuned-colors]
-    .dock-shell.lg-card.lg-dom.lg-shell::before {
-    background: var(--lg-lite-base);
-    opacity: var(--lg-lite-cover);
+  [data-material='clear'] .dock-shell.lg-dom.lg-shell {
+    --panel-shell-tint: var(--lg-clear-tint);
   }
 
   .dock-restore {
-    background: var(--panel-glass);
-    border-color: var(--panel-rim);
-    backdrop-filter: blur(var(--lg-frost-blur));
+    --panel-shell-tint: var(--lg-frost-tint);
+
+    isolation: isolate;
+    background: transparent;
   }
 
-  :root[data-material='clear'] .dock-restore {
-    backdrop-filter: blur(var(--lg-clear-blur));
+  .dock-restore::before {
+    position: absolute;
+    z-index: -1;
+    inset: 0;
+    border-radius: inherit;
+    background: var(--lg-solid);
+    opacity: var(--panel-shell-tint);
+    pointer-events: none;
+    content: '';
+  }
+
+  [data-material='clear'] .dock-restore {
+    --panel-shell-tint: var(--lg-clear-tint);
+  }
+
+  :root[data-glass-renderer='lightweight'] .dock-restore {
+    border-color: var(--lg-lite-line);
+    box-shadow: var(--lg-lite-relief);
+  }
+
+  :root[data-glass-renderer='lightweight'] .dock-restore::before {
+    background: var(--lg-lite-base);
+    opacity: var(--lg-lite-cover);
   }
 }
 
@@ -227,18 +254,6 @@ main[data-dragging='true'] .handle {
   border-radius: var(--radius-control);
   color: var(--lg-ink);
   font-size: var(--text-sm);
-}
-
-.dock-restore {
-  width: min(100vw, var(--dock-w));
-  height: auto;
-  padding: var(--space-3) var(--space-4);
-  text-align: center;
-  color: var(--lg-ink);
-  background: var(--lg-solid);
-  border: var(--panel-stroke) solid var(--lg-solid-rim);
-  border-radius: var(--radius-panel);
-  box-shadow: var(--shadow-panel);
 }
 
 .dock-header {
@@ -313,26 +328,21 @@ main[data-dragging='true'] .handle {
 }
 
 .skeleton-card {
-  background: var(--surface-card);
-  border: var(--panel-stroke) solid var(--border-subtle);
+  border: var(--panel-stroke) solid var(--lg-solid-rim);
   border-radius: var(--radius-card);
   padding: var(--space-3);
 }
 
-/* 剪贴卡片视觉对齐主面板风格 */
+/* 剪贴卡片视觉对齐主面板 lg-clip 表面层次 */
 .dock-clip {
   position: relative;
   flex: none;
-  background: var(--surface-card);
-  border: var(--panel-stroke) solid var(--border-subtle);
+  border: var(--panel-stroke) solid var(--lg-solid-rim);
   border-radius: var(--radius-card);
-  box-shadow: var(--shadow-card);
 }
 
 .dock-clip:hover {
-  background: var(--surface-card-hover);
-  border-color: var(--border-strong);
-  box-shadow: var(--shadow-card-hover);
+  border-color: var(--lg-muted);
 }
 
 .paste {
@@ -478,7 +488,7 @@ main[data-dragging='true'] .handle {
   height: var(--space-5);
   flex: none;
   border-radius: var(--panel-radius-sm);
-  border: var(--panel-stroke) solid var(--border-subtle);
+  border: var(--panel-stroke) solid var(--lg-solid-rim);
 }
 
 .dock-clip-code-val {
