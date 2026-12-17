@@ -5,8 +5,8 @@ aside {
   top: 50%;
   right: 0;
   transform: translateY(-50%);
-  width: min(100vw, var(--dock-tab));
-  height: min(100vh, var(--dock-tab-h));
+  width: min(100vw, var(--dock-collapsed-w));
+  height: min(100vh, var(--dock-collapsed-h));
   --slide: var(--space-4);
 }
 
@@ -16,9 +16,9 @@ main[data-edge='left'] {
   --slide: calc(-1 * var(--space-4));
 }
 
-main[data-style='minimal'] {
-  width: min(100vw, var(--dock-line));
-  height: min(100vh, var(--dock-line-h));
+main[data-style='minimal']:not([data-open='true']) {
+  width: min(100vw, var(--dock-collapsed-line-w));
+  height: min(100vh, var(--dock-collapsed-line-h));
 }
 
 main[data-floating='true']:not([data-open='true']) {
@@ -37,16 +37,18 @@ main[data-open='true'][data-mode] {
 
   width: min(100vw, var(--dock-w));
   height: min(100vh, var(--dock-h));
-  padding: var(--space-4) var(--dock-ear) calc(var(--space-8) + var(--space-1))
+  padding: var(--space-4) var(--dock-shadow-space) calc(var(--space-8) + var(--space-1))
     var(--dock-shadow-space);
 }
 
 main[data-open='true'][data-mode='menu'] {
   width: min(100vw, var(--dock-menu-w));
   height: min(100vh, var(--dock-menu-h));
+  padding-right: var(--dock-ear);
+  padding-left: var(--dock-shadow-space);
 }
 
-main[data-open='true'][data-edge='left'] {
+main[data-open='true'][data-mode='menu'][data-edge='left'] {
   padding-left: var(--dock-ear);
   padding-right: var(--dock-shadow-space);
 }
@@ -70,8 +72,8 @@ main[data-open='true'][data-edge='left'] {
   display: flex;
   align-items: center;
   justify-content: start;
-  width: 100%;
-  height: 100%;
+  width: var(--dock-tab);
+  height: var(--dock-tab-h);
   min-width: 0;
   overflow: hidden;
   transform: translateY(-50%);
@@ -81,6 +83,11 @@ main[data-open='true'][data-edge='left'] {
   background: transparent;
   opacity: 0.68;
   transition: opacity var(--duration-fast);
+}
+
+.handle[data-style='minimal'] {
+  width: var(--dock-line);
+  height: var(--dock-line-h);
 }
 
 .handle:focus-visible {
@@ -146,14 +153,80 @@ main[data-dragging='true'] .handle {
   cursor: grabbing;
 }
 
+/* 收起态松鼠旁悬停浮现小 × 关闭按钮（视觉 16×16，点击热区 20×20，贴边放屏幕内侧上角，悬浮放右上角） */
+.handle-close {
+  position: absolute;
+  z-index: 2;
+  top: 0;
+  left: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--dock-close-hit);
+  height: var(--dock-close-hit);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity var(--duration-fast) var(--ease-standard),
+    transform var(--duration-fast) var(--ease-standard);
+}
+
+.handle-close:focus-visible {
+  outline: var(--panel-focus) solid var(--focus-ring);
+  outline-offset: calc(-1 * var(--panel-focus));
+}
+
+main[data-edge='left'] .handle-close,
+main[data-floating='true'] .handle-close {
+  left: auto;
+  right: 0;
+}
+
+main:not([data-open='true'], [data-dragging='true']):is(:hover, :focus-within) .handle-close {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.handle-close-dot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--dock-close-visual);
+  height: var(--dock-close-visual);
+  border-radius: var(--radius-pill);
+  background: var(--dock-close-bg);
+  color: var(--dock-close-fg);
+  border: var(--panel-stroke) solid var(--dock-close-rim);
+  box-shadow: var(--dock-close-shadow);
+  transition: transform var(--duration-instant) var(--ease-standard);
+}
+
+.handle-close:hover .handle-close-dot {
+  background: var(--dock-close-hover-bg);
+  color: var(--dock-close-hover-fg);
+  transform: scale(1.08);
+}
+
 /* 自由悬浮收起态：完整红松鼠 / 深咖圆角徽标 / 极简微光圆球 */
 main[data-floating='true']:not([data-open='true']) .handle {
-  left: 0;
-  right: 0;
+  left: 50%;
+  right: auto;
+  width: var(--dock-float-body);
+  height: var(--dock-float-body);
   justify-content: center;
   border-radius: var(--radius-card);
-  transform: translateY(-50%);
+  transform: translate(-50%, -50%);
   opacity: 0.92;
+}
+
+main[data-floating='true']:not([data-open='true']) .handle[data-style='minimal'] {
+  width: var(--dock-float-minimal-body);
+  height: var(--dock-float-minimal-body);
 }
 
 main[data-floating='true']:not([data-open='true']) .handle[data-style='tab'] {
@@ -327,6 +400,13 @@ main[data-floating='true']:not([data-open='true']) .handle[data-muted='true']:ho
   align-items: center;
   gap: var(--space-1);
   flex: none;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+main[data-dragging='true'] .dock-header {
+  cursor: grabbing;
 }
 
 .dock-brand-title {
@@ -344,12 +424,8 @@ main[data-floating='true']:not([data-open='true']) .handle[data-muted='true']:ho
   --lg-button-h: var(--space-8);
 
   flex: none;
+  cursor: pointer;
   color: var(--lg-muted);
-}
-
-.dock-header-btn[aria-pressed='true'] {
-  background: var(--accent-soft);
-  color: var(--lg-selected);
 }
 
 .dock-nav {
@@ -641,6 +717,8 @@ footer {
 @media (prefers-reduced-motion: reduce) {
   .handle,
   .handle i,
+  .handle-close,
+  .handle-close-dot,
   .dock-clip-actions {
     transition: none;
   }

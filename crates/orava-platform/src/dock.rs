@@ -4,7 +4,7 @@
 mod native;
 #[cfg(not(windows))]
 mod native {
-    use super::Placement;
+    use super::{Placement, Rect};
 
     pub fn supported() -> bool {
         false
@@ -15,6 +15,10 @@ mod native {
     }
 
     pub fn cursor_pos() -> Option<(i32, i32)> {
+        None
+    }
+
+    pub fn window_rect(_raw: isize) -> Option<Rect> {
         None
     }
 
@@ -37,7 +41,9 @@ mod native {
 
 #[cfg(windows)]
 pub(crate) use native::can_inject_into;
-pub use native::{cursor_pos, dragging, foreground_fullscreen, install, paste, show, supported};
+pub use native::{
+    cursor_pos, dragging, foreground_fullscreen, install, paste, show, supported, window_rect,
+};
 
 /// 物理像素矩形区域（左、上、右、下）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,16 +217,16 @@ fn valid_scale(scale: f64) -> f64 {
 }
 
 fn collapsed_logical_size(minimal: bool) -> (f64, f64) {
-    if minimal { (12.0, 80.0) } else { (22.0, 52.0) }
+    if minimal { (32.0, 80.0) } else { (42.0, 64.0) }
 }
 
 fn floating_collapsed_logical_size(minimal: bool) -> (f64, f64) {
-    if minimal { (36.0, 36.0) } else { (44.0, 44.0) }
+    if minimal { (50.0, 50.0) } else { (58.0, 58.0) }
 }
 
 fn expanded_logical_size(mode: DockMode) -> Option<(f64, f64)> {
     match mode {
-        DockMode::Drawer => Some((404.0, 510.0)),
+        DockMode::Drawer => Some((384.0, 510.0)),
         DockMode::Menu => Some((252.0, 188.0)),
         DockMode::Collapsed => None,
     }
@@ -411,15 +417,35 @@ pub fn place_floating(
         .saturating_sub(box_rect.x.saturating_add(box_rect.width));
     let handle_left = right_space >= left_space;
 
-    let placement = match expanded_logical_size(mode) {
-        None => Placement {
+    let placement = match mode {
+        DockMode::Collapsed => Placement {
             x: box_rect.x,
             y: box_rect.y,
             width: box_rect.width,
             height: box_rect.height,
             anchor: f64::from(box_rect.height) / (2.0 * box_rect.scale),
         },
-        Some((logical_w, logical_h)) => {
+        DockMode::Drawer => {
+            let (logical_w, logical_h) = expanded_logical_size(DockMode::Drawer)?;
+            let width = ((logical_w * box_rect.scale).round() as i32).clamp(1, work_w);
+            let height = ((logical_h * box_rect.scale).round() as i32).clamp(1, work_h);
+            // 展开抽屉以持久化目标点为中心放置并夹紧在所在屏工作区内，保证拖动松手后刷新零跳动。
+            let x = target_x
+                .saturating_sub(width / 2)
+                .clamp(work.left, work.right.saturating_sub(width).max(work.left));
+            let y = target_y
+                .saturating_sub(height / 2)
+                .clamp(work.top, work.bottom.saturating_sub(height).max(work.top));
+            Placement {
+                x,
+                y,
+                width,
+                height,
+                anchor: f64::from(height) / (2.0 * box_rect.scale),
+            }
+        }
+        DockMode::Menu => {
+            let (logical_w, logical_h) = expanded_logical_size(DockMode::Menu)?;
             let width = ((logical_w * box_rect.scale).round() as i32).clamp(1, work_w);
             let height = ((logical_h * box_rect.scale).round() as i32).clamp(1, work_h);
             let x_raw = if handle_left {
@@ -448,6 +474,132 @@ pub fn place_floating(
         placement,
         floating: true,
         handle_left,
+    })
+}
+
+/// 展开抽屉整窗拖动的起点快照（物理像素）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawerDragStart {
+    pub cursor: (i32, i32),
+    pub window: Rect,
+    pub threshold_px: f64,
+}
+
+/// 展开抽屉整窗拖动实时预览：保持展开窗口宽高不变，随光标位移平移并夹紧在虚拟工作区内。
+pub fn drawer_drag_preview(
+    screens: &[Screen],
+    start: &DrawerDragStart,
+    current: (i32, i32),
+    already_dragging: bool,
+) -> Option<Placement> {
+    let dx = f64::from(current.0) - f64::from(start.cursor.0);
+    let dy = f64::from(current.1) - f64::from(start.cursor.1);
+    if !already_dragging && dx * dx + dy * dy <= start.threshold_px.powi(2) {
+        return None;
+    }
+    let bounds = virtual_work_bounds(screens)?;
+    let width = start.window.width().max(1);
+    let height = start.window.height().max(1);
+    let raw_x = start
+        .window
+        .left
+        .saturating_add(current.0.saturating_sub(start.cursor.0));
+    let raw_y = start
+        .window
+        .top
+        .saturating_add(current.1.saturating_sub(start.cursor.1));
+    let x_hi = bounds.right.saturating_sub(width).max(bounds.left);
+    let y_hi = bounds.bottom.saturating_sub(height).max(bounds.top);
+    let x = raw_x.clamp(bounds.left, x_hi);
+    let y = raw_y.clamp(bounds.top, y_hi);
+    let center_x = x.saturating_add(width / 2);
+    let center_y = y.saturating_add(height / 2);
+    let scale = nearest_screen(screens, center_x, center_y).map_or(1.0, |s| valid_scale(s.scale));
+    Some(Placement {
+        x,
+        y,
+        width,
+        height,
+        anchor: f64::from(height) / (2.0 * scale),
+    })
+}
+
+/// 展开抽屉整窗拖动松手落位：外缘进入虚拟桌面最外侧 48 逻辑像素时磁吸贴边，否则按窗口中心持久化为自由悬浮。
+pub fn drawer_drag_drop(
+    screens: &[Screen],
+    window: Placement,
+    initial_vertical_pct: u8,
+) -> Option<DragDrop> {
+    let left_screen = outer(screens, true)?;
+    let right_screen = outer(screens, false)?;
+    let left_threshold =
+        (EDGE_SNAP_DISTANCE_LOGICAL_PX * valid_scale(left_screen.scale)).round() as i64;
+    let right_threshold =
+        (EDGE_SNAP_DISTANCE_LOGICAL_PX * valid_scale(right_screen.scale)).round() as i64;
+    let left_dist = i64::from(window.x) - i64::from(left_screen.work.left);
+    let right_dist =
+        i64::from(right_screen.work.right) - i64::from(window.x.saturating_add(window.width));
+    let near_left = left_dist <= left_threshold;
+    let near_right = right_dist <= right_threshold;
+    let snap = match (near_left, near_right) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        (true, true) => Some(left_dist <= right_dist),
+        (false, false) => None,
+    };
+
+    let center_x = window.x.saturating_add(window.width / 2);
+    let center_y = window.y.saturating_add(window.height / 2);
+
+    if let Some(left) = snap {
+        let target = outer(screens, left)?;
+        let vertical_pct = compute_vertical_pct(target.work, center_y, initial_vertical_pct);
+        let placement = place(target, left, vertical_pct, false, DockMode::Drawer);
+        return Some(DragDrop {
+            anchor: DockAnchor::Docked { left, vertical_pct },
+            placement,
+        });
+    }
+
+    let bounds = virtual_work_bounds(screens)?;
+    let screen = nearest_screen(screens, center_x, center_y)?;
+    let work = screen.work;
+    let scale = valid_scale(screen.scale);
+    let (logical_w, logical_h) = expanded_logical_size(DockMode::Drawer)?;
+    let width = ((logical_w * scale).round() as i32).clamp(1, work.width().max(1));
+    let height = ((logical_h * scale).round() as i32).clamp(1, work.height().max(1));
+    let x = center_x
+        .saturating_sub(width / 2)
+        .clamp(work.left, work.right.saturating_sub(width).max(work.left));
+    let y = center_y
+        .saturating_sub(height / 2)
+        .clamp(work.top, work.bottom.saturating_sub(height).max(work.top));
+    let clamped_cx = x.saturating_add(width / 2);
+    let clamped_cy = y.saturating_add(height / 2);
+
+    let v_w = f64::from(bounds.width().max(1));
+    let v_h = f64::from(bounds.height().max(1));
+    let x_permille = (f64::from(clamped_cx.saturating_sub(bounds.left)) / v_w
+        * f64::from(FLOAT_PERMILLE_MAX))
+    .round()
+    .clamp(0.0, f64::from(FLOAT_PERMILLE_MAX)) as u16;
+    let y_permille = (f64::from(clamped_cy.saturating_sub(bounds.top)) / v_h
+        * f64::from(FLOAT_PERMILLE_MAX))
+    .round()
+    .clamp(0.0, f64::from(FLOAT_PERMILLE_MAX)) as u16;
+
+    Some(DragDrop {
+        anchor: DockAnchor::Floating {
+            x_permille,
+            y_permille,
+        },
+        placement: Placement {
+            x,
+            y,
+            width,
+            height,
+            anchor: f64::from(height) / (2.0 * scale),
+        },
     })
 }
 
@@ -545,16 +697,16 @@ mod tests {
             let right = outer(screens, false).unwrap();
             assert_eq!(left.left, screens[0].left);
             assert_eq!(right.right, 1920);
-            assert_eq!(place(right, false, 50, true, DockMode::Collapsed).x, 1908);
+            assert_eq!(place(right, false, 50, true, DockMode::Collapsed).x, 1888);
         }
         for (pct, y) in [(0, 50), (15, 50), (50, 400), (85, 750), (99, 750)] {
             for mode in [DockMode::Collapsed, DockMode::Drawer, DockMode::Menu] {
                 let placement = place(a, true, pct, false, mode);
                 assert_eq!(placement.x, -1600);
                 let expected_width = match mode {
-                    DockMode::Drawer => 606,
+                    DockMode::Drawer => 576,
                     DockMode::Menu => 378,
-                    DockMode::Collapsed => 33,
+                    DockMode::Collapsed => 63,
                 };
                 assert_eq!(placement.width, expected_width);
                 assert_eq!(placement.y + (placement.anchor * a.scale).round() as i32, y);
@@ -614,14 +766,14 @@ mod tests {
             None
         );
 
-        // 屏幕中间区域：实时预览自由悬浮态（44x44）
+        // 屏幕中间区域：实时预览自由悬浮态（58x58，含松鼠旁悬停关闭角标热区）
         let mid_preview =
             drag_preview(&screens, &drag_start(), (1200, 300), false).expect("should enter drag");
         assert!(mid_preview.floating);
-        assert_eq!(mid_preview.placement.width, 44);
-        assert_eq!(mid_preview.placement.height, 44);
-        assert_eq!(mid_preview.placement.x, 1200 - 22);
-        assert_eq!(mid_preview.placement.y, 300 - 22);
+        assert_eq!(mid_preview.placement.width, 58);
+        assert_eq!(mid_preview.placement.height, 58);
+        assert_eq!(mid_preview.placement.x, 1200 - 29);
+        assert_eq!(mid_preview.placement.y, 300 - 29);
 
         // 落点在屏幕中间（距边缘 > 48px）：保持自由悬浮并换算千分比
         let dropped_mid = drag_drop(&screens, (1200, 300), 50, false).expect("free drop");
@@ -632,8 +784,8 @@ mod tests {
                 y_permille: 300
             }
         );
-        assert_eq!(dropped_mid.placement.width, 44);
-        assert_eq!(dropped_mid.placement.height, 44);
+        assert_eq!(dropped_mid.placement.width, 58);
+        assert_eq!(dropped_mid.placement.height, 58);
 
         // 距左缘刚好 48px：进入左侧磁吸预览并吸附左缘，且垂直比例钳制到 15..=85
         let near_left = drag_preview(&screens, &drag_start(), (48, 20), true)
@@ -641,8 +793,8 @@ mod tests {
         assert!(!near_left.floating);
         assert!(near_left.handle_left);
         assert_eq!(near_left.vertical_pct, 15);
-        assert_eq!(near_left.placement.width, 22);
-        assert_eq!(near_left.placement.height, 52);
+        assert_eq!(near_left.placement.width, 42);
+        assert_eq!(near_left.placement.height, 64);
 
         let dropped_left = drag_drop(&screens, (48, 20), 50, false).expect("snap left");
         assert_eq!(
@@ -653,7 +805,7 @@ mod tests {
             }
         );
         assert_eq!(dropped_left.placement.x, 0);
-        assert_eq!(dropped_left.placement.y, 150 - 26);
+        assert_eq!(dropped_left.placement.y, 150 - 32);
 
         // 距左缘 49px：超出 48px 磁吸区，保持自由悬浮
         let just_outside_left = drag_drop(&screens, (49, 500), 50, false).expect("float near left");
@@ -671,8 +823,8 @@ mod tests {
                 vertical_pct: 85
             }
         );
-        assert_eq!(dropped_right.placement.x, 1920 - 22);
-        assert_eq!(dropped_right.placement.y, 850 - 26);
+        assert_eq!(dropped_right.placement.x, 1920 - 42);
+        assert_eq!(dropped_right.placement.y, 850 - 32);
     }
 
     #[test]
@@ -702,7 +854,7 @@ mod tests {
         assert!(matches!(seam_left.anchor, DockAnchor::Floating { .. }));
         assert!(seam_left.placement.x >= left_screen.work.left);
         assert!(seam_left.placement.x + seam_left.placement.width <= left_screen.work.right);
-        assert_eq!(seam_left.placement.width, 66); // 44 * 1.5
+        assert_eq!(seam_left.placement.width, 87); // 58 * 1.5
 
         // 最左屏左缘 72px 内（-1600 + 72 = -1528）：磁吸最左缘
         let outer_left = drag_drop(&screens, (-1528, 400), 50, false).expect("outer left snap");
@@ -714,7 +866,7 @@ mod tests {
             }
         );
         assert_eq!(outer_left.placement.x, -1600);
-        assert_eq!(outer_left.placement.width, 33);
+        assert_eq!(outer_left.placement.width, 63);
 
         // 最左屏左缘 73px（-1527）：超出 48*1.5 磁吸区，自由悬浮
         let outer_left_float =
@@ -734,7 +886,7 @@ mod tests {
                 vertical_pct: 85
             }
         );
-        assert_eq!(outer_right_minimal.placement.x, 1920 - 12);
+        assert_eq!(outer_right_minimal.placement.x, 1920 - 32);
         assert_eq!(outer_right_minimal.placement.y, 850 - 40);
     }
 
@@ -747,39 +899,41 @@ mod tests {
             scale: 1.0,
         }];
 
-        // 图标在左半屏（x = 250‰ -> 480px）：右侧空间更宽 -> 图标挂在抽屉左侧（handle_left = true）向右展开
+        // 图标在左半屏（x = 250‰ -> 480px）：右键菜单向右展开（handle_left = true）；抽屉以目标点为中心放置
         let collapsed_left = place_floating(&single, 250, 500, false, DockMode::Collapsed).unwrap();
         let drawer_left = place_floating(&single, 250, 500, false, DockMode::Drawer).unwrap();
+        let menu_left = place_floating(&single, 250, 500, false, DockMode::Menu).unwrap();
         assert!(collapsed_left.floating);
         assert!(drawer_left.floating);
-        assert!(drawer_left.handle_left);
-        assert_eq!(drawer_left.placement.x, collapsed_left.placement.x);
+        assert!(menu_left.handle_left);
+        assert_eq!(menu_left.placement.x, collapsed_left.placement.x);
         assert_eq!(
-            collapsed_left.placement.width, 44,
-            "squirrel floating collapsed is 44x44"
+            collapsed_left.placement.width, 58,
+            "squirrel floating collapsed is 58x58"
         );
-        assert_eq!(
-            drawer_left.placement.y + (drawer_left.placement.anchor).round() as i32,
-            collapsed_left.placement.y + collapsed_left.placement.height / 2
-        );
+        assert_eq!(drawer_left.placement.width, 384);
+        assert_eq!(drawer_left.placement.x, 480 - 384 / 2);
+        assert_eq!(drawer_left.placement.y, 500 - 510 / 2);
 
-        // 图标在右半屏（x = 750‰ -> 1440px）：左侧空间更宽 -> 图标挂在抽屉右侧（handle_left = false）向左展开
+        // 图标在右半屏（x = 750‰ -> 1440px）：右键菜单向左展开（handle_left = false）；抽屉以目标点为中心并夹紧顶边
         let collapsed_right =
             place_floating(&single, 750, 100, false, DockMode::Collapsed).unwrap();
         let drawer_right = place_floating(&single, 750, 100, false, DockMode::Drawer).unwrap();
-        assert!(!drawer_right.handle_left);
+        let menu_right = place_floating(&single, 750, 100, false, DockMode::Menu).unwrap();
+        assert!(!menu_right.handle_left);
         assert_eq!(
-            drawer_right.placement.x + drawer_right.placement.width,
+            menu_right.placement.x + menu_right.placement.width,
             collapsed_right.placement.x + collapsed_right.placement.width
         );
+        assert_eq!(drawer_right.placement.x, 1440 - 384 / 2);
         // 顶边夹紧不裁切
         assert!(drawer_right.placement.y >= single[0].work.top);
         assert!(drawer_right.placement.y + drawer_right.placement.height <= single[0].work.bottom);
 
-        // 极简悬浮收起态尺寸为 36x36
+        // 极简悬浮收起态尺寸为 50x50
         let minimal_float = place_floating(&single, 500, 500, true, DockMode::Collapsed).unwrap();
-        assert_eq!(minimal_float.placement.width, 36);
-        assert_eq!(minimal_float.placement.height, 36);
+        assert_eq!(minimal_float.placement.width, 50);
+        assert_eq!(minimal_float.placement.height, 50);
 
         // 模拟拔掉副屏或切换高 DPI 窄屏：原千分比坐标仍安全夹紧在新工作区内绝不飞丢
         let shrunk = [Screen {
@@ -795,6 +949,119 @@ mod tests {
             assert!(layout.placement.y >= shrunk[0].work.top);
             assert!(layout.placement.y + layout.placement.height <= shrunk[0].work.bottom);
         }
+    }
+
+    #[test]
+    fn drawer_drag_preview_and_drop_preserve_size_and_roundtrip_without_jump() {
+        let single = [Screen {
+            left: 0,
+            right: 1920,
+            work: Rect::new(0, 0, 1920, 1000),
+            scale: 1.0,
+        }];
+        let start = DrawerDragStart {
+            cursor: (1600, 200),
+            window: Rect::new(1536, 180, 1920, 690),
+            threshold_px: 4.0,
+        };
+        // 未超过 4px 阈值时不触发拖动
+        assert_eq!(
+            drawer_drag_preview(&single, &start, (1602, 202), false),
+            None
+        );
+
+        // 拖到屏幕中间：保持 384x510 展开尺寸不变
+        let moved =
+            drawer_drag_preview(&single, &start, (1000, 320), false).expect("drawer drag preview");
+        assert_eq!(moved.width, 384);
+        assert_eq!(moved.height, 510);
+        assert_eq!(moved.x, 1536 - 600);
+        assert_eq!(moved.y, 180 + 120);
+
+        // 松手落位为自由悬浮，且再次 place_floating(..., Drawer) 与松手位置一致（零横跳）
+        let dropped = drawer_drag_drop(&single, moved, 50).expect("drawer free drop");
+        let DockAnchor::Floating {
+            x_permille,
+            y_permille,
+        } = dropped.anchor
+        else {
+            panic!("expected floating anchor");
+        };
+        let refreshed = place_floating(&single, x_permille, y_permille, false, DockMode::Drawer)
+            .expect("refresh drawer");
+        assert!((refreshed.placement.x - dropped.placement.x).abs() <= 1);
+        assert!((refreshed.placement.y - dropped.placement.y).abs() <= 1);
+        assert_eq!(refreshed.placement.width, 384);
+        assert_eq!(refreshed.placement.height, 510);
+
+        // 点关闭后松鼠落到新窗口中心位置
+        let collapsed = place_floating(&single, x_permille, y_permille, false, DockMode::Collapsed)
+            .expect("collapsed after close");
+        let drawer_cx = dropped.placement.x + dropped.placement.width / 2;
+        let drawer_cy = dropped.placement.y + dropped.placement.height / 2;
+        let mascot_cx = collapsed.placement.x + collapsed.placement.width / 2;
+        let mascot_cy = collapsed.placement.y + collapsed.placement.height / 2;
+        assert!((mascot_cx - drawer_cx).abs() <= 1);
+        assert!((mascot_cy - drawer_cy).abs() <= 1);
+
+        // 窗口左缘进入左屏 48px 磁吸区：自动磁吸贴左缘并保持抽屉展开
+        let near_left = Placement {
+            x: 48,
+            y: 100,
+            width: 384,
+            height: 510,
+            anchor: 255.0,
+        };
+        let snapped_left = drawer_drag_drop(&single, near_left, 50).expect("snap drawer left");
+        assert_eq!(
+            snapped_left.anchor,
+            DockAnchor::Docked {
+                left: true,
+                vertical_pct: 36
+            }
+        );
+        assert_eq!(snapped_left.placement.x, 0);
+        assert_eq!(snapped_left.placement.width, 384);
+
+        // 双屏拼缝处（x = -100 或 x = 10）：绝不磁吸，保持自由悬浮
+        let dual = [
+            Screen {
+                left: -1600,
+                right: 0,
+                work: Rect::new(-1600, -100, 0, 900),
+                scale: 1.5,
+            },
+            Screen {
+                left: 0,
+                right: 1920,
+                work: Rect::new(0, 0, 1920, 1000),
+                scale: 1.0,
+            },
+        ];
+        let at_seam = Placement {
+            x: 10,
+            y: 200,
+            width: 384,
+            height: 510,
+            anchor: 255.0,
+        };
+        let seam_drop = drawer_drag_drop(&dual, at_seam, 50).expect("seam float");
+        assert!(matches!(seam_drop.anchor, DockAnchor::Floating { .. }));
+
+        // 双屏最左缘 48*1.5 = 72px 内：磁吸最左屏左缘
+        let outer_left = Placement {
+            x: -1600 + 72,
+            y: 50,
+            width: 576,
+            height: 765,
+            anchor: 255.0,
+        };
+        let snapped_outer = drawer_drag_drop(&dual, outer_left, 50).expect("outer left snap");
+        assert!(matches!(
+            snapped_outer.anchor,
+            DockAnchor::Docked { left: true, .. }
+        ));
+        assert_eq!(snapped_outer.placement.x, -1600);
     }
 
     #[test]

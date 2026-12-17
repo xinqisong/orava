@@ -32,7 +32,7 @@ export function EdgeDockSettings({
         disabled={disabled}
         items={options.map((option) => ({
           value: option,
-          label: /^\d/.test(option) ? `${option} ms` : t('dock.' + option),
+          label: t('dock.' + option),
         }))}
         onChange={(nextValue) => {
           const found = options.find((option) => option === nextValue)
@@ -75,14 +75,6 @@ export function EdgeDockSettings({
             void save({ edgeDockEdge, edgeDockFloatX: null, edgeDockFloatY: null })
           },
           floating ? t('dock.floatingHint') : undefined,
-        )}
-        {renderChoices(
-          t('dock.delay'),
-          String(settings.edgeDockHoverDelayMs ?? 250),
-          ['150', '250', '400'] as const,
-          (value) => {
-            void save({ edgeDockHoverDelayMs: Number(value) })
-          },
         )}
         <div className="settings-row">
           <p className="settings-label">{t('dock.fullscreen')}</p>

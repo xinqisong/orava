@@ -201,6 +201,12 @@
   --dock-float-minimal-ring: rgb(255 255 255 / 0.82);
   --dock-float-minimal-shadow:
     0 2px 8px rgb(30 22 18 / 0.24), 0 0 0 1.5px var(--dock-float-minimal-ring);
+  --dock-close-bg: rgb(38 37 33 / 0.86);
+  --dock-close-fg: #fff;
+  --dock-close-hover-bg: var(--danger);
+  --dock-close-hover-fg: #fff;
+  --dock-close-rim: rgb(255 255 255 / 0.85);
+  --dock-close-shadow: 0 2px 6px rgb(30 22 18 / 0.28);
 
   /* 5.4 面板与卡片尺寸（标准密度） */
   --panel-min-slots: 3;
@@ -350,6 +356,12 @@
     --dock-float-minimal-ring: rgb(255 255 255 / 0.32);
     --dock-float-minimal-shadow:
       0 2px 10px rgb(0 0 0 / 0.45), 0 0 0 1.5px var(--dock-float-minimal-ring);
+    --dock-close-bg: rgb(58 55 52 / 0.92);
+    --dock-close-fg: #fff;
+    --dock-close-hover-bg: var(--danger);
+    --dock-close-hover-fg: #241b18;
+    --dock-close-rim: rgb(255 255 255 / 0.28);
+    --dock-close-shadow: 0 2px 8px rgb(0 0 0 / 0.5);
   }
 }
 
@@ -447,12 +459,18 @@
   --dock-float-minimal-ring: rgb(255 255 255 / 0.32);
   --dock-float-minimal-shadow:
     0 2px 10px rgb(0 0 0 / 0.45), 0 0 0 1.5px var(--dock-float-minimal-ring);
+  --dock-close-bg: rgb(58 55 52 / 0.92);
+  --dock-close-fg: #fff;
+  --dock-close-hover-bg: var(--danger);
+  --dock-close-hover-fg: #241b18;
+  --dock-close-rim: rgb(255 255 255 / 0.28);
+  --dock-close-shadow: 0 2px 8px rgb(0 0 0 / 0.5);
 }
 
 /* 材质独立于明暗主题。两扇窗口使用同一层着色，卡片保留实底。 */
 :root {
   --dock-coffee: #42252a;
-  --dock-w: 404px;
+  --dock-w: 384px;
   --dock-h: 510px;
   --dock-menu-w: 252px;
   --dock-menu-h: 188px;
@@ -460,12 +478,20 @@
   --dock-tab-h: 52px;
   --dock-line: 12px;
   --dock-line-h: 80px;
+  --dock-collapsed-w: 42px;
+  --dock-collapsed-h: 64px;
+  --dock-collapsed-line-w: 32px;
+  --dock-collapsed-line-h: 80px;
   --dock-ear: 40px;
-  --dock-float-size: 44px;
-  --dock-float-minimal: 36px;
+  --dock-float-size: 58px;
+  --dock-float-minimal: 50px;
+  --dock-float-body: 44px;
+  --dock-float-minimal-body: 36px;
   --dock-float-icon: 34px;
   --dock-float-tab-icon: 28px;
   --dock-float-dot: 16px;
+  --dock-close-hit: 20px;
+  --dock-close-visual: 16px;
 
   /* Lightweight capture and pin chrome. Annotations use stable, theme-independent inks. */
   --capture-bg: #171719;

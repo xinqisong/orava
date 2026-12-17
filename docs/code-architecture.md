@@ -113,7 +113,7 @@ core 里同时提供一个 `FakeClipboard`（`#[cfg(any(test, feature = "fake"))
 
 ### Windows 桌面悬浮条
 
-`orava-platform::dock` 负责屏幕选择、缩放、窗口样式和事件钩子。`app/src-tauri/src/edge_dock.rs` 管理窗口和 IPC。设置、托盘与抽屉通过同一设置写锁保存并广播。直贴复用剪贴板回写、附件下载与防回环登记，等待期间目标改变就只复制，不恢复旧窗口焦点。
+`orava-platform::dock` 负责屏幕选择、缩放、窗口样式、收起态与展开抽屉的无焦点拖动几何计算（含 `window_rect`、`drawer_drag_preview`、`drawer_drag_drop`）及事件钩子。`app/src-tauri/src/edge_dock.rs` 管理窗口和 IPC，并按当前模式分流收起松鼠拖动与展开抽屉整窗平移。设置、托盘与抽屉通过同一设置写锁保存并广播。直贴复用剪贴板回写、附件下载与防回环登记，等待期间目标改变就只复制，不恢复旧窗口焦点。
 
 ## 5. orava-store：存储与搜索
 

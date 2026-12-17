@@ -29,11 +29,7 @@ export interface DockViewState {
   masked: boolean
 }
 
-export function hoverTimers(
-  open: () => void,
-  close: () => void,
-  onLeaving?: (leaving: boolean) => void,
-) {
+export function menuLeaveTimer(close: () => void, onLeaving?: (leaving: boolean) => void) {
   let timer: ReturnType<typeof setTimeout> | undefined
   function cancel() {
     clearTimeout(timer)
@@ -41,10 +37,6 @@ export function hoverTimers(
   }
   return {
     cancel,
-    enter(delayMs: number, blocked: boolean) {
-      cancel()
-      if (!blocked) timer = setTimeout(open, delayMs)
-    },
     leave(holdOpen: boolean) {
       cancel()
       if (!holdOpen) {
@@ -72,15 +64,11 @@ export function resolvePasteParams(id: string, shiftKey: boolean, copyOnly: bool
   }
 }
 
-export function outcome(
-  result: { copied: boolean; pasted: boolean },
-  pinned: boolean,
-  copyOnly: boolean,
-) {
+export function outcome(result: { copied: boolean; pasted: boolean }, copyOnly: boolean) {
   if (!result.copied) return 'error'
   if (copyOnly) return 'copied'
   if (!result.pasted) return 'fallback'
-  return pinned ? 'stay' : 'close'
+  return 'stay'
 }
 
 export function resolveDockViewState(

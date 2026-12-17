@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { isDockFloating } from '../src/lib/edgeDock.ts'
 import {
-  hoverTimers,
+  menuLeaveTimer,
   outcome,
   resolveClipQuery,
   resolveDockSwitchLabelKey,
@@ -12,35 +12,25 @@ import {
   visibility,
 } from '../src/windows/edge-dock/logic.ts'
 
-for (const delay of [150, 250, 400]) {
-  test('hover and leave ' + delay, (t) => {
-    t.mock.timers.enable({ apis: ['setTimeout'] })
-    const events = []
-    const timers = hoverTimers(
-      () => events.push('open'),
-      () => events.push('close'),
-    )
-    timers.enter(delay, false)
-    t.mock.timers.tick(delay - 1)
-    timers.leave(true)
-    t.mock.timers.tick(500)
-    timers.enter(delay, true)
-    t.mock.timers.tick(500)
-    assert.deepEqual(events, [])
-    timers.enter(delay, false)
-    t.mock.timers.tick(delay)
-    timers.leave(false)
-    t.mock.timers.tick(239)
-    timers.enter(delay, true)
-    t.mock.timers.tick(250)
-    timers.leave(true)
-    t.mock.timers.tick(500)
-    assert.deepEqual(events, ['open'])
-    timers.leave(false)
-    t.mock.timers.tick(240)
-    assert.deepEqual(events, ['open', 'close'])
-  })
-}
+test('context menu leave debounce and cancel', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const events = []
+  const timers = menuLeaveTimer(
+    () => events.push('close'),
+    (leaving) => events.push(leaving ? 'leaving' : 'stay'),
+  )
+  timers.leave(true)
+  t.mock.timers.tick(500)
+  assert.deepEqual(events, ['stay'])
+  timers.leave(false)
+  t.mock.timers.tick(239)
+  timers.cancel()
+  t.mock.timers.tick(250)
+  assert.deepEqual(events, ['stay', 'stay', 'leaving', 'stay'])
+  timers.leave(false)
+  t.mock.timers.tick(240)
+  assert.deepEqual(events, ['stay', 'stay', 'leaving', 'stay', 'stay', 'leaving', 'close'])
+})
 
 test('Shift dispatch', () => {
   assert.deepEqual(resolvePasteParams('a', true, false), {
@@ -59,11 +49,10 @@ test('Shift dispatch', () => {
     copyOnly: true,
   })
   const ok = { copied: true, pasted: true }
-  assert.equal(outcome(ok, true, false), 'stay')
-  assert.equal(outcome(ok, false, false), 'close')
-  assert.equal(outcome({ ...ok, pasted: false }, false, false), 'fallback')
-  assert.equal(outcome({ copied: true, pasted: false }, false, true), 'copied')
-  assert.equal(outcome({ copied: false, pasted: false }, false, false), 'error')
+  assert.equal(outcome(ok, false), 'stay')
+  assert.equal(outcome({ ...ok, pasted: false }, false), 'fallback')
+  assert.equal(outcome({ copied: true, pasted: false }, true), 'copied')
+  assert.equal(outcome({ copied: false, pasted: false }, false), 'error')
 })
 
 test('dock close, external settings and tray restore', () => {

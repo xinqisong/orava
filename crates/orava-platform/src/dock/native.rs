@@ -70,6 +70,17 @@ pub fn cursor_pos() -> Option<(i32, i32)> {
         .map(|()| (point.x, point.y))
 }
 
+pub fn window_rect(raw: isize) -> Option<Rect> {
+    if raw == 0 {
+        return None;
+    }
+    let mut rect = RECT::default();
+    // SAFETY: 传入栈上可写 RECT 结构体，仅查询窗口当前物理屏幕矩形。
+    unsafe { GetWindowRect(HWND(raw as *mut _), &mut rect) }
+        .ok()
+        .map(|()| Rect::new(rect.left, rect.top, rect.right, rect.bottom))
+}
+
 fn foreground_hwnd() -> HWND {
     // SAFETY: 仅查询系统前台窗口句柄，不持有资源。
     unsafe { GetForegroundWindow() }

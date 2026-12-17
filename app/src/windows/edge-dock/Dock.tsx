@@ -1,9 +1,4 @@
-import {
-  ArrowExpand01Icon,
-  Cancel01Icon,
-  PinIcon,
-  Settings01Icon,
-} from '@hugeicons/core-free-icons'
+import { ArrowExpand01Icon, Cancel01Icon, Settings01Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { animate, motion, useReducedMotion } from 'motion/react'
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -42,7 +37,7 @@ import {
   CLOSE_FADE_MS,
   LEAVE_FADE_DELAY_MS,
   NOTICE_DURATION_MS,
-  hoverTimers,
+  menuLeaveTimer,
   outcome,
   resolveClipQuery,
   resolveDockSwitchLabelKey,
@@ -61,9 +56,6 @@ export function Dock() {
   const edgeDockEnabled = useSettingsStore((state) => state.settings.edgeDockEnabled ?? true)
   const edgeDockEdge = useSettingsStore((state) => state.settings.edgeDockEdge ?? 'right')
   const edgeDockStyle = useSettingsStore((state) => state.settings.edgeDockStyle ?? 'squirrel')
-  const edgeDockHoverDelayMs = useSettingsStore(
-    (state) => state.settings.edgeDockHoverDelayMs ?? 250,
-  )
   const edgeDockFloatX = useSettingsStore((state) => state.settings.edgeDockFloatX ?? null)
   const edgeDockFloatY = useSettingsStore((state) => state.settings.edgeDockFloatY ?? null)
   const paused = useSettingsStore((state) => state.settings.paused)
@@ -80,7 +72,6 @@ export function Dock() {
   )
   const [surfaceMode, setSurfaceMode] = useState<DockSurfaceMode>('collapsed')
   const [restoreHint, setRestoreHint] = useState(false)
-  const [drawerPinned, setDrawerPinned] = useState(false)
   const [statusKey, setStatusKey] = useState('')
   const [busy, setBusy] = useState(false)
   const [filter, setFilter] = useState<Filter>('recent')
@@ -93,7 +84,7 @@ export function Dock() {
   const noticeTimerRef = useRef(0)
   const surfaceSeqRef = useRef(0)
   const fadeControlRef = useRef<ReturnType<typeof animate> | null>(null)
-  const timersRef = useRef<ReturnType<typeof hoverTimers> | null>(null)
+  const timersRef = useRef<ReturnType<typeof menuLeaveTimer> | null>(null)
 
   const open = anchor !== null && surfaceMode !== 'collapsed'
   const settingsFloating = isDockFloating(edgeDockFloatX, edgeDockFloatY)
@@ -139,7 +130,6 @@ export function Dock() {
     if (payload.anchor === null) {
       keyboardOpenRef.current = false
       setSurfaceMode('collapsed')
-      setDrawerPinned(false)
       setItems(null)
       setStatusKey('')
       timersRef.current?.cancel()
@@ -169,7 +159,12 @@ export function Dock() {
               edge: fallbackFloatingEdge,
             }
         applyLayout(nextLayout, nextLayout.anchor !== null ? mode : 'collapsed')
-        if (nextLayout.anchor !== null && !pointerInsideRef.current && !keyboardOpenRef.current) {
+        if (
+          mode === 'menu' &&
+          nextLayout.anchor !== null &&
+          !pointerInsideRef.current &&
+          !keyboardOpenRef.current
+        ) {
           timersRef.current?.leave(false)
         }
       } catch {
@@ -182,11 +177,7 @@ export function Dock() {
   )
 
   useEffect(() => {
-    const timers = hoverTimers(
-      () => void resize('drawer'),
-      () => void resize('collapsed'),
-      setClosing,
-    )
+    const timers = menuLeaveTimer(() => void resize('collapsed'), setClosing)
     timersRef.current = timers
     return () => {
       timers.cancel()
@@ -280,16 +271,16 @@ export function Dock() {
 
   useEffect(() => {
     if (
+      surfaceMode === 'menu' &&
       open &&
       !pointerInsideRef.current &&
       !keyboardOpenRef.current &&
       !busy &&
-      !statusKey &&
-      !drawerPinned
+      !statusKey
     ) {
       timersRef.current?.leave(false)
     }
-  }, [busy, drawerPinned, open, statusKey])
+  }, [busy, open, statusKey, surfaceMode])
 
   // 主动收起不经过移出缓冲，等外壳淡出后再把原生窗口缩回热区；若中途被新展开打断则中止。
   async function closeSurface() {
@@ -332,9 +323,8 @@ export function Dock() {
     try {
       const params = resolvePasteParams(id, shiftKey, copyOnly)
       const result = await commands.edgeDockPaste(params.id, params.plainText, params.copyOnly)
-      const next = outcome(result, drawerPinned, copyOnly)
-      if (next === 'close') await closeSurface()
-      else if (next !== 'stay') showNotice(next)
+      const next = outcome(result, copyOnly)
+      if (next !== 'stay') showNotice(next)
     } catch {
       showError()
     } finally {
@@ -348,12 +338,17 @@ export function Dock() {
 
   async function startNativeDrag() {
     if (draggingRef.current) return
+    const modeAtStart = surfaceMode
     draggingRef.current = true
     timersRef.current?.cancel()
     try {
       const moved = isTauriEnvironment() ? await commands.edgeDockDragStart() : false
-      if (!moved && surfaceMode === 'menu') {
-        await closeSurface()
+      if (!moved) {
+        if (modeAtStart === 'collapsed') {
+          await resize('drawer')
+        } else if (modeAtStart === 'menu') {
+          await closeSurface()
+        }
       }
     } catch {
       showError()
@@ -388,49 +383,68 @@ export function Dock() {
       onContextMenu={(event) => {
         event.preventDefault()
       }}
-      onPointerEnter={(event) => {
+      onPointerEnter={() => {
         pointerInsideRef.current = true
         keyboardOpenRef.current = false
-        timersRef.current?.enter(
-          edgeDockHoverDelayMs,
-          open || !!(event.buttons & 1) || draggingRef.current,
-        )
+        timersRef.current?.cancel()
       }}
       onPointerLeave={() => {
         pointerInsideRef.current = false
-        timersRef.current?.leave(
-          !open || drawerPinned || busy || !!statusKey || draggingRef.current,
-        )
+        if (surfaceMode === 'menu' && open) {
+          timersRef.current?.leave(busy || !!statusKey || draggingRef.current)
+        }
       }}
     >
-      <button
-        type="button"
-        className="handle"
-        title={t('dock.drag')}
-        aria-label={t('dock.title')}
-        aria-expanded={open}
-        onClick={(event) => {
-          if (event.detail === 0) {
-            void (open ? closeSurface() : resize('drawer', { keepOpen: true }))
-          }
-        }}
-        data-muted={viewState.muted}
-        data-style={open ? 'squirrel' : edgeDockStyle}
-        style={{ top: anchor ?? '50%' }}
-        onContextMenu={(event) => {
-          event.preventDefault()
-          event.stopPropagation()
-          void resize('menu')
-        }}
-        onPointerDown={(event) => {
-          timersRef.current?.cancel()
-          if (event.button === 0) {
-            void startNativeDrag()
-          }
-        }}
-      >
-        <i />
-      </button>
+      {surfaceMode !== 'drawer' && (
+        <button
+          type="button"
+          className="handle"
+          title={t('dock.drag')}
+          aria-label={t('dock.title')}
+          aria-expanded={open}
+          onClick={(event) => {
+            if (event.detail === 0) {
+              void (open ? closeSurface() : resize('drawer', { keepOpen: true }))
+            }
+          }}
+          data-muted={viewState.muted}
+          data-style={open ? 'squirrel' : edgeDockStyle}
+          style={{ top: anchor ?? '50%' }}
+          onContextMenu={(event) => {
+            event.preventDefault()
+            event.stopPropagation()
+            void resize('menu')
+          }}
+          onPointerDown={(event) => {
+            timersRef.current?.cancel()
+            if (event.button === 0) {
+              void startNativeDrag()
+            }
+          }}
+        >
+          <i />
+        </button>
+      )}
+
+      {surfaceMode === 'collapsed' && (
+        <button
+          type="button"
+          className="handle-close"
+          title={t('dock.disable')}
+          aria-label={t('dock.disable')}
+          onPointerDown={(event) => {
+            event.stopPropagation()
+          }}
+          onClick={(event) => {
+            event.stopPropagation()
+            void runAction('disable')
+          }}
+        >
+          <span className="handle-close-dot" aria-hidden="true">
+            <HugeiconsIcon icon={Cancel01Icon} size={10} strokeWidth={2.2} />
+          </span>
+        </button>
+      )}
 
       {open && (
         <motion.div
@@ -482,7 +496,15 @@ export function Dock() {
           {surfaceMode === 'drawer' && (
             <GlassCard surface="shell" className="dock-shell dock-drawer-shell">
               <section className="dock-drawer">
-                <header className="dock-header">
+                <header
+                  className="dock-header"
+                  title={t('dock.dragHeader')}
+                  onPointerDown={(event) => {
+                    if (event.button !== 0) return
+                    if ((event.target as HTMLElement | null)?.closest('button')) return
+                    void startNativeDrag()
+                  }}
+                >
                   <i className="dock-brand-icon" aria-hidden="true" />
                   <span className="dock-brand-title">Orava</span>
                   <span className="dock-header-spacer" />
@@ -491,24 +513,12 @@ export function Dock() {
                     size="icon"
                     variant="ghost"
                     className="dock-header-btn"
-                    title={t('dock.' + (drawerPinned ? 'unpin' : 'pin'))}
-                    aria-label={t('dock.' + (drawerPinned ? 'unpin' : 'pin'))}
-                    aria-pressed={drawerPinned}
-                    disabled={busy}
-                    onClick={() => {
-                      setDrawerPinned((prev) => !prev)
-                    }}
-                  >
-                    <HugeiconsIcon icon={PinIcon} size={15} strokeWidth={1.9} />
-                  </GlassButton>
-                  <GlassButton
-                    type="button"
-                    size="icon"
-                    variant="ghost"
-                    className="dock-header-btn"
                     title={t('dock.panel')}
                     aria-label={t('dock.panel')}
                     disabled={busy}
+                    onPointerDown={(event) => {
+                      event.stopPropagation()
+                    }}
                     onClick={() =>
                       void closeSurface()
                         .then(() => commands.panelShow())
@@ -525,6 +535,9 @@ export function Dock() {
                     title={t('settings.title')}
                     aria-label={t('settings.title')}
                     disabled={busy}
+                    onPointerDown={(event) => {
+                      event.stopPropagation()
+                    }}
                     onClick={() =>
                       void closeSurface()
                         .then(() => commands.settingsOpen())
@@ -538,10 +551,13 @@ export function Dock() {
                     size="icon"
                     variant="ghost"
                     className="dock-header-btn"
-                    title={t('dock.disable')}
-                    aria-label={t('dock.disable')}
+                    title={t('dock.collapse')}
+                    aria-label={t('dock.collapse')}
                     disabled={busy}
-                    onClick={() => void runAction('disable')}
+                    onPointerDown={(event) => {
+                      event.stopPropagation()
+                    }}
+                    onClick={() => void closeSurface()}
                   >
                     <HugeiconsIcon icon={Cancel01Icon} size={15} strokeWidth={1.9} />
                   </GlassButton>

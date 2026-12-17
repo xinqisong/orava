@@ -2,7 +2,7 @@
   "dock": {
     "blank": "Empty preview",
     "title": "Desktop Edge Dock",
-    "desc": "Hover to browse. Click to paste, or Shift-click for plain text.",
+    "desc": "Click to open. Click to paste, or Shift-click for plain text.",
     "style": "Appearance",
     "squirrel": "Squirrel",
     "tab": "Tab",
@@ -14,6 +14,7 @@
     "fullscreen": "Hide in full screen",
     "hide": "Temporarily hide (restore from tray or restart)",
     "disable": "Turn off desktop edge dock",
+    "collapse": "Collapse to floating icon",
     "switch": "Switch sides",
     "snapLeft": "Snap to left edge",
     "snapRight": "Snap to right edge",
@@ -32,7 +33,8 @@
     "empty": "No clips here yet",
     "masked": "Sensitive content hidden",
     "loading": "Loading…",
-    "drag": "Drag anywhere to float or snap to an edge · Right-click for options"
+    "drag": "Click to open · Drag anywhere to float or snap to an edge · Right-click for options",
+    "dragHeader": "Drag to move window"
   },
   "app": {
     "name": "Orava",

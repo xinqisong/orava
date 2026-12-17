@@ -89,7 +89,8 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
   const handle = page.locator('.handle')
   await handle.waitFor()
 
-  // 亮/暗主题 × 3 样式 × 左/右边缘：检查尺寸、贴边以及 squirrel/minimal 悬停透明背景
+  // 亮/暗主题 × 3 样式 × 左/右边缘：检查松鼠本体尺寸、贴边、悬停小 × 位置不裁切，且悬停不再自动展开抽屉
+  const closeBadge = page.locator('.handle-close')
   for (const theme of ['light', 'dark']) {
     for (const edgeDockStyle of ['squirrel', 'tab', 'minimal']) {
       for (const edgeDockEdge of ['left', 'right']) {
@@ -102,25 +103,42 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
             globalThis.document.querySelector('.handle')?.dataset.style === p.edgeDockStyle,
           patch,
         )
+        const mainBox = await page.locator('main').boundingBox()
+        assert.deepEqual(
+          [mainBox.width, mainBox.height],
+          edgeDockStyle === 'minimal' ? [32, 80] : [42, 64],
+        )
         const { width, height, x } = await handle.boundingBox()
         assert.deepEqual([width, height], edgeDockStyle === 'minimal' ? [12, 80] : [22, 52])
         assert.equal(x, edgeDockEdge === 'left' ? 0 : 480 - width)
+        await handle.hover()
         if (edgeDockStyle !== 'tab') {
-          await handle.hover()
           const bg = await handle.evaluate((el) => globalThis.getComputedStyle(el).backgroundColor)
           assert.equal(bg, 'rgba(0, 0, 0, 0)')
-          await page.mouse.move(240, 240)
         }
+        const badgeBox = await closeBadge.boundingBox()
+        assert.deepEqual([badgeBox.width, badgeBox.height], [20, 20])
+        assert.ok(
+          badgeBox.x >= mainBox.x && badgeBox.x + badgeBox.width <= mainBox.x + mainBox.width,
+        )
+        assert.ok(
+          badgeBox.y >= mainBox.y && badgeBox.y + badgeBox.height <= mainBox.y + mainBox.height,
+        )
+        await page.mouse.move(240, 240)
       }
     }
   }
+  // 确认悬停松鼠不会自动展开抽屉
+  await handle.hover()
+  await page.waitForTimeout(260)
+  assert.equal(await page.locator('.dock-drawer').count(), 0)
 
-  // 右键紧凑菜单验证：不含抽屉顶栏/底栏，且宽度紧凑
+  // 右键紧凑菜单验证：不含抽屉顶栏/底栏，且宽度紧凑，移出 240ms 自动收起
   await handle.click({ button: 'right' })
   const menu = page.getByRole('menu')
   await menu.waitFor()
   const shell = page.locator('.dock-shell')
-  async function checkGutters(width, height) {
+  async function checkMenuGutters(width, height) {
     const box = await page.locator('main').boundingBox()
     assert.deepEqual([box.width, box.height], [width, height])
     const surface = await shell.boundingBox()
@@ -130,28 +148,42 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
         box.y + height - surface.y - surface.height >= 36,
     )
   }
-  await checkGutters(252, 188)
+  await checkMenuGutters(252, 188)
   assert.equal(await page.locator('header').count(), 0)
   assert.equal(await page.getByRole('menuitem').count(), 3)
-  await handle.click()
+  await page.mouse.move(0, 0)
+  await page.locator('main[data-closing="true"]').waitFor()
   await menu.waitFor({ state: 'hidden' })
 
-  // 悬停展开：先呈现 Skeleton 骨架屏，再呈现 20 条且隐藏敏感内容
+  // 左键单击松鼠立即展开抽屉：隐藏松鼠与小 ×，对称 384×510 布局，顶栏 3 个按钮（无图钉）且可拖动光标
   await page.evaluate(() => {
     globalThis.delayClips = true
   })
-  await handle.hover()
+  await handle.click()
   await page.locator('[data-skeleton]').first().waitFor()
   const first = page.getByText('Note 0', { exact: true })
   await first.waitFor()
-  assert.equal(await page.locator('header button').count(), 4)
+  assert.equal(await page.locator('.handle').count(), 0)
+  assert.equal(await page.locator('.handle-close').count(), 0)
+  assert.equal(await page.locator('header button').count(), 3)
   assert.equal(await page.getByRole('button', { name: 'Orava Settings' }).count(), 1)
+  assert.equal(await page.getByRole('button', { name: 'Collapse to floating icon' }).count(), 1)
+  assert.equal(
+    await page.locator('.dock-header').evaluate((el) => globalThis.getComputedStyle(el).cursor),
+    'grab',
+  )
   assert.equal(await page.locator('article').count(), 20)
   assert.equal(await page.getByText('secret sample').count(), 0)
   assert.equal(await page.locator('[data-glass-skip] article').count(), 20)
   assert.equal(await page.getByText('example.com', { exact: true }).count(), 1)
   assert.equal(await page.getByText('/docs/edge-dock', { exact: true }).count(), 1)
-  await checkGutters(404, 510)
+  const drawerMainBox = await page.locator('main').boundingBox()
+  const drawerShellBox = await shell.boundingBox()
+  assert.deepEqual([drawerMainBox.width, drawerMainBox.height], [384, 510])
+  assert.equal(
+    Math.round(drawerShellBox.x - drawerMainBox.x),
+    Math.round(drawerMainBox.x + drawerMainBox.width - (drawerShellBox.x + drawerShellBox.width)),
+  )
   const firstHead = page.locator('article').first().locator('.dock-clip-head')
   await page.locator('article').first().hover()
   const headPaddingEnd = await firstHead.evaluate((el) =>
@@ -246,38 +278,16 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
     }
   }
 
-  // 仅离开窗口时延迟淡出，回到抽屉可取消收起。
-  await first.hover()
-  await page.mouse.move(0, 0)
-  await page.locator('main[data-closing="true"]').waitFor()
-  await page.mouse.move(240, 240)
-  await page.waitForTimeout(260)
-  assert.equal(await handle.getAttribute('aria-expanded'), 'true')
-  await page.mouse.move(0, 0)
-  await page.waitForFunction(() => {
-    const surface = globalThis.document.querySelector('.dock-surface')
-    if (!surface) return false
-    const opacity = Number(globalThis.getComputedStyle(surface).opacity)
-    return opacity > 0 && opacity < 1
-  })
-  await shell.waitFor({ state: 'detached' })
-  await handle.hover()
-  // 单击直贴自动收起，Shift+单击降级提示
+  // 展开抽屉移出鼠标不自动收起，单击直贴后也保持展开以便连贴；Shift+单击显示降级提示
   await page.evaluate(() => {
     globalThis.delayClips = false
   })
+  await page.mouse.move(0, 0)
+  await page.waitForTimeout(280)
+  assert.equal(await shell.count(), 1)
   await first.click()
-  await first.waitFor({ state: 'hidden' })
-  await shell.waitFor({ state: 'detached' })
-  assert.equal(await page.locator('[data-glass-host]').count(), 0)
-  const draws = await page.evaluate(() => globalThis.draws)
-  await page.waitForTimeout(250)
-  assert.equal(await page.evaluate(() => globalThis.draws), draws)
-  await page.emulateMedia({ contrast: 'more', reducedMotion: 'reduce' })
-  await handle.hover()
-  await first.waitFor()
-  assert.equal(await shell.evaluate((el) => globalThis.getComputedStyle(el).backdropFilter), 'none')
-  assert.equal(await page.locator('header button[aria-label]').count(), 4)
+  await page.waitForTimeout(150)
+  assert.equal(await shell.count(), 1)
   await first.click({ modifiers: ['Shift'] })
   await page.getByText('Copied. Press Ctrl+V to paste.').waitFor()
   assert.deepEqual(await page.evaluate(() => globalThis.pastes), [
@@ -285,15 +295,29 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
     ['0', true, false],
   ])
 
-  // 顶栏齿轮「设置」入口：点击先收起抽屉再调用 settingsOpen
+  // 点顶栏右上角 × 仅收起退回松鼠，不关闭桌面悬浮条，且收起态停止 WebGL 绘制
+  await page.getByRole('button', { name: 'Collapse to floating icon' }).click()
+  await shell.waitFor({ state: 'detached' })
+  await handle.waitFor()
+  assert.equal(await page.locator('[data-glass-host]').count(), 0)
+  const draws = await page.evaluate(() => globalThis.draws)
+  await page.waitForTimeout(250)
+  assert.equal(await page.evaluate(() => globalThis.draws), draws)
+
+  // 高对比 + 减少动态效果下再次点击展开，验证顶栏齿轮「设置」入口先收起抽屉再调用 settingsOpen
+  await page.emulateMedia({ contrast: 'more', reducedMotion: 'reduce' })
+  await handle.click()
+  await first.waitFor()
+  assert.equal(await shell.evaluate((el) => globalThis.getComputedStyle(el).backdropFilter), 'none')
+  assert.equal(await page.locator('header button[aria-label]').count(), 3)
   await page.getByRole('button', { name: 'Orava Settings' }).click()
   await shell.waitFor({ state: 'detached' })
   assert.equal(await page.evaluate(() => globalThis.settingsOpened), 1)
-  await handle.hover()
-  await first.waitFor()
+  await handle.waitFor()
 
-  // 框边一键关闭 + 找回提示（高对比下退化实底无 blur）+ 恢复显示
-  await page.getByRole('button', { name: 'Turn off desktop edge dock' }).click()
+  // 收起态悬停松鼠浮现小 × → 点击彻底关闭悬浮条并弹出找回提示（高对比下退化实底无 blur）→ 恢复显示
+  await handle.hover()
+  await closeBadge.click()
   const restore = page.getByText('Dock off.', { exact: false })
   await restore.waitFor()
   assert.equal(
@@ -303,7 +327,7 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
   await page.evaluate(() => globalThis.change({ edgeDockEnabled: true }))
   await handle.waitFor()
 
-  // 亮/暗主题 × 3 样式 × 自由悬浮态：检查完整红松鼠/深咖徽标/极简圆球尺寸与可见性、自适应左/右展开方向及右键贴回文案
+  // 亮/暗主题 × 3 样式 × 自由悬浮态：检查完整红松鼠/深咖徽标/极简圆球尺寸、悬停小 × 右上角位置与暂停态弱化透明度
   for (const theme of ['light', 'dark']) {
     for (const edgeDockStyle of ['squirrel', 'tab', 'minimal']) {
       const patch = {
@@ -322,6 +346,11 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
           globalThis.document.querySelector('.handle')?.dataset.style === p.edgeDockStyle,
         patch,
       )
+      const mainBox = await page.locator('main').boundingBox()
+      assert.deepEqual(
+        [mainBox.width, mainBox.height],
+        edgeDockStyle === 'minimal' ? [50, 50] : [58, 58],
+      )
       const box = await handle.boundingBox()
       assert.deepEqual([box.width, box.height], edgeDockStyle === 'minimal' ? [36, 36] : [44, 44])
       const iconBox = await page.locator('.handle i').boundingBox()
@@ -338,12 +367,15 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
       assert.equal(await handle.evaluate((el) => globalThis.getComputedStyle(el).opacity), '0.45')
       await handle.hover()
       assert.equal(await handle.evaluate((el) => globalThis.getComputedStyle(el).opacity), '0.45')
+      const floatBadge = await closeBadge.boundingBox()
+      assert.ok(floatBadge.x + floatBadge.width <= mainBox.x + mainBox.width + 1)
+      assert.ok(floatBadge.y >= mainBox.y - 1)
       await page.mouse.move(240, 240)
       await page.evaluate(() => globalThis.change({ paused: false }))
     }
   }
 
-  // 自由态：图标偏左（300‰）向右展开（data-edge='left'），偏右（750‰）向左展开（data-edge='right'），右键菜单展示贴回边缘文案
+  // 自由态：右键菜单自适应展开方向与贴回文案；点击松鼠展开对称抽屉，Esc 收起
   await page.evaluate(() =>
     globalThis.change({
       theme: 'light',
@@ -361,7 +393,7 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
   await page.getByRole('menu').waitFor({ state: 'hidden' })
 
   await page.evaluate(() => globalThis.change({ edgeDockFloatX: 750, edgeDockFloatY: 500 }))
-  await handle.hover()
+  await handle.click()
   await page.getByText('Note 0', { exact: true }).waitFor()
   assert.equal(await page.locator('main').getAttribute('data-edge'), 'right')
   assert.ok(
@@ -369,7 +401,7 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
       .locator('section')
       .evaluate((el) => el.scrollWidth === el.clientWidth && el.scrollHeight === el.clientHeight),
   )
-  await page.mouse.move(0, 0)
+  await page.getByRole('button', { name: 'Collapse to floating icon' }).click()
   await page.locator('.dock-shell').waitFor({ state: 'detached' })
 
   // 恢复贴边态继续执行既有设置页检查
@@ -383,6 +415,7 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
   await page.goto(new URL('/windows/settings/index.html', server.resolvedUrls.local[0]).href)
   const dockCard = page.locator('#edge-dock')
   await dockCard.waitFor()
+  assert.equal(await dockCard.getByRole('radiogroup', { name: 'Hover delay' }).count(), 0)
   for (const theme of ['light', 'dark']) {
     await page.evaluate((nextTheme) => {
       globalThis.document.documentElement.dataset.theme = nextTheme
