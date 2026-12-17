@@ -24,11 +24,13 @@ English | [简体中文](./README.zh-CN.md)
 - [Sync design](./docs/sync-design.md)
 - [Key decisions](./docs/decisions.md)
 
-## Windows x64 Dev Preview installer
+## Windows x64 installer
 
-In the private repository, open **Actions → Windows x64 Dev Preview → Run workflow** and select `main`. The default version is `0.0.1`. When the run succeeds, download its Actions artifact; it contains the unsigned NSIS installer, `SHA256SUMS.txt`, and build provenance. This workflow neither creates a GitHub Release nor tags a commit.
+Open **Actions → Release Windows x64 → Run workflow** on `main`. Leave `version` blank to use the source version. A supplied version must match `Cargo.toml`, `app/package.json` and `app/src-tauri/tauri.conf.json`. Manual runs only upload an Actions artifact for 14 days.
 
-The installer uses the separate **Orava Dev Preview** application name, data folder, and credential-store identity. It does not replace your regular Orava or local development instance.
+Pushing a matching `vX.Y.Z` tag also creates a GitHub Release or updates its assets. Both paths produce the unsigned per-user installer `Orava_<version>_x64-setup.exe`, `SHA256SUMS.txt` and `build-info.txt`.
+
+Both installers use the stable **Orava** identity and can replace an existing installation, sharing its history and credentials. Local `pnpm tauri dev` still uses **Orava Dev**.
 
 ## License
 

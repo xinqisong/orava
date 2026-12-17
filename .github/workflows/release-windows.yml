@@ -1,0 +1,81 @@
+name: Release Windows x64
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Optional major.minor.patch (defaults to the source version)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5
+      - run: rustup show active-toolchain
+      - run: pnpm install --frozen-lockfile
+
+      - name: Build stable Orava
+        id: build
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $version = $env:INPUT_VERSION
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $version = $env:GITHUB_REF_NAME.Substring(1)
+          } elseif (!$version) {
+            $version = (Get-Content -Raw app/src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          }
+          $target = Join-Path $env:RUNNER_TEMP 'orava-target'
+          $artifacts = Join-Path $env:RUNNER_TEMP 'orava-artifact'
+          & ./.github/release/build-windows.ps1 -Version $version -TargetDir $target -ArtifactDir $artifacts
+          "artifact_dir=$artifacts" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Orava-${{ steps.build.outputs.version }}-Windows-x64-NSIS
+          path: ${{ steps.build.outputs.artifact_dir }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  publish-release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: installer
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: Orava-${{ needs.installer.outputs.version }}-Windows-x64-NSIS
+      - name: Publish Windows assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.installer.outputs.version }}
+        run: |
+          assets=("Orava_${VERSION}_x64-setup.exe" SHA256SUMS.txt build-info.txt)
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" --verify-tag --generate-notes
+          fi

@@ -24,15 +24,13 @@
 - [同步设计](./docs/sync-design.md)
 - [关键决策](./docs/decisions.md)
 
-## 安装包命名
+## Windows x64 安装包
 
-后续交付的应用统一显示为 **Orava**，开发或测试属性写在发布说明中，不加到产品名。Windows 安装包命名为 Orava-版本号.exe，例如 Orava-0.0.4.exe。升级只更改版本号，不因展示名称调整而切换已有安装标识、历史目录或配对凭据。
+打开 **Actions → Release Windows x64 → Run workflow**，选择 `main`。留空 `version` 会读取源码版本。填写时须与 `Cargo.toml`、`app/package.json` 和 `app/src-tauri/tauri.conf.json` 完全一致。手动构建只上传 Actions 构件，保留 14 天。
 
-## Windows x64 旧版开发预览构建（历史流程）
+推送与源码版本一致的 `vX.Y.Z` 标签还会创建 GitHub Release 或更新已有附件。两种方式都生成当前用户安装的未签名安装包 `Orava_<version>_x64-setup.exe`、`SHA256SUMS.txt` 和 `build-info.txt`。
 
-在私有仓库打开 **Actions → Windows x64 Dev Preview → Run workflow**，选择 `main`。默认版本为 `0.0.1`。构建成功后从该次运行下载 artifact，内含未签名的 NSIS 安装包、`SHA256SUMS.txt` 和构建信息。此工作流不会创建 GitHub Release 或标签。
-
-该安装包使用独立的 **Orava Dev Preview** 应用名、数据目录和系统凭据标识，不会替换普通版或本地开发实例。
+两种安装包都使用正式版 **Orava** 身份，可能覆盖现有安装，并沿用其历史目录和凭据。本地 `pnpm tauri dev` 仍使用独立的 **Orava Dev** 身份。
 
 ## 许可证
 
