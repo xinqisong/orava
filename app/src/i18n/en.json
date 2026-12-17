@@ -15,6 +15,9 @@
     "hide": "Temporarily hide (restore from tray or restart)",
     "disable": "Turn off desktop edge dock",
     "switch": "Switch sides",
+    "snapLeft": "Snap to left edge",
+    "snapRight": "Snap to right edge",
+    "floatingHint": "Currently floating freely. Click Left or Right to snap back to an edge.",
     "restore": "Dock off. Restore it from the tray or General settings.",
     "recent": "Recent",
     "pinned": "Pinned",
@@ -29,7 +32,7 @@
     "empty": "No clips here yet",
     "masked": "Sensitive content hidden",
     "loading": "Loading…",
-    "drag": "Drag to move or switch sides · Right-click for options"
+    "drag": "Drag anywhere to float or snap to an edge · Right-click for options"
   },
   "app": {
     "name": "Orava",

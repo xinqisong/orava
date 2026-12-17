@@ -6,7 +6,7 @@ use crate::error::IpcError;
 use crate::hotkey;
 use crate::state::{
     ALLOWED_AUTO_FETCH_IMAGE_MAX_MB, ALLOWED_UNIVERSAL_CLIPBOARD_WINDOW_SECS, AppSettings,
-    AppState, RelayModeSetting, StorageStatsDto,
+    AppState, RelayModeSetting, StorageStatsDto, is_valid_dock_float_pos,
 };
 
 /// 读取当前应用设置。
@@ -43,6 +43,7 @@ pub(crate) async fn update(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     let mut next = change(&prev);
+    validate_dock_settings(&next)?;
     validate_sync_settings(&prev, &mut next)?;
     if next.max_items > 100_000 {
         return Err(IpcError::InvalidArgument(
@@ -118,6 +119,15 @@ pub(super) fn validate_custom_relay_url(url: &str) -> Result<(), IpcError> {
     if url.len() > 256 || orava_net::validate_relay_url(url).is_err() {
         return Err(IpcError::InvalidArgument(
             "invalid custom relay URL".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_dock_settings(next: &AppSettings) -> Result<(), IpcError> {
+    if !is_valid_dock_float_pos(next.edge_dock_float_x, next.edge_dock_float_y) {
+        return Err(IpcError::InvalidArgument(
+            "edgeDockFloatX and edgeDockFloatY must both be null or within 0..=1000".to_owned(),
         ));
     }
     Ok(())
@@ -296,6 +306,36 @@ mod tests {
             };
             assert!(matches!(
                 validate_sync_settings(&prev, &mut next),
+                Err(IpcError::InvalidArgument(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn validates_edge_dock_float_coordinate_pairs() {
+        let valid_docked = AppSettings::default();
+        assert!(validate_dock_settings(&valid_docked).is_ok());
+
+        let valid_floating = AppSettings {
+            edge_dock_float_x: Some(0),
+            edge_dock_float_y: Some(1000),
+            ..AppSettings::default()
+        };
+        assert!(validate_dock_settings(&valid_floating).is_ok());
+
+        for (x, y) in [
+            (Some(500), None),
+            (None, Some(500)),
+            (Some(1001), Some(500)),
+            (Some(500), Some(1001)),
+        ] {
+            let invalid = AppSettings {
+                edge_dock_float_x: x,
+                edge_dock_float_y: y,
+                ..AppSettings::default()
+            };
+            assert!(matches!(
+                validate_dock_settings(&invalid),
                 Err(IpcError::InvalidArgument(_))
             ));
         }

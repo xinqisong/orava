@@ -1,6 +1,7 @@
 import { useTranslation } from 'react-i18next'
 import { GlassCard, GlassSwitch, GlassTabs } from '@/components/glass'
 import type { AppSettings } from '@/lib/ipc'
+import { isDockFloating } from '@/windows/edge-dock/logic'
 
 export function EdgeDockSettings({
   settings,
@@ -12,14 +13,19 @@ export function EdgeDockSettings({
   save: (patch: Partial<AppSettings>) => unknown
 }) {
   const { t } = useTranslation()
+  const floating = isDockFloating(settings.edgeDockFloatX, settings.edgeDockFloatY)
   const renderChoices = <T extends string>(
     label: string,
-    value: T,
+    value: T | '',
     options: readonly T[],
     onChange: (next: T) => void,
+    note?: string,
   ) => (
     <div className="settings-row">
-      <p className="settings-label">{label}</p>
+      <div className="settings-label">
+        <p>{label}</p>
+        {note && <p className="settings-note">{note}</p>}
+      </div>
       <GlassTabs
         label={label}
         value={value}
@@ -63,11 +69,12 @@ export function EdgeDockSettings({
         )}
         {renderChoices(
           t('dock.edge'),
-          settings.edgeDockEdge ?? 'right',
+          floating ? '' : (settings.edgeDockEdge ?? 'right'),
           ['left', 'right'] as const,
           (edgeDockEdge) => {
-            void save({ edgeDockEdge })
+            void save({ edgeDockEdge, edgeDockFloatX: null, edgeDockFloatY: null })
           },
+          floating ? t('dock.floatingHint') : undefined,
         )}
         {renderChoices(
           t('dock.delay'),

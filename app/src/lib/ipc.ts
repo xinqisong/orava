@@ -7,12 +7,12 @@ import * as __TAURI_EVENT from '@tauri-apps/api/event'
 /** Commands */
 export const commands = {
   edgeDockExpand: (mode: DockSurfaceMode, options?: InvokeOptions) =>
-    __TAURI_INVOKE<number | null>('edge_dock_expand', { mode }, options),
+    __TAURI_INVOKE<DockLayoutPayload_Serialize>('edge_dock_expand', { mode }, options),
   edgeDockAction: (action: DockAction, options?: InvokeOptions) =>
     __TAURI_INVOKE<null>('edge_dock_action', { action }, options),
   edgeDockPaste: (id: string, plainText: boolean, copyOnly: boolean, options?: InvokeOptions) =>
     __TAURI_INVOKE<PasteResultDto>('edge_dock_paste', { id, plainText, copyOnly }, options),
-  /** 在原生层追踪鼠标左键二维自由拖动：无需 SetCapture、不激活窗口，拖动时实时跟随并翻转预览边，松手后贴边吸附并持久化。 */
+  /** 在原生层追踪鼠标左键二维自由拖动：无需 SetCapture、不激活窗口，拖动时实时跟随并预览贴边/自由态，松手按 48px 边缘磁吸或自由停靠持久化。 */
   edgeDockDragStart: (options?: InvokeOptions) =>
     __TAURI_INVOKE<boolean>('edge_dock_drag_start', undefined, options),
   /** 返回当前应用名称、版本号、开发态标识、数据目录与热键冲突状态。 */
@@ -262,6 +262,8 @@ export type AppSettings_Deserialize = {
   edgeDockHoverDelayMs?: number
   edgeDockVerticalPct?: number
   edgeDockHideFullscreen?: boolean
+  edgeDockFloatX?: number | null
+  edgeDockFloatY?: number | null
   theme: ThemeMode
   glassMaterial?: GlassMaterial
   liquidGlassEffect?: boolean
@@ -296,6 +298,8 @@ export type AppSettings_Serialize = {
   edgeDockHoverDelayMs: number
   edgeDockVerticalPct: number
   edgeDockHideFullscreen: boolean
+  edgeDockFloatX: number | null
+  edgeDockFloatY: number | null
   theme: ThemeMode
   glassMaterial: GlassMaterial
   liquidGlassEffect: boolean
@@ -499,6 +503,20 @@ export type DiagnosticEvent =
 export type DiagnosticLevel = 'info' | 'warn' | 'error'
 
 export type DockAction = 'hide' | 'disable' | 'switch'
+
+export type DockLayoutPayload = DockLayoutPayload_Serialize | DockLayoutPayload_Deserialize
+
+export type DockLayoutPayload_Deserialize = {
+  anchor?: number | null
+  floating: boolean
+  edge: EdgeDockEdge
+}
+
+export type DockLayoutPayload_Serialize = {
+  anchor: number | null
+  floating: boolean
+  edge: EdgeDockEdge
+}
 
 export type DockSurfaceMode = 'collapsed' | 'drawer' | 'menu'
 

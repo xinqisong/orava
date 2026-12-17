@@ -26,6 +26,7 @@ import {
   onDockLayout,
   onSettingsChanged,
   type DockDragPayload,
+  type DockLayoutPayload,
 } from '@/lib/events'
 import {
   commands,
@@ -41,9 +42,12 @@ import {
   LEAVE_FADE_DELAY_MS,
   NOTICE_DURATION_MS,
   hoverTimers,
+  isDockFloating,
   outcome,
   resolveClipQuery,
+  resolveDockSwitchLabelKey,
   resolveDockViewState,
+  resolveFloatingExpandEdge,
   resolvePasteParams,
   visibility,
   type Filter,
@@ -60,6 +64,8 @@ export function Dock() {
   const edgeDockHoverDelayMs = useSettingsStore(
     (state) => state.settings.edgeDockHoverDelayMs ?? 250,
   )
+  const edgeDockFloatX = useSettingsStore((state) => state.settings.edgeDockFloatX ?? null)
+  const edgeDockFloatY = useSettingsStore((state) => state.settings.edgeDockFloatY ?? null)
   const paused = useSettingsStore((state) => state.settings.paused)
   const showSensitivePreviews = useSettingsStore(
     (state) => state.settings.showSensitivePreviews ?? false,
@@ -69,6 +75,9 @@ export function Dock() {
   const reducedMotion = useReducedMotion()
   const [closing, setClosing] = useState(false)
   const [anchor, setAnchor] = useState<number | null>(null)
+  const [layoutMeta, setLayoutMeta] = useState<Pick<DockLayoutPayload, 'floating' | 'edge'> | null>(
+    null,
+  )
   const [surfaceMode, setSurfaceMode] = useState<DockSurfaceMode>('collapsed')
   const [restoreHint, setRestoreHint] = useState(false)
   const [drawerPinned, setDrawerPinned] = useState(false)
@@ -87,7 +96,21 @@ export function Dock() {
   const timersRef = useRef<ReturnType<typeof hoverTimers> | null>(null)
 
   const open = anchor !== null && surfaceMode !== 'collapsed'
-  const effectiveEdge = dragState?.dragging ? dragState.edge : edgeDockEdge
+  const settingsFloating = isDockFloating(edgeDockFloatX, edgeDockFloatY)
+  const fallbackFloatingEdge =
+    settingsFloating && typeof edgeDockFloatX === 'number'
+      ? resolveFloatingExpandEdge(edgeDockFloatX)
+      : edgeDockEdge
+  const effectiveFloating = dragState?.dragging
+    ? dragState.floating
+    : open && layoutMeta
+      ? layoutMeta.floating
+      : settingsFloating
+  const effectiveEdge = dragState?.dragging
+    ? dragState.edge
+    : open && layoutMeta
+      ? layoutMeta.edge
+      : fallbackFloatingEdge
 
   const showNotice = useCallback((key: string) => {
     setStatusKey(key)
@@ -110,9 +133,10 @@ export function Dock() {
     }
   }, [])
 
-  const applyLayout = useCallback((nextAnchor: number | null, nextMode?: DockSurfaceMode) => {
-    setAnchor(nextAnchor)
-    if (nextAnchor === null) {
+  const applyLayout = useCallback((payload: DockLayoutPayload, nextMode?: DockSurfaceMode) => {
+    setAnchor(payload.anchor)
+    setLayoutMeta({ floating: payload.floating, edge: payload.edge })
+    if (payload.anchor === null) {
       keyboardOpenRef.current = false
       setSurfaceMode('collapsed')
       setDrawerPinned(false)
@@ -132,15 +156,20 @@ export function Dock() {
         if (options?.keepOpen) keyboardOpenRef.current = true
       }
       try {
-        const nextAnchor = isTauriEnvironment()
+        const nextLayout: DockLayoutPayload = isTauriEnvironment()
           ? await commands.edgeDockExpand(mode)
-          : mode === 'drawer'
-            ? BROWSER_PREVIEW_ANCHOR.drawer
-            : mode === 'menu'
-              ? BROWSER_PREVIEW_ANCHOR.menu
-              : null
-        applyLayout(nextAnchor, nextAnchor !== null ? mode : 'collapsed')
-        if (nextAnchor !== null && !pointerInsideRef.current && !keyboardOpenRef.current) {
+          : {
+              anchor:
+                mode === 'drawer'
+                  ? BROWSER_PREVIEW_ANCHOR.drawer
+                  : mode === 'menu'
+                    ? BROWSER_PREVIEW_ANCHOR.menu
+                    : null,
+              floating: settingsFloating,
+              edge: fallbackFloatingEdge,
+            }
+        applyLayout(nextLayout, nextLayout.anchor !== null ? mode : 'collapsed')
+        if (nextLayout.anchor !== null && !pointerInsideRef.current && !keyboardOpenRef.current) {
           timersRef.current?.leave(false)
         }
       } catch {
@@ -149,7 +178,7 @@ export function Dock() {
         showError()
       }
     },
-    [applyLayout, cancelFade, showError],
+    [applyLayout, cancelFade, fallbackFloatingEdge, settingsFloating, showError],
   )
 
   useEffect(() => {
@@ -182,8 +211,8 @@ export function Dock() {
         store.applyExternal(next)
         if (next.edgeDockEnabled) setRestoreHint(false)
       }),
-      onDockLayout((nextAnchor) => {
-        applyLayout(nextAnchor)
+      onDockLayout((payload) => {
+        applyLayout(payload)
       }),
       onDockDrag((payload) => {
         setDragState(payload.dragging ? payload : null)
@@ -284,9 +313,9 @@ export function Dock() {
       await commands.edgeDockAction(dockAction)
       if (dockAction === 'disable') {
         setRestoreHint(true)
-        applyLayout(null)
+        applyLayout({ anchor: null, floating: settingsFloating, edge: fallbackFloatingEdge })
       } else if (dockAction === 'hide') {
-        applyLayout(null)
+        applyLayout({ anchor: null, floating: settingsFloating, edge: fallbackFloatingEdge })
       } else {
         await closeSurface()
       }
@@ -346,6 +375,7 @@ export function Dock() {
   return (
     <main
       data-edge={effectiveEdge}
+      data-floating={effectiveFloating ? 'true' : 'false'}
       data-style={edgeDockStyle}
       data-open={open}
       data-closing={closing || undefined}
@@ -438,7 +468,9 @@ export function Dock() {
                       className="dock-menu-item"
                       onClick={() => void runAction(dockAction)}
                     >
-                      {t('dock.' + dockAction)}
+                      {dockAction === 'switch'
+                        ? t(resolveDockSwitchLabelKey(settingsFloating, edgeDockEdge))
+                        : t('dock.' + dockAction)}
                     </GlassButton>
                   ))}
                 </div>

@@ -39,9 +39,19 @@ pub enum DockAction {
     Switch,
 }
 
+#[derive(serde::Serialize, specta::Type, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DockLayoutPayload {
+    pub anchor: Option<f64>,
+    pub floating: bool,
+    pub edge: EdgeDockEdge,
+}
+
 #[derive(serde::Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 struct DockDragPayload {
     dragging: bool,
+    floating: bool,
     edge: EdgeDockEdge,
 }
 
@@ -266,11 +276,44 @@ fn visible(settings: &AppSettings, hidden: bool, fullscreen: bool) -> bool {
     settings.edge_dock_enabled && !hidden && !(settings.edge_dock_hide_fullscreen && fullscreen)
 }
 
-fn layout(app: &AppHandle, request: Option<DockMode>) -> anyhow::Result<Option<f64>> {
-    if !dock::supported() {
-        return Ok(None);
+fn resolve_layout(
+    all_screens: &[dock::Screen],
+    settings_val: &AppSettings,
+    mode: DockMode,
+) -> anyhow::Result<dock::Layout> {
+    let minimal = settings_val.edge_dock_style == EdgeDockStyle::Minimal;
+    if let Some((fx, fy)) = settings_val.edge_dock_float_pos() {
+        dock::place_floating(all_screens, fx, fy, minimal, mode)
+            .ok_or_else(|| anyhow::anyhow!("no monitor"))
+    } else {
+        let left = settings_val.edge_dock_edge == EdgeDockEdge::Left;
+        let monitor =
+            dock::outer(all_screens, left).ok_or_else(|| anyhow::anyhow!("no monitor"))?;
+        let placement = dock::place(
+            monitor,
+            left,
+            settings_val.edge_dock_vertical_pct,
+            minimal,
+            mode,
+        );
+        Ok(dock::Layout {
+            placement,
+            floating: false,
+            handle_left: left,
+        })
     }
+}
+
+fn layout(app: &AppHandle, request: Option<DockMode>) -> anyhow::Result<DockLayoutPayload> {
     let settings_val = current(app);
+    let default_payload = DockLayoutPayload {
+        anchor: None,
+        floating: settings_val.edge_dock_float_pos().is_some(),
+        edge: settings_val.edge_dock_edge,
+    };
+    if !dock::supported() {
+        return Ok(default_payload);
+    }
     let dock_state = app.state::<DockState>();
     let full = dock::foreground_fullscreen();
     dock_state.fullscreen.store(full, SeqCst);
@@ -288,20 +331,19 @@ fn layout(app: &AppHandle, request: Option<DockMode>) -> anyhow::Result<Option<f
         dock_state.set_mode(DockMode::Collapsed);
         if let Some(win) = existing {
             win.hide()?;
-            win.emit("dock_layout", None::<f64>)?;
+            win.emit("dock_layout", default_payload)?;
         }
-        return Ok(None);
+        return Ok(default_payload);
     }
 
     // 跨不同 DPI 屏幕自由拖动时会触发 WM_DPICHANGED，此时跳过被动重排，避免把窗口拉回旧边。
     if should_skip_layout_during_drag(request, dock_state.drag_tracking.load(SeqCst)) {
-        return Ok(None);
+        return Ok(default_payload);
     }
 
-    let left = settings_val.edge_dock_edge == EdgeDockEdge::Left;
-    let monitor = screen(app, left)?;
+    let all_screens = screens(app)?;
     let Some(win) = existing else {
-        return Ok(None);
+        return Ok(default_payload);
     };
     win.set_ignore_cursor_events(false)?;
 
@@ -312,28 +354,26 @@ fn layout(app: &AppHandle, request: Option<DockMode>) -> anyhow::Result<Option<f
         } else {
             desired
         };
-    let placement = dock::place(
-        monitor,
-        left,
-        settings_val.edge_dock_vertical_pct,
-        settings_val.edge_dock_style == EdgeDockStyle::Minimal,
-        mode,
-    );
+    let computed = resolve_layout(&all_screens, &settings_val, mode)?;
     anyhow::ensure!(
-        dock::show(window_hwnd(&win)?, placement),
+        dock::show(window_hwnd(&win)?, computed.placement),
         "dock placement failed"
     );
     dock_state.set_mode(mode);
-    let anchor = (mode != DockMode::Collapsed).then_some(placement.anchor);
-    win.emit("dock_layout", anchor)?;
-    Ok(anchor)
+    let payload = DockLayoutPayload {
+        anchor: (mode != DockMode::Collapsed).then_some(computed.placement.anchor),
+        floating: computed.floating,
+        edge: drag_edge(computed.handle_left),
+    };
+    win.emit("dock_layout", payload)?;
+    Ok(payload)
 }
 
 #[tauri::command]
 pub async fn edge_dock_expand(
     app: AppHandle,
     mode: DockSurfaceMode,
-) -> Result<Option<f64>, IpcError> {
+) -> Result<DockLayoutPayload, IpcError> {
     let handle = app.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.run_on_main_thread(move || {
@@ -354,9 +394,16 @@ pub async fn edge_dock_expand(
         })
 }
 
-fn emit_drag_state(app: &AppHandle, dragging: bool, edge: EdgeDockEdge) {
+fn emit_drag_state(app: &AppHandle, dragging: bool, floating: bool, edge: EdgeDockEdge) {
     if let Some(win) = app.get_webview_window(LABEL)
-        && let Err(error) = win.emit("dock_drag", DockDragPayload { dragging, edge })
+        && let Err(error) = win.emit(
+            "dock_drag",
+            DockDragPayload {
+                dragging,
+                floating,
+                edge,
+            },
+        )
     {
         tracing::warn!(%error, "failed emitting dock_drag event");
     }
@@ -365,15 +412,19 @@ fn emit_drag_state(app: &AppHandle, dragging: bool, edge: EdgeDockEdge) {
 fn show_drag(app: &AppHandle, placement: dock::Placement) -> anyhow::Result<()> {
     let state = app.state::<DockState>();
     let settings = app.state::<AppState>();
-    let allowed = {
+    let (allowed, floating, edge) = {
         let prefs = settings
             .settings
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        visible(
-            &prefs,
-            state.temporarily_hidden.load(SeqCst),
-            state.fullscreen.load(SeqCst),
+        (
+            visible(
+                &prefs,
+                state.temporarily_hidden.load(SeqCst),
+                state.fullscreen.load(SeqCst),
+            ),
+            prefs.edge_dock_float_pos().is_some(),
+            prefs.edge_dock_edge,
         )
     };
     if !allowed {
@@ -382,7 +433,14 @@ fn show_drag(app: &AppHandle, placement: dock::Placement) -> anyhow::Result<()> 
     if let Some(win) = app.get_webview_window(LABEL) {
         if state.mode() != DockMode::Collapsed {
             state.set_mode(DockMode::Collapsed);
-            win.emit("dock_layout", None::<f64>)?;
+            win.emit(
+                "dock_layout",
+                DockLayoutPayload {
+                    anchor: None,
+                    floating,
+                    edge,
+                },
+            )?;
         }
         anyhow::ensure!(
             dock::show(window_hwnd(&win)?, placement),
@@ -400,7 +458,7 @@ fn drag_edge(left: bool) -> EdgeDockEdge {
     }
 }
 
-/// 在原生层追踪鼠标左键二维自由拖动：无需 SetCapture、不激活窗口，拖动时实时跟随并翻转预览边，松手后贴边吸附并持久化。
+/// 在原生层追踪鼠标左键二维自由拖动：无需 SetCapture、不激活窗口，拖动时实时跟随并预览贴边/自由态，松手按 48px 边缘磁吸或自由停靠持久化。
 #[tauri::command]
 pub async fn edge_dock_drag_start(
     app: AppHandle,
@@ -431,7 +489,9 @@ pub async fn edge_dock_drag_start(
         tracing::warn!(%error, "monitors unavailable while starting dock drag");
         IpcError::Platform("monitor unavailable".into())
     })?;
-    let Some(initial_monitor) = dock::outer(&all_screens, initial_left) else {
+    let Some(initial_monitor) = dock::nearest_screen(&all_screens, start_pos.0, start_pos.1)
+        .or_else(|| dock::outer(&all_screens, initial_left))
+    else {
         return Err(IpcError::Platform("monitor unavailable".into()));
     };
     let start = dock::DragStart {
@@ -441,21 +501,25 @@ pub async fn edge_dock_drag_start(
         threshold_px: DRAG_MIN_DELTA_LOGICAL_PX * initial_monitor.scale.max(1.0),
     };
     let mut latest: Option<dock::DragPreview> = None;
+    let mut final_cursor = start_pos;
     dock_state.drag_tracking.store(true, SeqCst);
     let tracking_guard = DragGuard(&dock_state.drag_tracking);
     loop {
         // 先读按键再取坐标，最后一次采样覆盖松手前不足一帧的移动。
         let pressed = dock::dragging();
-        if let Some(pos) = dock::cursor_pos()
-            && let Some(preview) = dock::drag_preview(&all_screens, &start, pos, latest.is_some())
-        {
-            if latest.is_none_or(|prev| prev.snap_left != preview.snap_left) {
-                emit_drag_state(&app, true, drag_edge(preview.snap_left));
+        if let Some(pos) = dock::cursor_pos() {
+            final_cursor = pos;
+            if let Some(preview) = dock::drag_preview(&all_screens, &start, pos, latest.is_some()) {
+                if latest.is_none_or(|prev| {
+                    prev.floating != preview.floating || prev.snap_left != preview.snap_left
+                }) {
+                    emit_drag_state(&app, true, preview.floating, drag_edge(preview.snap_left));
+                }
+                if pressed && latest.is_none_or(|prev| prev.placement != preview.placement) {
+                    dispatch_drag(&app, preview.placement);
+                }
+                latest = Some(preview);
             }
-            if pressed && latest.is_none_or(|prev| prev.placement != preview.placement) {
-                dispatch_drag(&app, preview.placement);
-            }
-            latest = Some(preview);
         }
         if !pressed {
             break;
@@ -463,32 +527,90 @@ pub async fn edge_dock_drag_start(
         tokio::time::sleep(std::time::Duration::from_millis(DRAG_POLL_INTERVAL_MS)).await;
     }
     drop(tracking_guard);
-    let Some(final_preview) = latest else {
+    if latest.is_none() {
+        return Ok(false);
+    }
+    let Some(dropped) = dock::drag_drop(
+        &all_screens,
+        final_cursor,
+        initial_settings.edge_dock_vertical_pct,
+        minimal,
+    ) else {
+        let prefs = current(&app);
+        refresh(&app);
+        emit_drag_state(
+            &app,
+            false,
+            prefs.edge_dock_float_pos().is_some(),
+            prefs.edge_dock_edge,
+        );
         return Ok(false);
     };
-    let next_edge = drag_edge(final_preview.snap_left);
-    let pct = final_preview.vertical_pct;
-    if let Some(snap) = dock::drag_snap(&all_screens, final_preview.snap_left, pct, minimal) {
-        dispatch_drag(&app, snap);
-    }
+    dispatch_drag(&app, dropped.placement);
+
     let prefs = current(&app);
-    if next_edge != prefs.edge_dock_edge || pct != prefs.edge_dock_vertical_pct {
-        if let Err(error) = settings::update(&app, &state, |prev| AppSettings {
-            edge_dock_edge: next_edge,
-            edge_dock_vertical_pct: pct,
-            ..prev.clone()
+    let (changed_settings, next_floating, next_edge) = match dropped.anchor {
+        dock::DockAnchor::Docked { left, vertical_pct } => {
+            let edge = drag_edge(left);
+            let changed = edge != prefs.edge_dock_edge
+                || vertical_pct != prefs.edge_dock_vertical_pct
+                || prefs.edge_dock_float_x.is_some()
+                || prefs.edge_dock_float_y.is_some();
+            (changed, false, edge)
+        }
+        dock::DockAnchor::Floating {
+            x_permille,
+            y_permille,
+        } => {
+            let changed = prefs.edge_dock_float_x != Some(x_permille)
+                || prefs.edge_dock_float_y != Some(y_permille);
+            let edge = dock::place_floating(
+                &all_screens,
+                x_permille,
+                y_permille,
+                minimal,
+                DockMode::Collapsed,
+            )
+            .map_or(prefs.edge_dock_edge, |l| drag_edge(l.handle_left));
+            (changed, true, edge)
+        }
+    };
+
+    if changed_settings {
+        if let Err(error) = settings::update(&app, &state, |prev| match dropped.anchor {
+            dock::DockAnchor::Docked { left, vertical_pct } => AppSettings {
+                edge_dock_edge: drag_edge(left),
+                edge_dock_vertical_pct: vertical_pct,
+                edge_dock_float_x: None,
+                edge_dock_float_y: None,
+                ..prev.clone()
+            },
+            dock::DockAnchor::Floating {
+                x_permille,
+                y_permille,
+            } => AppSettings {
+                edge_dock_float_x: Some(x_permille),
+                edge_dock_float_y: Some(y_permille),
+                ..prev.clone()
+            },
         })
         .await
         {
+            let fallback = current(&app);
             refresh(&app);
-            emit_drag_state(&app, false, current(&app).edge_dock_edge);
+            emit_drag_state(
+                &app,
+                false,
+                fallback.edge_dock_float_pos().is_some(),
+                fallback.edge_dock_edge,
+            );
             return Err(error);
         }
     } else {
         refresh(&app);
     }
-    // 等 settings_changed 送出后才撤销预览，避免短暂恢复到旧方向。
-    emit_drag_state(&app, false, next_edge);
+    // 等 settings_changed 送出后才撤销预览，避免短暂恢复到旧形态。
+    emit_drag_state(&app, false, next_floating, next_edge);
     Ok(true)
 }
 
@@ -522,12 +644,17 @@ pub async fn edge_dock_action(
                 let mut next = prev.clone();
                 if action == DockAction::Disable {
                     next.edge_dock_enabled = false;
+                } else if prev.edge_dock_float_pos().is_some() {
+                    next.edge_dock_float_x = None;
+                    next.edge_dock_float_y = None;
                 } else {
                     next.edge_dock_edge = if prev.edge_dock_edge == EdgeDockEdge::Left {
                         EdgeDockEdge::Right
                     } else {
                         EdgeDockEdge::Left
                     };
+                    next.edge_dock_float_x = None;
+                    next.edge_dock_float_y = None;
                 }
                 next
             })

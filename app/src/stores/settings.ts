@@ -10,6 +10,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   edgeDockHoverDelayMs: 250,
   edgeDockVerticalPct: 50,
   edgeDockHideFullscreen: true,
+  edgeDockFloatX: null,
+  edgeDockFloatY: null,
   theme: 'system',
   glassMaterial: 'frosted',
   liquidGlassEffect: false,

@@ -21,6 +21,16 @@ main[data-style='minimal'] {
   height: min(100vh, var(--dock-line-h));
 }
 
+main[data-floating='true']:not([data-open='true']) {
+  width: min(100vw, var(--dock-float-size));
+  height: min(100vh, var(--dock-float-size));
+}
+
+main[data-floating='true'][data-style='minimal']:not([data-open='true']) {
+  width: min(100vw, var(--dock-float-minimal));
+  height: min(100vh, var(--dock-float-minimal));
+}
+
 /* Windows 透明窗口在阴影外侧保留透明留边，避免 --shadow-panel 被窗口边缘硬切 */
 main[data-open='true'][data-mode] {
   --dock-shadow-space: calc(var(--space-6) + var(--space-1));
@@ -139,6 +149,60 @@ main .handle[data-muted='true'] {
 main[data-dragging='true'],
 main[data-dragging='true'] .handle {
   cursor: grabbing;
+}
+
+/* 自由悬浮收起态：完整红松鼠 / 深咖圆角徽标 / 极简微光圆球 */
+main[data-floating='true']:not([data-open='true']) .handle {
+  left: 0;
+  right: 0;
+  justify-content: center;
+  border-radius: var(--radius-card);
+  transform: translateY(-50%);
+  opacity: 0.92;
+}
+
+main[data-floating='true']:not([data-open='true']) .handle[data-style='tab'] {
+  background: var(--dock-coffee);
+  box-shadow: var(--dock-float-badge-shadow);
+  opacity: 1;
+}
+
+main[data-floating='true']:not([data-open='true']) .handle:hover {
+  opacity: 1;
+}
+
+main[data-floating='true']:not([data-open='true']) .handle[data-style='squirrel'] i {
+  width: var(--dock-float-icon);
+  height: var(--dock-float-icon);
+  transform: none;
+  filter: var(--dock-float-shadow);
+}
+
+main[data-floating='true']:not([data-open='true']) .handle[data-style='tab'] i {
+  width: var(--dock-float-tab-icon);
+  height: var(--dock-float-tab-icon);
+  background: var(--brand-ui-dark);
+  transform: none;
+}
+
+main[data-floating='true']:not([data-open='true']) .handle[data-style='minimal'] i {
+  width: var(--dock-float-dot);
+  height: var(--dock-float-dot);
+  margin: auto;
+  mask: none;
+  border-radius: var(--radius-pill);
+  background: var(--lg-selected);
+  box-shadow: var(--dock-float-minimal-shadow);
+  transform: none;
+}
+
+main[data-floating='true']:not([data-open='true']) .handle[data-style='squirrel']:hover i,
+main[data-floating='true']:not([data-open='true']) .handle[data-style='tab']:hover i {
+  transform: scale(1.06);
+}
+
+main[data-floating='true']:not([data-open='true']) .handle[data-style='minimal']:hover i {
+  transform: scale(1.12);
 }
 
 /* 抽屉与右键菜单玻璃外壳：与主面板共享薄磨砂 / 清透和液态玻璃层次 */

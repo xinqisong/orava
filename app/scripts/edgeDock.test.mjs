@@ -2,9 +2,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   hoverTimers,
+  isDockFloating,
   outcome,
   resolveClipQuery,
+  resolveDockSwitchLabelKey,
   resolveDockViewState,
+  resolveFloatingExpandEdge,
   resolvePasteParams,
   visibility,
 } from '../src/windows/edge-dock/logic.ts'
@@ -95,4 +98,25 @@ test('server filters and bounded history', () => {
     kind: null,
     pinnedOnly: true,
   })
+})
+
+test('floating state, adaptive expand edge, and context menu label', () => {
+  assert.equal(isDockFloating(null, null), false)
+  assert.equal(isDockFloating(undefined, undefined), false)
+  assert.equal(isDockFloating(500, null), false)
+  assert.equal(isDockFloating(null, 500), false)
+  assert.equal(isDockFloating(-1, 500), false)
+  assert.equal(isDockFloating(1001, 500), false)
+  assert.equal(isDockFloating(0, 1000), true)
+  assert.equal(isDockFloating(500, 500), true)
+
+  assert.equal(resolveFloatingExpandEdge(0), 'left')
+  assert.equal(resolveFloatingExpandEdge(500), 'left')
+  assert.equal(resolveFloatingExpandEdge(501), 'right')
+  assert.equal(resolveFloatingExpandEdge(1000), 'right')
+
+  assert.equal(resolveDockSwitchLabelKey(false, 'left'), 'dock.switch')
+  assert.equal(resolveDockSwitchLabelKey(false, 'right'), 'dock.switch')
+  assert.equal(resolveDockSwitchLabelKey(true, 'left'), 'dock.snapLeft')
+  assert.equal(resolveDockSwitchLabelKey(true, 'right'), 'dock.snapRight')
 })

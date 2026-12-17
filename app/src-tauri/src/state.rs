@@ -100,6 +100,7 @@ pub enum EdgeDockStyle {
 const ALLOWED_DOCK_HOVER_DELAY_MS: [u32; 3] = [150, 250, 400];
 const DOCK_VERTICAL_PCT_MIN: u8 = 15;
 const DOCK_VERTICAL_PCT_MAX: u8 = 85;
+pub const DOCK_FLOAT_PERMILLE_MAX: u16 = 1000;
 
 fn is_valid_dock_hover_delay(ms: u32) -> bool {
     ALLOWED_DOCK_HOVER_DELAY_MS.contains(&ms)
@@ -107,6 +108,14 @@ fn is_valid_dock_hover_delay(ms: u32) -> bool {
 
 fn is_valid_dock_vertical_pct(pct: u8) -> bool {
     (DOCK_VERTICAL_PCT_MIN..=DOCK_VERTICAL_PCT_MAX).contains(&pct)
+}
+
+pub(crate) fn is_valid_dock_float_pos(x: Option<u16>, y: Option<u16>) -> bool {
+    match (x, y) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x <= DOCK_FLOAT_PERMILLE_MAX && y <= DOCK_FLOAT_PERMILLE_MAX,
+        _ => false,
+    }
 }
 
 fn dock_delay() -> u32 {
@@ -162,6 +171,10 @@ pub struct AppSettings {
     pub edge_dock_vertical_pct: u8,
     #[serde(default = "default_true")]
     pub edge_dock_hide_fullscreen: bool,
+    #[serde(default)]
+    pub edge_dock_float_x: Option<u16>,
+    #[serde(default)]
+    pub edge_dock_float_y: Option<u16>,
     pub theme: ThemeMode,
     #[serde(default)]
     pub glass_material: GlassMaterial,
@@ -220,6 +233,7 @@ impl<'de> Deserialize<'de> for AppSettings {
             .map_err(|_| serde::de::Error::custom("invalid application settings"))?;
         if !is_valid_dock_hover_delay(settings.edge_dock_hover_delay_ms)
             || !is_valid_dock_vertical_pct(settings.edge_dock_vertical_pct)
+            || !is_valid_dock_float_pos(settings.edge_dock_float_x, settings.edge_dock_float_y)
         {
             return Err(serde::de::Error::custom("invalid dock settings"));
         }
@@ -265,7 +279,58 @@ impl AppSettings {
                 }
             }
         }
+        let float_x = obj
+            .get("edgeDockFloatX")
+            .and_then(|v| {
+                if v.is_null() {
+                    Some(None)
+                } else {
+                    v.as_u64()
+                        .and_then(|n| u16::try_from(n).ok())
+                        .filter(|&n| n <= DOCK_FLOAT_PERMILLE_MAX)
+                        .map(Some)
+                }
+            })
+            .unwrap_or(None);
+        let float_y = obj
+            .get("edgeDockFloatY")
+            .and_then(|v| {
+                if v.is_null() {
+                    Some(None)
+                } else {
+                    v.as_u64()
+                        .and_then(|n| u16::try_from(n).ok())
+                        .filter(|&n| n <= DOCK_FLOAT_PERMILLE_MAX)
+                        .map(Some)
+                }
+            })
+            .unwrap_or(None);
+        let float_x_raw_ok = obj.get("edgeDockFloatX").is_none_or(|v| {
+            v.is_null()
+                || v.as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .is_some_and(|n| n <= DOCK_FLOAT_PERMILLE_MAX)
+        });
+        let float_y_raw_ok = obj.get("edgeDockFloatY").is_none_or(|v| {
+            v.is_null()
+                || v.as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .is_some_and(|n| n <= DOCK_FLOAT_PERMILLE_MAX)
+        });
+        if !float_x_raw_ok || !float_y_raw_ok || !is_valid_dock_float_pos(float_x, float_y) {
+            obj.remove("edgeDockFloatX");
+            obj.remove("edgeDockFloatY");
+        }
         serde_json::from_value(value).ok()
+    }
+
+    pub fn edge_dock_float_pos(&self) -> Option<(u16, u16)> {
+        match (self.edge_dock_float_x, self.edge_dock_float_y) {
+            (Some(x), Some(y)) if x <= DOCK_FLOAT_PERMILLE_MAX && y <= DOCK_FLOAT_PERMILLE_MAX => {
+                Some((x, y))
+            }
+            _ => None,
+        }
     }
 }
 impl Default for AppSettings {
@@ -277,6 +342,8 @@ impl Default for AppSettings {
             edge_dock_hover_delay_ms: dock_delay(),
             edge_dock_vertical_pct: dock_height(),
             edge_dock_hide_fullscreen: true,
+            edge_dock_float_x: None,
+            edge_dock_float_y: None,
             theme: ThemeMode::System,
             glass_material: GlassMaterial::Frosted,
             liquid_glass_effect: false,
@@ -1094,5 +1161,46 @@ mod tests {
         let fallback_cfg = unvalidated.to_sync_config();
         assert_eq!(fallback_cfg.auto_fetch_blob_max_bytes, 16 * 1024 * 1024);
         assert_eq!(fallback_cfg.universal_clipboard_window_ms, 30_000);
+    }
+
+    #[test]
+    fn edge_dock_float_coords_validate_roundtrip_and_recover_legacy_json() {
+        let default = AppSettings::default();
+        assert_eq!(default.edge_dock_float_x, None);
+        assert_eq!(default.edge_dock_float_y, None);
+        assert_eq!(default.edge_dock_float_pos(), None);
+
+        // 旧 JSON 缺少自由坐标字段：兼容回退为 (None, None)
+        let mut legacy = serde_json::to_value(&default).unwrap();
+        legacy.as_object_mut().unwrap().remove("edgeDockFloatX");
+        legacy.as_object_mut().unwrap().remove("edgeDockFloatY");
+        let loaded: AppSettings = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(loaded.edge_dock_float_pos(), None);
+
+        // 合法成对坐标 (0..=1000) 正常往返
+        let mut floating = legacy.clone();
+        floating["edgeDockFloatX"] = serde_json::json!(625);
+        floating["edgeDockFloatY"] = serde_json::json!(1000);
+        let parsed: AppSettings = serde_json::from_value(floating).unwrap();
+        assert_eq!(parsed.edge_dock_float_pos(), Some((625, 1000)));
+
+        // 半残值或越界值：IPC 严格反序列化失败，from_disk 容错回退为 (None, None) 且保留其余设置
+        for (x, y) in [
+            (serde_json::json!(500), serde_json::json!(null)),
+            (serde_json::json!(null), serde_json::json!(500)),
+            (serde_json::json!(1001), serde_json::json!(500)),
+            (serde_json::json!(500), serde_json::json!(1001)),
+            (serde_json::json!(-1), serde_json::json!(500)),
+            (serde_json::json!("bad"), serde_json::json!(500)),
+        ] {
+            let mut bad = legacy.clone();
+            bad["theme"] = serde_json::json!("dark");
+            bad["edgeDockFloatX"] = x;
+            bad["edgeDockFloatY"] = y;
+            assert!(serde_json::from_value::<AppSettings>(bad.clone()).is_err());
+            let recovered = AppSettings::from_disk(&bad.to_string()).unwrap();
+            assert_eq!(recovered.theme, ThemeMode::Dark);
+            assert_eq!(recovered.edge_dock_float_pos(), None);
+        }
     }
 }

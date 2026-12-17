@@ -43,6 +43,7 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
  import { commands } from '/lib/ipc.ts'
  import { useSettingsStore as store } from '/stores/settings.ts'
  let settings={...store.getState().settings,language:'en'}
+ globalThis.changeSettings=patch=>store.getState().applyExternal({...Object.assign(settings,patch)})
  commands.settingsGet=async()=>({...settings})
  commands.settingsSet=async next=>{settings=next;return next}
  ${appInfoMock}
@@ -302,7 +303,71 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
   await page.evaluate(() => globalThis.change({ edgeDockEnabled: true }))
   await handle.waitFor()
 
-  // 亮/暗主题验证设置页桌面悬浮条卡片无报错、无横向溢出
+  // 亮/暗主题 × 3 样式 × 自由悬浮态：检查完整红松鼠/深咖徽标/极简圆球尺寸与可见性、自适应左/右展开方向及右键贴回文案
+  for (const theme of ['light', 'dark']) {
+    for (const edgeDockStyle of ['squirrel', 'tab', 'minimal']) {
+      const patch = {
+        theme,
+        edgeDockStyle,
+        edgeDockEdge: 'right',
+        edgeDockFloatX: 300,
+        edgeDockFloatY: 500,
+      }
+      await page.evaluate((p) => globalThis.change(p), patch)
+      await page.waitForFunction(
+        (p) =>
+          globalThis.document.documentElement.dataset.theme === p.theme &&
+          globalThis.document.querySelector('main')?.dataset.floating === 'true' &&
+          globalThis.document.querySelector('main')?.dataset.edge === 'left' &&
+          globalThis.document.querySelector('.handle')?.dataset.style === p.edgeDockStyle,
+        patch,
+      )
+      const box = await handle.boundingBox()
+      assert.deepEqual([box.width, box.height], edgeDockStyle === 'minimal' ? [36, 36] : [44, 44])
+      const iconBox = await page.locator('.handle i').boundingBox()
+      const expectedIcon = edgeDockStyle === 'squirrel' ? 34 : edgeDockStyle === 'tab' ? 28 : 16
+      assert.deepEqual(
+        [Math.round(iconBox.width), Math.round(iconBox.height)],
+        [expectedIcon, expectedIcon],
+      )
+    }
+  }
+
+  // 自由态：图标偏左（300‰）向右展开（data-edge='left'），偏右（750‰）向左展开（data-edge='right'），右键菜单展示贴回边缘文案
+  await page.evaluate(() =>
+    globalThis.change({
+      theme: 'light',
+      edgeDockStyle: 'squirrel',
+      edgeDockEdge: 'right',
+      edgeDockFloatX: 300,
+      edgeDockFloatY: 500,
+    }),
+  )
+  await handle.click({ button: 'right' })
+  await page.getByRole('menu').waitFor()
+  assert.equal(await page.locator('main').getAttribute('data-edge'), 'left')
+  assert.equal(await page.getByRole('menuitem', { name: 'Snap to right edge' }).count(), 1)
+  await handle.click()
+  await page.getByRole('menu').waitFor({ state: 'hidden' })
+
+  await page.evaluate(() => globalThis.change({ edgeDockFloatX: 750, edgeDockFloatY: 500 }))
+  await handle.hover()
+  await page.getByText('Note 0', { exact: true }).waitFor()
+  assert.equal(await page.locator('main').getAttribute('data-edge'), 'right')
+  assert.ok(
+    await page
+      .locator('section')
+      .evaluate((el) => el.scrollWidth === el.clientWidth && el.scrollHeight === el.clientHeight),
+  )
+  await page.mouse.move(0, 0)
+  await page.locator('.dock-shell').waitFor({ state: 'detached' })
+
+  // 恢复贴边态继续执行既有设置页检查
+  await page.evaluate(() =>
+    globalThis.change({ edgeDockFloatX: null, edgeDockFloatY: null, edgeDockEdge: 'right' }),
+  )
+
+  // 亮/暗主题验证设置页桌面悬浮条卡片无报错、无横向溢出，以及自由悬浮态提示与一键贴回
   await page.setViewportSize({ width: 920, height: 700 })
   await page.emulateMedia({ contrast: 'no-preference', reducedMotion: 'reduce' })
   await page.goto(new URL('/windows/settings/index.html', server.resolvedUrls.local[0]).href)
@@ -315,6 +380,10 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
     const noOverflow = await dockCard.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)
     assert.ok(noOverflow, `edge-dock settings card overflowed in ${theme} theme`)
   }
+  await page.evaluate(() => globalThis.changeSettings({ edgeDockFloatX: 420, edgeDockFloatY: 360 }))
+  await page.getByText('Currently floating freely.', { exact: false }).waitFor()
+  await dockCard.getByRole('radio', { name: 'Right' }).click()
+  await page.getByText('Currently floating freely.', { exact: false }).waitFor({ state: 'hidden' })
 
   assert.deepEqual(errors, [])
 })

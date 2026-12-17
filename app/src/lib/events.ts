@@ -127,15 +127,22 @@ export function onClipBlobArrived(
   })
 }
 
-export function onDockLayout(handler: (anchor: number | null) => void): Promise<UnlistenFn> {
+export interface DockLayoutPayload {
+  anchor: number | null
+  floating: boolean
+  edge: 'left' | 'right'
+}
+
+export function onDockLayout(handler: (payload: DockLayoutPayload) => void): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return Promise.resolve(noopUnlisten)
-  return listen<number | null>('dock_layout', (ev) => {
+  return listen<DockLayoutPayload>('dock_layout', (ev) => {
     handler(ev.payload)
   })
 }
 
 export interface DockDragPayload {
   dragging: boolean
+  floating: boolean
   edge: 'left' | 'right'
 }
 
