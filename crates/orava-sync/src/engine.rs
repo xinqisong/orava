@@ -33,7 +33,7 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const PING_PONG_TIMEOUT: Duration = Duration::from_secs(10);
 const MANUAL_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(45);
 const BLOB_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
-const LIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const HANDSHAKE_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// 单设备独立退避阶梯（秒）：1s → 2s → 4s → 8s → 16s → 32s → 60s → 120s → 300s。
 const BACKOFF_SCHEDULE_SECS: &[u64] = &[1, 2, 4, 8, 16, 32, 60, 120, 300];
 /// 后台 Blob 拉取失败后的有界退避阶梯（秒）：5s → 15s → 45s → 120s（最多重试 4 轮）。
@@ -307,7 +307,6 @@ struct PeerAttempt {
 
 enum LiveExit {
     Normal,
-    IdleClosed,
     Superseded,
     KeepaliveTimeout,
 }
@@ -653,6 +652,10 @@ struct EngineInner {
     store: Store,
     clock: Arc<Mutex<HlcClock>>,
     config: Arc<RwLock<SyncConfig>>,
+    handshake_timeout: RwLock<Duration>,
+    removing: RwLock<BTreeSet<DeviceId>>,
+    membership_lock: tokio::sync::Mutex<()>,
+    background_transport: RwLock<Option<std::sync::Weak<dyn Transport>>>,
     keepalive_timings: RwLock<(Duration, Duration)>,
     blob_retry_backoff: RwLock<Vec<Duration>>,
     sync_switch: watch::Sender<SyncSwitch>,
@@ -697,6 +700,10 @@ impl SyncEngine {
                 store,
                 clock,
                 config: Arc::new(RwLock::new(config)),
+                handshake_timeout: RwLock::new(HANDSHAKE_EXCHANGE_TIMEOUT),
+                removing: RwLock::new(BTreeSet::new()),
+                membership_lock: tokio::sync::Mutex::new(()),
+                background_transport: RwLock::new(None),
                 keepalive_timings: RwLock::new((KEEPALIVE_INTERVAL, PING_PONG_TIMEOUT)),
                 blob_retry_backoff: RwLock::new(
                     BLOB_RETRY_BACKOFF_SECS
@@ -1056,7 +1063,19 @@ impl SyncEngine {
         }
     }
 
+    fn background_transport(&self) -> Option<Arc<dyn Transport>> {
+        self.inner
+            .background_transport
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()?
+            .upgrade()
+    }
+
     fn cancel_peer_sessions(&self, peer: DeviceId) {
+        if let Some(transport) = self.background_transport() {
+            transport.evict_peer_connections(peer);
+        }
         let mut peers = self
             .inner
             .peer_status
@@ -1276,7 +1295,9 @@ impl SyncEngine {
         device: DeviceInfo,
         now_ms: u64,
     ) -> Result<OpEnvelope, SyncError> {
-        let hlc = self.tick_clock(now_ms)?;
+        let _guard = self.inner.membership_lock.lock().await;
+        let hlc = self.membership_tick(device.device_id, now_ms).await?;
+        let peer = device.device_id;
         self.inner
             .store
             .upsert_device(DeviceRecord {
@@ -1301,6 +1322,9 @@ impl SyncEngine {
             signature,
         };
         let env = self.append_and_broadcast_local_op(hlc, op).await?;
+        if let Some(transport) = self.background_transport() {
+            transport.allow_peer_connections(peer);
+        }
         let _ = self.inner.event_tx.send(SyncEvent::DeviceListChanged);
         Ok(env)
     }
@@ -1311,10 +1335,43 @@ impl SyncEngine {
         target: DeviceId,
         now_ms: u64,
     ) -> Result<OpEnvelope, SyncError> {
-        let hlc = self.tick_clock(now_ms)?;
-        self.inner.store.remove_device(target).await?;
-        self.cancel_peer_sessions(target);
+        if target == self.local_id() {
+            return Err(SyncError::Pairing("cannot remove self".into()));
+        }
+        // Finish revocation even if the initiating IPC is cancelled during the flush.
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let _guard = engine.inner.membership_lock.lock().await;
+            engine
+                .inner
+                .removing
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(target);
+            let result = engine.remove_member(target, now_ms).await;
+            engine
+                .inner
+                .removing
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&target);
+            result
+        })
+        .await
+        .map_err(|_| SyncError::Pairing("removal interrupted".into()))?
+    }
 
+    fn removing(&self, peer: DeviceId) -> bool {
+        self.inner
+            .removing
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&peer)
+    }
+
+    async fn remove_member(&self, target: DeviceId, now_ms: u64) -> Result<OpEnvelope, SyncError> {
+        let hlc = self.membership_tick(target, now_ms).await?;
+        let live = self.is_peer_live(target);
         let signature = self.inner.identity.sign_device_removed(target, hlc);
         let op = Op::DeviceRemoved {
             device_id: target,
@@ -1322,6 +1379,13 @@ impl SyncEngine {
             signature,
         };
         let env = self.append_and_broadcast_local_op(hlc, op).await?;
+        if live {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        if self.inner.store.remove_device_at(target, hlc).await? {
+            self.cancel_peer_sessions(target);
+        }
+        self.notify_supervisor();
         let _ = self.inner.event_tx.send(SyncEvent::DeviceListChanged);
         Ok(env)
     }
@@ -1784,7 +1848,7 @@ impl SyncEngine {
                     LiveExit::KeepaliveTimeout => Err(SyncError::Transport(TransportError::Io(
                         "keepalive timeout".to_owned(),
                     ))),
-                    LiveExit::Normal | LiveExit::IdleClosed | LiveExit::Superseded => Ok(()),
+                    LiveExit::Normal | LiveExit::Superseded => Ok(()),
                 }
             })
             .await?
@@ -1812,7 +1876,7 @@ impl SyncEngine {
                 // 无论超时发生在出站还是入站会话，都立刻唤醒独立拨号任务并重置退避
                 self.wake_peer(attempt.peer, true);
             }
-            Ok(LiveExit::Normal | LiveExit::IdleClosed) => {}
+            Ok(LiveExit::Normal) => {}
             Err(err) if !matches!(err, SyncError::UntrustedDevice(_) | SyncError::Paused) => {
                 attempt.exchange(false);
                 attempt.finish(PeerConnectionState::Backoff);
@@ -1835,6 +1899,36 @@ impl SyncEngine {
             attempt.note_receive(when);
         }
         Ok(result)
+    }
+
+    // A send-only peer may have skipped earlier clipboard sequences. Honour a
+    // directly signed revocation without advancing the version vector over gaps.
+    async fn direct_revocation(&self, peer: DeviceId, env: &OpEnvelope) -> Result<bool, SyncError> {
+        if env.origin != peer
+            || !matches!(&env.op, Op::DeviceRemoved { signer, device_id, .. }
+            if *signer == peer && *device_id == self.local_id())
+        {
+            return Ok(false);
+        }
+        self.require_enabled_peer(peer).await?;
+        let next = self
+            .inner
+            .store
+            .version_vector()
+            .await?
+            .get(&peer)
+            .copied()
+            .unwrap_or(0)
+            + 1;
+        if env.seq > next {
+            self.verify_envelope_trust(env).await?;
+            if self.inner.store.remove_device_at(peer, env.hlc).await? {
+                self.cancel_peer_sessions(peer);
+                let _ = self.inner.event_tx.send(SyncEvent::DeviceListChanged);
+                self.notify_supervisor();
+            }
+        }
+        Ok(env.seq == next)
     }
 
     async fn handle_active_session(
@@ -1874,8 +1968,6 @@ impl SyncEngine {
         let mut pending_ping_sent: Option<Instant> = None;
         let ping_deadline = tokio::time::sleep(ping_pong_timeout);
         tokio::pin!(ping_deadline);
-        let idle_deadline = tokio::time::sleep(LIVE_IDLE_TIMEOUT);
-        tokio::pin!(idle_deadline);
 
         loop {
             // 先裁决已到期心跳。其余就绪分支公平竞争，持续收包不能饿死发包或路径更新。
@@ -1901,10 +1993,9 @@ impl SyncEngine {
                     let Some(msg) = incoming? else {
                         return Ok(LiveExit::Normal);
                     };
-                    idle_deadline.as_mut().reset(tokio::time::Instant::now() + LIVE_IDLE_TIMEOUT);
                     match msg {
                         SyncMsg::Push { op } => {
-                            if self.peer_allows_recv(peer).await? {
+                            if self.direct_revocation(peer, &op).await? || self.peer_allows_recv(peer).await? {
                                 if let Err(err) = self.apply_received_clip_or_meta(attempt, op).await {
                                     let _ = err;
                                     self.log_peer_diagnostic(peer, "content_rejected");
@@ -1919,6 +2010,7 @@ impl SyncEngine {
                         SyncMsg::Ops { ops, has_more } => {
                             if !ops.is_empty() && self.peer_allows_recv(peer).await? {
                                 for op in ops {
+                                    if !self.peer_allows_recv(peer).await? { break; }
                                     if let Err(err) = self.apply_received_clip_or_meta(attempt, op).await {
                                         let _ = err;
                                         self.log_peer_diagnostic(peer, "content_rejected");
@@ -1965,10 +2057,6 @@ impl SyncEngine {
                     attempt.path(path.unwrap_or_default());
                     if path.is_none() { path_rx = None; }
                 }
-                _ = &mut idle_deadline => {
-                    self.log_peer_diagnostic(peer, "session_idle_close");
-                    return Ok(LiveExit::IdleClosed);
-                }
                 _ = ping_interval.tick(), if pending_ping_sent.is_none() => {
                     session.send(SyncMsg::Ping).await?;
                     pending_ping_sent = Some(Instant::now());
@@ -1979,9 +2067,9 @@ impl SyncEngine {
                 local = local_rx.recv() => {
                     match local {
                         Ok(op) => {
-                            if self.peer_allows_send(peer).await? {
+                            if matches!(&op.op, Op::DeviceRemoved { device_id, .. } if *device_id == peer)
+                                || self.peer_allows_send(peer).await? {
                                 session.send(SyncMsg::Push { op }).await?;
-                                idle_deadline.as_mut().reset(tokio::time::Instant::now() + LIVE_IDLE_TIMEOUT);
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -2004,6 +2092,11 @@ impl SyncEngine {
         transport: Arc<dyn Transport>,
         transport_permit: SyncPermit,
     ) -> Vec<tokio::task::JoinHandle<()>> {
+        *self
+            .inner
+            .background_transport
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(&transport));
         let accept_engine = self.clone();
         let accept_transport = Arc::clone(&transport);
         let accept_permit = transport_permit.clone();
@@ -2083,6 +2176,7 @@ impl SyncEngine {
                         if dialers.get(&peer).is_some_and(|m| !m.handle.is_finished()) {
                             continue;
                         }
+                        transport.allow_peer_connections(peer);
                         let waker = supervisor_engine.peer_waker(peer);
                         let eng = supervisor_engine.clone();
                         let tr = Arc::clone(&transport);
@@ -2158,7 +2252,38 @@ impl SyncEngine {
         }
     }
 
+    #[doc(hidden)]
+    pub fn set_handshake_timeout(&self, timeout: Duration) {
+        *self
+            .inner
+            .handshake_timeout
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = timeout;
+    }
+
     async fn run_catchup_handshake(
+        &self,
+        session: &mut dyn Session,
+        peer: DeviceId,
+        is_initiator: bool,
+        attempt: &PeerAttempt,
+    ) -> Result<(usize, bool), SyncError> {
+        let timeout = *self
+            .inner
+            .handshake_timeout
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tokio::time::timeout(
+            timeout,
+            self.exchange_handshake(session, peer, is_initiator, attempt),
+        )
+        .await
+        .map_err(|_| {
+            SyncError::Transport(TransportError::Io("catchup handshake timed out".to_owned()))
+        })?
+    }
+
+    async fn exchange_handshake(
         &self,
         session: &mut dyn Session,
         peer: DeviceId,
@@ -2503,10 +2628,6 @@ impl SyncEngine {
     }
 
     async fn verify_envelope_trust(&self, env: &OpEnvelope) -> Result<(), SyncError> {
-        if env.origin == self.local_id() {
-            return Ok(());
-        }
-
         match &env.op {
             Op::DeviceAdded {
                 device,
@@ -2516,7 +2637,9 @@ impl SyncEngine {
                 if !self.is_peer_trusted(*signer).await? {
                     return Err(SyncError::UntrustedDevice(*signer));
                 }
-                if !verify_device_added(*signer, device, env.hlc, signature) {
+                if env.origin != *signer
+                    || !verify_device_added(*signer, device, env.hlc, signature)
+                {
                     return Err(SyncError::InvalidSignature(*signer));
                 }
                 Ok(())
@@ -2529,7 +2652,10 @@ impl SyncEngine {
                 if !self.is_peer_trusted(*signer).await? {
                     return Err(SyncError::UntrustedDevice(*signer));
                 }
-                if !verify_device_removed(*signer, *device_id, env.hlc, signature) {
+                if env.origin != *signer
+                    || (*device_id == self.local_id() && *signer == self.local_id())
+                    || !verify_device_removed(*signer, *device_id, env.hlc, signature)
+                {
                     return Err(SyncError::InvalidSignature(*signer));
                 }
                 Ok(())
@@ -2625,8 +2751,14 @@ impl SyncEngine {
                     manual_direct_addrs: Vec::new(),
                 },
             },
-            Op::DeviceRemoved { device_id, .. } => RemoteOpMutation::DeviceRemoved {
-                device_id: *device_id,
+            Op::DeviceRemoved {
+                device_id, signer, ..
+            } => RemoteOpMutation::DeviceRemoved {
+                device_id: if *device_id == self.local_id() {
+                    *signer
+                } else {
+                    *device_id
+                },
             },
         };
 
@@ -2700,7 +2832,12 @@ impl SyncEngine {
                 }
             }
             AppliedRemoteOp::MetaApplied { won: false, .. } => {}
-            AppliedRemoteOp::DeviceAdded(_) | AppliedRemoteOp::DeviceRemoved(_) => {
+            AppliedRemoteOp::DeviceRemoved(peer) => {
+                self.cancel_peer_sessions(peer);
+                let _ = self.inner.event_tx.send(SyncEvent::DeviceListChanged);
+                self.notify_supervisor();
+            }
+            AppliedRemoteOp::DeviceAdded(_) => {
                 let _ = self.inner.event_tx.send(SyncEvent::DeviceListChanged);
                 self.notify_supervisor();
             }
@@ -2846,6 +2983,9 @@ impl SyncEngine {
     }
 
     async fn require_enabled_peer(&self, peer: DeviceId) -> Result<(), SyncError> {
+        if self.removing(peer) {
+            return Err(SyncError::Paused);
+        }
         match self.inner.store.get_device(peer).await? {
             Some(dev) if dev.trusted && dev.sync_mode == SyncMode::Off => Err(SyncError::Paused),
             Some(dev) if dev.trusted => Ok(()),
@@ -2854,6 +2994,9 @@ impl SyncEngine {
     }
 
     async fn is_peer_trusted(&self, peer: DeviceId) -> Result<bool, SyncError> {
+        if self.removing(peer) {
+            return Ok(false);
+        }
         if peer == self.local_id() {
             return Ok(true);
         }
@@ -2875,6 +3018,9 @@ impl SyncEngine {
     }
 
     async fn peer_allows_send(&self, peer: DeviceId) -> Result<bool, SyncError> {
+        if self.removing(peer) {
+            return Ok(false);
+        }
         Ok(self
             .inner
             .store
@@ -2884,6 +3030,9 @@ impl SyncEngine {
     }
 
     async fn peer_allows_recv(&self, peer: DeviceId) -> Result<bool, SyncError> {
+        if self.removing(peer) {
+            return Ok(false);
+        }
         Ok(self
             .inner
             .store
@@ -2892,12 +3041,24 @@ impl SyncEngine {
             .is_some_and(|d| d.trusted && d.sync_mode.allows_recv()))
     }
 
-    fn tick_clock(&self, now_ms: u64) -> Result<Hlc, SyncError> {
+    async fn membership_tick(&self, peer: DeviceId, now_ms: u64) -> Result<Hlc, SyncError> {
+        let previous = self
+            .inner
+            .store
+            .get_device(peer)
+            .await?
+            .and_then(|d| d.added_hlc)
+            .unwrap_or(Hlc::ZERO);
         let mut clock = self
             .inner
             .clock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if previous > clock.last() {
+            return clock
+                .observe(previous, now_ms.max(previous.physical_ms()))
+                .map_err(|e| SyncError::Clock(e.to_string()));
+        }
         clock
             .tick(now_ms)
             .map_err(|e| SyncError::Clock(e.to_string()))
@@ -2913,7 +3074,7 @@ async fn run_peer_dialer(
 ) {
     enum DialOutcome {
         Cancelled,
-        CleanExit { idle_closed: bool },
+        CleanExit,
         KeepaliveTimeout,
         Failed { reached_live: bool },
     }
@@ -2980,9 +3141,7 @@ async fn run_peer_dialer(
                     .run(engine.run_live_attempt(session, Arc::clone(&transport), true, &attempt))
                     .await
                 {
-                    Ok(Ok(LiveExit::Normal)) => DialOutcome::CleanExit { idle_closed: false },
-                    Ok(Ok(LiveExit::IdleClosed)) => DialOutcome::CleanExit { idle_closed: true },
-                    Ok(Ok(LiveExit::Superseded)) => DialOutcome::CleanExit { idle_closed: false },
+                    Ok(Ok(LiveExit::Normal | LiveExit::Superseded)) => DialOutcome::CleanExit,
                     Ok(Ok(LiveExit::KeepaliveTimeout)) => DialOutcome::KeepaliveTimeout,
                     Ok(Err(err)) => {
                         let _ = err;
@@ -3016,11 +3175,11 @@ async fn run_peer_dialer(
                 set_retry(None);
                 continue;
             }
-            DialOutcome::CleanExit { idle_closed } => {
+            DialOutcome::CleanExit => {
                 backoff_idx = 0;
                 set_retry(None);
                 let before_wait = *wake_rx.borrow_and_update();
-                if engine.is_peer_live(peer) || idle_closed {
+                if engine.is_peer_live(peer) {
                     tokio::select! {
                         biased;
                         _ = permit.cancelled() => break,

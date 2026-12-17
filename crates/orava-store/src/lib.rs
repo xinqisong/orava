@@ -186,7 +186,8 @@ enum WriteCmd {
     },
     RemoveDevice {
         id: DeviceId,
-        reply: oneshot::Sender<Result<(), StoreError>>,
+        hlc: Option<Hlc>,
+        reply: oneshot::Sender<Result<bool, StoreError>>,
     },
     TouchDeviceSeen {
         id: DeviceId,
@@ -695,9 +696,23 @@ impl Store {
     }
 
     /// 撤销某台设备的信任并关闭其同步。
+    pub async fn remove_device_at(&self, id: DeviceId, hlc: Hlc) -> Result<bool, StoreError> {
+        self.send_write(|reply| WriteCmd::RemoveDevice {
+            id,
+            hlc: Some(hlc),
+            reply,
+        })
+        .await
+    }
+
     pub async fn remove_device(&self, id: DeviceId) -> Result<(), StoreError> {
-        self.send_write(|reply| WriteCmd::RemoveDevice { id, reply })
-            .await
+        self.send_write(|reply| WriteCmd::RemoveDevice {
+            id,
+            hlc: None,
+            reply,
+        })
+        .await
+        .map(|_| ())
     }
 
     /// 更新设备最近在线时间。
@@ -845,8 +860,8 @@ fn run_writer_loop(mut conn: Connection, blobs_dir: PathBuf, rx: mpsc::Receiver<
             WriteCmd::SetDeviceSyncMode { id, mode, reply } => {
                 let _ = reply.send(sync::exec_set_device_sync_mode(&conn, id, mode));
             }
-            WriteCmd::RemoveDevice { id, reply } => {
-                let _ = reply.send(sync::exec_remove_device(&conn, id));
+            WriteCmd::RemoveDevice { id, hlc, reply } => {
+                let _ = reply.send(sync::exec_remove_device(&conn, id, hlc));
             }
             WriteCmd::TouchDeviceSeen { id, now_ms, reply } => {
                 let _ = reply.send(sync::exec_touch_device_seen(&conn, id, now_ms));

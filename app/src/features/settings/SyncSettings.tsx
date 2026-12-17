@@ -66,6 +66,17 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
+const PAIR_ERRORS = new Set([
+  'pairRelayDisabled',
+  'pairTimeout',
+  'pairExpired',
+  'pairInvalidated',
+  'pairVerification',
+  'pairMalformed',
+  'pairSelf',
+  'pairFailed',
+])
+
 function useSaveFocus(saving: boolean) {
   const restore = useRef<(() => void) | null>(null)
   useLayoutEffect(() => {
@@ -226,6 +237,7 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
   const [status, setStatus] = useState<SyncStatusDto_Serialize | null>(null)
   const [manualResult, setManualResult] = useState<SyncNowDto | null>(null)
   const [inviteToken, setInviteToken] = useState<string | null>(null)
+  const [pairError, setPairError] = useState<string | null>(null)
   const [joinToken, setJoinToken] = useState('')
   const [operation, setOperation] = useState<
     'invite' | 'pair' | 'sync' | 'mode' | 'remove' | 'reconnect' | null
@@ -532,6 +544,7 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
     if (!trimmed) {
       return
     }
+    setPairError(null)
     setOperation('pair')
     setManualResult(null)
     onFeedback(null)
@@ -543,7 +556,8 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
         return refreshStatus()
       })
       .catch((err: unknown) => {
-        onFeedback({ kind: 'err', text: errorMessage(err) })
+        const code = errorMessage(err)
+        setPairError(PAIR_ERRORS.has(code) ? code : 'pairFailed')
       })
       .finally(() => {
         setOperation(null)
@@ -792,7 +806,6 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
                     </span>
                   ) : null}
                 </p>
-                <p className="settings-note">{t('settings.sync.relayPolicyDesc')}</p>
               </div>
               <GlassTabs
                 label={t('settings.sync.relayPolicy')}
@@ -806,6 +819,9 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
               />
             </div>
 
+            <p className="settings-note" aria-live="polite">
+              {t(RELAY_MODE_LABEL[relayModeDraft] + 'Desc')}
+            </p>
             {relayModeDraft === 'custom' ? (
               <div className="settings-sync-stack">
                 <div className="settings-sync-inline">
@@ -1095,6 +1111,7 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
             autoComplete="off"
             value={joinToken}
             onChange={(e) => {
+              setPairError(null)
               setJoinToken(e.target.value)
             }}
             onKeyDown={(e) => {
@@ -1118,6 +1135,11 @@ export function SyncSettings({ onApplySettings, onFeedback }: SyncSettingsProps)
             {operation === 'pair' ? t('settings.sync.pairing') : t('settings.sync.pairAction')}
           </GlassButton>
         </div>
+        {pairError ? (
+          <p role="alert" className="settings-feedback settings-error" data-glass-skip="">
+            {t('settings.sync.' + pairError)}
+          </p>
+        ) : null}
       </GlassCard>
 
       <GlassCard surface="group" className="settings-surface settings-block">

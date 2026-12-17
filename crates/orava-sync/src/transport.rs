@@ -35,6 +35,8 @@ pub trait Session: Send {
 
 /// 同步传输层抽象（由 `orava-net` 的 `iroh` 与测试用的 `MemoryTransport` 实现）。
 pub trait Transport: Send + Sync {
+    fn evict_peer_connections(&self, _peer: DeviceId) {}
+    fn allow_peer_connections(&self, _peer: DeviceId) {}
     fn local_id(&self) -> DeviceId;
     fn connect(&self, peer: DeviceId) -> BoxFuture<'_, Result<Box<dyn Session>, TransportError>>;
     fn accept(&self) -> BoxFuture<'_, Result<Box<dyn Session>, TransportError>>;

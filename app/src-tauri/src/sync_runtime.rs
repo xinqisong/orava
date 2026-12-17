@@ -383,9 +383,11 @@ impl SyncRuntime {
     pub fn refresh_peer_addrs(&self, device: &DeviceRecord) {
         if let Some(transport) = self.current_transport() {
             if active_peer(device, self.engine.local_id()) {
+                transport.allow_peer_connections(device.device_id);
                 set_known_addrs(&transport, device);
                 self.engine.reconnect_peer(device.device_id);
             } else {
+                transport.evict_peer_connections(device.device_id);
                 transport.set_peer_known_addrs(device.device_id, &[], None);
             }
         }

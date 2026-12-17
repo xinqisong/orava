@@ -69,6 +69,7 @@ pub struct DeviceRecord {
     pub trusted: bool,
     pub sync_mode: SyncMode,
     pub added_by: Option<DeviceId>,
+    /// Latest membership change (including removal), stored under the original column name.
     pub added_hlc: Option<Hlc>,
     pub last_seen_ms: Option<u64>,
     #[serde(default)]
@@ -411,16 +412,17 @@ pub(crate) fn exec_apply_remote_op(
                 won,
             }
         }
-        RemoteOpMutation::DeviceAdded { device } => {
+        RemoteOpMutation::DeviceAdded { mut device } => {
+            device.added_hlc = Some(hlc);
             upsert_device_in_tx(&tx, &device, DeviceWrite::Remote)?;
             AppliedRemoteOp::DeviceAdded(device.device_id)
         }
         RemoteOpMutation::DeviceRemoved { device_id } => {
-            tx.execute(
-                "UPDATE devices SET trusted = 0, sync_mode = 'off' WHERE device_id = ?1",
-                params![device_id.as_bytes().as_slice()],
-            )?;
-            AppliedRemoteOp::DeviceRemoved(device_id)
+            if remove_membership(&tx, device_id, hlc)? {
+                AppliedRemoteOp::DeviceRemoved(device_id)
+            } else {
+                AppliedRemoteOp::AlreadyApplied
+            }
         }
     };
 
@@ -533,10 +535,15 @@ fn upsert_device_in_tx(
            name = excluded.name,
            platform = excluded.platform,
            trusted = excluded.trusted,
-           sync_mode = COALESCE(?12, devices.sync_mode),
+           sync_mode = CASE
+             WHEN devices.added_hlc = excluded.added_hlc THEN devices.sync_mode
+             WHEN devices.trusted = 0 THEN excluded.sync_mode
+             ELSE COALESCE(?12, devices.sync_mode) END,
            added_by = COALESCE(excluded.added_by, devices.added_by),
            added_hlc = COALESCE(excluded.added_hlc, devices.added_hlc),
-           last_seen = COALESCE(excluded.last_seen, devices.last_seen)",
+           last_seen = COALESCE(excluded.last_seen, devices.last_seen)
+         WHERE devices.added_hlc IS NULL OR excluded.added_hlc > devices.added_hlc
+            OR (excluded.added_hlc = devices.added_hlc AND devices.trusted = excluded.trusted)",
         params![
             device.device_id.as_bytes().as_slice(),
             device.name,
@@ -614,12 +621,30 @@ pub(crate) fn exec_set_device_sync_mode(
     Ok(())
 }
 
-pub(crate) fn exec_remove_device(conn: &Connection, id: DeviceId) -> Result<(), StoreError> {
-    conn.execute(
+// Keep a tombstone even when a third device forwards removal before addition.
+// Equal timestamps resolve in favour of removal, independent of arrival order.
+fn remove_membership(conn: &Connection, id: DeviceId, hlc: Hlc) -> Result<bool, StoreError> {
+    Ok(conn.execute(
+        "INSERT INTO devices (device_id, name, platform, trusted, sync_mode, added_hlc)
+         VALUES (?1, '', '', 0, 'off', ?2)
+         ON CONFLICT(device_id) DO UPDATE SET trusted = 0, sync_mode = 'off', added_hlc = ?2
+         WHERE devices.added_hlc IS NULL OR devices.added_hlc <= ?2",
+        params![id.as_bytes().as_slice(), hlc.to_i64()],
+    )? > 0)
+}
+
+pub(crate) fn exec_remove_device(
+    conn: &Connection,
+    id: DeviceId,
+    hlc: Option<Hlc>,
+) -> Result<bool, StoreError> {
+    if let Some(hlc) = hlc {
+        return remove_membership(conn, id, hlc);
+    }
+    Ok(conn.execute(
         "UPDATE devices SET trusted = 0, sync_mode = 'off' WHERE device_id = ?1",
         params![id.as_bytes().as_slice()],
-    )?;
-    Ok(())
+    )? > 0)
 }
 
 pub(crate) fn exec_touch_device_seen(

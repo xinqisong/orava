@@ -1799,6 +1799,151 @@ mod live_regressions {
     }
 
     #[tokio::test]
+    async fn re_pair_advances_past_persisted_removal_after_clock_rollback() {
+        let (a, b) = paired().await;
+        let peer = b.engine.local_id();
+        let ahead = orava_core::Hlc::new(8_000_000_000_000, 42).unwrap();
+        assert!(
+            a.engine
+                .store()
+                .remove_device_at(peer, ahead)
+                .await
+                .unwrap()
+        );
+        let add = a
+            .engine
+            .record_device_added(b.engine.local_device_info(), 100)
+            .await
+            .unwrap();
+        let device = a.engine.store().get_device(peer).await.unwrap().unwrap();
+        assert!(add.hlc > ahead);
+        assert_eq!(device.added_hlc, Some(add.hlc));
+        assert!(device.trusted);
+        assert_eq!(device.sync_mode, SyncMode::Both);
+    }
+
+    #[tokio::test]
+    async fn stalled_final_ack_leaves_catching_up() {
+        use orava_sync::{PeerConnectionState, TransportError};
+        let (a, b) = paired().await;
+        a.engine.set_handshake_timeout(Duration::from_millis(400));
+        let (mut wire, task) = incoming(&a, &b).await;
+        handshake(&mut *wire, &b).await;
+        let peer = b.engine.local_id();
+        assert_eq!(
+            a.engine.peer_states()[&peer],
+            PeerConnectionState::CatchingUp
+        );
+        let result = timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(result, Err(SyncError::Transport(TransportError::Io(s))) if s == "catchup handshake timed out")
+        );
+        assert_eq!(a.engine.peer_states()[&peer], PeerConnectionState::Backoff);
+    }
+
+    #[tokio::test]
+    async fn removal_and_repair_survive_history_online_and_offline() {
+        use orava_sync::PeerConnectionState;
+        for (online, send_only) in [(false, false), (true, false), (true, true)] {
+            let net = MemoryNetwork::new();
+            let a = TestNode::new("a", &net, SyncConfig::default());
+            let b = TestNode::new("b", &net, SyncConfig::default());
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            pair_bidirectional(&a, &b, now).await;
+            let aid = a.engine.local_id();
+            let bid = b.engine.local_id();
+            let mut tasks = Vec::new();
+            if send_only {
+                sync_pair(&a, &b).await;
+                b.engine
+                    .store()
+                    .set_device_sync_mode(aid, SyncMode::Send)
+                    .await
+                    .unwrap();
+                a.copy_text("skipped before removal", now + 500).await;
+            }
+            if online {
+                let (session, task) = incoming(&a, &b).await;
+                tasks.push(task);
+                let engine = b.engine.clone();
+                let tr = b.transport.clone();
+                tasks.push(tokio::spawn(async move {
+                    engine.handle_session(session, tr, true).await
+                }));
+                timeout(Duration::from_secs(3), async {
+                    while a.engine.peer_states().get(&bid) != Some(&PeerConnectionState::Live)
+                        || b.engine.peer_states().get(&aid) != Some(&PeerConnectionState::Live)
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            let removal = a
+                .engine
+                .record_device_removed(bid, now + 10000)
+                .await
+                .unwrap();
+            for task in tasks {
+                let _ = timeout(Duration::from_secs(2), task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            assert!(!qa_has_text(&b, "skipped before removal").await);
+            let peer = b.engine.store().get_device(aid).await.unwrap().unwrap();
+            assert_eq!(peer.trusted, !online);
+            if online {
+                assert_eq!(peer.sync_mode, SyncMode::Off);
+                assert_eq!(peer.added_hlc, Some(removal.hlc));
+                assert!(
+                    b.engine
+                        .store()
+                        .get_device(bid)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .trusted
+                );
+            } else {
+                assert!(
+                    !b.engine
+                        .store()
+                        .version_vector()
+                        .await
+                        .unwrap()
+                        .contains_key(&aid)
+                );
+            }
+            pair_bidirectional(&a, &b, now + 20000).await;
+            sync_pair(&a, &b).await;
+            for (node, other) in [(&a, bid), (&b, aid)] {
+                for id in [node.engine.local_id(), other] {
+                    let device = node.engine.store().get_device(id).await.unwrap().unwrap();
+                    assert!(device.trusted);
+                    assert_eq!(device.sync_mode, SyncMode::Both);
+                }
+            }
+            assert_eq!(
+                a.engine.store().version_vector().await.unwrap(),
+                b.engine.store().version_vector().await.unwrap()
+            );
+            a.copy_text("a after repair", now + 30000).await;
+            b.copy_text("b after repair", now + 31000).await;
+            sync_pair(&a, &b).await;
+            assert!(qa_has_text(&a, "b after repair").await);
+            assert!(qa_has_text(&b, "a after repair").await);
+        }
+    }
+
+    #[tokio::test]
     async fn regression_off_rejects_inbound_before_hello() {
         let (a, b) = paired().await;
         a.engine

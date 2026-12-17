@@ -219,6 +219,16 @@ pub enum NetError {
     InvalidPeerId(String),
     #[error("pairing failed: {0}")]
     Pairing(String),
+    #[error("direct connection failed while relay is disabled")]
+    PairRelayDisabled,
+    #[error("pairing timed out")]
+    PairTimeout,
+    #[error("invite expired")]
+    PairExpired,
+    #[error("invite unavailable")]
+    PairInvalidated,
+    #[error("pairing verification failed")]
+    PairVerification,
     #[error("invalid relay URL")]
     InvalidRelayUrl,
     #[error("relay did not come online within four seconds")]
@@ -250,7 +260,15 @@ pub struct PairingResult {
     pub inviter_addr: EndpointAddr,
 }
 
+#[derive(Default)]
+struct BlobSlot {
+    dial: Arc<tokio::sync::Mutex<()>>,
+    connection: Option<Connection>,
+}
+
 struct PendingInvite {
+    failures: u8,
+    claim: Arc<tokio::sync::Mutex<()>>,
     invite: PairingInvite,
     inviter_info: DeviceInfo,
     group_key: GroupKey,
@@ -259,6 +277,8 @@ struct PendingInvite {
 
 /// 基于 `iroh` 1.7 的 P2P QUIC 传输层实现。
 pub struct IrohTransport {
+    // None blocks redial after revocation until the engine explicitly restores trust.
+    blobs: Mutex<BTreeMap<DeviceId, Option<BlobSlot>>>,
     endpoint: Endpoint,
     permit: Option<orava_sync::SyncPermit>,
     local_id: DeviceId,
@@ -501,6 +521,7 @@ impl IrohTransport {
         }));
 
         Ok(Arc::new(Self {
+            blobs: Mutex::default(),
             endpoint,
             permit,
             local_id,
@@ -560,6 +581,18 @@ impl IrohTransport {
         if let Some(url) = relay_url.and_then(|url| validate_relay_url(url).ok()) {
             addr = addr.with_relay_url(url);
         }
+        if self.peer_addrs.filter(addr.clone()).addrs.is_empty() {
+            let mut slots = self
+                .blobs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(Some(slot)) = slots.get_mut(&peer) {
+                if let Some(conn) = slot.connection.take() {
+                    conn.close(0_u32.into(), b"addresses_cleared");
+                }
+                slots.remove(&peer);
+            }
+        }
         self.peer_addrs.update(addr, false);
     }
 
@@ -598,6 +631,8 @@ impl IrohTransport {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *slot = Some(PendingInvite {
+            failures: 0,
+            claim: Arc::default(),
             invite: invite.clone(),
             inviter_info: local_info,
             group_key,
@@ -615,7 +650,14 @@ impl IrohTransport {
         guarded(
             &self.permit,
             NetError::Pairing("transport configuration changed".to_owned()),
-            self.pair_with_invite_inner(invite, local_info),
+            async {
+                tokio::time::timeout(
+                    Duration::from_secs(20),
+                    self.pair_with_invite_inner(invite, local_info),
+                )
+                .await
+                .map_err(|_| NetError::PairTimeout)?
+            },
         )
         .await
     }
@@ -625,14 +667,39 @@ impl IrohTransport {
         invite: &PairingInvite,
         local_info: DeviceInfo,
     ) -> Result<PairingResult, NetError> {
+        if invite.is_expired(current_unix_ms()) {
+            return Err(NetError::PairExpired);
+        }
         let inviter_addr = self.peer_addrs.filter(invite_to_endpoint_addr(invite)?);
-        self.remember_peer_addr(inviter_addr.clone());
+        let direct_only = !self.peer_addrs.allow_relay;
+        if direct_only
+            && inviter_addr.addrs.is_empty()
+            && self
+                .resolve_peer_addr(invite.node_id)
+                .is_ok_and(|a| a.addrs.is_empty())
+        {
+            return Err(NetError::PairRelayDisabled);
+        }
 
-        let conn = self
-            .endpoint
-            .connect(inviter_addr.clone(), PAIR_ALPN)
-            .await
-            .map_err(|e| NetError::Pairing(format!("connect failed: {e}")))?;
+        let conn = tokio::time::timeout(
+            Duration::from_secs(18),
+            self.endpoint.connect(inviter_addr.clone(), PAIR_ALPN),
+        )
+        .await
+        .map_err(|_| {
+            if direct_only {
+                NetError::PairRelayDisabled
+            } else {
+                NetError::PairTimeout
+            }
+        })?
+        .map_err(|_| {
+            if direct_only {
+                NetError::PairRelayDisabled
+            } else {
+                NetError::Pairing("connection failed".into())
+            }
+        })?;
 
         let (mut send, mut recv) = conn
             .open_bi()
@@ -670,12 +737,23 @@ impl IrohTransport {
         let _ = send.finish();
 
         match reply {
-            Some(PairWireMsg::Accepted { inviter, group_key }) => Ok(PairingResult {
-                inviter,
-                group_key: GroupKey::from_bytes(group_key),
-                inviter_addr,
+            Some(PairWireMsg::Accepted { inviter, group_key }) => {
+                if inviter.device_id != invite.node_id {
+                    return Err(NetError::PairVerification);
+                }
+                self.remember_peer_addr(inviter_addr.clone());
+                Ok(PairingResult {
+                    inviter,
+                    group_key: GroupKey::from_bytes(group_key),
+                    inviter_addr,
+                })
+            }
+            Some(PairWireMsg::Rejected { reason }) => Err(match reason.as_str() {
+                "no active pairing invite" => NetError::PairInvalidated,
+                "pairing invite expired" => NetError::PairExpired,
+                "peer identity mismatch" | "invalid pairing secret" => NetError::PairVerification,
+                _ => NetError::Pairing("pairing rejected".into()),
             }),
-            Some(PairWireMsg::Rejected { reason }) => Err(NetError::Pairing(reason)),
             _ => Err(NetError::Pairing(
                 "unexpected pairing response from inviter".to_owned(),
             )),
@@ -835,6 +913,56 @@ async fn guarded<T, E>(
 }
 
 impl IrohTransport {
+    async fn open_blob_stream(
+        &self,
+        peer: DeviceId,
+    ) -> Result<(SendStream, RecvStream), TransportError> {
+        let slots = || {
+            self.blobs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let dial = slots()
+            .entry(peer)
+            .or_insert_with(|| Some(BlobSlot::default()))
+            .as_ref()
+            .ok_or(TransportError::Closed)?
+            .dial
+            .clone();
+        // Serialize connection setup only. Eviction can still close an in-flight stream.
+        let _guard = dial.lock().await;
+        let current = |slot: &&mut BlobSlot| Arc::ptr_eq(&slot.dial, &dial);
+        let cached = slots()
+            .get_mut(&peer)
+            .and_then(Option::as_mut)
+            .filter(current)
+            .ok_or(TransportError::Closed)?
+            .connection
+            .clone();
+        if let Some(conn) = cached
+            && conn.close_reason().is_none()
+            && let Ok(stream) = conn.open_bi().await
+        {
+            return Ok(stream);
+        }
+        let conn = self
+            .endpoint
+            .connect(self.resolve_peer_addr(peer)?, BLOB_ALPN)
+            .await
+            .map_err(|_| TransportError::Unreachable(peer))?;
+        {
+            let mut map = slots();
+            let Some(slot) = map.get_mut(&peer).and_then(Option::as_mut).filter(current) else {
+                conn.close(0_u32.into(), b"peer_revoked");
+                return Err(TransportError::Closed);
+            };
+            slot.connection = Some(conn.clone());
+        }
+        conn.open_bi()
+            .await
+            .map_err(|e| TransportError::Io(e.to_string()))
+    }
+
     /// Dedicated one-byte echo, never falls back to sync on an older endpoint.
     pub async fn probe_path(&self, peer: DeviceId) -> PathProbeResult {
         tokio::time::timeout(
@@ -893,6 +1021,30 @@ fn path_probe_unsupported(error: &ConnectError) -> bool {
 }
 
 impl Transport for IrohTransport {
+    fn evict_peer_connections(&self, peer: DeviceId) {
+        let mut slots = self
+            .blobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(Some(BlobSlot {
+            connection: Some(conn),
+            ..
+        })) = slots.insert(peer, None)
+        {
+            conn.close(0_u32.into(), b"peer_revoked");
+        }
+    }
+
+    fn allow_peer_connections(&self, peer: DeviceId) {
+        let mut slots = self
+            .blobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(slots.get(&peer), Some(None)) {
+            slots.remove(&peer);
+        }
+    }
+
     fn local_id(&self) -> DeviceId {
         self.local_id
     }
@@ -937,17 +1089,7 @@ impl Transport for IrohTransport {
         hash: ContentHash,
     ) -> BoxFuture<'_, Result<Vec<u8>, TransportError>> {
         Box::pin(guarded(&self.permit, TransportError::Closed, async move {
-            let addr = self.resolve_peer_addr(peer)?;
-            let conn = self
-                .endpoint
-                .connect(addr, BLOB_ALPN)
-                .await
-                .map_err(|_| TransportError::Unreachable(peer))?;
-            let (mut send, mut recv) = conn
-                .open_bi()
-                .await
-                .map_err(|e| TransportError::Io(e.to_string()))?;
-
+            let (mut send, mut recv) = self.open_blob_stream(peer).await?;
             send.write_all(hash.as_bytes())
                 .await
                 .map_err(|e| TransportError::Io(e.to_string()))?;
@@ -970,7 +1112,6 @@ impl Transport for IrohTransport {
                     "blob blake3 mismatch: expected {hash}, got {actual}"
                 )));
             }
-            conn.close(0_u32.into(), b"blob_received");
             Ok(bytes)
         }))
     }
@@ -987,6 +1128,7 @@ struct IrohSession {
 
 impl Drop for IrohSession {
     fn drop(&mut self) {
+        self._conn.close(0_u32.into(), b"session_closed");
         if let Some(task) = &self.path_task {
             task.abort();
         }
@@ -1164,9 +1306,21 @@ async fn answer_path_probe(conn: Connection, peer: DeviceId, authorize: ProbeAut
 }
 
 async fn handle_inbound_blob(conn: Connection, peer_id: DeviceId, blob_reader: BlobReaderFn) {
-    let Ok((mut send, mut recv)) = conn.accept_bi().await else {
-        return;
-    };
+    while let Ok((send, recv)) = conn.accept_bi().await {
+        let _ = tokio::time::timeout(
+            BLOB_FLUSH_TIMEOUT,
+            serve_blob_stream(send, recv, peer_id, &blob_reader),
+        )
+        .await;
+    }
+}
+
+async fn serve_blob_stream(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    peer_id: DeviceId,
+    blob_reader: &BlobReaderFn,
+) {
     let mut hash_buf = [0u8; 32];
     if recv.read_exact(&mut hash_buf).await.is_err() {
         return;
@@ -1211,6 +1365,18 @@ async fn finish_and_flush_within(
     }
 }
 
+async fn reject_pairing(send: &mut SendStream, reason: &str) {
+    let _ = write_frame(
+        send,
+        &PairWireMsg::Rejected {
+            reason: reason.to_owned(),
+        },
+        MAX_CONTROL_FRAME_BYTES,
+    )
+    .await;
+    finish_and_flush(send).await;
+}
+
 async fn handle_inbound_pairing(
     conn: Connection,
     peer_id: DeviceId,
@@ -1245,87 +1411,65 @@ async fn handle_inbound_pairing(
         return;
     };
 
-    // 校验 QUIC 认证公钥与声称的 joiner.device_id 完全一致，防止冒充
-    if joiner.device_id != peer_id {
-        let _ = write_frame(
-            &mut send,
-            &PairWireMsg::Rejected {
-                reason: "peer identity mismatch".to_owned(),
-            },
-            MAX_CONTROL_FRAME_BYTES,
-        )
-        .await;
-        finish_and_flush(&mut send).await;
-        return;
-    }
-
-    let pending = {
+    // Claim under the slot lock. Dropping the guard on failure or cancellation
+    // releases the invite without disturbing an invite issued in the meantime.
+    let claim = (|| {
         let mut slot = pending_invite
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        slot.take()
+        let pending = slot.as_mut().ok_or("no active pairing invite")?;
+        if pending.invite.is_expired(current_unix_ms()) {
+            *slot = None;
+            return Err("pairing invite expired");
+        }
+        let guard = pending
+            .claim
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| "no active pairing invite")?;
+        if joiner.device_id != peer_id
+            || !verify_pairing_mac(&pending.invite.secret, &nonce, peer_id, &mac)
+        {
+            pending.failures += 1;
+            if pending.failures >= 5 {
+                *slot = None;
+            }
+            return Err("invalid pairing secret");
+        }
+        Ok((
+            guard,
+            pending.claim.clone(),
+            pending.on_paired.clone(),
+            pending.inviter_info.clone(),
+            pending.group_key.clone(),
+        ))
+    })();
+    let (_guard, token, on_paired, inviter, group_key) = match claim {
+        Ok(value) => value,
+        Err(reason) => {
+            reject_pairing(&mut send, reason).await;
+            return;
+        }
     };
-
-    let Some(pending) = pending else {
-        let _ = write_frame(
-            &mut send,
-            &PairWireMsg::Rejected {
-                reason: "no active pairing invite".to_owned(),
-            },
-            MAX_CONTROL_FRAME_BYTES,
-        )
-        .await;
-        finish_and_flush(&mut send).await;
-        return;
-    };
-
-    let now_ms = current_unix_ms();
-    if pending.invite.is_expired(now_ms) {
-        let _ = write_frame(
-            &mut send,
-            &PairWireMsg::Rejected {
-                reason: "pairing invite expired".to_owned(),
-            },
-            MAX_CONTROL_FRAME_BYTES,
-        )
-        .await;
-        finish_and_flush(&mut send).await;
+    if on_paired(joiner).await.is_err() {
+        reject_pairing(&mut send, "failed to persist paired device").await;
         return;
     }
-
-    if !verify_pairing_mac(&pending.invite.secret, &nonce, peer_id, &mac) {
-        let _ = write_frame(
-            &mut send,
-            &PairWireMsg::Rejected {
-                reason: "invalid pairing secret".to_owned(),
-            },
-            MAX_CONTROL_FRAME_BYTES,
-        )
-        .await;
-        finish_and_flush(&mut send).await;
-        return;
+    {
+        let mut slot = pending_invite
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.as_ref().is_some_and(|p| Arc::ptr_eq(&token, &p.claim)) {
+            *slot = None;
+        }
     }
-
-    if let Err(err) = (pending.on_paired)(joiner).await {
-        let _ = write_frame(
-            &mut send,
-            &PairWireMsg::Rejected {
-                reason: format!("failed to persist paired device: {err}"),
-            },
-            MAX_CONTROL_FRAME_BYTES,
-        )
-        .await;
-        finish_and_flush(&mut send).await;
-        return;
-    }
-
     peer_addrs.update(EndpointAddr::new(conn.remote_id()), true);
 
     let _ = write_frame(
         &mut send,
         &PairWireMsg::Accepted {
-            inviter: pending.inviter_info,
-            group_key: *pending.group_key.as_bytes(),
+            inviter,
+            group_key: *group_key.as_bytes(),
         },
         MAX_CONTROL_FRAME_BYTES,
     )
@@ -1357,3 +1501,6 @@ fn current_unix_ms() -> u64 {
         .and_then(|d| u64::try_from(d.as_millis()).ok())
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+mod loopback_tests;

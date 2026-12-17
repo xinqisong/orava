@@ -663,3 +663,53 @@ async fn clip_ids_by_blob_hash_and_missing_blobs_for_clip_track_presence_and_del
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn membership_tombstone_wins_equal_or_older_add_and_yields_to_repair() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let device = device_with_endpoints();
+    let id = device.device_id;
+    let signer = device.added_by.unwrap();
+    let removed = Hlc::new(2000, 0).unwrap();
+    store
+        .apply_remote_op(
+            signer,
+            1,
+            removed,
+            vec![1],
+            RemoteOpMutation::DeviceRemoved { device_id: id },
+        )
+        .await
+        .unwrap();
+    for (seq, time) in [(2, 1000), (3, 2000), (4, 3000)] {
+        store
+            .apply_remote_op(
+                signer,
+                seq,
+                Hlc::new(time, 0).unwrap(),
+                vec![2],
+                RemoteOpMutation::DeviceAdded {
+                    device: device.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        let current = store.get_device(id).await.unwrap().unwrap();
+        assert_eq!(current.trusted, time > 2000);
+        assert_eq!(
+            current.sync_mode,
+            if time > 2000 {
+                SyncMode::Both
+            } else {
+                SyncMode::Off
+            }
+        );
+        assert_eq!(
+            current.added_hlc,
+            Some(Hlc::new(time.max(2000), 0).unwrap())
+        );
+    }
+    assert!(!store.remove_device_at(id, removed).await.unwrap());
+    assert!(store.get_device(id).await.unwrap().unwrap().trusted);
+}

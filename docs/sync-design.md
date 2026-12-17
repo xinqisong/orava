@@ -63,7 +63,7 @@ CREATE TABLE devices (
   name        TEXT, platform TEXT,
   trusted     INTEGER NOT NULL,        -- 1=已配对
   sync_mode   TEXT DEFAULT 'both',     -- both | send | recv | off
-  added_by    BLOB, added_hlc INTEGER, -- 谁把它加入设备组（成员 Op）
+  added_by    BLOB, added_hlc INTEGER, -- 添加者及最近一次成员变更时间（含删除，同时间删除优先）
   last_seen   INTEGER
 );
 
@@ -229,16 +229,16 @@ stateDiagram-v2
   Connecting --> Handshaking
   Handshaking --> CatchingUp
   CatchingUp --> Live
-  Live --> Idle: 空闲 10 分钟
   Connecting --> Backoff: 出错
-  Handshaking --> Backoff: 出错
-  CatchingUp --> Backoff: 出错
+  Handshaking --> Backoff: 出错或超时
+  CatchingUp --> Backoff: 出错或超时
   Live --> Backoff: 出错
   Backoff --> Connecting: 1s → 2s → … → 5min，或发现对端 / 有新 Op
 ```
 
 - 局域网发现到对端、或者本地产生新 Op 时，立即从 Backoff 跳回 Connecting。
-- Live 状态的连接空闲 10 分钟后主动断开（省电），有新 Op 时再连。
+- 握手和追差量共用 30 秒超时。
+- Live 状态保持长连接，每 30 秒发送 Ping，10 秒未收到 Pong 则重连。
 - UI 上每台设备显示：在线（直连 / 中继）、同步中、离线（上次在线时间）。
 
 ## 9. 安全与隐私

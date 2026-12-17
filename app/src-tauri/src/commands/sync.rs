@@ -363,21 +363,15 @@ pub async fn sync_pair_with_token(
 ) -> Result<SyncDeviceDto, IpcError> {
     let permit = state.sync.engine.sync_permit().map_err(paused_ipc_error)?;
     if token.trim().is_empty() || token.len() > 8_192 {
-        return Err(IpcError::InvalidArgument(
-            "invalid pairing token".to_owned(),
-        ));
+        return Err(IpcError::InvalidArgument("pairMalformed".to_owned()));
     }
     let invite = PairingInvite::decode_token(&token)
-        .map_err(|_| IpcError::InvalidArgument("invalid pairing token".into()))?;
+        .map_err(|_| IpcError::InvalidArgument("pairMalformed".into()))?;
     if invite.is_expired(current_unix_ms()) {
-        return Err(IpcError::InvalidArgument(
-            "pairing invite has expired".to_owned(),
-        ));
+        return Err(IpcError::InvalidArgument("pairExpired".to_owned()));
     }
     if invite.node_id == state.sync.engine.local_id() {
-        return Err(IpcError::InvalidArgument(
-            "cannot pair a device with itself".to_owned(),
-        ));
+        return Err(IpcError::InvalidArgument("pairSelf".to_owned()));
     }
 
     let transport = state.sync.current_transport().ok_or_else(starting_error)?;
@@ -387,7 +381,18 @@ pub async fn sync_pair_with_token(
             let paired = transport
                 .pair_with_invite(&invite, local_info)
                 .await
-                .map_err(|_| IpcError::Platform("pairing failed".into()))?;
+                .map_err(|err| {
+                    use orava_net::NetError;
+                    let code = match err {
+                        NetError::PairRelayDisabled => "pairRelayDisabled",
+                        NetError::PairTimeout => "pairTimeout",
+                        NetError::PairExpired => "pairExpired",
+                        NetError::PairInvalidated => "pairInvalidated",
+                        NetError::PairVerification => "pairVerification",
+                        _ => "pairFailed",
+                    };
+                    IpcError::Platform(code.into())
+                })?;
 
             // 保存邀请方下发的组密钥，但不让旧启用周期在关闭后写入。
             permit
