@@ -126,3 +126,21 @@ export function onClipBlobArrived(
     handler(ev.payload)
   })
 }
+
+export function onDockLayout(handler: (anchor: number | null) => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return Promise.resolve(noopUnlisten)
+  return listen<number | null>('dock_layout', (ev) => {
+    handler(ev.payload)
+  })
+}
+
+export function onDockHint(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return Promise.resolve(noopUnlisten)
+  return listen<null>('dock_hint', () => {
+    handler()
+  })
+}
+
+export function isTauriEnvironment(): boolean {
+  return isTauriRuntime()
+}

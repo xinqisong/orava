@@ -3,29 +3,52 @@ import test from 'node:test'
 import { chromium } from 'playwright-core'
 import { createServer } from 'vite'
 
-test('dock geometry, privacy, paste, close and restore with synthetic history', async (t) => {
+test('dock geometry, transparent hover, skeleton, context menu, paste, close and settings', async (t) => {
   const server = await createServer({
     cacheDir: '../node_modules/.vite-edge-dock',
     server: { port: 0, strictPort: false, open: false },
     plugins: [
       {
         name: 'dock-test',
-        transformIndexHtml(html) {
-          return html.replace(
-            'src="/windows/edge-dock/main.tsx"></script>',
-            `>
+        transformIndexHtml(html, ctx) {
+          if (ctx.path.includes('/windows/edge-dock/')) {
+            return html.replace(
+              'src="./main.tsx"></script>',
+              `>
  import { commands } from '/lib/ipc.ts'
  import { useSettingsStore as store } from '/stores/settings.ts'
  const settings={...store.getState().settings,language:'en',edgeDockHoverDelayMs:150}
  globalThis.change=patch=>store.getState().applyExternal({...Object.assign(settings,patch)})
  commands.settingsGet=async()=>({...settings})
- commands.clipsPage=async()=>({items:Array.from({length:21},(_,i)=>({id:String(i),kind:'text',previewText:i===1?'secret sample':'Note '+i,sensitive:i===1}))})
+ globalThis.delayClips=false
+ commands.clipsPage=async()=>{
+   if(globalThis.delayClips) await new Promise(r=>setTimeout(r,160))
+   return {items:Array.from({length:21},(_,i)=>({id:String(i),kind:'text',previewText:i===1?'secret sample':'Note '+i,sensitive:i===1})),nextCursor:null}
+ }
  globalThis.pastes=[]
  commands.edgeDockPaste=async(id,plain,copy)=>{globalThis.pastes.push([id,plain,copy]);return {copied:true,pasted:!plain}}
  commands.edgeDockAction=async action=>{if(action==='disable')globalThis.change({edgeDockEnabled:false})}
  await import('/windows/edge-dock/main.tsx')
  </script>`,
-          )
+            )
+          }
+          if (ctx.path.includes('/windows/settings/')) {
+            return html.replace(
+              'src="./main.tsx"></script>',
+              `>
+ import { commands } from '/lib/ipc.ts'
+ import { useSettingsStore as store } from '/stores/settings.ts'
+ let settings={...store.getState().settings,language:'en'}
+ commands.settingsGet=async()=>({...settings})
+ commands.settingsSet=async next=>{settings=next;return next}
+ commands.appInfo=async()=>({isDev:false,version:'0.1.2',dataDir:'',shortcutError:null,screenshotShortcutError:null,edgeDockSupported:true,screenshotSupported:true,trayColorSupported:true,trayContrastSupported:true,glassMaterialSupported:true,liquidGlassEffectSupported:true})
+ commands.storageStats=async()=>({count:0,totalBytes:0,dataDir:''})
+ commands.syncStatus=async()=>({enabled:false,state:'idle',deviceId:'dev',deviceName:'dev',listenAddrs:[],devices:[],relayMode:'default',customRelayUrl:null})
+ await import('/windows/settings/main.tsx')
+ </script>`,
+            )
+          }
+          return html
         },
       },
     ],
@@ -46,11 +69,14 @@ test('dock geometry, privacy, paste, close and restore with synthetic history', 
   page.on('console', (m) => {
     if (m.type() === 'error') errors.push(m.text())
   })
-  await page.goto(new URL('/edge-dock.html', server.resolvedUrls.local[0]).href)
+
+  await page.goto(new URL('/windows/edge-dock/index.html', server.resolvedUrls.local[0]).href)
   const handle = page.locator('.handle')
   await handle.waitFor()
-  for (const theme of ['light', 'dark'])
-    for (const edgeDockStyle of ['squirrel', 'tab', 'minimal'])
+
+  // 亮/暗主题 × 3 样式 × 左/右边缘：检查尺寸、贴边以及 squirrel/minimal 悬停透明背景
+  for (const theme of ['light', 'dark']) {
+    for (const edgeDockStyle of ['squirrel', 'tab', 'minimal']) {
       for (const edgeDockEdge of ['left', 'right']) {
         const patch = { theme, edgeDockStyle, edgeDockEdge }
         await page.evaluate((p) => globalThis.change(p), patch)
@@ -64,10 +90,36 @@ test('dock geometry, privacy, paste, close and restore with synthetic history', 
         const { width, height, x } = await handle.boundingBox()
         assert.deepEqual([width, height], edgeDockStyle === 'minimal' ? [12, 80] : [22, 52])
         assert.equal(x, edgeDockEdge === 'left' ? 0 : 480 - width)
+        if (edgeDockStyle !== 'tab') {
+          await handle.hover()
+          const bg = await handle.evaluate((el) => globalThis.getComputedStyle(el).backgroundColor)
+          assert.equal(bg, 'rgba(0, 0, 0, 0)')
+          await page.mouse.move(240, 240)
+        }
       }
+    }
+  }
+
+  // 右键紧凑菜单验证：不含抽屉顶栏/底栏，且宽度紧凑
+  await handle.click({ button: 'right' })
+  const menu = page.getByRole('menu')
+  await menu.waitFor()
+  const menuBox = await page.locator('main').boundingBox()
+  assert.equal(menuBox.width, 232)
+  assert.equal(await page.locator('header').count(), 0)
+  assert.equal(await page.getByRole('menuitem').count(), 3)
+  await handle.click()
+  await menu.waitFor({ state: 'hidden' })
+
+  // 悬停展开：先呈现 Skeleton 骨架屏，再呈现 20 条且隐藏敏感内容
+  await page.evaluate(() => {
+    globalThis.delayClips = true
+  })
   await handle.hover()
+  await page.locator('[data-skeleton]').first().waitFor()
   const first = page.getByText('Note 0', { exact: true })
   await first.waitFor()
+  assert.equal(await page.locator('header button').count(), 3)
   assert.equal(await page.locator('article').count(), 20)
   assert.equal(await page.getByText('secret sample').count(), 0)
   assert.ok(
@@ -75,6 +127,11 @@ test('dock geometry, privacy, paste, close and restore with synthetic history', 
       .locator('section')
       .evaluate((el) => el.scrollWidth === el.clientWidth && el.scrollHeight === el.clientHeight),
   )
+
+  // 单击直贴自动收起，Shift+单击降级提示
+  await page.evaluate(() => {
+    globalThis.delayClips = false
+  })
   await first.click()
   await first.waitFor({ state: 'hidden' })
   await handle.hover()
@@ -84,9 +141,25 @@ test('dock geometry, privacy, paste, close and restore with synthetic history', 
     ['0', false, false],
     ['0', true, false],
   ])
+
+  // 框边一键关闭 + 找回提示 + 恢复显示
   await page.getByRole('button', { name: 'Turn off desktop edge dock' }).click()
   await page.getByText('Dock off.', { exact: false }).waitFor()
   await page.evaluate(() => globalThis.change({ edgeDockEnabled: true }))
   await handle.waitFor()
+
+  // 亮/暗主题验证设置页桌面悬浮条卡片无报错、无横向溢出
+  await page.setViewportSize({ width: 920, height: 700 })
+  await page.goto(new URL('/windows/settings/index.html', server.resolvedUrls.local[0]).href)
+  const dockCard = page.locator('#edge-dock')
+  await dockCard.waitFor()
+  for (const theme of ['light', 'dark']) {
+    await page.evaluate((nextTheme) => {
+      globalThis.document.documentElement.dataset.theme = nextTheme
+    }, theme)
+    const noOverflow = await dockCard.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)
+    assert.ok(noOverflow, `edge-dock settings card overflowed in ${theme} theme`)
+  }
+
   assert.deepEqual(errors, [])
 })

@@ -2,8 +2,8 @@ import { useTranslation } from 'react-i18next'
 import { GlassCard, GlassSwitch, GlassTabs } from '@/components/glass'
 import type { AppSettings } from '@/lib/ipc'
 
-export function GeneralSettings({
-  settings: s,
+export function EdgeDockSettings({
+  settings,
   disabled,
   save,
 }: {
@@ -12,11 +12,11 @@ export function GeneralSettings({
   save: (patch: Partial<AppSettings>) => unknown
 }) {
   const { t } = useTranslation()
-  const choices = <T extends string>(
+  const renderChoices = <T extends string>(
     label: string,
     value: T,
     options: readonly T[],
-    change: (v: T) => void,
+    onChange: (next: T) => void,
   ) => (
     <div className="settings-row">
       <p className="settings-label">{label}</p>
@@ -24,17 +24,18 @@ export function GeneralSettings({
         label={label}
         value={value}
         disabled={disabled}
-        items={options.map((v) => ({
-          value: v,
-          label: /^\d/.test(v) ? v + ' ms' : t('dock.' + v),
+        items={options.map((option) => ({
+          value: option,
+          label: /^\d/.test(option) ? `${option} ms` : t('dock.' + option),
         }))}
-        onChange={(v) => {
-          const found = options.find((x) => x === v)
-          if (found) change(found)
+        onChange={(nextValue) => {
+          const found = options.find((option) => option === nextValue)
+          if (found) onChange(found)
         }}
       />
     </div>
   )
+
   return (
     <section id="edge-dock" className="mt-4 min-w-0">
       <GlassCard surface="group" className="settings-surface">
@@ -46,34 +47,34 @@ export function GeneralSettings({
           <GlassSwitch
             label={t('dock.title')}
             disabled={disabled}
-            checked={s.edgeDockEnabled ?? true}
+            checked={settings.edgeDockEnabled ?? true}
             onChange={(edgeDockEnabled) => {
               void save({ edgeDockEnabled })
             }}
           />
         </div>
-        {choices(
+        {renderChoices(
           t('dock.style'),
-          s.edgeDockStyle ?? 'squirrel',
+          settings.edgeDockStyle ?? 'squirrel',
           ['squirrel', 'tab', 'minimal'] as const,
           (edgeDockStyle) => {
             void save({ edgeDockStyle })
           },
         )}
-        {choices(
+        {renderChoices(
           t('dock.edge'),
-          s.edgeDockEdge ?? 'right',
+          settings.edgeDockEdge ?? 'right',
           ['left', 'right'] as const,
           (edgeDockEdge) => {
             void save({ edgeDockEdge })
           },
         )}
-        {choices(
+        {renderChoices(
           t('dock.delay'),
-          String(s.edgeDockHoverDelayMs ?? 250),
-          ['150', '250', '400'],
-          (v) => {
-            void save({ edgeDockHoverDelayMs: Number(v) })
+          String(settings.edgeDockHoverDelayMs ?? 250),
+          ['150', '250', '400'] as const,
+          (value) => {
+            void save({ edgeDockHoverDelayMs: Number(value) })
           },
         )}
         <div className="settings-row">
@@ -81,7 +82,7 @@ export function GeneralSettings({
           <GlassSwitch
             label={t('dock.fullscreen')}
             disabled={disabled}
-            checked={s.edgeDockHideFullscreen ?? true}
+            checked={settings.edgeDockHideFullscreen ?? true}
             onChange={(edgeDockHideFullscreen) => {
               void save({ edgeDockHideFullscreen })
             }}

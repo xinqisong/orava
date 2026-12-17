@@ -97,6 +97,18 @@ pub enum EdgeDockStyle {
     Minimal,
 }
 
+const ALLOWED_DOCK_HOVER_DELAY_MS: [u32; 3] = [150, 250, 400];
+const DOCK_VERTICAL_PCT_MIN: u8 = 15;
+const DOCK_VERTICAL_PCT_MAX: u8 = 85;
+
+fn is_valid_dock_hover_delay(ms: u32) -> bool {
+    ALLOWED_DOCK_HOVER_DELAY_MS.contains(&ms)
+}
+
+fn is_valid_dock_vertical_pct(pct: u8) -> bool {
+    (DOCK_VERTICAL_PCT_MIN..=DOCK_VERTICAL_PCT_MAX).contains(&pct)
+}
+
 fn dock_delay() -> u32 {
     250
 }
@@ -206,8 +218,8 @@ impl<'de> Deserialize<'de> for AppSettings {
         let legacy_flag_missing = value.get("allowRelay").is_none();
         let mut settings = AppSettings::deserialize(value)
             .map_err(|_| serde::de::Error::custom("invalid application settings"))?;
-        if !matches!(settings.edge_dock_hover_delay_ms, 150 | 250 | 400)
-            || !(15..=85).contains(&settings.edge_dock_vertical_pct)
+        if !is_valid_dock_hover_delay(settings.edge_dock_hover_delay_ms)
+            || !is_valid_dock_vertical_pct(settings.edge_dock_vertical_pct)
         {
             return Err(serde::de::Error::custom("invalid dock settings"));
         }
@@ -236,10 +248,16 @@ impl AppSettings {
         ] {
             if let Some(v) = obj.get(key) {
                 let valid = match key {
-                    "edgeDockEdge" => matches!(v.as_str(), Some("left" | "right")),
-                    "edgeDockStyle" => matches!(v.as_str(), Some("squirrel" | "tab" | "minimal")),
-                    "edgeDockHoverDelayMs" => matches!(v.as_u64(), Some(150 | 250 | 400)),
-                    "edgeDockVerticalPct" => matches!(v.as_u64(), Some(15..=85)),
+                    "edgeDockEdge" => serde_json::from_value::<EdgeDockEdge>(v.clone()).is_ok(),
+                    "edgeDockStyle" => serde_json::from_value::<EdgeDockStyle>(v.clone()).is_ok(),
+                    "edgeDockHoverDelayMs" => v
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .is_some_and(is_valid_dock_hover_delay),
+                    "edgeDockVerticalPct" => v
+                        .as_u64()
+                        .and_then(|n| u8::try_from(n).ok())
+                        .is_some_and(is_valid_dock_vertical_pct),
                     _ => v.is_boolean(),
                 };
                 if !valid {

@@ -1,141 +1,203 @@
-import {
-  Cancel01Icon,
-  Copy01Icon,
-  PinIcon,
-  Settings01Icon,
-  ArrowExpand01Icon,
-} from '@hugeicons/core-free-icons'
+import { ArrowExpand01Icon, Cancel01Icon, Copy01Icon, PinIcon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon, type IconSvgElement } from '@hugeicons/react'
-import { listen } from '@tauri-apps/api/event'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { Skeleton } from '@/components/ui/Skeleton'
 import { clipThumbnailUrl } from '@/features/clips/clipImageUrl'
-import { commands, type ClipSummaryDto_Serialize as Clip, type DockAction } from '@/lib/ipc'
 import {
-  onSettingsChanged,
+  isTauriEnvironment,
+  onClipBlobArrived,
   onClipsChanged,
-  onClipsUpdated,
-  onClipsRemoved,
   onClipsCleared,
+  onClipsRemoved,
   onClipsRestored,
   onClipsSensitiveChanged,
-  onClipBlobArrived,
+  onClipsUpdated,
+  onDockHint,
+  onDockLayout,
+  onSettingsChanged,
 } from '@/lib/events'
+import {
+  commands,
+  type ClipSummaryDto_Serialize as Clip,
+  type DockAction,
+  type DockSurfaceMode,
+} from '@/lib/ipc'
 import { useSettingsStore } from '@/stores/settings'
 import {
-  visibility,
   hoverTimers,
-  dragDistance,
-  display,
-  pasteArgs,
   outcome,
-  query,
+  resolveClipQuery,
+  resolveDockViewState,
+  resolvePasteParams,
+  visibility,
   type Filter,
 } from './logic'
 import './dock.css'
 
-const native = '__TAURI_INTERNALS__' in window
+const SKELETON_ROWS = [0, 1, 2, 3] as const
+
+function DockIconButton({
+  icon,
+  title,
+  disabled,
+  pressed,
+  onClick,
+}: {
+  icon: IconSvgElement
+  title: string
+  disabled: boolean
+  pressed?: boolean
+  onClick: () => void
+}) {
+  return (
+    <button
+      type="button"
+      title={title}
+      aria-label={title}
+      disabled={disabled}
+      aria-pressed={pressed}
+      onClick={onClick}
+    >
+      <HugeiconsIcon icon={icon} size={17} strokeWidth={1.9} />
+    </button>
+  )
+}
+
 export function Dock() {
   const { t } = useTranslation()
-  const s = useSettingsStore((x) => x.settings)
+  const edgeDockEnabled = useSettingsStore((state) => state.settings.edgeDockEnabled ?? true)
+  const edgeDockEdge = useSettingsStore((state) => state.settings.edgeDockEdge ?? 'right')
+  const edgeDockStyle = useSettingsStore((state) => state.settings.edgeDockStyle ?? 'squirrel')
+  const edgeDockHoverDelayMs = useSettingsStore(
+    (state) => state.settings.edgeDockHoverDelayMs ?? 250,
+  )
+  const paused = useSettingsStore((state) => state.settings.paused)
+  const showSensitivePreviews = useSettingsStore(
+    (state) => state.settings.showSensitivePreviews ?? false,
+  )
+
   const [anchor, setAnchor] = useState<number | null>(null)
-  const [menu, setMenu] = useState(false)
-  const [hint, setHint] = useState(false)
-  const [pin, setPin] = useState(false)
-  const [note, setNote] = useState('')
+  const [surfaceMode, setSurfaceMode] = useState<DockSurfaceMode>('collapsed')
+  const [restoreHint, setRestoreHint] = useState(false)
+  const [drawerPinned, setDrawerPinned] = useState(false)
+  const [statusKey, setStatusKey] = useState('')
   const [busy, setBusy] = useState(false)
   const [filter, setFilter] = useState<Filter>('recent')
   const [items, setItems] = useState<Clip[] | null>(null)
-  const start = useRef<number | null>(null)
-  const inside = useRef(false)
-  const open = anchor !== null
-  const [timers] = useState(() =>
-    hoverTimers(
-      () => void resize(true),
-      () => void resize(false),
-    ),
-  )
-  const notice = useRef(0)
-  function message(key: string) {
-    setNote(key)
-    clearTimeout(notice.current)
-    notice.current = window.setTimeout(() => {
-      setNote('')
+
+  const draggingRef = useRef(false)
+  const pointerInsideRef = useRef(false)
+  const noticeTimerRef = useRef(0)
+  const timersRef = useRef<ReturnType<typeof hoverTimers> | null>(null)
+
+  const open = anchor !== null && surfaceMode !== 'collapsed'
+
+  const showNotice = useCallback((key: string) => {
+    setStatusKey(key)
+    clearTimeout(noticeTimerRef.current)
+    noticeTimerRef.current = window.setTimeout(() => {
+      setStatusKey('')
     }, 2000)
-  }
-  function fail() {
-    message('error')
-  }
-  const layout = useCallback(
-    (y: number | null) => {
-      setAnchor(y)
-      if (y === null) {
-        setMenu(false)
-        setPin(false)
-        setItems(null)
-        setNote('')
-        timers.cancel()
+  }, [])
+
+  const showError = useCallback(() => {
+    showNotice('error')
+  }, [showNotice])
+
+  const applyLayout = useCallback((nextAnchor: number | null, nextMode?: DockSurfaceMode) => {
+    setAnchor(nextAnchor)
+    if (nextAnchor === null) {
+      setSurfaceMode('collapsed')
+      setDrawerPinned(false)
+      setItems(null)
+      setStatusKey('')
+      timersRef.current?.cancel()
+    } else if (nextMode) {
+      setSurfaceMode(nextMode)
+    }
+  }, [])
+
+  const resize = useCallback(
+    async (mode: DockSurfaceMode) => {
+      timersRef.current?.cancel()
+      try {
+        const nextAnchor = isTauriEnvironment()
+          ? await commands.edgeDockExpand(mode)
+          : mode === 'drawer'
+            ? 240
+            : mode === 'menu'
+              ? 74
+              : null
+        applyLayout(nextAnchor, nextAnchor !== null ? mode : 'collapsed')
+        if (nextAnchor !== null && !pointerInsideRef.current) {
+          timersRef.current?.leave(false)
+        }
+      } catch {
+        showError()
       }
     },
-    [timers],
+    [applyLayout, showError],
   )
-  async function resize(expand: boolean, context = false) {
-    timers.cancel()
-    try {
-      const next = native ? await commands.edgeDockExpand(expand) : expand ? 240 : null
-      layout(next)
-      setMenu(next !== null && context)
-      if (next !== null && !inside.current) timers.leave(false)
-    } catch {
-      fail()
+
+  useEffect(() => {
+    const timers = hoverTimers(
+      () => void resize('drawer'),
+      () => void resize('collapsed'),
+    )
+    timersRef.current = timers
+    return () => {
+      timers.cancel()
+      if (timersRef.current === timers) timersRef.current = null
     }
-  }
+  }, [resize])
+
   useEffect(() => {
     const store = useSettingsStore.getState()
     void store.load()
-    const offs = [
+    const unlisteners = [
       onSettingsChanged((next) => {
         store.applyExternal(next)
-        if (next.edgeDockEnabled) setHint(false)
+        if (next.edgeDockEnabled) setRestoreHint(false)
+      }),
+      onDockLayout((nextAnchor) => {
+        applyLayout(nextAnchor)
+      }),
+      onDockHint(() => {
+        setRestoreHint(true)
       }),
     ]
-    if (native)
-      offs.push(
-        listen<number | null>('dock_layout', (ev) => {
-          layout(ev.payload)
-        }),
-        listen('dock_hint', () => {
-          setHint(true)
-        }),
-      )
     return () => {
-      timers.cancel()
-      clearTimeout(notice.current)
-      for (const off of offs)
-        void off.then((fn) => {
+      timersRef.current?.cancel()
+      clearTimeout(noticeTimerRef.current)
+      for (const unlisten of unlisteners) {
+        void unlisten.then((fn) => {
           fn()
         })
+      }
     }
-  }, [timers, layout])
+  }, [applyLayout])
+
   useEffect(() => {
-    if (!open || menu) return
-    let request = 0
+    if (surfaceMode !== 'drawer' || anchor === null) return
+    let requestSeq = 0
     function reload() {
-      const id = ++request
-      void commands.clipsPage(...query(filter)).then(
+      const id = ++requestSeq
+      const query = resolveClipQuery(filter)
+      void commands.clipsPage(query.cursor, query.limit, query.kind, query.pinnedOnly).then(
         (page) => {
-          if (request === id) setItems(page.items.slice(0, 20))
+          if (requestSeq === id) setItems(page.items.slice(0, 20))
         },
         () => {
-          if (request === id) {
+          if (requestSeq === id) {
             setItems([])
-            setNote('error')
+            setStatusKey('error')
           }
         },
       )
     }
     reload()
-    const offs = [
+    const unlisteners = [
       onClipsChanged(reload),
       onClipsUpdated(reload),
       onClipsRemoved(reload),
@@ -151,204 +213,257 @@ export function Dock() {
       }),
     ]
     return () => {
-      request++
-      for (const off of offs)
-        void off.then((fn) => {
+      requestSeq++
+      for (const unlisten of unlisteners) {
+        void unlisten.then((fn) => {
           fn()
         })
+      }
     }
-  }, [open, filter, menu, s.showSensitivePreviews])
+  }, [anchor, filter, showSensitivePreviews, surfaceMode])
+
   useEffect(() => {
-    if (open && !inside.current && !busy && !note && !pin) timers.leave(false)
-  }, [busy, note, open, pin, timers])
-  async function action(a: DockAction) {
+    if (open && !pointerInsideRef.current && !busy && !statusKey && !drawerPinned) {
+      timersRef.current?.leave(false)
+    }
+  }, [busy, drawerPinned, open, statusKey])
+
+  async function runAction(dockAction: DockAction) {
     try {
-      await commands.edgeDockAction(a)
-      if (a === 'disable') {
-        setHint(true)
-        layout(null)
-      } else if (a === 'hide') layout(null)
-      else await resize(false)
+      await commands.edgeDockAction(dockAction)
+      if (dockAction === 'disable') {
+        setRestoreHint(true)
+        applyLayout(null)
+      } else if (dockAction === 'hide') {
+        applyLayout(null)
+      } else {
+        await resize('collapsed')
+      }
     } catch {
-      fail()
+      showError()
     }
   }
-  async function paste(id: string, shift: boolean, copy = false) {
+
+  async function pasteClip(id: string, shiftKey: boolean, copyOnly = false) {
     if (busy) return
-    timers.cancel()
+    timersRef.current?.cancel()
     setBusy(true)
     try {
-      const result = await commands.edgeDockPaste(...pasteArgs(id, shift, copy))
-      const next = outcome(result, pin, copy)
-      if (next === 'close') await resize(false)
-      else if (next !== 'stay') message(next)
+      const params = resolvePasteParams(id, shiftKey, copyOnly)
+      const result = await commands.edgeDockPaste(params.id, params.plainText, params.copyOnly)
+      const next = outcome(result, drawerPinned, copyOnly)
+      if (next === 'close') await resize('collapsed')
+      else if (next !== 'stay') showNotice(next)
     } catch {
-      fail()
+      showError()
     } finally {
       setBusy(false)
     }
   }
-  function button(icon: IconSvgElement, key: string, run: () => void, pressed?: boolean) {
-    const title = t('dock.' + key)
-    return (
-      <button title={title} aria-label={title} disabled={busy} aria-pressed={pressed} onClick={run}>
-        <HugeiconsIcon icon={icon} size={17} strokeWidth={1.9} />
-      </button>
-    )
+
+  async function startNativeDrag() {
+    if (draggingRef.current) return
+    draggingRef.current = true
+    timersRef.current?.cancel()
+    try {
+      const moved = isTauriEnvironment() ? await commands.edgeDockDragStart() : false
+      if (!moved && surfaceMode === 'menu') {
+        await resize('collapsed')
+      }
+    } catch {
+      showError()
+    } finally {
+      draggingRef.current = false
+    }
   }
-  const state = display(s.edgeDockEnabled ?? true, s.paused, false, false)
-  if (visibility(state.visible, hint) === 'restore')
+
+  const viewState = resolveDockViewState(edgeDockEnabled, paused, false, false)
+  if (visibility(viewState.visible, restoreHint) === 'restore') {
     return <aside role="status">{t('dock.restore')}</aside>
-  if (!state.visible) return null
+  }
+  if (!viewState.visible) return null
+
   return (
     <main
-      data-edge={s.edgeDockEdge}
-      data-style={s.edgeDockStyle}
+      data-edge={edgeDockEdge}
+      data-style={edgeDockStyle}
       data-open={open}
-      onPointerEnter={(e) => {
-        inside.current = true
-        timers.enter(
-          s.edgeDockHoverDelayMs ?? 250,
-          open || !!(e.buttons & 1) || start.current !== null,
+      data-mode={surfaceMode}
+      onContextMenu={(event) => {
+        event.preventDefault()
+      }}
+      onPointerEnter={(event) => {
+        pointerInsideRef.current = true
+        timersRef.current?.enter(
+          edgeDockHoverDelayMs,
+          open || !!(event.buttons & 1) || draggingRef.current,
         )
       }}
       onPointerLeave={() => {
-        inside.current = false
-        timers.leave(!open || pin || busy || !!note || start.current !== null)
+        pointerInsideRef.current = false
+        timersRef.current?.leave(
+          !open || drawerPinned || busy || !!statusKey || draggingRef.current,
+        )
       }}
     >
       <button
+        type="button"
         className="handle"
         title={t('dock.drag')}
         aria-label={t('dock.title')}
-        data-muted={state.muted}
-        data-style={open ? 'squirrel' : s.edgeDockStyle}
+        data-muted={viewState.muted}
+        data-style={open ? 'squirrel' : edgeDockStyle}
         style={{ top: anchor ?? '50%' }}
-        onContextMenu={(e) => {
-          e.preventDefault()
-          void resize(true, true)
+        onContextMenu={(event) => {
+          event.preventDefault()
+          event.stopPropagation()
+          void resize('menu')
         }}
-        onPointerDown={(e) => {
-          timers.cancel()
-          if (e.button === 0) {
-            start.current = e.screenY
-            e.currentTarget.setPointerCapture(e.pointerId)
+        onPointerDown={(event) => {
+          timersRef.current?.cancel()
+          if (event.button === 0) {
+            void startNativeDrag()
           }
-        }}
-        onLostPointerCapture={() => {
-          start.current = null
-        }}
-        onPointerUp={(e) => {
-          if (start.current === null) return
-          const delta = dragDistance(start.current, e.screenY)
-          start.current = null
-          if (delta) void commands.edgeDockDrag(delta).catch(fail)
-          else if (open && menu) setMenu(false)
         }}
       >
         <i />
       </button>
-      {open && (
+
+      {open && surfaceMode === 'menu' && (
+        <section className="context-menu" role="menu" aria-label={t('dock.title')}>
+          <div className="actions">
+            {(['hide', 'switch', 'disable'] as const).map((dockAction) => (
+              <button
+                key={dockAction}
+                type="button"
+                role="menuitem"
+                onClick={() => void runAction(dockAction)}
+              >
+                {t('dock.' + dockAction)}
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {open && surfaceMode === 'drawer' && (
         <section>
           <header>
             <i />
             Orava
             <span />
-            {button(
-              PinIcon,
-              pin ? 'unpin' : 'pin',
-              () => {
-                setPin(!pin)
-              },
-              pin,
-            )}
-            {button(Settings01Icon, 'settings', () => void action('settings'))}
-            {button(
-              ArrowExpand01Icon,
-              'panel',
-              () =>
-                void resize(false)
+            <DockIconButton
+              icon={PinIcon}
+              title={t('dock.' + (drawerPinned ? 'unpin' : 'pin'))}
+              disabled={busy}
+              pressed={drawerPinned}
+              onClick={() => {
+                setDrawerPinned((prev) => !prev)
+              }}
+            />
+            <DockIconButton
+              icon={ArrowExpand01Icon}
+              title={t('dock.panel')}
+              disabled={busy}
+              onClick={() =>
+                void resize('collapsed')
                   .then(() => commands.panelShow())
-                  .catch(fail),
-            )}
-            {button(Cancel01Icon, 'disable', () => void action('disable'))}
+                  .catch(showError)
+              }
+            />
+            <DockIconButton
+              icon={Cancel01Icon}
+              title={t('dock.disable')}
+              disabled={busy}
+              onClick={() => void runAction('disable')}
+            />
           </header>
-          {menu ? (
-            <div className="actions">
-              {(['hide', 'switch', 'settings', 'disable'] as const).map((a) => (
-                <button key={a} onClick={() => void action(a)}>
-                  {t('dock.' + a)}
-                </button>
-              ))}
-            </div>
-          ) : (
-            <>
-              <nav>
-                {(['recent', 'pinned', 'image'] as const).map((k) => (
-                  <button
-                    key={k}
-                    aria-pressed={k === filter}
-                    onClick={() => {
-                      if (k !== filter) {
-                        setItems(null)
-                        setFilter(k)
-                      }
-                    }}
-                  >
-                    {t('dock.' + k)}
-                  </button>
+
+          <nav>
+            {(['recent', 'pinned', 'image'] as const).map((nextFilter) => (
+              <button
+                key={nextFilter}
+                type="button"
+                aria-pressed={nextFilter === filter}
+                onClick={() => {
+                  if (nextFilter !== filter) {
+                    setItems(null)
+                    setFilter(nextFilter)
+                  }
+                }}
+              >
+                {t('dock.' + nextFilter)}
+              </button>
+            ))}
+          </nav>
+
+          <div className="history">
+            {items === null ? (
+              <div className="skeleton-list" role="status" aria-label={t('dock.loading')}>
+                {SKELETON_ROWS.map((row) => (
+                  <div key={row} className="skeleton-card">
+                    <Skeleton className="h-3.5 w-3/4" />
+                    <Skeleton className="mt-2 h-3 w-1/2" />
+                  </div>
                 ))}
-              </nav>
-              <div className="history">
-                {items?.length ? (
-                  items.map((item) => {
-                    const masked = display(
-                      true,
-                      s.paused,
-                      item.sensitive,
-                      s.showSensitivePreviews ?? false,
-                    ).masked
-                    return (
-                      <article key={item.id}>
-                        <button
-                          className="paste"
-                          disabled={busy}
-                          onClick={(e) => void paste(item.id, e.shiftKey)}
-                        >
-                          {!masked && item.kind === 'image' && (
-                            <img
-                              loading="lazy"
-                              src={clipThumbnailUrl(item.id)}
-                              alt=""
-                              onError={(e) => {
-                                e.currentTarget.hidden = true
-                              }}
-                            />
-                          )}
-                          <span>
-                            {masked
-                              ? t('dock.masked')
-                              : item.previewText ||
-                                (item.kind === 'image' ? t('dock.image') : t('dock.blank'))}
-                          </span>
-                        </button>
-                        {button(Copy01Icon, 'copy', () => void paste(item.id, false, true))}
-                        {button(
-                          PinIcon,
-                          item.pinned ? 'unpin' : 'pin',
-                          () => void commands.clipsSetPinned(item.id, !item.pinned).catch(fail),
-                          item.pinned,
-                        )}
-                      </article>
-                    )
-                  })
-                ) : (
-                  <p>{t(items ? 'dock.empty' : 'dock.loading')}</p>
-                )}
               </div>
-            </>
-          )}
-          <footer role="status">{t('dock.' + (note || (busy ? 'loading' : 'desc')))}</footer>
+            ) : items.length ? (
+              items.map((item) => {
+                const masked = resolveDockViewState(
+                  true,
+                  paused,
+                  item.sensitive,
+                  showSensitivePreviews,
+                ).masked
+                return (
+                  <article key={item.id}>
+                    <button
+                      type="button"
+                      className="paste"
+                      disabled={busy}
+                      onClick={(event) => void pasteClip(item.id, event.shiftKey)}
+                    >
+                      {!masked && item.kind === 'image' && (
+                        <img
+                          loading="lazy"
+                          src={clipThumbnailUrl(item.id)}
+                          alt=""
+                          onError={(event) => {
+                            event.currentTarget.hidden = true
+                          }}
+                        />
+                      )}
+                      <span>
+                        {masked
+                          ? t('dock.masked')
+                          : item.previewText ||
+                            (item.kind === 'image' ? t('dock.image') : t('dock.blank'))}
+                      </span>
+                    </button>
+                    <DockIconButton
+                      icon={Copy01Icon}
+                      title={t('dock.copy')}
+                      disabled={busy}
+                      onClick={() => void pasteClip(item.id, false, true)}
+                    />
+                    <DockIconButton
+                      icon={PinIcon}
+                      title={t('dock.' + (item.pinned ? 'unpin' : 'pin'))}
+                      disabled={busy}
+                      pressed={item.pinned}
+                      onClick={() =>
+                        void commands.clipsSetPinned(item.id, !item.pinned).catch(showError)
+                      }
+                    />
+                  </article>
+                )
+              })
+            ) : (
+              <p>{t('dock.empty')}</p>
+            )}
+          </div>
+
+          <footer role="status">{t('dock.' + (statusKey || (busy ? 'loading' : 'desc')))}</footer>
         </section>
       )}
     </main>

@@ -15,6 +15,7 @@ use crate::panel;
 use crate::state::{AppSettings, AppState};
 
 const MENU_OPEN: &str = "tray_open";
+const MENU_DOCK: &str = "tray_dock";
 const MENU_TOGGLE_PAUSE: &str = "tray_toggle_pause";
 const MENU_SETTINGS: &str = "tray_settings";
 const MENU_SCREENSHOT: &str = "tray_screenshot";
@@ -109,7 +110,7 @@ pub fn init_tray(app: &AppHandle) -> Result<()> {
         menu.insert(&screenshot_item, 1)?;
     }
 
-    let dock = if cfg!(windows) {
+    let dock = if orava_platform::dock::supported() {
         let checked = state
             .settings
             .read()
@@ -117,7 +118,7 @@ pub fn init_tray(app: &AppHandle) -> Result<()> {
             .edge_dock_enabled;
         let item = tauri::menu::CheckMenuItem::with_id(
             app,
-            "tray_dock",
+            MENU_DOCK,
             "显示桌面悬浮条 / Show Desktop Edge Dock",
             true,
             checked,
@@ -138,7 +139,7 @@ pub fn init_tray(app: &AppHandle) -> Result<()> {
         .tooltip("Orava")
         .show_menu_on_left_click(false)
         .on_menu_event(move |app_handle, event| match event.id().as_ref() {
-            "tray_dock" => crate::edge_dock::toggle(app_handle.clone()),
+            MENU_DOCK => crate::edge_dock::toggle(app_handle.clone()),
             MENU_OPEN => panel::show_panel(app_handle),
             MENU_TOGGLE_PAUSE => {
                 toggle_pause_from_tray(app_handle);

@@ -43,7 +43,7 @@ fn specta_builder() -> Builder<tauri::Wry> {
         edge_dock::edge_dock_expand,
         edge_dock::edge_dock_action,
         edge_dock::edge_dock_paste,
-        edge_dock::edge_dock_drag,
+        edge_dock::edge_dock_drag_start,
         commands::app::app_info,
         commands::support::support_diagnostics,
         commands::support::support_open_issue,

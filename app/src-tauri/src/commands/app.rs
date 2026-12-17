@@ -50,7 +50,7 @@ pub async fn app_info(app: AppHandle, state: State<'_, AppState>) -> Result<AppI
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone(),
-        edge_dock_supported: cfg!(windows),
+        edge_dock_supported: orava_platform::dock::supported(),
         screenshot_supported: cfg!(windows),
         tray_color_supported: crate::tray::color_supported(&app),
         tray_contrast_supported: crate::tray::color_supported(&app),

@@ -254,7 +254,7 @@ app/src/
 │   ├── panel/           main.tsx、Panel.tsx、usePanelLayout.ts（顶栏 + 卡片条 / 居中列表 + 时间轴）
 │   ├── settings/        main.tsx、Settings.tsx、SettingsTitleBar.tsx
 │   ├── screenshot/      main.tsx、index.html（Windows 截图编辑窗入口）
-│   ├── edge-dock/  Windows 桌面悬浮条，入口 app/edge-dock.html
+│   ├── edge-dock/       main.tsx、index.html、Dock.tsx、logic.ts（Windows 桌面悬浮条）
 │   └── screenshot-pin/  main.tsx、index.html（钉图置顶窗入口）
 ├── features/
 │   ├── clips/           ClipStrip（虚拟列表）、ClipCard、ClipTimeline、useClipKeyboard、敏感内容确认等

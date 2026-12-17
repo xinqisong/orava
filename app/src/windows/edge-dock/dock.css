@@ -21,9 +21,14 @@ main[data-style='minimal'] {
   height: min(100vh, var(--dock-line-h));
 }
 
-main[data-open='true'] {
+main[data-open='true'][data-mode='drawer'] {
   width: min(100vw, var(--dock-w));
   height: min(100vh, var(--dock-h));
+}
+
+main[data-open='true'][data-mode='menu'] {
+  width: min(100vw, var(--dock-menu-w));
+  height: min(100vh, var(--dock-menu-h));
 }
 
 button {
@@ -56,10 +61,17 @@ nav button {
   min-height: var(--space-8);
 }
 
+.actions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
 .actions button {
   width: 100%;
   justify-content: start;
-  padding: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  color: var(--lg-ink);
 }
 
 button:disabled {
@@ -71,14 +83,14 @@ button:focus-visible {
   outline: var(--panel-stroke) solid var(--focus-ring);
 }
 
-button:hover,
-button[aria-pressed='true'] {
-  background: var(--accent-soft);
-  color: var(--lg-selected);
-}
-
 button:active {
   opacity: 0.75;
+}
+
+section button:hover,
+section button[aria-pressed='true'] {
+  background: var(--accent-soft);
+  color: var(--lg-selected);
 }
 
 i {
@@ -86,7 +98,7 @@ i {
   width: var(--space-6);
   height: var(--space-6);
   background: var(--lg-selected);
-  mask: url('../../assets/logo.svg') center/contain no-repeat;
+  mask: url('@/assets/logo.svg') center/contain no-repeat;
 }
 
 .handle {
@@ -100,6 +112,7 @@ i {
   cursor: ns-resize;
   touch-action: none;
   border-radius: var(--radius-card) 0 0 var(--radius-card);
+  background: transparent;
   opacity: 0.68;
   justify-content: start;
   transition: opacity var(--duration-fast);
@@ -175,6 +188,11 @@ aside {
   box-shadow: var(--shadow-card);
 }
 
+section.context-menu {
+  padding: var(--space-2);
+  justify-content: center;
+}
+
 aside {
   width: min(100vw, var(--dock-w));
   height: auto;
@@ -204,7 +222,7 @@ header {
   font-weight: 600;
 }
 
-nav button[aria-pressed='true'] {
+section nav button[aria-pressed='true'] {
   background: var(--surface-card);
   font-weight: 600;
   box-shadow: var(--shadow-card);
@@ -218,6 +236,18 @@ nav button[aria-pressed='true'] {
 .history p {
   text-align: center;
   margin-top: var(--space-8);
+}
+
+.skeleton-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.skeleton-card {
+  background: var(--surface-card);
+  border-radius: var(--radius-control);
+  padding: var(--space-3);
 }
 
 article {
@@ -252,10 +282,6 @@ img {
   height: var(--dock-ear);
   object-fit: cover;
   border-radius: var(--radius-control);
-}
-
-.actions {
-  flex: 1;
 }
 
 footer {

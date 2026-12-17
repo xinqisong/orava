@@ -1,3 +1,24 @@
+export type Filter = 'recent' | 'pinned' | 'image'
+
+export interface ClipQueryParams {
+  cursor: null
+  limit: number
+  kind: 'image' | null
+  pinnedOnly: boolean
+}
+
+export interface PasteParams {
+  id: string
+  plainText: boolean
+  copyOnly: boolean
+}
+
+export interface DockViewState {
+  visible: boolean
+  muted: boolean
+  masked: boolean
+}
+
 export function hoverTimers(open: () => void, close: () => void) {
   let timer: ReturnType<typeof setTimeout> | undefined
   function cancel() {
@@ -5,38 +26,60 @@ export function hoverTimers(open: () => void, close: () => void) {
   }
   return {
     cancel,
-    enter(delay: number, blocked: boolean) {
+    enter(delayMs: number, blocked: boolean) {
       cancel()
-      if (!blocked) timer = setTimeout(open, delay)
+      if (!blocked) timer = setTimeout(open, delayMs)
     },
-    leave(pinned: boolean) {
+    leave(holdOpen: boolean) {
       cancel()
-      if (!pinned) timer = setTimeout(close, 240)
+      if (!holdOpen) timer = setTimeout(close, 240)
     },
   }
 }
-export type Filter = 'recent' | 'pinned' | 'image'
-export function query(filter: Filter) {
-  return [null, 20, filter === 'image' ? 'image' : null, filter === 'pinned'] as const
+
+export function resolveClipQuery(filter: Filter): ClipQueryParams {
+  return {
+    cursor: null,
+    limit: 20,
+    kind: filter === 'image' ? 'image' : null,
+    pinnedOnly: filter === 'pinned',
+  }
 }
-export function dragDistance(start: number, end: number) {
-  return Math.abs(end - start) >= 4 ? end - start : 0
+
+export function dragDistance(startY: number, endY: number) {
+  return Math.abs(endY - startY) >= 4 ? endY - startY : 0
 }
-export function pasteArgs(id: string, shift: boolean, copy: boolean) {
-  return [id, !copy && shift, copy] as const
+
+export function resolvePasteParams(id: string, shiftKey: boolean, copyOnly: boolean): PasteParams {
+  return {
+    id,
+    plainText: !copyOnly && shiftKey,
+    copyOnly,
+  }
 }
+
 export function outcome(
   result: { copied: boolean; pasted: boolean },
   pinned: boolean,
-  copy: boolean,
+  copyOnly: boolean,
 ) {
   if (!result.copied) return 'error'
-  if (copy) return 'copied'
+  if (copyOnly) return 'copied'
   if (!result.pasted) return 'fallback'
   return pinned ? 'stay' : 'close'
 }
-export function display(enabled: boolean, paused: boolean, sensitive: boolean, allow: boolean) {
-  return { visible: enabled, muted: paused, masked: sensitive && !allow }
+
+export function resolveDockViewState(
+  enabled: boolean,
+  paused: boolean,
+  sensitive: boolean,
+  allowSensitivePreviews: boolean,
+): DockViewState {
+  return {
+    visible: enabled,
+    muted: paused,
+    masked: sensitive && !allowSensitivePreviews,
+  }
 }
 
 export function visibility(enabled: boolean, closedHere: boolean) {

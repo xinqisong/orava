@@ -392,6 +392,12 @@ impl WindowsPaster {
 }
 
 pub(crate) fn send_paste(expected: HWND) -> Result<(), PlatformError> {
+    if !crate::dock::can_inject_into(expected) {
+        return Err(PlatformError::PasteFailed(
+            "target window requires elevation (UIPI)".to_owned(),
+        ));
+    }
+
     let inputs = [
         key_input(VK_CONTROL, false),
         key_input(VK_V, false),

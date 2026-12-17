@@ -6,8 +6,6 @@ import {
   Shield01Icon,
   SlidersHorizontalIcon,
 } from '@hugeicons/core-free-icons'
-import { listen } from '@tauri-apps/api/event'
-import { GeneralSettings } from '@/features/settings/GeneralSettings'
 import { HugeiconsIcon, type IconSvgElement } from '@hugeicons/react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -19,6 +17,7 @@ import { authorizeGlassTuning, glassTuningAvailable } from '@/components/glass/t
 import { GlassLabSettings } from '@/features/settings/GlassLabSettings'
 import { AboutSupport } from '@/features/settings/AboutSupport'
 import { BackupSettings } from '@/features/settings/BackupSettings'
+import { EdgeDockSettings } from '@/features/settings/EdgeDockSettings'
 import { GlassMaterialPicker } from '@/features/settings/GlassMaterialPicker'
 import { ScreenshotSettings } from '@/features/settings/ScreenshotSettings'
 import { PanelLayoutPicker } from '@/features/settings/PanelLayoutPicker'
@@ -74,30 +73,6 @@ export function Settings() {
 
   const [tab, setTab] = useState<NavTab>('general')
   const [appInfo, setAppInfo] = useState<AppInfo_Serialize | null>(null)
-  const [jump, setJump] = useState(location.hash === '#edge-dock')
-  useEffect(() => {
-    if (!('__TAURI_INTERNALS__' in window)) return
-    const off = listen('dock_settings', () => {
-      setTab('general')
-      setJump(true)
-    })
-    return () => {
-      void off.then((fn) => {
-        fn()
-      })
-    }
-  }, [])
-  useEffect(() => {
-    if (jump && appInfo?.edgeDockSupported && tab === 'general') {
-      const frame = requestAnimationFrame(() => {
-        document.getElementById('edge-dock')?.scrollIntoView({ block: 'center' })
-        setJump(false)
-      })
-      return () => {
-        cancelAnimationFrame(frame)
-      }
-    }
-  }, [jump, appInfo, tab])
   const [stats, setStats] = useState<StorageStatsDto | null>(null)
   const [maxItemsDraft, setMaxItemsDraft] = useState(String(settings.maxItems))
   const [maxAgeDraft, setMaxAgeDraft] = useState(String(settings.maxAgeDays))
@@ -414,7 +389,7 @@ export function Settings() {
                 </SettingRow>
               </GlassCard>
               {appInfo?.edgeDockSupported && (
-                <GeneralSettings
+                <EdgeDockSettings
                   settings={settings}
                   disabled={!loaded || saving}
                   save={applyPartial}

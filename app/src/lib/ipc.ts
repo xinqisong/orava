@@ -6,14 +6,15 @@ import * as __TAURI_EVENT from '@tauri-apps/api/event'
 
 /** Commands */
 export const commands = {
-  edgeDockExpand: (expanded: boolean, options?: InvokeOptions) =>
-    __TAURI_INVOKE<number | null>('edge_dock_expand', { expanded }, options),
+  edgeDockExpand: (mode: DockSurfaceMode, options?: InvokeOptions) =>
+    __TAURI_INVOKE<number | null>('edge_dock_expand', { mode }, options),
   edgeDockAction: (action: DockAction, options?: InvokeOptions) =>
     __TAURI_INVOKE<null>('edge_dock_action', { action }, options),
   edgeDockPaste: (id: string, plainText: boolean, copyOnly: boolean, options?: InvokeOptions) =>
     __TAURI_INVOKE<PasteResultDto>('edge_dock_paste', { id, plainText, copyOnly }, options),
-  edgeDockDrag: (deltaY: number | null, options?: InvokeOptions) =>
-    __TAURI_INVOKE<null>('edge_dock_drag', { deltaY }, options),
+  /** 在原生层追踪鼠标左键垂直拖动：无需 SetCapture、不激活窗口，拖动时实时跟随，松手后持久化。 */
+  edgeDockDragStart: (options?: InvokeOptions) =>
+    __TAURI_INVOKE<boolean>('edge_dock_drag_start', undefined, options),
   /** 返回当前应用名称、版本号、开发态标识、数据目录与热键冲突状态。 */
   appInfo: (options?: InvokeOptions) =>
     __TAURI_INVOKE<AppInfo_Serialize>('app_info', undefined, options),
@@ -497,7 +498,9 @@ export type DiagnosticEvent =
 
 export type DiagnosticLevel = 'info' | 'warn' | 'error'
 
-export type DockAction = 'hide' | 'disable' | 'switch' | 'settings'
+export type DockAction = 'hide' | 'disable' | 'switch'
+
+export type DockSurfaceMode = 'collapsed' | 'drawer' | 'menu'
 
 export type EdgeDockEdge = 'left' | 'right'
 
