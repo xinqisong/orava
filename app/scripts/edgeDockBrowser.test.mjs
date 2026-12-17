@@ -20,10 +20,11 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
  const settings={...store.getState().settings,language:'en',edgeDockHoverDelayMs:150}
  globalThis.change=patch=>store.getState().applyExternal({...Object.assign(settings,patch)})
  commands.settingsGet=async()=>({...settings})
+ commands.appInfo=async()=>({isDev:false,version:'0.1.2',dataDir:'',shortcutError:null,screenshotShortcutError:null,edgeDockSupported:true,screenshotSupported:true,trayColorSupported:true,trayContrastSupported:true,glassMaterialSupported:true,liquidGlassEffectSupported:true})
  globalThis.delayClips=false
  commands.clipsPage=async()=>{
    if(globalThis.delayClips) await new Promise(r=>setTimeout(r,160))
-   return {items:Array.from({length:21},(_,i)=>({id:String(i),kind:'text',previewText:i===1?'secret sample':'Note '+i,sensitive:i===1})),nextCursor:null}
+   return {items:Array.from({length:21},(_,i)=>({id:String(i),kind:i===2?'code':i===3?'color':'text',previewText:i===1?'secret sample':i===2?'const x = 1':i===3?'#a54623':'Note '+i,sensitive:i===1,sourceApp:'Notes.exe',sortAtMs:Date.now()-60_000,pinned:i===0})),nextCursor:null}
  }
  globalThis.pastes=[]
  commands.edgeDockPaste=async(id,plain,copy)=>{globalThis.pastes.push([id,plain,copy]);return {copied:true,pasted:!plain}}
@@ -126,6 +127,36 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
     await page
       .locator('section')
       .evaluate((el) => el.scrollWidth === el.clientWidth && el.scrollHeight === el.clientHeight),
+  )
+
+  // 验证 亮/暗 × 薄磨砂/清透 × 液态玻璃动效开/关 组合下玻璃外壳正常渲染、无溢出且无控制台报错
+  for (const theme of ['light', 'dark']) {
+    for (const glassMaterial of ['frosted', 'clear']) {
+      for (const liquidGlassEffect of [false, true]) {
+        const patch = { theme, glassMaterial, liquidGlassEffect }
+        await page.evaluate((p) => globalThis.change(p), patch)
+        await page.waitForFunction(
+          (p) =>
+            globalThis.document.documentElement.dataset.theme === p.theme &&
+            globalThis.document.documentElement.dataset.material === p.glassMaterial &&
+            globalThis.document.documentElement.dataset.glassRenderer ===
+              (p.liquidGlassEffect ? 'glass' : 'lightweight'),
+          patch,
+        )
+        const ok = await page
+          .locator('section')
+          .evaluate(
+            (el) => el.scrollWidth === el.clientWidth && el.scrollHeight === el.clientHeight,
+          )
+        assert.ok(
+          ok,
+          `drawer overflowed under ${theme}/${glassMaterial}/liquid=${String(liquidGlassEffect)}`,
+        )
+      }
+    }
+  }
+  await page.evaluate(() =>
+    globalThis.change({ theme: 'light', glassMaterial: 'frosted', liquidGlassEffect: false }),
   )
 
   // 单击直贴自动收起，Shift+单击降级提示

@@ -62,10 +62,16 @@ pub fn dragging() -> bool {
     unsafe { GetAsyncKeyState(VK_LBUTTON.0.into()) < 0 }
 }
 
-pub fn cursor_y() -> Option<i32> {
+pub fn cursor_pos() -> Option<(i32, i32)> {
     let mut point = POINT::default();
     // SAFETY: 传入栈上可写 POINT 结构体，仅查询系统指针物理坐标。
-    unsafe { GetCursorPos(&mut point) }.ok().map(|()| point.y)
+    unsafe { GetCursorPos(&mut point) }
+        .ok()
+        .map(|()| (point.x, point.y))
+}
+
+pub fn cursor_y() -> Option<i32> {
+    cursor_pos().map(|(_, y)| y)
 }
 
 fn foreground_hwnd() -> HWND {

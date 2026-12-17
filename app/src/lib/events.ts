@@ -134,6 +134,18 @@ export function onDockLayout(handler: (anchor: number | null) => void): Promise<
   })
 }
 
+export interface DockDragPayload {
+  dragging: boolean
+  edge: 'left' | 'right'
+}
+
+export function onDockDrag(handler: (payload: DockDragPayload) => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return Promise.resolve(noopUnlisten)
+  return listen<DockDragPayload>('dock_drag', (ev) => {
+    handler(ev.payload)
+  })
+}
+
 export function onDockHint(handler: () => void): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return Promise.resolve(noopUnlisten)
   return listen<null>('dock_hint', () => {

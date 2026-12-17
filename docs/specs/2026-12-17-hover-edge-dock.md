@@ -123,3 +123,16 @@
 - 悬浮停靠条虽然是一个独立 WebView 窗口，但必须受 `AGENTS.md` 性能预算约束（整体空闲内存与 CPU 预算不超标）；若空载内存有明显增量，需在实现 PR 中附上实测数据与按需优化策略。
 - 右键停靠条菜单中「临时隐藏」与「隐藏桌面悬浮条」语义需清晰区分：前者仅在当前会话或手动从托盘恢复前临时收起，后者等同关闭 `edgeDockEnabled` 并同步更新设置页与托盘勾选。
 - 实现完成后需同步检查 `README.md`、`README.zh-CN.md`、`docs/ui-design.md` 及 `docs/code-architecture.md`，保持文档与实现一致。
+
+## Revision 2026-12-17 (User Feedback)
+
+基于实机体验反馈，补充以下两项增量需求（原有条款保持不变）：
+
+1. **二维自由拖动切换左右边缘与垂直高度**：
+   - 按住收起态的红松鼠、徽标耳贴或微光条拖动超过 4 px 后进入二维自由拖动模式（光标由 `grab` 变为 `grabbing`），原生层在左键按住期间通过 `GetCursorPos` 实时追踪 `(x, y)`，让小悬浮窗丝滑跟随鼠标移动；松手即刻结束拖动循环（保持空闲 0% CPU，无常驻轮询）。
+   - 拖动过程中根据光标相对整个虚拟桌面水平中线的位置，实时预览吸附侧（左半边预览左侧、右半边预览右侧）并同步水平镜像翻转红松鼠朝向。
+   - 松手瞬间自动吸附到对应一侧的桌面最外侧边缘（左选最左屏左缘、右选最右屏右缘，避开双屏中间拼缝），并将垂直位置钳制在 `15..=85` 安全区间；一次性持久化新的 `edge_dock_edge` 与 `edge_dock_vertical_pct`，通过 `settings_changed` 同步刷新设置页单选状态与悬浮窗布局。
+2. **弹出抽屉与右键菜单视觉及动效对齐主面板**：
+   - 悬浮窗入口接入 `<GlassRoot>` 与开发版实验室调参授权（`authorizeGlassTuning(info.isDev)`），同步响应亮暗主题、卡片密度、`glassMaterial`（薄磨砂 / 清透）与 `liquidGlassEffect`（实验室液态玻璃开关）。
+   - 抽屉外壳与右键菜单改用 Orava 原生玻璃组件（`GlassCard`、`GlassTabs`、`GlassButton`）：关闭液态玻璃动效时呈现主面板同款的薄磨砂（`--glass-frosted` + `backdrop-filter: blur(var(--lg-frost-blur))`）与清透（`--glass-clear` + `backdrop-filter: blur(var(--lg-clear-blur))`）半透明表面，配 `--panel-rim` 与 `--shadow-panel` 且在透明窗口外侧预留阴影留边防裁切；开启液态玻璃动效时实时切换为 WebGL 折射动效，剪贴列表内容区保留 `data-glass-skip` 确保清晰可读；收起态不挂载玻璃外壳与 WebGL 采样。
+   - 抽屉内剪贴卡片视觉对齐主面板层级（`--surface-card` / `--surface-card-hover` / `--border-subtle` / `--radius-card`），头部展示类型彩色图标、来源应用名、置顶标记与相对时间，代码/颜色/图片按类型差异化呈现，悬停浮出「仅复制 / 置顶」操作芯片。

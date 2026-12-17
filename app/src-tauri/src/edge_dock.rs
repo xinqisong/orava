@@ -39,6 +39,12 @@ pub enum DockAction {
     Switch,
 }
 
+#[derive(serde::Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+struct DockDragPayload {
+    dragging: bool,
+    edge: EdgeDockEdge,
+}
+
 #[derive(Default)]
 struct DockState {
     temporarily_hidden: AtomicBool,
@@ -78,7 +84,8 @@ pub fn allows(label: &str, command: &str) -> bool {
     if label == LABEL {
         matches!(
             command,
-            "settings_get"
+            "app_info"
+                | "settings_get"
                 | "clips_page"
                 | "clips_set_pinned"
                 | "panel_show"
@@ -150,8 +157,8 @@ pub fn toggle(app: AppHandle) {
     });
 }
 
-fn screen(app: &AppHandle, left: bool) -> anyhow::Result<dock::Screen> {
-    let screens = app
+fn screens(app: &AppHandle) -> anyhow::Result<Vec<dock::Screen>> {
+    let list = app
         .available_monitors()?
         .into_iter()
         .map(|monitor| {
@@ -171,7 +178,13 @@ fn screen(app: &AppHandle, left: bool) -> anyhow::Result<dock::Screen> {
             }
         })
         .collect::<Vec<_>>();
-    dock::outer(&screens, left).ok_or_else(|| anyhow::anyhow!("no monitor"))
+    anyhow::ensure!(!list.is_empty(), "no monitor");
+    Ok(list)
+}
+
+fn screen(app: &AppHandle, left: bool) -> anyhow::Result<dock::Screen> {
+    let list = screens(app)?;
+    dock::outer(&list, left).ok_or_else(|| anyhow::anyhow!("no monitor"))
 }
 
 // Tauri 仅在 Windows 暴露 WebviewWindow::hwnd() 与 no_redirection_bitmap()。
@@ -327,7 +340,15 @@ pub async fn edge_dock_expand(
         })
 }
 
-/// 在原生层追踪鼠标左键垂直拖动：无需 SetCapture、不激活窗口，拖动时实时跟随，松手后持久化。
+fn emit_drag_state(app: &AppHandle, dragging: bool, edge: EdgeDockEdge) {
+    if let Some(win) = app.get_webview_window(LABEL)
+        && let Err(error) = win.emit("dock_drag", DockDragPayload { dragging, edge })
+    {
+        tracing::warn!(%error, "failed emitting dock_drag event");
+    }
+}
+
+/// 在原生层追踪鼠标左键二维自由拖动：无需 SetCapture、不激活窗口，拖动时实时跟随并翻转预览边，松手后贴边吸附并持久化。
 #[tauri::command]
 pub async fn edge_dock_drag_start(
     app: AppHandle,
@@ -347,33 +368,78 @@ pub async fn edge_dock_drag_start(
     let _guard = DragGuard(&dock_state.dragging);
 
     let initial_settings = current(&app);
-    let left = initial_settings.edge_dock_edge == EdgeDockEdge::Left;
-    let monitor = screen(&app, left).map_err(|error| {
-        tracing::warn!(%error, "monitor unavailable while starting dock drag");
+    let initial_left = initial_settings.edge_dock_edge == EdgeDockEdge::Left;
+    let minimal = initial_settings.edge_dock_style == EdgeDockStyle::Minimal;
+    let all_screens = screens(&app).map_err(|error| {
+        tracing::warn!(%error, "monitors unavailable while starting dock drag");
         IpcError::Platform("monitor unavailable".into())
     })?;
-    let Some(start_y) = dock::cursor_y() else {
+    let Some(initial_monitor) = dock::outer(&all_screens, initial_left) else {
+        return Err(IpcError::Platform("monitor unavailable".into()));
+    };
+    let Some(start_pos) = dock::cursor_pos() else {
         tracing::warn!("cursor position unavailable while starting dock drag");
         return Ok(false);
     };
 
     let initial_pct = initial_settings.edge_dock_vertical_pct.clamp(15, 85);
-    let min_delta_px = (DRAG_MIN_DELTA_LOGICAL_PX * monitor.scale.max(1.0)).round() as i32;
+    let min_delta_px = (DRAG_MIN_DELTA_LOGICAL_PX * initial_monitor.scale.max(1.0)).round() as i32;
     let mut moved = false;
+    let mut latest_left = initial_left;
     let mut latest_pct = initial_pct;
+    let mut last_placement: Option<dock::Placement> = None;
 
     while dock::dragging() {
-        if let Some(current_y) = dock::cursor_y()
-            && let Some(next_pct) =
-                dock::drag_vertical_pct(initial_pct, start_y, current_y, monitor.work, min_delta_px)
+        if let Some(current_pos) = dock::cursor_pos()
+            && let Some(preview) = dock::drag_preview(
+                &all_screens,
+                initial_left,
+                initial_pct,
+                start_pos,
+                current_pos,
+                minimal,
+                min_delta_px,
+                moved,
+            )
         {
+            let first_move = !moved;
             moved = true;
-            if next_pct != latest_pct {
-                latest_pct = next_pct;
+            let edge_changed = first_move || preview.snap_left != latest_left;
+            latest_left = preview.snap_left;
+            latest_pct = preview.vertical_pct;
+
+            if edge_changed {
+                let preview_edge = if latest_left {
+                    EdgeDockEdge::Left
+                } else {
+                    EdgeDockEdge::Right
+                };
+                emit_drag_state(&app, true, preview_edge);
+            }
+
+            if first_move || last_placement != Some(preview.placement) {
+                last_placement = Some(preview.placement);
                 let handle = app.clone();
+                let placement = preview.placement;
                 if let Err(error) = app.run_on_main_thread(move || {
-                    if let Err(error) = layout(&handle, None, Some(next_pct)) {
-                        tracing::warn!(%error, "dock live drag layout failed");
+                    let state_ref = handle.state::<DockState>();
+                    if first_move && state_ref.mode() != DockMode::Collapsed {
+                        state_ref.set_mode(DockMode::Collapsed);
+                        if let Some(win) = handle.get_webview_window(LABEL) {
+                            let _ = win.emit("dock_layout", None::<f64>);
+                        }
+                    }
+                    if let Some(win) = handle.get_webview_window(LABEL) {
+                        match window_hwnd(&win) {
+                            Ok(raw) => {
+                                if !dock::show(raw, placement) {
+                                    tracing::warn!("dock live drag placement failed");
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "dock hwnd unavailable during drag");
+                            }
+                        }
                     }
                 }) {
                     tracing::warn!(%error, "dock UI thread unavailable during drag");
@@ -383,12 +449,23 @@ pub async fn edge_dock_drag_start(
         tokio::time::sleep(std::time::Duration::from_millis(DRAG_POLL_INTERVAL_MS)).await;
     }
 
-    if moved && latest_pct != initial_pct {
-        settings::update(&app, &state, |prev| AppSettings {
-            edge_dock_vertical_pct: latest_pct,
-            ..prev.clone()
-        })
-        .await?;
+    let next_edge = if latest_left {
+        EdgeDockEdge::Left
+    } else {
+        EdgeDockEdge::Right
+    };
+    if moved {
+        emit_drag_state(&app, false, next_edge);
+        if next_edge != initial_settings.edge_dock_edge || latest_pct != initial_pct {
+            settings::update(&app, &state, |prev| AppSettings {
+                edge_dock_edge: next_edge,
+                edge_dock_vertical_pct: latest_pct,
+                ..prev.clone()
+            })
+            .await?;
+        } else {
+            refresh(&app);
+        }
     }
     Ok(moved)
 }
@@ -538,6 +615,7 @@ mod tests {
     fn dock_permissions() {
         assert!(!allows(LABEL, "settings_set"));
         assert!(!allows(LABEL, "clips_delete"));
+        assert!(allows(LABEL, "app_info"));
         assert!(allows(LABEL, "edge_dock_expand"));
         assert!(allows(LABEL, "edge_dock_drag_start"));
         assert!(!allows("panel", "edge_dock_paste"));
