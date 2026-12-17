@@ -4,12 +4,13 @@ import { useLightweight } from './runtime'
 
 function place(track: HTMLDivElement, item: HTMLButtonElement) {
   if (!item.offsetWidth || !item.offsetHeight) return
+  // 先挂上 data-light-lens 让容器成为 position: relative 的 offsetParent，再读 offsetLeft/Top。
+  track.dataset.lightLens = ''
   const style = track.style
   style.setProperty('--lens-x', String(item.offsetLeft) + 'px')
   style.setProperty('--lens-y', String(item.offsetTop) + 'px')
   style.setProperty('--lens-w', String(item.offsetWidth) + 'px')
   style.setProperty('--lens-h', String(item.offsetHeight) + 'px')
-  track.dataset.lightLens = ''
 }
 
 // 只移动选中底片。滚动容器、真实按钮和键盘焦点不随镜片移动。

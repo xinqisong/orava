@@ -280,6 +280,10 @@
   height: var(--space-6);
 }
 
+.settings-window .lg-tabs [role='radio'] {
+  white-space: nowrap;
+}
+
 .settings-window .lg-tabs [role='radio']:not([aria-checked='true']) {
   font-weight: var(--weight-base);
 }
@@ -777,6 +781,115 @@ textarea.settings-field {
 
 .settings-sync-local-item {
   display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.settings-heading-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.settings-sync-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.settings-sync-section + .settings-sync-section {
+  margin-top: var(--space-2);
+}
+
+.settings-sync-section-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-inline: var(--space-1);
+}
+
+.settings-sync-section-title {
+  font-size: var(--text-xs);
+  line-height: var(--leading-sm);
+  font-weight: var(--weight-md);
+  color: var(--lg-muted);
+  letter-spacing: 0.02em;
+}
+
+.settings-sync-status-pill {
+  margin-inline-start: 0;
+}
+
+.settings-sync-device-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  width: 100%;
+}
+
+.settings-sync-device-main {
+  display: flex;
+  flex: 1 1 var(--settings-sidebar-w);
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.settings-sync-device-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.settings-sync-device-title .settings-badge {
+  margin-inline-start: 0;
+}
+
+.settings-sync-device-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.settings-sync-device-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  width: 100%;
+  padding-top: var(--space-3);
+  border-top: var(--panel-stroke) solid var(--lg-line);
+}
+
+.settings-sync-advanced-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  width: 100%;
+  padding-top: var(--space-3);
+  border-top: var(--panel-stroke) solid var(--lg-line);
+}
+
+.settings-sync-subrow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  width: 100%;
+}
+
+.settings-sync-pair-header {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);

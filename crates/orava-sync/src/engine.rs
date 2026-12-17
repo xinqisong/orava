@@ -41,6 +41,11 @@ const BLOB_RETRY_BACKOFF_SECS: &[u64] = &[5, 15, 45, 120];
 /// 通用剪贴板等待大对象 Blob 落盘的待写回队列上限（防内存无界增长）。
 const MAX_PENDING_UNIVERSAL: usize = 8;
 
+/// 默认后台自动拉取大对象上限（16 MiB）。
+fn default_auto_fetch_blob_max_bytes() -> u64 {
+    AUTO_FETCH_BLOB_MAX_BYTES
+}
+
 /// 同步引擎运行配置。
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,6 +54,9 @@ pub struct SyncConfig {
     /// 可选“通用剪贴板”模式：近期远端内容到达后自动写回本机系统剪贴板。
     pub universal_clipboard: bool,
     pub universal_clipboard_window_ms: u64,
+    /// 后台自动拉取远端大对象（如图片）的字节上限；`0` 表示仅手动按需拉取。
+    #[serde(default = "default_auto_fetch_blob_max_bytes")]
+    pub auto_fetch_blob_max_bytes: u64,
 }
 
 impl Default for SyncConfig {
@@ -57,6 +65,7 @@ impl Default for SyncConfig {
             enabled: true,
             universal_clipboard: false,
             universal_clipboard_window_ms: DEFAULT_UNIVERSAL_CLIPBOARD_WINDOW_MS,
+            auto_fetch_blob_max_bytes: AUTO_FETCH_BLOB_MAX_BYTES,
         }
     }
 }
@@ -786,6 +795,8 @@ impl SyncEngine {
         let mut new_transport = prior_transport.clone();
         update(&mut new_transport);
         let toggled = guard.enabled != config.enabled || prior_transport != new_transport;
+        let blob_limit_increased =
+            config.enabled && config.auto_fetch_blob_max_bytes > guard.auto_fetch_blob_max_bytes;
         let enabled = config.enabled;
         let universal_enabled = config.universal_clipboard;
         *guard = config;
@@ -829,6 +840,9 @@ impl SyncEngine {
             });
         }
         drop(guard);
+        if !toggled && blob_limit_increased {
+            self.trigger_missing_blobs_for_live_peers();
+        }
         self.notify_supervisor();
     }
 
@@ -2598,12 +2612,39 @@ impl SyncEngine {
         Ok(applied)
     }
 
+    fn trigger_missing_blobs_for_live_peers(&self) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let Some(transport) = self.background_transport() else {
+            return;
+        };
+        let Ok(permit) = self.sync_permit() else {
+            return;
+        };
+        let live_peers: Vec<DeviceId> = self
+            .inner
+            .peer_status
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(_, status)| status.connection() == PeerConnectionState::Live)
+            .map(|(&peer, _)| peer)
+            .collect();
+        for peer in live_peers {
+            self.queue_missing_blobs(Arc::clone(&transport), peer, permit.clone());
+        }
+    }
+
     async fn fetch_missing_blobs_from(
         &self,
         transport: &Arc<dyn Transport>,
         peer: DeviceId,
     ) -> Result<BlobFetchStats, SyncError> {
         const PAGE_SIZE: usize = 32;
+        if self.config().auto_fetch_blob_max_bytes == 0 {
+            return Ok(BlobFetchStats::default());
+        }
         let mut cursor = None;
         let mut stats = BlobFetchStats::default();
         loop {
@@ -2619,7 +2660,11 @@ impl SyncEngine {
                     return Ok(stats);
                 }
                 cursor = Some(hash);
-                if size > AUTO_FETCH_BLOB_MAX_BYTES {
+                let max_bytes = self.config().auto_fetch_blob_max_bytes;
+                if max_bytes == 0 {
+                    return Ok(stats);
+                }
+                if size > max_bytes {
                     continue;
                 }
                 if !self.peer_allows_recv(peer).await? {

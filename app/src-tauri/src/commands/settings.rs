@@ -4,7 +4,10 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::error::IpcError;
 use crate::hotkey;
-use crate::state::{AppSettings, AppState, RelayModeSetting, StorageStatsDto};
+use crate::state::{
+    ALLOWED_AUTO_FETCH_IMAGE_MAX_MB, ALLOWED_UNIVERSAL_CLIPBOARD_WINDOW_SECS, AppSettings,
+    AppState, RelayModeSetting, StorageStatsDto,
+};
 
 /// 读取当前应用设置。
 #[tauri::command]
@@ -142,6 +145,16 @@ fn validate_sync_settings(prev: &AppSettings, next: &mut AppSettings) -> Result<
             "syncPort must be null, 0 or at least 1024".to_owned(),
         ));
     }
+    if !ALLOWED_AUTO_FETCH_IMAGE_MAX_MB.contains(&next.auto_fetch_image_max_mb) {
+        return Err(IpcError::InvalidArgument(
+            "autoFetchImageMaxMb must be one of 0, 5, 16, 32".to_owned(),
+        ));
+    }
+    if !ALLOWED_UNIVERSAL_CLIPBOARD_WINDOW_SECS.contains(&next.universal_clipboard_window_secs) {
+        return Err(IpcError::InvalidArgument(
+            "universalClipboardWindowSecs must be one of 15, 30, 60".to_owned(),
+        ));
+    }
     Ok(())
 }
 
@@ -246,5 +259,44 @@ mod tests {
         };
         validate_sync_settings(&next, &mut explicit).unwrap();
         assert!(explicit.allow_relay);
+    }
+
+    #[test]
+    fn validates_auto_fetch_image_limit_and_universal_clipboard_window() {
+        let prev = AppSettings::default();
+        for mb in [0, 5, 16, 32] {
+            for secs in [15, 30, 60] {
+                let mut next = AppSettings {
+                    auto_fetch_image_max_mb: mb,
+                    universal_clipboard_window_secs: secs,
+                    ..prev.clone()
+                };
+                validate_sync_settings(&prev, &mut next).unwrap();
+                assert_eq!(next.auto_fetch_image_max_mb, mb);
+                assert_eq!(next.universal_clipboard_window_secs, secs);
+            }
+        }
+
+        for invalid_mb in [1, 4, 8, 10, 64, 100] {
+            let mut next = AppSettings {
+                auto_fetch_image_max_mb: invalid_mb,
+                ..prev.clone()
+            };
+            assert!(matches!(
+                validate_sync_settings(&prev, &mut next),
+                Err(IpcError::InvalidArgument(_))
+            ));
+        }
+
+        for invalid_secs in [0, 5, 10, 45, 90, 120] {
+            let mut next = AppSettings {
+                universal_clipboard_window_secs: invalid_secs,
+                ..prev.clone()
+            };
+            assert!(matches!(
+                validate_sync_settings(&prev, &mut next),
+                Err(IpcError::InvalidArgument(_))
+            ));
+        }
     }
 }

@@ -23,6 +23,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   lanDiscovery: true,
   syncPort: 41842,
   universalClipboard: false,
+  universalClipboardWindowSecs: 30,
+  autoFetchImageMaxMb: 16,
 }
 
 interface SettingsState {

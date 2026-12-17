@@ -95,8 +95,21 @@ pub enum RelayModeSetting {
     Disabled,
 }
 
+pub const ALLOWED_AUTO_FETCH_IMAGE_MAX_MB: [u32; 4] = [0, 5, 16, 32];
+pub const DEFAULT_AUTO_FETCH_IMAGE_MAX_MB: u32 = 16;
+pub const ALLOWED_UNIVERSAL_CLIPBOARD_WINDOW_SECS: [u32; 3] = [15, 30, 60];
+pub const DEFAULT_UNIVERSAL_CLIPBOARD_WINDOW_SECS: u32 = 30;
+
 fn default_sync_port() -> Option<u16> {
     Some(41842)
+}
+
+fn default_auto_fetch_image_max_mb() -> u32 {
+    DEFAULT_AUTO_FETCH_IMAGE_MAX_MB
+}
+
+fn default_universal_clipboard_window_secs() -> u32 {
+    DEFAULT_UNIVERSAL_CLIPBOARD_WINDOW_SECS
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, Type)]
@@ -137,6 +150,10 @@ pub struct AppSettings {
     pub sync_port: Option<u16>,
     #[serde(default)]
     pub universal_clipboard: bool,
+    #[serde(default = "default_universal_clipboard_window_secs")]
+    pub universal_clipboard_window_secs: u32,
+    #[serde(default = "default_auto_fetch_image_max_mb")]
+    pub auto_fetch_image_max_mb: u32,
     #[serde(default)]
     pub show_sensitive_previews: bool,
 }
@@ -187,6 +204,8 @@ impl Default for AppSettings {
             lan_discovery: true,
             sync_port: default_sync_port(),
             universal_clipboard: false,
+            universal_clipboard_window_secs: default_universal_clipboard_window_secs(),
+            auto_fetch_image_max_mb: default_auto_fetch_image_max_mb(),
             show_sensitive_previews: false,
         }
     }
@@ -221,10 +240,24 @@ impl AppSettings {
     }
 
     pub fn to_sync_config(&self) -> SyncConfig {
+        let auto_fetch_mb =
+            if ALLOWED_AUTO_FETCH_IMAGE_MAX_MB.contains(&self.auto_fetch_image_max_mb) {
+                self.auto_fetch_image_max_mb
+            } else {
+                DEFAULT_AUTO_FETCH_IMAGE_MAX_MB
+            };
+        let window_secs = if ALLOWED_UNIVERSAL_CLIPBOARD_WINDOW_SECS
+            .contains(&self.universal_clipboard_window_secs)
+        {
+            self.universal_clipboard_window_secs
+        } else {
+            DEFAULT_UNIVERSAL_CLIPBOARD_WINDOW_SECS
+        };
         SyncConfig {
             enabled: self.sync_enabled,
             universal_clipboard: self.universal_clipboard,
-            ..SyncConfig::default()
+            universal_clipboard_window_ms: u64::from(window_secs) * 1_000,
+            auto_fetch_blob_max_bytes: u64::from(auto_fetch_mb) * 1024 * 1024,
         }
     }
 }
@@ -864,5 +897,63 @@ mod tests {
             let raw = store.get_setting(SETTINGS_KEY).await.unwrap().unwrap();
             assert_eq!(serde_json::from_str::<AppSettings>(&raw).unwrap(), settings);
         }
+    }
+
+    #[tokio::test]
+    async fn sync_content_limits_defaults_legacy_json_and_mapping() {
+        let default = AppSettings::default();
+        assert_eq!(default.auto_fetch_image_max_mb, 16);
+        assert_eq!(default.universal_clipboard_window_secs, 30);
+        assert_eq!(
+            default.to_sync_config().auto_fetch_blob_max_bytes,
+            16 * 1024 * 1024
+        );
+        assert_eq!(
+            default.to_sync_config().universal_clipboard_window_ms,
+            30_000
+        );
+
+        let mut legacy = serde_json::to_value(&default).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("autoFetchImageMaxMb");
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("universalClipboardWindowSecs");
+        let loaded: AppSettings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(loaded.auto_fetch_image_max_mb, 16);
+        assert_eq!(loaded.universal_clipboard_window_secs, 30);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        for (mb, secs) in [(0, 15), (5, 30), (16, 60), (32, 15)] {
+            let next = AppSettings {
+                auto_fetch_image_max_mb: mb,
+                universal_clipboard_window_secs: secs,
+                ..AppSettings::default()
+            };
+            store
+                .set_setting(SETTINGS_KEY, serde_json::to_string(&next).unwrap())
+                .await
+                .unwrap();
+            let raw = store.get_setting(SETTINGS_KEY).await.unwrap().unwrap();
+            let persisted: AppSettings = serde_json::from_str(&raw).unwrap();
+            assert_eq!(persisted.auto_fetch_image_max_mb, mb);
+            assert_eq!(persisted.universal_clipboard_window_secs, secs);
+            let cfg = persisted.to_sync_config();
+            assert_eq!(cfg.auto_fetch_blob_max_bytes, u64::from(mb) * 1024 * 1024);
+            assert_eq!(cfg.universal_clipboard_window_ms, u64::from(secs) * 1_000);
+        }
+
+        let unvalidated = AppSettings {
+            auto_fetch_image_max_mb: 99,
+            universal_clipboard_window_secs: 45,
+            ..AppSettings::default()
+        };
+        let fallback_cfg = unvalidated.to_sync_config();
+        assert_eq!(fallback_cfg.auto_fetch_blob_max_bytes, 16 * 1024 * 1024);
+        assert_eq!(fallback_cfg.universal_clipboard_window_ms, 30_000);
     }
 }

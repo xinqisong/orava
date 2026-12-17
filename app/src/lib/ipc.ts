@@ -267,6 +267,8 @@ export type AppSettings_Deserialize = {
   lanDiscovery?: boolean
   syncPort?: number | null
   universalClipboard?: boolean
+  universalClipboardWindowSecs?: number
+  autoFetchImageMaxMb?: number
   showSensitivePreviews?: boolean
 }
 
@@ -293,6 +295,8 @@ export type AppSettings_Serialize = {
   lanDiscovery: boolean
   syncPort: number | null
   universalClipboard: boolean
+  universalClipboardWindowSecs: number
+  autoFetchImageMaxMb: number
   showSensitivePreviews: boolean
 }
 

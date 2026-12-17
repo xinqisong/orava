@@ -334,6 +334,7 @@ async fn universal_clipboard_anti_loop_generates_zero_extra_ops() {
         enabled: true,
         universal_clipboard: true,
         universal_clipboard_window_ms: 60_000,
+        ..SyncConfig::default()
     };
     let a = TestNode::new("A", &net, ucb_cfg.clone());
     let b = TestNode::new("B", &net, ucb_cfg);
@@ -2663,6 +2664,7 @@ async fn universal_clipboard_emits_after_blob_arrives_and_skips_when_expired() {
             enabled: true,
             universal_clipboard: true,
             universal_clipboard_window_ms: 30_000,
+            ..SyncConfig::default()
         },
     );
     pair_bidirectional(&a, &b, now_ms.saturating_sub(150_000)).await;
@@ -2864,5 +2866,167 @@ async fn offline_removal_without_repair_still_revokes_signer_after_catchup() {
             .await
             .unwrap()
             .is_none_or(|d| d.trusted)
+    );
+}
+
+#[tokio::test]
+async fn auto_fetch_blob_limit_zero_skips_background_and_raising_limit_triggers_immediate_catchup()
+{
+    let net = MemoryNetwork::new();
+    let a = TestNode::new("A", &net, SyncConfig::default());
+    let b = TestNode::new(
+        "B",
+        &net,
+        SyncConfig {
+            auto_fetch_blob_max_bytes: 0,
+            ..SyncConfig::default()
+        },
+    );
+    pair_bidirectional(&a, &b, 1_000).await;
+
+    let a_permit = a.engine.sync_permit().unwrap();
+    let b_permit = b.engine.sync_permit().unwrap();
+    let a_handles = a
+        .engine
+        .clone()
+        .spawn_background(a.transport.clone(), a_permit);
+    let b_handles = b
+        .engine
+        .clone()
+        .spawn_background(b.transport.clone(), b_permit.clone());
+
+    // 等待双方建立 Live 会话
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if b.engine.peer_states().get(&a.engine.local_id())
+            == Some(&orava_sync::PeerConnectionState::Live)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "peers did not reach Live state"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // A 复制一张大图（96 KiB，落盘为 Blob）
+    let png = sample_large_png(0x55, 96 * 1024);
+    let blob_hash = ContentHash::compute(&png);
+    copy_large_image(&a, png.clone(), 5_000).await;
+
+    // 等待 B 收到元数据记录
+    let meta_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if b.engine.store().count().await.unwrap() > 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < meta_deadline,
+            "B did not receive clip metadata"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // 稍作等待确认 auto_fetch_blob_max_bytes = 0 时不会后台拉取 Blob
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    assert!(
+        b.engine
+            .store()
+            .read_blob(blob_hash)
+            .await
+            .unwrap()
+            .is_none(),
+        "background blob fetch must be skipped when auto_fetch_blob_max_bytes == 0"
+    );
+
+    // 调高上限至 16 MiB：不重建传输（permit 仍然有效）且立刻触发后台补拉
+    let mut updated = b.engine.config();
+    updated.auto_fetch_blob_max_bytes = 16 * 1024 * 1024;
+    b.engine.set_config(updated);
+    assert!(
+        b_permit.is_current(),
+        "changing auto_fetch_blob_max_bytes must not restart transport"
+    );
+
+    let blob_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if let Some(fetched) = b.engine.store().read_blob(blob_hash).await.unwrap() {
+            assert_eq!(fetched, png);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < blob_deadline,
+            "raising auto_fetch_blob_max_bytes should trigger immediate background blob catchup"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    for h in a_handles.into_iter().chain(b_handles) {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn universal_clipboard_window_ms_uses_configured_value_not_hardcoded_default() {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+
+    let net = MemoryNetwork::new();
+    let a = TestNode::new("A", &net, SyncConfig::default());
+    let b = TestNode::new(
+        "B",
+        &net,
+        SyncConfig {
+            enabled: true,
+            universal_clipboard: true,
+            universal_clipboard_window_ms: 15_000,
+            ..SyncConfig::default()
+        },
+    );
+    pair_bidirectional(&a, &b, now_ms.saturating_sub(120_000)).await;
+
+    let mut b_events = b.engine.subscribe_events();
+    let b_permit = b.engine.sync_permit().unwrap();
+
+    // 20 秒前的内容：在默认 30 秒内，但超出已配置的 15 秒时间窗，绝不应自动写回
+    a.copy_text("aged-20s", now_ms.saturating_sub(20_000)).await;
+    sync_pair(&a, &b).await;
+
+    let mut saw_write = false;
+    while let Ok(ev) = b_events.try_recv() {
+        if matches!(ev, SyncEvent::UniversalClipboardWrite { .. }) {
+            saw_write = true;
+        }
+    }
+    assert!(
+        !saw_write,
+        "20s-old clip must not trigger universal clipboard when window is 15s"
+    );
+
+    // 改为 60 秒时间窗（不重启传输），45 秒前的内容超出默认 30 秒但在 60 秒内，必须触发自动写回
+    let mut next_cfg = b.engine.config();
+    next_cfg.universal_clipboard_window_ms = 60_000;
+    b.engine.set_config(next_cfg);
+    assert!(
+        b_permit.is_current(),
+        "changing universal_clipboard_window_ms must not restart transport"
+    );
+
+    let _ = b_events.try_recv();
+    a.copy_text("aged-45s", now_ms.saturating_sub(45_000)).await;
+    sync_pair(&a, &b).await;
+
+    let mut saw_45s_write = false;
+    while let Ok(ev) = b_events.try_recv() {
+        if matches!(ev, SyncEvent::UniversalClipboardWrite { .. }) {
+            saw_45s_write = true;
+        }
+    }
+    assert!(
+        saw_45s_write,
+        "45s-old clip must trigger universal clipboard when window is 60s"
     );
 }

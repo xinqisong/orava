@@ -170,7 +170,9 @@ export function Settings() {
           patch.syncPort !== undefined ||
           patch.lanDiscovery !== undefined ||
           patch.syncEnabled !== undefined ||
-          patch.universalClipboard !== undefined
+          patch.universalClipboard !== undefined ||
+          patch.universalClipboardWindowSecs !== undefined ||
+          patch.autoFetchImageMaxMb !== undefined
         setFeedback({
           kind: 'err',
           text: patch.shortcut
@@ -290,16 +292,18 @@ export function Settings() {
       </GlassCard>
       <main className="settings-main" key={tab}>
         <div className="settings-content">
-          <div className="settings-heading">
-            <h1>{t(`settings.nav.${tab}`)}</h1>
-            <span
-              data-glass-skip=""
-              role="status"
-              className={cn('settings-feedback', feedback?.kind === 'err' && 'settings-error')}
-            >
-              {!loaded ? t('app.loading') : saving ? t('settings.saving') : feedback?.text}
-            </span>
-          </div>
+          {tab !== 'sync' ? (
+            <div className="settings-heading">
+              <h1>{t(`settings.nav.${tab}`)}</h1>
+              <span
+                data-glass-skip=""
+                role="status"
+                className={cn('settings-feedback', feedback?.kind === 'err' && 'settings-error')}
+              >
+                {!loaded ? t('app.loading') : saving ? t('settings.saving') : feedback?.text}
+              </span>
+            </div>
+          ) : null}
           {tab === 'general' ? (
             <GlassCard surface="group" className="settings-surface">
               <SettingRow
@@ -614,7 +618,12 @@ export function Settings() {
             </>
           ) : null}
           {tab === 'sync' ? (
-            <SyncSettings onApplySettings={applyPartial} onFeedback={setFeedback} />
+            <SyncSettings
+              saving={saving}
+              feedback={feedback}
+              onApplySettings={applyPartial}
+              onFeedback={setFeedback}
+            />
           ) : null}
           {tab === 'about' ? (
             <GlassCard surface="group" className="settings-surface settings-block settings-about">
