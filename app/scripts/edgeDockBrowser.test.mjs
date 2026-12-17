@@ -330,6 +330,16 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
         [Math.round(iconBox.width), Math.round(iconBox.height)],
         [expectedIcon, expectedIcon],
       )
+      // 暂停态在自由悬浮下同样保持 0.45 弱化透明度（含 tab 样式与悬停态）
+      await page.evaluate(() => globalThis.change({ paused: true }))
+      await page.waitForFunction(
+        () => globalThis.document.querySelector('.handle')?.dataset.muted === 'true',
+      )
+      assert.equal(await handle.evaluate((el) => globalThis.getComputedStyle(el).opacity), '0.45')
+      await handle.hover()
+      assert.equal(await handle.evaluate((el) => globalThis.getComputedStyle(el).opacity), '0.45')
+      await page.mouse.move(240, 240)
+      await page.evaluate(() => globalThis.change({ paused: false }))
     }
   }
 
@@ -369,7 +379,7 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
 
   // 亮/暗主题验证设置页桌面悬浮条卡片无报错、无横向溢出，以及自由悬浮态提示与一键贴回
   await page.setViewportSize({ width: 920, height: 700 })
-  await page.emulateMedia({ contrast: 'no-preference', reducedMotion: 'reduce' })
+  await page.emulateMedia({ contrast: 'no-preference', reducedMotion: 'no-preference' })
   await page.goto(new URL('/windows/settings/index.html', server.resolvedUrls.local[0]).href)
   const dockCard = page.locator('#edge-dock')
   await dockCard.waitFor()
@@ -380,10 +390,35 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
     const noOverflow = await dockCard.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)
     assert.ok(noOverflow, `edge-dock settings card overflowed in ${theme} theme`)
   }
-  await page.evaluate(() => globalThis.changeSettings({ edgeDockFloatX: 420, edgeDockFloatY: 360 }))
+  // 贴边左侧切换到自由悬浮时，轻玻璃高亮镜片应立即撤除，避免残留在「左侧」按钮上
+  const edgeGroup = dockCard.getByRole('radiogroup', { name: 'Dock edge' })
+  await dockCard.getByRole('radio', { name: 'Left' }).click()
+  await page.waitForFunction(
+    () =>
+      globalThis.document
+        .querySelector('#edge-dock [role="radiogroup"][aria-label="Dock edge"]')
+        ?.hasAttribute('data-light-lens') === true,
+  )
+  await page.evaluate(() =>
+    globalThis.changeSettings({
+      edgeDockEdge: 'left',
+      edgeDockFloatX: 420,
+      edgeDockFloatY: 360,
+    }),
+  )
   await page.getByText('Currently floating freely.', { exact: false }).waitFor()
+  assert.equal(await edgeGroup.evaluate((el) => el.hasAttribute('data-light-lens')), false)
+  assert.equal(
+    await dockCard.getByRole('radio', { name: 'Left' }).getAttribute('aria-checked'),
+    'false',
+  )
+  assert.equal(
+    await dockCard.getByRole('radio', { name: 'Right' }).getAttribute('aria-checked'),
+    'false',
+  )
   await dockCard.getByRole('radio', { name: 'Right' }).click()
   await page.getByText('Currently floating freely.', { exact: false }).waitFor({ state: 'hidden' })
+  assert.equal(await edgeGroup.evaluate((el) => el.hasAttribute('data-light-lens')), true)
 
   assert.deepEqual(errors, [])
 })

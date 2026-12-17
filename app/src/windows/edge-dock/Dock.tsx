@@ -12,6 +12,7 @@ import { useTranslation } from 'react-i18next'
 import { GlassButton, GlassCard, GlassTabs } from '@/components/glass'
 import { authorizeGlassTuning } from '@/components/glass/tuning'
 import { Skeleton } from '@/components/ui/Skeleton'
+import { isDockFloating } from '@/lib/edgeDock'
 import {
   isTauriEnvironment,
   onClipBlobArrived,
@@ -42,7 +43,6 @@ import {
   LEAVE_FADE_DELAY_MS,
   NOTICE_DURATION_MS,
   hoverTimers,
-  isDockFloating,
   outcome,
   resolveClipQuery,
   resolveDockSwitchLabelKey,
@@ -310,15 +310,16 @@ export function Dock() {
 
   async function runAction(dockAction: DockAction) {
     try {
+      if (dockAction === 'switch') {
+        await closeSurface()
+        await commands.edgeDockAction(dockAction)
+        return
+      }
       await commands.edgeDockAction(dockAction)
       if (dockAction === 'disable') {
         setRestoreHint(true)
-        applyLayout({ anchor: null, floating: settingsFloating, edge: fallbackFloatingEdge })
-      } else if (dockAction === 'hide') {
-        applyLayout({ anchor: null, floating: settingsFloating, edge: fallbackFloatingEdge })
-      } else {
-        await closeSurface()
       }
+      applyLayout({ anchor: null, floating: settingsFloating, edge: fallbackFloatingEdge })
     } catch {
       showError()
     }

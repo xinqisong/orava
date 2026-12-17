@@ -511,9 +511,9 @@ pub async fn edge_dock_drag_start(
             final_cursor = pos;
             if let Some(preview) = dock::drag_preview(&all_screens, &start, pos, latest.is_some()) {
                 if latest.is_none_or(|prev| {
-                    prev.floating != preview.floating || prev.snap_left != preview.snap_left
+                    prev.floating != preview.floating || prev.handle_left != preview.handle_left
                 }) {
-                    emit_drag_state(&app, true, preview.floating, drag_edge(preview.snap_left));
+                    emit_drag_state(&app, true, preview.floating, drag_edge(preview.handle_left));
                 }
                 if pressed && latest.is_none_or(|prev| prev.placement != preview.placement) {
                     dispatch_drag(&app, preview.placement);
@@ -640,6 +640,9 @@ pub async fn edge_dock_action(
             crate::tray::refresh_labels(&app, &current(&app));
         }
         DockAction::Disable | DockAction::Switch => {
+            if action == DockAction::Switch {
+                app.state::<DockState>().set_mode(DockMode::Collapsed);
+            }
             settings::update(&app, &state, |prev| {
                 let mut next = prev.clone();
                 if action == DockAction::Disable {

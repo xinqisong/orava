@@ -1,7 +1,7 @@
 import { useTranslation } from 'react-i18next'
 import { GlassCard, GlassSwitch, GlassTabs } from '@/components/glass'
 import type { AppSettings } from '@/lib/ipc'
-import { isDockFloating } from '@/windows/edge-dock/logic'
+import { isDockFloating } from '@/lib/edgeDock'
 
 export function EdgeDockSettings({
   settings,

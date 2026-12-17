@@ -14,7 +14,7 @@ function place(track: HTMLDivElement, item: HTMLButtonElement) {
 }
 
 // 只移动选中底片。滚动容器、真实按钮和键盘焦点不随镜片移动。
-export function useLightLens(value?: string, orientation?: 'horizontal' | 'vertical') {
+export function useLightLens(value?: string | null, orientation?: 'horizontal' | 'vertical') {
   const lightweight = useLightweight()
   const track = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
@@ -49,6 +49,7 @@ export function useLightLens(value?: string, orientation?: 'horizontal' | 'verti
     if (!lightweight || !track.current) return
     const item = track.current.querySelector<HTMLButtonElement>('button[aria-checked="true"]')
     if (item) place(track.current, item)
+    else track.current.removeAttribute('data-light-lens')
   }
 
   return { track, preview, restore }

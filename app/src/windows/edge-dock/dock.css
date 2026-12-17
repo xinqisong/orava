@@ -141,11 +141,6 @@ main[data-open='true'][data-edge='left'] {
   transform: scaleX(-1);
 }
 
-main .handle[data-muted='true'] {
-  filter: grayscale(1) brightness(1.5);
-  opacity: 0.45;
-}
-
 main[data-dragging='true'],
 main[data-dragging='true'] .handle {
   cursor: grabbing;
@@ -203,6 +198,13 @@ main[data-floating='true']:not([data-open='true']) .handle[data-style='tab']:hov
 
 main[data-floating='true']:not([data-open='true']) .handle[data-style='minimal']:hover i {
   transform: scale(1.12);
+}
+
+main .handle[data-muted='true'],
+main[data-floating='true']:not([data-open='true']) .handle[data-muted='true'],
+main[data-floating='true']:not([data-open='true']) .handle[data-muted='true']:hover {
+  filter: grayscale(1) brightness(1.5);
+  opacity: 0.45;
 }
 
 /* 抽屉与右键菜单玻璃外壳：与主面板共享薄磨砂 / 清透和液态玻璃层次 */

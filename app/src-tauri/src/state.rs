@@ -100,7 +100,7 @@ pub enum EdgeDockStyle {
 const ALLOWED_DOCK_HOVER_DELAY_MS: [u32; 3] = [150, 250, 400];
 const DOCK_VERTICAL_PCT_MIN: u8 = 15;
 const DOCK_VERTICAL_PCT_MAX: u8 = 85;
-pub const DOCK_FLOAT_PERMILLE_MAX: u16 = 1000;
+pub const DOCK_FLOAT_PERMILLE_MAX: u16 = orava_platform::dock::FLOAT_PERMILLE_MAX;
 
 fn is_valid_dock_hover_delay(ms: u32) -> bool {
     ALLOWED_DOCK_HOVER_DELAY_MS.contains(&ms)
@@ -115,6 +115,19 @@ pub(crate) fn is_valid_dock_float_pos(x: Option<u16>, y: Option<u16>) -> bool {
         (None, None) => true,
         (Some(x), Some(y)) => x <= DOCK_FLOAT_PERMILLE_MAX && y <= DOCK_FLOAT_PERMILLE_MAX,
         _ => false,
+    }
+}
+
+fn parse_disk_float_coord(value: Option<&serde_json::Value>) -> Result<Option<u16>, ()> {
+    match value {
+        None => Ok(None),
+        Some(v) if v.is_null() => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|&n| n <= DOCK_FLOAT_PERMILLE_MAX)
+            .map(Some)
+            .ok_or(()),
     }
 }
 
@@ -279,45 +292,14 @@ impl AppSettings {
                 }
             }
         }
-        let float_x = obj
-            .get("edgeDockFloatX")
-            .and_then(|v| {
-                if v.is_null() {
-                    Some(None)
-                } else {
-                    v.as_u64()
-                        .and_then(|n| u16::try_from(n).ok())
-                        .filter(|&n| n <= DOCK_FLOAT_PERMILLE_MAX)
-                        .map(Some)
-                }
-            })
-            .unwrap_or(None);
-        let float_y = obj
-            .get("edgeDockFloatY")
-            .and_then(|v| {
-                if v.is_null() {
-                    Some(None)
-                } else {
-                    v.as_u64()
-                        .and_then(|n| u16::try_from(n).ok())
-                        .filter(|&n| n <= DOCK_FLOAT_PERMILLE_MAX)
-                        .map(Some)
-                }
-            })
-            .unwrap_or(None);
-        let float_x_raw_ok = obj.get("edgeDockFloatX").is_none_or(|v| {
-            v.is_null()
-                || v.as_u64()
-                    .and_then(|n| u16::try_from(n).ok())
-                    .is_some_and(|n| n <= DOCK_FLOAT_PERMILLE_MAX)
-        });
-        let float_y_raw_ok = obj.get("edgeDockFloatY").is_none_or(|v| {
-            v.is_null()
-                || v.as_u64()
-                    .and_then(|n| u16::try_from(n).ok())
-                    .is_some_and(|n| n <= DOCK_FLOAT_PERMILLE_MAX)
-        });
-        if !float_x_raw_ok || !float_y_raw_ok || !is_valid_dock_float_pos(float_x, float_y) {
+        let valid_float = match (
+            parse_disk_float_coord(obj.get("edgeDockFloatX")),
+            parse_disk_float_coord(obj.get("edgeDockFloatY")),
+        ) {
+            (Ok(x), Ok(y)) => is_valid_dock_float_pos(x, y),
+            _ => false,
+        };
+        if !valid_float {
             obj.remove("edgeDockFloatX");
             obj.remove("edgeDockFloatY");
         }

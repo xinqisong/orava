@@ -1,6 +1,10 @@
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 
-import type { AppSettings } from '@/lib/ipc'
+import type {
+  AppSettings,
+  DockLayoutPayload_Serialize as DockLayoutPayload,
+  EdgeDockEdge,
+} from '@/lib/ipc'
 
 export interface ClipsChangedPayload {
   id: string
@@ -127,11 +131,7 @@ export function onClipBlobArrived(
   })
 }
 
-export interface DockLayoutPayload {
-  anchor: number | null
-  floating: boolean
-  edge: 'left' | 'right'
-}
+export type { DockLayoutPayload }
 
 export function onDockLayout(handler: (payload: DockLayoutPayload) => void): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return Promise.resolve(noopUnlisten)
@@ -143,7 +143,7 @@ export function onDockLayout(handler: (payload: DockLayoutPayload) => void): Pro
 export interface DockDragPayload {
   dragging: boolean
   floating: boolean
-  edge: 'left' | 'right'
+  edge: EdgeDockEdge
 }
 
 export function onDockDrag(handler: (payload: DockDragPayload) => void): Promise<UnlistenFn> {

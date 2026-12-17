@@ -17,7 +17,7 @@ export function NativeTabs({
   const enabled = items.filter((item) => !item.disabled)
   const current = enabled.find((item) => item.value === value) ?? enabled.at(0)
   const pressed = useRef<number | null>(null)
-  const { track, preview, restore } = useLightLens(current?.value, orientation)
+  const { track, preview, restore } = useLightLens(value, orientation)
   return (
     <div
       className={['lg-tabs lg-dom', className].join(' ')}

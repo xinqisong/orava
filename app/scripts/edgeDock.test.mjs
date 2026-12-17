@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { isDockFloating } from '../src/lib/edgeDock.ts'
 import {
   hoverTimers,
-  isDockFloating,
   outcome,
   resolveClipQuery,
   resolveDockSwitchLabelKey,

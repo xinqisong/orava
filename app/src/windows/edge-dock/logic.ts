@@ -100,20 +100,6 @@ export function visibility(enabled: boolean, closedHere: boolean) {
   return enabled ? 'handle' : closedHere ? 'restore' : 'hidden'
 }
 
-export function isDockFloating(
-  floatX: number | null | undefined,
-  floatY: number | null | undefined,
-): boolean {
-  return (
-    typeof floatX === 'number' &&
-    typeof floatY === 'number' &&
-    floatX >= 0 &&
-    floatX <= 1000 &&
-    floatY >= 0 &&
-    floatY <= 1000
-  )
-}
-
 export function resolveFloatingExpandEdge(floatX: number): 'left' | 'right' {
   // 右侧剩余空间更宽（或相等）时向右展开，图标挂在左侧；否则向左展开，图标挂在右侧。
   return floatX <= 500 ? 'left' : 'right'

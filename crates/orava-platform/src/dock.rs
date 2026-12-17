@@ -91,12 +91,12 @@ pub enum DockMode {
     Menu,
 }
 
-/// 二维自由拖动过程中的实时窗口几何与吸附/悬浮预览状态。
+/// 二维自由拖动过程中的实时窗口几何与吸附/悬浮预览状态（`handle_left` 表示贴边目标侧或悬浮朝向侧）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DragPreview {
     pub placement: Placement,
     pub floating: bool,
-    pub snap_left: bool,
+    pub handle_left: bool,
     pub vertical_pct: u8,
 }
 
@@ -218,6 +218,45 @@ fn floating_collapsed_logical_size(minimal: bool) -> (f64, f64) {
     if minimal { (36.0, 36.0) } else { (44.0, 44.0) }
 }
 
+fn expanded_logical_size(mode: DockMode) -> Option<(f64, f64)> {
+    match mode {
+        DockMode::Drawer => Some((404.0, 510.0)),
+        DockMode::Menu => Some((252.0, 188.0)),
+        DockMode::Collapsed => None,
+    }
+}
+
+struct FloatingBox {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    scale: f64,
+}
+
+fn clamp_floating_box(screen: Screen, center_x: i32, center_y: i32, minimal: bool) -> FloatingBox {
+    let work = screen.work;
+    let work_w = work.width().max(1);
+    let work_h = work.height().max(1);
+    let scale = valid_scale(screen.scale);
+    let (logical_w, logical_h) = floating_collapsed_logical_size(minimal);
+    let width = ((logical_w * scale).round() as i32).clamp(1, work_w);
+    let height = ((logical_h * scale).round() as i32).clamp(1, work_h);
+    let x = center_x
+        .saturating_sub(width / 2)
+        .clamp(work.left, work.right.saturating_sub(width).max(work.left));
+    let y = center_y
+        .saturating_sub(height / 2)
+        .clamp(work.top, work.bottom.saturating_sub(height).max(work.top));
+    FloatingBox {
+        x,
+        y,
+        width,
+        height,
+        scale,
+    }
+}
+
 fn compute_vertical_pct(work: Rect, cursor_y: i32, fallback_pct: u8) -> u8 {
     let clamped_fallback = fallback_pct.clamp(VERTICAL_PCT_MIN, VERTICAL_PCT_MAX);
     let work_h = work.height();
@@ -253,7 +292,7 @@ pub fn drag_preview(
     let snap = detect_edge_snap(screens, current.0);
     let active_screen = nearest_screen(screens, current.0, current.1)?;
     let scale = valid_scale(active_screen.scale);
-    let (floating, snap_left, vertical_pct, (logical_w, logical_h)) = match snap {
+    let (floating, handle_left, vertical_pct, (logical_w, logical_h)) = match snap {
         Some(left) => {
             let target_screen = outer(screens, left)?;
             let pct = compute_vertical_pct(target_screen.work, current.1, start.vertical_pct);
@@ -287,7 +326,7 @@ pub fn drag_preview(
             anchor: f64::from(height) / (2.0 * scale),
         },
         floating,
-        snap_left,
+        handle_left,
         vertical_pct,
     })
 }
@@ -311,20 +350,10 @@ pub fn drag_drop(
 
     let bounds = virtual_work_bounds(screens)?;
     let screen = nearest_screen(screens, cursor.0, cursor.1)?;
-    let work = screen.work;
-    let work_w = work.width().max(1);
-    let work_h = work.height().max(1);
-    let scale = valid_scale(screen.scale);
-    let (logical_w, logical_h) = floating_collapsed_logical_size(minimal);
-    let width = ((logical_w * scale).round() as i32).clamp(1, work_w);
-    let height = ((logical_h * scale).round() as i32).clamp(1, work_h);
-    let x_hi = work.right.saturating_sub(width).max(work.left);
-    let y_hi = work.bottom.saturating_sub(height).max(work.top);
-    let x = cursor.0.saturating_sub(width / 2).clamp(work.left, x_hi);
-    let y = cursor.1.saturating_sub(height / 2).clamp(work.top, y_hi);
+    let box_rect = clamp_floating_box(screen, cursor.0, cursor.1, minimal);
 
-    let center_x = x.saturating_add(width / 2);
-    let center_y = y.saturating_add(height / 2);
+    let center_x = box_rect.x.saturating_add(box_rect.width / 2);
+    let center_y = box_rect.y.saturating_add(box_rect.height / 2);
     let v_w = f64::from(bounds.width().max(1));
     let v_h = f64::from(bounds.height().max(1));
     let x_permille = (f64::from(center_x.saturating_sub(bounds.left)) / v_w
@@ -342,11 +371,11 @@ pub fn drag_drop(
             y_permille,
         },
         placement: Placement {
-            x,
-            y,
-            width,
-            height,
-            anchor: f64::from(height) / (2.0 * scale),
+            x: box_rect.x,
+            y: box_rect.y,
+            width: box_rect.width,
+            height: box_rect.height,
+            anchor: f64::from(box_rect.height) / (2.0 * box_rect.scale),
         },
     })
 }
@@ -373,42 +402,33 @@ pub fn place_floating(
     let work = screen.work;
     let work_w = work.width().max(1);
     let work_h = work.height().max(1);
-    let scale = valid_scale(screen.scale);
-    let (float_w, float_h) = floating_collapsed_logical_size(minimal);
-    let cw = ((float_w * scale).round() as i32).clamp(1, work_w);
-    let ch = ((float_h * scale).round() as i32).clamp(1, work_h);
-    let cx = target_x
-        .saturating_sub(cw / 2)
-        .clamp(work.left, work.right.saturating_sub(cw).max(work.left));
-    let cy = target_y
-        .saturating_sub(ch / 2)
-        .clamp(work.top, work.bottom.saturating_sub(ch).max(work.top));
-    let icon_cy = cy.saturating_add(ch / 2);
+    let box_rect = clamp_floating_box(screen, target_x, target_y, minimal);
+    let icon_cy = box_rect.y.saturating_add(box_rect.height / 2);
 
-    let left_space = cx.saturating_sub(work.left);
-    let right_space = work.right.saturating_sub(cx.saturating_add(cw));
+    let left_space = box_rect.x.saturating_sub(work.left);
+    let right_space = work
+        .right
+        .saturating_sub(box_rect.x.saturating_add(box_rect.width));
     let handle_left = right_space >= left_space;
 
-    let placement = match mode {
-        DockMode::Collapsed => Placement {
-            x: cx,
-            y: cy,
-            width: cw,
-            height: ch,
-            anchor: f64::from(ch) / (2.0 * scale),
+    let placement = match expanded_logical_size(mode) {
+        None => Placement {
+            x: box_rect.x,
+            y: box_rect.y,
+            width: box_rect.width,
+            height: box_rect.height,
+            anchor: f64::from(box_rect.height) / (2.0 * box_rect.scale),
         },
-        DockMode::Drawer | DockMode::Menu => {
-            let (logical_w, logical_h) = match mode {
-                DockMode::Drawer => (404.0, 510.0),
-                DockMode::Menu => (252.0, 188.0),
-                DockMode::Collapsed => unreachable!(),
-            };
-            let width = ((logical_w * scale).round() as i32).clamp(1, work_w);
-            let height = ((logical_h * scale).round() as i32).clamp(1, work_h);
+        Some((logical_w, logical_h)) => {
+            let width = ((logical_w * box_rect.scale).round() as i32).clamp(1, work_w);
+            let height = ((logical_h * box_rect.scale).round() as i32).clamp(1, work_h);
             let x_raw = if handle_left {
-                cx
+                box_rect.x
             } else {
-                cx.saturating_add(cw).saturating_sub(width)
+                box_rect
+                    .x
+                    .saturating_add(box_rect.width)
+                    .saturating_sub(width)
             };
             let x = x_raw.clamp(work.left, work.right.saturating_sub(width).max(work.left));
             let y = icon_cy
@@ -419,7 +439,7 @@ pub fn place_floating(
                 y,
                 width,
                 height,
-                anchor: f64::from(icon_cy - y) / scale,
+                anchor: f64::from(icon_cy - y) / box_rect.scale,
             }
         }
     };
@@ -429,23 +449,6 @@ pub fn place_floating(
         floating: true,
         handle_left,
     })
-}
-
-/// 松手后吸附到对应侧最外侧显示器边缘（避开双屏中间拼缝），并夹紧垂直比例在 `15..=85`。
-pub fn drag_snap(
-    screens: &[Screen],
-    snap_left: bool,
-    vertical_pct: u8,
-    minimal: bool,
-) -> Option<Placement> {
-    let target = outer(screens, snap_left)?;
-    Some(place(
-        target,
-        snap_left,
-        vertical_pct.clamp(VERTICAL_PCT_MIN, VERTICAL_PCT_MAX),
-        minimal,
-        DockMode::Collapsed,
-    ))
 }
 
 pub fn outer(screens: &[Screen], left: bool) -> Option<Screen> {
@@ -466,11 +469,8 @@ pub fn place(
     mode: DockMode,
 ) -> Placement {
     let work = screen.work;
-    let (logical_w, logical_h) = match mode {
-        DockMode::Drawer => (404.0, 510.0),
-        DockMode::Menu => (252.0, 188.0),
-        DockMode::Collapsed => collapsed_logical_size(minimal),
-    };
+    let (logical_w, logical_h) =
+        expanded_logical_size(mode).unwrap_or_else(|| collapsed_logical_size(minimal));
     let work_w = work.width().max(1);
     let work_h = work.height().max(1);
     let scale = valid_scale(screen.scale);
@@ -639,7 +639,7 @@ mod tests {
         let near_left = drag_preview(&screens, &drag_start(), (48, 20), true)
             .expect("should preview left snap");
         assert!(!near_left.floating);
-        assert!(near_left.snap_left);
+        assert!(near_left.handle_left);
         assert_eq!(near_left.vertical_pct, 15);
         assert_eq!(near_left.placement.width, 22);
         assert_eq!(near_left.placement.height, 52);
