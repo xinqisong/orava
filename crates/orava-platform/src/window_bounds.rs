@@ -2,19 +2,18 @@
 #![allow(unsafe_code)]
 
 use windows::Win32::Foundation::{
-    COLORREF, E_INVALIDARG, ERROR_SUCCESS, GetLastError, HWND, RECT, SetLastError,
+    E_INVALIDARG, ERROR_SUCCESS, GetLastError, HWND, RECT, SetLastError,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-    DwmSetWindowAttribute,
+    DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_DONOTROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    HWND_TOPMOST, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-    WINDOW_LONG_PTR_INDEX, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_LAYERED, WS_EX_TRANSPARENT,
-    WS_POPUP, WS_THICKFRAME,
+    HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, WINDOW_LONG_PTR_INDEX, WS_BORDER, WS_CAPTION,
+    WS_DLGFRAME, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
 };
 
 fn owned_on_current_thread(owner: isize) -> Option<HWND> {
@@ -79,8 +78,21 @@ pub fn disable_window_transitions(owner: isize) -> bool {
     .is_ok()
 }
 
-/// 准备全屏截图遮罩窗：禁用 DWM 动画与圆角、去除非客户区边框、以全透明且鼠标穿透状态原子显示，
-/// 让 WebView2 在可见态完成首帧解码与 GPU 合成而不触发闪烁或弹跳。
+fn set_overlay_cloak(hwnd: HWND, cloaked: bool) -> bool {
+    let value = i32::from(cloaked);
+    // SAFETY: 调用方已校验窗口归属，DWM 在调用期间读取栈上 BOOL。
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&raw const value).cast(),
+            std::mem::size_of_val(&value) as u32,
+        )
+    }
+    .is_ok()
+}
+
+/// 解码期间显示窗口供 WebView2 绘制，同时由 DWM 隐藏窗口。
 pub fn prepare_screenshot_overlay(owner: isize, x: i32, y: i32, width: i32, height: i32) -> bool {
     if width < 1 || height < 1 {
         return false;
@@ -121,17 +133,13 @@ pub fn prepare_screenshot_overlay(owner: isize, x: i32, y: i32, width: i32, heig
 
     // SAFETY: hwnd 已校验归属当前进程当前线程，读取窗口扩展样式。
     let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
-    let new_ex_style = ex_style | ((WS_EX_LAYERED | WS_EX_TRANSPARENT).0 as isize);
-    if !set_window_long_ptr(hwnd, GWL_EXSTYLE, new_ex_style) {
+    if !set_window_long_ptr(hwnd, GWL_EXSTYLE, ex_style | WS_EX_TRANSPARENT.0 as isize)
+        || !set_overlay_cloak(hwnd, true)
+    {
         return false;
     }
 
-    // SAFETY: hwnd 已带 WS_EX_LAYERED 且归属当前进程当前线程，先设为完全透明避免首帧闪黑。
-    if unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA) }.is_err() {
-        return false;
-    }
-
-    // SAFETY: hwnd 已校验归属当前进程当前线程，一次原子定位到物理矩形并以透明状态显示，不抢焦点。
+    // SAFETY: 当前线程拥有的窗口已由 DWM 隐藏，显示时不抢焦点。
     unsafe {
         SetWindowPos(
             hwnd,
@@ -146,7 +154,7 @@ pub fn prepare_screenshot_overlay(owner: isize, x: i32, y: i32, width: i32, heig
     .is_ok()
 }
 
-/// 在首帧合成就绪后瞬间显形截图遮罩窗：移除鼠标穿透、确保几何尺寸精确且置顶，并将透明度切至 255。
+/// 恢复鼠标交互且验证物理矩形后才解除隐身。
 pub fn reveal_screenshot_overlay(owner: isize, x: i32, y: i32, width: i32, height: i32) -> bool {
     if width < 1 || height < 1 {
         return false;
@@ -158,14 +166,14 @@ pub fn reveal_screenshot_overlay(owner: isize, x: i32, y: i32, width: i32, heigh
     let Ok(_dpi) = crate::capture_placement::DpiScope::physical() else {
         return false;
     };
-    // SAFETY: hwnd 已校验归属当前进程当前线程，读取扩展样式以移除鼠标穿透并保留分层属性。
+    // SAFETY: 已校验窗口归属当前进程和 UI 线程。
     let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
-    let new_ex_style = (ex_style & !(WS_EX_TRANSPARENT.0 as isize)) | (WS_EX_LAYERED.0 as isize);
+    let new_ex_style = ex_style & !(WS_EX_TRANSPARENT.0 as isize);
     if !set_window_long_ptr(hwnd, GWL_EXSTYLE, new_ex_style) {
         return false;
     }
 
-    // SAFETY: hwnd 已校验归属当前进程当前线程；在切为不透明前先原子校准物理矩形与置顶层级。
+    // SAFETY: hwnd 已校验归属当前进程当前线程；在解除隐身前先原子校准物理矩形与置顶层级。
     if unsafe {
         SetWindowPos(
             hwnd,
@@ -197,23 +205,36 @@ pub fn reveal_screenshot_overlay(owner: isize, x: i32, y: i32, width: i32, heigh
         || actual.top != y
         || actual.right.checked_sub(x) != Some(width)
         || actual.bottom.checked_sub(y) != Some(height)
-        || style & (WS_EX_TRANSPARENT | WS_EX_LAYERED).0 as isize != WS_EX_LAYERED.0 as isize
+        || style & WS_EX_TRANSPARENT.0 as isize != 0
     {
         return false;
     }
 
-    // SAFETY: hwnd 已带 WS_EX_LAYERED 且归属当前进程当前线程，一帧内将透明度切至 255 瞬间显形。
-    unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) }.is_ok()
+    set_overlay_cloak(hwnd, false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GetLayeredWindowAttributes, IsWindowVisible,
-        WS_EX_NOACTIVATE, WS_POPUP,
+        CreateWindowExW, DestroyWindow, IsWindowVisible, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_POPUP,
     };
     use windows::core::w;
+
+    fn cloak_flags(hwnd: HWND) -> windows::core::Result<u32> {
+        let mut flags = 0u32;
+        // SAFETY: 测试线程拥有此窗口，并提供可写的 DWORD。
+        unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&raw mut flags).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )?;
+        }
+        Ok(flags)
+    }
 
     #[test]
     fn resizes_a_hidden_window_without_showing_it() -> windows::core::Result<()> {
@@ -280,7 +301,6 @@ mod tests {
         let owner = hwnd.0 as isize;
         let (x, y, width, height) = (-760, -400, 640, 360);
 
-        let mut alpha = 255;
         let prepared = prepare_screenshot_overlay(owner, x, y, width, height);
         let mut prepared_rect = RECT::default();
         // SAFETY: hwnd 归属当前线程；读取样式、可见性与物理矩形。
@@ -293,9 +313,7 @@ mod tests {
             )
         };
 
-        // SAFETY: the test owns hwnd and the output byte.
-        let read_alpha = unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), None) };
-        let mut visible_alpha = 0;
+        let prepared_cloak = cloak_flags(hwnd);
         let revealed = reveal_screenshot_overlay(owner, x, y, width, height);
         let mut revealed_rect = RECT::default();
         // SAFETY: hwnd 归属当前线程；读取显形后的可见性、扩展样式与矩形，并检查非 UI 线程保护。
@@ -306,9 +324,7 @@ mod tests {
                 GetWindowLongPtrW(hwnd, GWL_EXSTYLE),
             )
         };
-        // SAFETY: the test owns hwnd and the output byte.
-        let read_visible =
-            unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut visible_alpha), None) };
+        let revealed_cloak = cloak_flags(hwnd);
         let transition_disabled = disable_window_transitions(owner);
         let cross_thread_rejected = std::thread::spawn(move || {
             !prepare_screenshot_overlay(owner, x, y, width, height)
@@ -320,9 +336,8 @@ mod tests {
 
         // SAFETY: 断言前先销毁测试窗口，避免断言失败时残留窗口句柄。
         unsafe { DestroyWindow(hwnd) }?;
-        read_alpha?;
-        read_visible?;
-        assert_eq!((alpha, visible_alpha), (0, 255));
+        assert_ne!(prepared_cloak?, 0);
+        assert_eq!(revealed_cloak?, 0);
         prepared_read?;
         revealed_read?;
 
@@ -331,7 +346,7 @@ mod tests {
         assert!(prepared_visible);
         assert_eq!(prepared_style & frame_bits, 0);
         assert_ne!(prepared_style & (WS_POPUP.0 as isize), 0);
-        assert_ne!(prepared_ex_style & (WS_EX_LAYERED.0 as isize), 0);
+        assert_eq!(prepared_ex_style & (WS_EX_LAYERED.0 as isize), 0);
         assert_ne!(prepared_ex_style & (WS_EX_TRANSPARENT.0 as isize), 0);
         assert_eq!(
             (
@@ -345,7 +360,7 @@ mod tests {
 
         assert!(revealed);
         assert!(revealed_visible);
-        assert_ne!(revealed_ex_style & (WS_EX_LAYERED.0 as isize), 0);
+        assert_eq!(revealed_ex_style & (WS_EX_LAYERED.0 as isize), 0);
         assert_eq!(revealed_ex_style & (WS_EX_TRANSPARENT.0 as isize), 0);
         assert_eq!(
             (

@@ -99,6 +99,7 @@ export function Screenshot() {
         <img
           ref={source}
           className="capture-source"
+          data-ready={bitmap !== null}
           crossOrigin="anonymous"
           alt=""
           src={session.imageUrl}
@@ -113,18 +114,15 @@ export function Screenshot() {
           onCancel={cancel}
           onFinished={finish}
         />
-      ) : (
-        <div
-          className="capture-status"
-          data-capture-stage={error ? 'error' : 'loading'}
-          role={error ? 'alert' : 'status'}
-        >
-          {error ?? copy.loading}
+      ) : null}
+      {error ? (
+        <div className="capture-status" data-capture-stage="error" role="alert">
+          {error}
           <button className="capture-button" type="button" onClick={cancel}>
             {copy.cancel}
           </button>
         </div>
-      )}
+      ) : null}
     </main>
   )
 }

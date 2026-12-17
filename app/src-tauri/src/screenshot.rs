@@ -496,7 +496,7 @@ async fn build_window(
     } else {
         "windows/screenshot/index.html"
     };
-    let window = WebviewWindowBuilder::new(app, label, WebviewUrl::App(page.into()))
+    let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App(page.into()))
         .title(if pin {
             "Orava · Pinned screenshot"
         } else {
@@ -508,7 +508,18 @@ async fn build_window(
         .always_on_top(true)
         .skip_taskbar(true)
         .visible(false)
-        .focused(false)
+        .focused(false);
+    #[cfg(target_os = "windows")]
+    let builder = if pin {
+        builder
+    } else {
+        builder
+            .transparent(true)
+            // 避免 WebView2 首帧到达前露出宿主窗口的重定向位图。
+            .no_redirection_bitmap(true)
+            .background_color(tauri::window::Color(0, 0, 0, 0))
+    };
+    let window = builder
         .build()
         .map_err(|_| issue("screenshot_window_failed"))?;
     arm_expiration(app, label.to_owned(), pin);
@@ -516,7 +527,7 @@ async fn build_window(
         disable_transitions(&window).await;
         return pin::initialize(&window, rect);
     }
-    // A partially layered HWND must never fall back to ordinary show().
+    // 准备失败时不能调用普通 show() 暴露未就绪的截图窗。
     if !prepare_overlay(&window, rect).await {
         return Err(issue("screenshot_window_failed"));
     }

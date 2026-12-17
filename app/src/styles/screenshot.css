@@ -1,3 +1,9 @@
+body,
+#root,
+.capture-window {
+  background: transparent;
+}
+
 .capture-window,
 .capture-stage,
 .capture-source,
@@ -9,7 +15,6 @@
 
 .capture-window {
   isolation: isolate;
-  background: var(--capture-bg);
   color: var(--capture-ink);
 }
 
@@ -20,6 +25,10 @@
   object-fit: fill;
   max-width: none;
   pointer-events: none;
+}
+
+.capture-source[data-ready='false'] {
+  visibility: hidden;
 }
 
 .capture-stage {

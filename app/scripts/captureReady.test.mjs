@@ -15,7 +15,10 @@ function clock() {
     timers,
     requestAnimationFrame: (cb) => add(frames, cb),
     cancelAnimationFrame: (id) => frames.delete(id),
-    setTimeout: (cb) => add(timers, cb),
+    setTimeout(cb, delay) {
+      this.delay = delay
+      return add(timers, cb)
+    },
     clearTimeout: (id) => timers.delete(id),
     run(queue) {
       const [key, cb] = queue.entries().next().value
@@ -30,6 +33,7 @@ for (const outcome of ['paint', 'timeout', 'unmount']) {
     const w = clock()
     let calls = 0
     const dispose = afterPaint(() => calls++, w)
+    assert.equal(w.delay, 300)
     w.run(w.frames)
     assert.equal(calls, 0)
     const late = w.frames.values().next().value

@@ -42,7 +42,7 @@ export function afterPaint(done: () => void, w: Window = window) {
     dispose()
     done()
   }
-  const timer = w.setTimeout(settle, 120)
+  const timer = w.setTimeout(settle, 300)
   frame = w.requestAnimationFrame(() => {
     if (active) frame = w.requestAnimationFrame(settle)
   })
