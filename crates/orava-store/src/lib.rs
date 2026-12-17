@@ -40,7 +40,10 @@ pub use backup::{
 pub use blobs::INLINE_THRESHOLD_BYTES;
 pub use error::StoreError;
 use pool::{DEFAULT_READ_POOL_SIZE, ReadPool};
-pub use sync::{AppliedRemoteOp, DeviceRecord, RemoteFormat, RemoteOpMutation, StoredOp, SyncMode};
+pub use sync::{
+    AppliedRemoteOp, DeviceRecord, MissingBlobCursor, MissingBlobEntry, RemoteFormat,
+    RemoteOpMutation, StoredOp, SyncMode,
+};
 
 const MAX_PAGE_LIMIT: usize = 200;
 
@@ -157,12 +160,7 @@ enum WriteCmd {
         reply: oneshot::Sender<Result<u64, StoreError>>,
     },
     ApplyRemoteOp {
-        origin: DeviceId,
-        seq: u64,
-        hlc: Hlc,
-        raw_op: Vec<u8>,
-        mutation: RemoteOpMutation,
-        local_sort_cap: Hlc,
+        apply: sync::RemoteOpApply,
         reply: oneshot::Sender<Result<AppliedRemoteOp, StoreError>>,
     },
     TombstoneDelete {
@@ -564,16 +562,16 @@ impl Store {
         let rows = self.missing_blobs_after(None, limit).await?;
         Ok(rows
             .into_iter()
-            .map(|(hash, size, _)| (hash, size))
+            .map(|entry| (entry.hash, entry.size))
             .collect())
     }
 
     /// 按 `(MAX(sort_hlc) DESC, hash ASC)` 翻页，最新截图优先且已完成项消失时不会跳过下一页。
     pub async fn missing_blobs_after(
         &self,
-        after: Option<(Hlc, ContentHash)>,
+        after: Option<MissingBlobCursor>,
         limit: usize,
-    ) -> Result<Vec<(ContentHash, u64, Hlc)>, StoreError> {
+    ) -> Result<Vec<MissingBlobEntry>, StoreError> {
         let pool = Arc::clone(&self.inner.read_pool);
         spawn_read(move || pool.with_conn(|conn| sync::query_missing_blobs(conn, after, limit)))
             .await
@@ -639,16 +637,16 @@ impl Store {
         mutation: RemoteOpMutation,
         local_sort_cap: Hlc,
     ) -> Result<AppliedRemoteOp, StoreError> {
-        self.send_write(|reply| WriteCmd::ApplyRemoteOp {
+        let apply = sync::RemoteOpApply {
             origin,
             seq,
             hlc,
             raw_op,
             mutation,
             local_sort_cap,
-            reply,
-        })
-        .await
+        };
+        self.send_write(|reply| WriteCmd::ApplyRemoteOp { apply, reply })
+            .await
     }
 
     /// 用户墓碑删除（写 `deleted = 1` 到 `clip_meta`，供同步广播删除；区别于本地淘汰）。
@@ -870,27 +868,8 @@ fn run_writer_loop(mut conn: Connection, blobs_dir: PathBuf, rx: mpsc::Receiver<
             } => {
                 let _ = reply.send(sync::exec_append_local_op(&mut conn, origin, hlc, &payload));
             }
-            WriteCmd::ApplyRemoteOp {
-                origin,
-                seq,
-                hlc,
-                raw_op,
-                mutation,
-                local_sort_cap,
-                reply,
-            } => {
-                let _ = reply.send(sync::exec_apply_remote_op(
-                    &mut conn,
-                    &blobs_dir,
-                    sync::RemoteOpApply {
-                        origin,
-                        seq,
-                        hlc,
-                        raw_op: &raw_op,
-                        mutation,
-                        local_sort_cap,
-                    },
-                ));
+            WriteCmd::ApplyRemoteOp { apply, reply } => {
+                let _ = reply.send(sync::exec_apply_remote_op(&mut conn, &blobs_dir, apply));
             }
             WriteCmd::TombstoneDelete {
                 id,

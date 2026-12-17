@@ -182,11 +182,33 @@ pub(crate) fn exec_append_local_op(
     Ok(next_seq)
 }
 
-pub(crate) struct RemoteOpApply<'a> {
+/// 缺失附件按 `(sort_hlc DESC, hash ASC)` 翻页时的键集游标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissingBlobCursor {
+    pub sort_hlc: Hlc,
+    pub hash: ContentHash,
+}
+
+impl MissingBlobCursor {
+    /// 判断下一条 `(sort_hlc, hash)` 是否严格沿 `(sort_hlc DESC, hash ASC)` 推进。
+    pub fn precedes(self, sort_hlc: Hlc, hash: ContentHash) -> bool {
+        sort_hlc < self.sort_hlc || (sort_hlc == self.sort_hlc && hash > self.hash)
+    }
+}
+
+/// 单条待拉取缺失附件的排序元数据。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissingBlobEntry {
+    pub hash: ContentHash,
+    pub size: u64,
+    pub sort_hlc: Hlc,
+}
+
+pub(crate) struct RemoteOpApply {
     pub origin: DeviceId,
     pub seq: u64,
     pub hlc: Hlc,
-    pub raw_op: &'a [u8],
+    pub raw_op: Vec<u8>,
     pub mutation: RemoteOpMutation,
     pub local_sort_cap: Hlc,
 }
@@ -194,7 +216,7 @@ pub(crate) struct RemoteOpApply<'a> {
 pub(crate) fn exec_apply_remote_op(
     conn: &mut Connection,
     blobs_dir: &Path,
-    apply: RemoteOpApply<'_>,
+    apply: RemoteOpApply,
 ) -> Result<AppliedRemoteOp, StoreError> {
     let RemoteOpApply {
         origin,
@@ -710,6 +732,9 @@ pub(crate) fn query_ops_since(
     max_count: usize,
     max_bytes: usize,
 ) -> Result<Vec<StoredOp>, StoreError> {
+    if max_count == 0 {
+        return Ok(Vec::new());
+    }
     // 先仅扫描 oplog 主键覆盖索引拿到来源设备集合，排除已被明确撤销（trusted = 0）的旧设备；
     // 本机 local_id 或无 devices 记录的孤立测试来源保留。
     let mut origin_stmt = conn.prepare(
@@ -804,9 +829,9 @@ pub(crate) fn query_get_device(
 
 pub(crate) fn query_missing_blobs(
     conn: &Connection,
-    after: Option<(Hlc, ContentHash)>,
+    after: Option<MissingBlobCursor>,
     limit: usize,
-) -> Result<Vec<(ContentHash, u64, Hlc)>, StoreError> {
+) -> Result<Vec<MissingBlobEntry>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT b.hash, b.size, MAX(c.sort_hlc) AS latest_sort_hlc
          FROM blobs b
@@ -825,10 +850,10 @@ pub(crate) fn query_missing_blobs(
          ORDER BY latest_sort_hlc DESC, b.hash ASC
          LIMIT ?3",
     )?;
-    let cursor_hlc = after.map(|(hlc, _)| hlc.to_i64());
+    let cursor_hlc = after.map(|cursor| cursor.sort_hlc.to_i64());
     let cursor_hash = after
         .as_ref()
-        .map_or(&[][..], |(_, h)| h.as_bytes().as_slice());
+        .map_or(&[][..], |cursor| cursor.hash.as_bytes().as_slice());
     let limit = i64::try_from(limit.max(1)).unwrap_or(64);
     let rows = stmt.query_map(params![cursor_hlc, cursor_hash, limit], |row| {
         Ok((
@@ -843,7 +868,11 @@ pub(crate) fn query_missing_blobs(
         let hash = parse_hash(&raw)?;
         let sort_hlc = Hlc::from_i64(sort_raw)
             .map_err(|e| StoreError::Corrupted(format!("invalid clip sort_hlc: {e}")))?;
-        out.push((hash, u64::try_from(size).unwrap_or(0), sort_hlc));
+        out.push(MissingBlobEntry {
+            hash,
+            size: u64::try_from(size).unwrap_or(0),
+            sort_hlc,
+        });
     }
     Ok(out)
 }

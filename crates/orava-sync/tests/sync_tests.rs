@@ -3555,3 +3555,240 @@ async fn missing_blob_fetch_excludes_orphans_orders_newest_first_and_skips_not_f
     );
     assert_eq!(calls_after.last().copied(), Some(not_found_hash));
 }
+
+#[tokio::test]
+async fn oversized_single_op_over_batch_limit_syncs_without_stalling() {
+    use orava_sync::MAX_OPS_BATCH_BYTES;
+
+    let net = MemoryNetwork::new();
+    let a = TestNode::new("A", &net, SyncConfig::default());
+    let b = TestNode::new("B", &net, SyncConfig::default());
+    pair_bidirectional(&a, &b, 1_000).await;
+
+    // 构造一条编码后超过 128 KiB（MAX_OPS_BATCH_BYTES）的单条文本 Op，夹在正常记录中间
+    let oversized_text = "x".repeat(MAX_OPS_BATCH_BYTES + 32 * 1024);
+    a.copy_text("before-oversized", 2_000).await;
+    a.copy_text(&oversized_text, 2_001).await;
+    a.copy_text("after-oversized", 2_002).await;
+
+    sync_pair(&a, &b).await;
+
+    assert_eq!(b.engine.store().count().await.unwrap(), 3);
+    let page = b
+        .engine
+        .store()
+        .page(PageQuery {
+            limit: 10,
+            ..PageQuery::default()
+        })
+        .await
+        .unwrap();
+    let previews: Vec<&str> = page
+        .items
+        .iter()
+        .map(|item| item.preview_text.as_str())
+        .collect();
+    assert!(previews.contains(&"before-oversized"));
+    assert!(previews.contains(&"after-oversized"));
+    assert!(
+        page.items
+            .iter()
+            .any(|item| item.total_size as usize >= oversized_text.len())
+    );
+}
+
+#[tokio::test]
+async fn future_clock_skew_caps_touched_meta_and_blocks_pending_universal_blob() {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+
+    let net = MemoryNetwork::new();
+    let fast_a = TestNode::new("FastA", &net, SyncConfig::default());
+    let local_b = TestNode::new(
+        "LocalB",
+        &net,
+        SyncConfig {
+            enabled: true,
+            universal_clipboard: true,
+            universal_clipboard_window_ms: 30_000,
+            ..SyncConfig::default()
+        },
+    );
+    pair_bidirectional(&fast_a, &local_b, now_ms.saturating_sub(20_000)).await;
+
+    // 1. 先在正常时间下同步一条记录，再让 FastA 用超前 180 秒时钟重复复制触发 MetaSet(touched)
+    let clip_id = fast_a
+        .copy_text("touch-target", now_ms - 10_000)
+        .await
+        .unwrap();
+    sync_pair(&fast_a, &local_b).await;
+
+    let future_ts = now_ms + 180_000;
+    fast_a.copy_text("touch-target", future_ts).await;
+
+    // 2. 同时让 FastA 产生一条超前 180 秒时钟的大图（走 pending_universal 路径）
+    let img_bytes = sample_large_png(0x7A, 72 * 1024);
+    let raw_img = RawClip {
+        formats: vec![Format::new("image/png", img_bytes)],
+        source_app: Some("TestApp".to_owned()),
+        is_sensitive: false,
+        captured_at_ms: future_ts + 500,
+    };
+    let prepared_img = {
+        let mut ctx = fast_a.capture_ctx.lock().unwrap();
+        match prepare(raw_img, &mut ctx) {
+            CaptureOutcome::New(p) => p,
+            CaptureOutcome::Skip(reason) => panic!("unexpected skip: {reason:?}"),
+        }
+    };
+    let inserted_img = fast_a
+        .engine
+        .store()
+        .insert(prepared_img.clone())
+        .await
+        .unwrap();
+    assert!(!inserted_img.deduped);
+    fast_a
+        .engine
+        .record_local_clip(&prepared_img)
+        .await
+        .unwrap();
+
+    let mut b_events = local_b.engine.subscribe_events();
+    sync_pair(&fast_a, &local_b).await;
+
+    // 超前时钟图片拉完 Blob 后不应走 pending_universal 误写回通用剪贴板
+    let mut saw_universal = false;
+    while let Ok(ev) = b_events.try_recv() {
+        if matches!(ev, SyncEvent::UniversalClipboardWrite { .. }) {
+            saw_universal = true;
+        }
+    }
+    assert!(
+        !saw_universal,
+        "future-skewed image blob must not trigger pending_universal write"
+    );
+
+    // 本机随后插入一条新记录，必须排在被超前 touched 顶过的记录之前
+    let local_after_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 10;
+    local_b.copy_text("local-after-touch", local_after_ms).await;
+
+    let page = local_b
+        .engine
+        .store()
+        .page(PageQuery {
+            limit: 10,
+            ..PageQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.items[0].preview_text, "local-after-touch");
+    let touched_item = page.items.iter().find(|item| item.id == clip_id).unwrap();
+    assert!(
+        touched_item.sort_hlc < page.items[0].sort_hlc,
+        "future MetaSet(touched) must be capped to local time on sort_hlc"
+    );
+
+    // 验证 oplog 中 FastA 的 MetaSet(touched) 保留原始超前 HLC，未被篡改
+    let ops = local_b
+        .engine
+        .store()
+        .ops_since(&BTreeMap::new(), 64, 1024 * 1024)
+        .await
+        .unwrap();
+    assert!(
+        ops.iter()
+            .any(|op| op.origin == fast_a.engine.local_id() && op.hlc.physical_ms() == future_ts),
+        "raw oplog.hlc for future MetaSet(touched) must remain uncapped"
+    );
+}
+
+#[tokio::test]
+async fn missing_blob_multi_page_pagination_and_not_found_fallback_to_other_peer() {
+    use orava_core::DeviceId;
+
+    let net = MemoryNetwork::new();
+    let a = TestNode::new("A", &net, SyncConfig::default());
+    let b = TestNode::new("B", &net, SyncConfig::default());
+    let c = TestNode::new("C", &net, SyncConfig::default());
+    pair_bidirectional(&a, &b, 1_000).await;
+    pair_bidirectional(&c, &b, 1_100).await;
+
+    let a_id = a.engine.local_id();
+    let c_id = c.engine.local_id();
+    let b_store = b.engine.store().clone();
+
+    // 构造 38 个缺失 Blob（超过 PAGE_SIZE = 32），其中 37 个在 A 上存在，1 个仅在 C 上存在（A 返回 BlobNotFound）
+    let mut a_hashes = Vec::new();
+    let mut only_on_c_hash = None;
+    for i in 0..38_u64 {
+        let bytes = sample_large_png((i % 250) as u8, 66 * 1024 + (i as usize) * 17);
+        let hash = ContentHash::compute(&bytes);
+        let ts = 10_000 + (i / 3) * 1_000; // 每 3 条共用同一 sort_hlc，测试 tie 翻页
+        let hlc = orava_core::Hlc::new(ts, 0).unwrap();
+        let clip_id = orava_core::ClipId::new_v7(ts + i);
+        let origin: DeviceId = if i == 19 { c_id } else { a_id };
+        if i == 19 {
+            c.engine.store().put_blob(hash, bytes).await.unwrap();
+            only_on_c_hash = Some(hash);
+        } else {
+            a.engine.store().put_blob(hash, bytes).await.unwrap();
+            a_hashes.push(hash);
+        }
+        b_store
+            .apply_remote_op(
+                origin,
+                100 + i,
+                hlc,
+                format!("mp-{i}").into_bytes(),
+                orava_store::RemoteOpMutation::ClipAdded {
+                    id: clip_id,
+                    content_hash: hash,
+                    origin_device: origin,
+                    created_hlc: hlc,
+                    kind: orava_core::Kind::Image,
+                    preview_text: String::new(),
+                    source_app: None,
+                    total_size: 70 * 1024,
+                    formats: vec![orava_store::RemoteFormat::BlobRef {
+                        mime: "image/png".to_owned(),
+                        hash,
+                        size: 70 * 1024,
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let only_on_c_hash = only_on_c_hash.unwrap();
+
+    // 1. 先从 A 同步：跨越 32 条页边界把 A 上 37 个 Blob 全部拉完，only_on_c_hash 遇 BlobNotFound 跳过不报错
+    sync_pair(&b, &a).await;
+    for hash in &a_hashes {
+        assert!(
+            b_store.read_blob(*hash).await.unwrap().is_some(),
+            "all 37 blobs present on A across multiple pages must be fetched"
+        );
+    }
+    assert!(
+        b_store.read_blob(only_on_c_hash).await.unwrap().is_none(),
+        "blob missing on A must remain pending locally"
+    );
+
+    // 2. 再向拥有该 Blob 的在线对端 C 同步：仍可正常拉取落盘
+    sync_pair(&b, &c).await;
+    assert!(
+        b_store.read_blob(only_on_c_hash).await.unwrap().is_some(),
+        "blob that returned BlobNotFound on A must still be fetched from online peer C"
+    );
+    assert!(
+        b_store.missing_blobs(64).await.unwrap().is_empty(),
+        "no missing blobs should remain after fetching from both peers"
+    );
+}

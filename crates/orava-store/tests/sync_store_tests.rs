@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use orava_core::{ClipId, ContentHash, DeviceId, Hlc, Kind};
 use orava_store::{
-    AppliedRemoteOp, DeviceRecord, PageQuery, RemoteFormat, RemoteOpMutation, Store, StoreError,
-    SyncMode,
+    AppliedRemoteOp, DeviceRecord, MissingBlobCursor, PageQuery, RemoteFormat, RemoteOpMutation,
+    Store, StoreError, SyncMode,
 };
 use rusqlite::{Connection, params};
 use tempfile::tempdir;
@@ -712,4 +712,309 @@ async fn membership_tombstone_wins_equal_or_older_add_and_yields_to_repair() {
     }
     assert!(!store.remove_device_at(id, removed).await.unwrap());
     assert!(store.get_device(id).await.unwrap().unwrap().trusted);
+}
+
+#[tokio::test]
+async fn ops_since_trusted_filters_revoked_allows_oversized_single_op_and_uses_pk_index() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let local_id = DeviceId::from_bytes([1; 32]);
+    let trusted_peer = DeviceId::from_bytes([2; 32]);
+    let revoked_peer = DeviceId::from_bytes([3; 32]);
+
+    store
+        .upsert_device(DeviceRecord {
+            device_id: trusted_peer,
+            name: "Trusted".to_owned(),
+            platform: "linux".to_owned(),
+            trusted: true,
+            sync_mode: SyncMode::Both,
+            added_by: Some(local_id),
+            added_hlc: Some(Hlc::new(1_000, 0).unwrap()),
+            last_seen_ms: Some(1_000),
+            last_direct_addrs: Vec::new(),
+            last_relay_url: None,
+            manual_direct_addrs: Vec::new(),
+        })
+        .await
+        .unwrap();
+    store
+        .upsert_device(DeviceRecord {
+            device_id: revoked_peer,
+            name: "Revoked".to_owned(),
+            platform: "linux".to_owned(),
+            trusted: false,
+            sync_mode: SyncMode::Off,
+            added_by: Some(local_id),
+            added_hlc: Some(Hlc::new(1_000, 0).unwrap()),
+            last_seen_ms: Some(1_000),
+            last_direct_addrs: Vec::new(),
+            last_relay_url: None,
+            manual_direct_addrs: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    // 写入撤销设备的历史 Op，应被过滤
+    store
+        .append_local_op(revoked_peer, Hlc::new(2_000, 0).unwrap(), vec![0xAA; 64])
+        .await
+        .unwrap();
+    // 写入受信任设备的单条超大 Op（160 KiB > 128 KiB 批字节上限）
+    let oversized_payload = vec![0xBB; 160 * 1024];
+    store
+        .append_local_op(
+            trusted_peer,
+            Hlc::new(3_000, 0).unwrap(),
+            oversized_payload.clone(),
+        )
+        .await
+        .unwrap();
+    // 写入本机的正常 Op
+    store
+        .append_local_op(local_id, Hlc::new(4_000, 0).unwrap(), b"local-op".to_vec())
+        .await
+        .unwrap();
+
+    // max_count = 0 返回空
+    assert!(
+        store
+            .ops_since_trusted(&BTreeMap::new(), local_id, 0, 128 * 1024)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 即使首条之后的超大 Op 大于 128 KiB，分批拉取也不能卡死
+    let mut vv = BTreeMap::new();
+    let mut collected = Vec::new();
+    loop {
+        let batch = store
+            .ops_since_trusted(&vv, local_id, 64, 128 * 1024)
+            .await
+            .unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        for op in batch {
+            vv.insert(op.origin, op.seq);
+            collected.push(op);
+        }
+    }
+    assert!(collected.iter().all(|op| op.origin != revoked_peer));
+    assert_eq!(collected.len(), 2);
+    assert!(
+        collected
+            .iter()
+            .any(|op| op.origin == trusted_peer && op.payload == oversized_payload)
+    );
+    assert!(
+        collected
+            .iter()
+            .any(|op| op.origin == local_id && op.payload == b"local-op")
+    );
+
+    // 验证 oplog 按 (origin_device, seq) 查询走主键索引而非全表扫描
+    let conn = Connection::open(dir.path().join("orava.db")).unwrap();
+    let plan: Vec<String> = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT seq, hlc, op
+             FROM oplog
+             WHERE origin_device = ?1 AND seq > ?2
+             ORDER BY seq ASC",
+        )
+        .unwrap()
+        .query_map(params![trusted_peer.as_bytes().as_slice(), 0_i64], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let plan_joined = plan.join(" | ");
+    assert!(
+        plan_joined.contains("SEARCH oplog USING")
+            && (plan_joined.contains("PRIMARY KEY")
+                || plan_joined.contains("sqlite_autoindex_oplog")),
+        "expected oplog query to use (origin_device, seq) primary key index, got: {plan_joined}"
+    );
+}
+
+#[tokio::test]
+async fn apply_remote_op_capped_preserves_raw_hlc_on_clip_meta_and_oplog() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let origin = DeviceId::from_bytes([9; 32]);
+    let clip_id = ClipId::new_v7(10_000);
+    let created_hlc = Hlc::new(500_000, 0).unwrap();
+    let touched_hlc = Hlc::new(600_000, 0).unwrap();
+    let cap = Hlc::new(100_000, orava_core::MAX_LOGICAL).unwrap();
+    let hash = ContentHash::compute(b"clock-skew-meta-test");
+
+    let inserted = store
+        .apply_remote_op_capped(
+            origin,
+            1,
+            created_hlc,
+            b"op-insert".to_vec(),
+            RemoteOpMutation::ClipAdded {
+                id: clip_id,
+                content_hash: hash,
+                origin_device: origin,
+                created_hlc,
+                kind: Kind::Text,
+                preview_text: "clock-skew-meta-test".to_owned(),
+                source_app: None,
+                total_size: 20,
+                formats: vec![RemoteFormat::Inline {
+                    mime: "text/plain".to_owned(),
+                    bytes: b"clock-skew-meta-test".to_vec(),
+                }],
+            },
+            cap,
+        )
+        .await
+        .unwrap();
+    match inserted {
+        AppliedRemoteOp::ClipInserted { summary, .. } => {
+            assert_eq!(summary.created_hlc, created_hlc);
+            assert_eq!(summary.sort_hlc, cap);
+        }
+        other => panic!("expected ClipInserted, got {other:?}"),
+    }
+
+    let touch_cap = Hlc::new(120_000, orava_core::MAX_LOGICAL).unwrap();
+    let meta_applied = store
+        .apply_remote_op_capped(
+            origin,
+            2,
+            touched_hlc,
+            b"op-touch".to_vec(),
+            RemoteOpMutation::MetaSet {
+                clip_id,
+                field: "touched".to_owned(),
+                value: touched_hlc.to_i64().to_be_bytes().to_vec(),
+                hlc: touched_hlc,
+                device: origin,
+            },
+            touch_cap,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        meta_applied,
+        AppliedRemoteOp::MetaApplied { won: true, .. }
+    ));
+
+    let page = store
+        .page(PageQuery {
+            limit: 10,
+            ..PageQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].created_hlc, created_hlc);
+    assert_eq!(page.items[0].sort_hlc, touch_cap);
+
+    // 验证底层 clip_meta.hlc 与 oplog.hlc 未被封顶改写
+    let conn = Connection::open(dir.path().join("orava.db")).unwrap();
+    let meta_hlc_raw: i64 = conn
+        .query_row(
+            "SELECT hlc FROM clip_meta WHERE clip_id = ?1 AND field = 'touched'",
+            params![clip_id.as_bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(Hlc::from_i64(meta_hlc_raw).unwrap(), touched_hlc);
+
+    let oplog_hlcs: Vec<Hlc> = conn
+        .prepare("SELECT hlc FROM oplog WHERE origin_device = ?1 ORDER BY seq ASC")
+        .unwrap()
+        .query_map(params![origin.as_bytes().as_slice()], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+        .map(|r| Hlc::from_i64(r.unwrap()).unwrap())
+        .collect();
+    assert_eq!(oplog_hlcs, vec![created_hlc, touched_hlc]);
+}
+
+#[tokio::test]
+async fn missing_blobs_after_paginates_newest_first_with_ties_without_loops_or_skips() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let origin = DeviceId::from_bytes([7; 32]);
+
+    // 插入 40 条缺失 Blob，刻意制造多个相同 sort_hlc 的 tie（每 4 条共用同一时间戳）
+    let mut expected = Vec::new();
+    let mut blobs_by_hash = BTreeMap::new();
+    for i in 0..40_u64 {
+        let ts = 10_000 + (i / 4) * 1_000;
+        let hlc = Hlc::new(ts, 0).unwrap();
+        let data = format!("multi-page-blob-{i:02}").into_bytes();
+        let hash = ContentHash::compute(&data);
+        let clip_id = ClipId::new_v7(ts + i);
+        store
+            .apply_remote_op(
+                origin,
+                i + 1,
+                hlc,
+                format!("op-{i}").into_bytes(),
+                RemoteOpMutation::ClipAdded {
+                    id: clip_id,
+                    content_hash: hash,
+                    origin_device: origin,
+                    created_hlc: hlc,
+                    kind: Kind::Image,
+                    preview_text: String::new(),
+                    source_app: None,
+                    total_size: 4096,
+                    formats: vec![RemoteFormat::BlobRef {
+                        mime: "image/png".to_owned(),
+                        hash,
+                        size: 4096,
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        blobs_by_hash.insert(hash, data);
+        expected.push((hlc, hash));
+    }
+    expected.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    // 边翻页边将前几项写入磁盘（模拟真实拉取中已完成项消失），验证游标不漏不循环
+    let mut cursor: Option<MissingBlobCursor> = None;
+    let mut visited = Vec::new();
+    let mut pages = 0usize;
+    loop {
+        let page = store.missing_blobs_after(cursor, 12).await.unwrap();
+        if page.is_empty() {
+            break;
+        }
+        pages += 1;
+        assert!(pages <= 5, "pagination must not loop");
+        for entry in &page {
+            if let Some(prev) = cursor {
+                assert!(
+                    prev.precedes(entry.sort_hlc, entry.hash),
+                    "cursor must advance strictly along (sort_hlc DESC, hash ASC)"
+                );
+            }
+            cursor = Some(MissingBlobCursor {
+                sort_hlc: entry.sort_hlc,
+                hash: entry.hash,
+            });
+            visited.push((entry.sort_hlc, entry.hash));
+            // 偶数条模拟立即落盘成功（present=1）
+            if visited.len() % 2 == 0 {
+                store
+                    .put_blob(entry.hash, blobs_by_hash[&entry.hash].clone())
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+    assert_eq!(visited, expected);
 }

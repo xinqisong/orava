@@ -2062,7 +2062,7 @@ impl SyncEngine {
                         }
                         SyncMsg::Ack { vv } => {
                             if self.peer_allows_send(peer).await? {
-                                self.send_missing_ops(&mut *session, peer, &vv, None)
+                                self.send_missing_ops(&mut *session, peer, &vv, OpsSendMode::Live)
                                     .await?;
                             }
                         }
@@ -2307,17 +2307,8 @@ impl SyncEngine {
             .handshake_timeout
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let total_timeout = step_timeout
-            .saturating_mul(20)
-            .max(HANDSHAKE_EXCHANGE_TIMEOUT);
-        tokio::time::timeout(
-            total_timeout,
-            self.exchange_handshake(session, peer, is_initiator, attempt, step_timeout),
-        )
-        .await
-        .map_err(|_| {
-            SyncError::Transport(TransportError::Io("catchup handshake timed out".to_owned()))
-        })?
+        self.exchange_handshake(session, peer, is_initiator, attempt, step_timeout)
+            .await
     }
 
     async fn exchange_handshake(
@@ -2355,18 +2346,15 @@ impl SyncEngine {
         let mut applied_count = 0usize;
         if is_initiator {
             if allow_send {
-                self.send_missing_ops(session, peer, &remote_vv, Some(step_timeout))
-                    .await?;
-            } else {
-                handshake_send(
+                self.send_missing_ops(
                     session,
-                    SyncMsg::Ops {
-                        ops: Vec::new(),
-                        has_more: false,
-                    },
-                    step_timeout,
+                    peer,
+                    &remote_vv,
+                    OpsSendMode::Handshake { step_timeout },
                 )
                 .await?;
+            } else {
+                handshake_send_empty_ops(session, step_timeout).await?;
             }
             applied_count += self
                 .recv_ops_batches(session, peer, allow_recv, attempt, step_timeout)
@@ -2376,18 +2364,15 @@ impl SyncEngine {
                 .recv_ops_batches(session, peer, allow_recv, attempt, step_timeout)
                 .await?;
             if allow_send {
-                self.send_missing_ops(session, peer, &remote_vv, Some(step_timeout))
-                    .await?;
-            } else {
-                handshake_send(
+                self.send_missing_ops(
                     session,
-                    SyncMsg::Ops {
-                        ops: Vec::new(),
-                        has_more: false,
-                    },
-                    step_timeout,
+                    peer,
+                    &remote_vv,
+                    OpsSendMode::Handshake { step_timeout },
                 )
                 .await?;
+            } else {
+                handshake_send_empty_ops(session, step_timeout).await?;
             }
         }
 
@@ -2431,7 +2416,7 @@ impl SyncEngine {
         session: &mut dyn Session,
         peer: DeviceId,
         remote_vv: &VersionVector,
-        handshake_step_timeout: Option<Duration>,
+        mode: OpsSendMode,
     ) -> Result<(), SyncError> {
         let mut cursor_vv = remote_vv.entries.clone();
         let local_id = self.local_id();
@@ -2449,18 +2434,9 @@ impl SyncEngine {
 
             if batch.is_empty() || !self.peer_allows_send(peer).await? {
                 // 只有握手需要空批次标记结束，Live 下回复空批次会触发 Ack 回环。
-                let Some(step_timeout) = handshake_step_timeout else {
-                    break;
-                };
-                handshake_send(
-                    session,
-                    SyncMsg::Ops {
-                        ops: Vec::new(),
-                        has_more: false,
-                    },
-                    step_timeout,
-                )
-                .await?;
+                if let OpsSendMode::Handshake { step_timeout } = mode {
+                    handshake_send_empty_ops(session, step_timeout).await?;
+                }
                 break;
             }
 
@@ -2487,37 +2463,32 @@ impl SyncEngine {
             let has_more = !probe.is_empty();
             // A direction change can occur while the database batch is loading.
             if !self.peer_allows_send(peer).await? {
-                let Some(step_timeout) = handshake_step_timeout else {
-                    break;
-                };
-                handshake_send(
-                    session,
-                    SyncMsg::Ops {
-                        ops: Vec::new(),
-                        has_more: false,
-                    },
-                    step_timeout,
-                )
-                .await?;
+                if let OpsSendMode::Handshake { step_timeout } = mode {
+                    handshake_send_empty_ops(session, step_timeout).await?;
+                }
                 break;
             }
-            if let Some(step_timeout) = handshake_step_timeout {
-                handshake_send(
-                    session,
-                    SyncMsg::Ops {
-                        ops: envelopes,
-                        has_more,
-                    },
-                    step_timeout,
-                )
-                .await?;
-            } else if !envelopes.is_empty() {
-                session
-                    .send(SyncMsg::Ops {
-                        ops: envelopes,
-                        has_more,
-                    })
+            match mode {
+                OpsSendMode::Handshake { step_timeout } => {
+                    handshake_send(
+                        session,
+                        SyncMsg::Ops {
+                            ops: envelopes,
+                            has_more,
+                        },
+                        step_timeout,
+                    )
                     .await?;
+                }
+                OpsSendMode::Live if !envelopes.is_empty() => {
+                    session
+                        .send(SyncMsg::Ops {
+                            ops: envelopes,
+                            has_more,
+                        })
+                        .await?;
+                }
+                OpsSendMode::Live => {}
             }
             if !has_more {
                 break;
@@ -2683,7 +2654,7 @@ impl SyncEngine {
         if self.config().auto_fetch_blob_max_bytes == 0 {
             return Ok(BlobFetchStats::default());
         }
-        let mut cursor: Option<(Hlc, ContentHash)> = None;
+        let mut cursor: Option<orava_store::MissingBlobCursor> = None;
         let mut stats = BlobFetchStats::default();
         loop {
             let page = self
@@ -2692,14 +2663,17 @@ impl SyncEngine {
                 .missing_blobs_after(cursor, PAGE_SIZE)
                 .await?;
             let full = page.len() == PAGE_SIZE;
-            for (hash, size, sort_hlc) in page {
+            for entry in page {
                 // 以扫描过的 (sort_hlc DESC, hash ASC) 游标单调推进，避免翻页循环或漏项。
-                if cursor.is_some_and(|(prev_sort, prev_hash)| {
-                    sort_hlc > prev_sort || (sort_hlc == prev_sort && hash <= prev_hash)
-                }) {
+                if cursor.is_some_and(|prev| !prev.precedes(entry.sort_hlc, entry.hash)) {
                     return Ok(stats);
                 }
-                cursor = Some((sort_hlc, hash));
+                cursor = Some(orava_store::MissingBlobCursor {
+                    sort_hlc: entry.sort_hlc,
+                    hash: entry.hash,
+                });
+                let hash = entry.hash;
+                let size = entry.size;
                 let max_bytes = self.config().auto_fetch_blob_max_bytes;
                 if max_bytes == 0 {
                     return Ok(stats);
@@ -3046,8 +3020,7 @@ impl SyncEngine {
         let Some((content_hash, formats, created_hlc)) = payload else {
             return;
         };
-        let age_ms = now_ms.abs_diff(created_hlc.physical_ms());
-        if age_ms <= cfg.universal_clipboard_window_ms {
+        if within_universal_window(now_ms, created_hlc, cfg.universal_clipboard_window_ms) {
             let _ = self
                 .inner
                 .event_tx
@@ -3074,8 +3047,7 @@ impl SyncEngine {
         if !cfg.universal_clipboard {
             return;
         }
-        let age_ms = now_ms.abs_diff(created_hlc.physical_ms());
-        if age_ms > cfg.universal_clipboard_window_ms {
+        if !within_universal_window(now_ms, created_hlc, cfg.universal_clipboard_window_ms) {
             return;
         }
         let missing_set: BTreeSet<ContentHash> = missing_blobs.into_iter().collect();
@@ -3089,8 +3061,11 @@ impl SyncEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         queue.retain(|item| {
             item.clip_id != clip_id
-                && now_ms.abs_diff(item.created_hlc.physical_ms())
-                    <= cfg.universal_clipboard_window_ms
+                && within_universal_window(
+                    now_ms,
+                    item.created_hlc,
+                    cfg.universal_clipboard_window_ms,
+                )
         });
         while queue.len() >= MAX_PENDING_UNIVERSAL {
             queue.pop_front();
@@ -3119,9 +3094,11 @@ impl SyncEngine {
             let mut completed = Vec::new();
             let mut remaining = VecDeque::with_capacity(queue.len());
             while let Some(mut item) = queue.pop_front() {
-                if now_ms.abs_diff(item.created_hlc.physical_ms())
-                    > cfg.universal_clipboard_window_ms
-                {
+                if !within_universal_window(
+                    now_ms,
+                    item.created_hlc,
+                    cfg.universal_clipboard_window_ms,
+                ) {
                     continue;
                 }
                 item.missing_blobs.remove(&hash);
@@ -3147,9 +3124,11 @@ impl SyncEngine {
                 break;
             }
             let latest_now = current_unix_ms();
-            if latest_now.abs_diff(item.created_hlc.physical_ms())
-                > latest_cfg.universal_clipboard_window_ms
-            {
+            if !within_universal_window(
+                latest_now,
+                item.created_hlc,
+                latest_cfg.universal_clipboard_window_ms,
+            ) {
                 continue;
             }
             if let Ok(detail) = self.inner.store.get(item.clip_id).await
@@ -3435,6 +3414,31 @@ async fn run_peer_dialer(
     }
 
     set_retry(None);
+}
+
+#[derive(Clone, Copy)]
+enum OpsSendMode {
+    Handshake { step_timeout: Duration },
+    Live,
+}
+
+fn within_universal_window(now_ms: u64, created_hlc: Hlc, window_ms: u64) -> bool {
+    now_ms.abs_diff(created_hlc.physical_ms()) <= window_ms
+}
+
+async fn handshake_send_empty_ops(
+    session: &mut dyn Session,
+    step_timeout: Duration,
+) -> Result<(), SyncError> {
+    handshake_send(
+        session,
+        SyncMsg::Ops {
+            ops: Vec::new(),
+            has_more: false,
+        },
+        step_timeout,
+    )
+    .await
 }
 
 async fn handshake_send(
