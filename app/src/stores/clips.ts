@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 
+import { bumpImageRevisions } from '@/features/clips/imageReload'
 import {
   type ClipKindDto,
   type ClipSummaryDto_Serialize,
@@ -14,6 +15,7 @@ type Summary = ClipSummaryDto_Serialize
 interface ClipsState {
   ids: string[]
   byId: Record<string, Summary | undefined>
+  imageRevisionById: Record<string, number>
   nextCursor: PageCursorDto | null
   loading: boolean
   loadingMore: boolean
@@ -29,6 +31,7 @@ interface ClipsState {
   applyUpdated: (id: string, pinned: boolean, pinnedOnly: boolean) => void
   applyRemoved: (id: string) => void
   applySensitivity: (id: string, sensitive: boolean, searching: boolean) => void
+  bumpImageRevision: (clipIds: string[]) => void
   beginMask: (id: string, searching: boolean) => void
   endMask: (id: string) => void
   clearAll: () => void
@@ -65,6 +68,7 @@ function errorToMessage(err: unknown): string {
 export const useClipsStore = create<ClipsState>((set, get) => ({
   ids: [],
   byId: {},
+  imageRevisionById: {},
   nextCursor: null,
   loading: true,
   loadingMore: false,
@@ -159,7 +163,22 @@ export const useClipsStore = create<ClipsState>((set, get) => ({
     set((state) => {
       if (!(id in state.byId)) return state
       const rest = Object.fromEntries(Object.entries(state.byId).filter(([k]) => k !== id))
-      return { ids: state.ids.filter((x) => x !== id), byId: rest }
+      const nextRevisions =
+        id in state.imageRevisionById
+          ? Object.fromEntries(Object.entries(state.imageRevisionById).filter(([k]) => k !== id))
+          : state.imageRevisionById
+      return {
+        ids: state.ids.filter((x) => x !== id),
+        byId: rest,
+        imageRevisionById: nextRevisions,
+      }
+    })
+  },
+
+  bumpImageRevision: (clipIds) => {
+    set((state) => {
+      const next = bumpImageRevisions(state.imageRevisionById, clipIds)
+      return next === state.imageRevisionById ? state : { imageRevisionById: next }
     })
   },
 
@@ -193,6 +212,13 @@ export const useClipsStore = create<ClipsState>((set, get) => ({
 
   clearAll: () => {
     activeRequestSeq += 1
-    set({ ids: [], byId: {}, nextCursor: null, loading: false, loadingMore: false })
+    set({
+      ids: [],
+      byId: {},
+      imageRevisionById: {},
+      nextCursor: null,
+      loading: false,
+      loadingMore: false,
+    })
   },
 }))

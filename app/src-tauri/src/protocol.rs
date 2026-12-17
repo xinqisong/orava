@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::str::FromStr;
+use std::time::Duration;
 
 use orava_core::{ClipId, ContentHash};
 use orava_store::ImagePreviewAccess;
@@ -168,15 +169,66 @@ async fn clip_image(
         }
     };
 
-    let bytes = if compact && !preview.allows_preview() {
+    let mut bytes = read_clip_image_bytes(state, id, access, compact, preview, revision).await;
+    if bytes.is_none()
+        && preview == state.sensitive_previews.snapshot()
+        && revision == state.image_previews.revision()
+        && state
+            .store
+            .can_preview_image(id, access)
+            .await
+            .unwrap_or(false)
+        && state
+            .store
+            .missing_blobs_for_clip(id)
+            .await
+            .is_ok_and(|missing| !missing.is_empty())
+    {
+        // 附件尚未落盘时按需向在线对端补拉（带单飞去重），成功后再读盘返回
+        let timeout = if token.is_some() {
+            Duration::from_secs(8)
+        } else {
+            Duration::from_secs(10)
+        };
+        if state
+            .sync
+            .fetch_clip_missing_blobs(id, timeout)
+            .await
+            .unwrap_or(false)
+            && preview == state.sensitive_previews.snapshot()
+            && revision == state.image_previews.revision()
+        {
+            bytes = read_clip_image_bytes(state, id, access, compact, preview, revision).await;
+        }
+    }
+
+    let grant_current = token.is_none_or(|t| state.image_previews.finish(t));
+    if !grant_current
+        || preview != state.sensitive_previews.snapshot()
+        || revision != state.image_previews.revision()
+    {
+        return unavailable();
+    }
+    bytes.map_or_else(unavailable, image_response)
+}
+
+async fn read_clip_image_bytes(
+    state: &AppState,
+    id: ClipId,
+    access: ImagePreviewAccess,
+    compact: bool,
+    preview: crate::state::SensitivePreviewSnapshot,
+    revision: u64,
+) -> Option<Vec<u8>> {
+    if compact && !preview.allows_preview() {
         // Serialize cold raster decodes; queued requests do not hold source buffers or DB slots.
         let Ok(_worker) = state.image_previews.thumbnail_worker.acquire().await else {
-            return unavailable();
+            return None;
         };
         if preview != state.sensitive_previews.snapshot()
             || revision != state.image_previews.revision()
         {
-            return unavailable();
+            return None;
         }
         let cache = std::sync::Arc::clone(&state.image_previews.thumbnails);
         let epoch = cache.lock().map(|c| c.epoch()).unwrap_or(u64::MAX);
@@ -192,15 +244,7 @@ async fn clip_image(
         state.store.read_preview_image(id, access).await
     }
     .ok()
-    .flatten();
-    let grant_current = token.is_none_or(|t| state.image_previews.finish(t));
-    if !grant_current
-        || preview != state.sensitive_previews.snapshot()
-        || revision != state.image_previews.revision()
-    {
-        return unavailable();
-    }
-    bytes.map_or_else(unavailable, image_response)
+    .flatten()
 }
 
 fn unavailable() -> Response<Vec<u8>> {

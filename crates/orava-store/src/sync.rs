@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::blobs;
 use crate::error::StoreError;
-use crate::{parse_hash, row_to_summary};
+use crate::{parse_clip_id, parse_hash, row_to_summary};
 
 /// 单台设备的同步方向模式（见 sync-design.md §2.2）。
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Serialize, Deserialize, Default)]
@@ -751,6 +751,51 @@ pub(crate) fn query_missing_blobs(
         let (raw, size) = item?;
         let hash = parse_hash(&raw)?;
         out.push((hash, u64::try_from(size).unwrap_or(0)));
+    }
+    Ok(out)
+}
+
+pub(crate) fn query_clip_ids_by_blob_hash(
+    conn: &Connection,
+    hash: ContentHash,
+) -> Result<Vec<ClipId>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT f.clip_id
+         FROM clip_formats f
+         LEFT JOIN clip_meta dm ON dm.clip_id = f.clip_id AND dm.field = 'deleted'
+         WHERE f.blob_hash = ?1 AND (dm.value IS NULL OR dm.value != X'01')",
+    )?;
+    let rows = stmt.query_map(params![hash.as_bytes().as_slice()], |row| {
+        row.get::<_, Vec<u8>>(0)
+    })?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(parse_clip_id(&item?)?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn query_missing_blobs_for_clip(
+    conn: &Connection,
+    blobs_dir: &Path,
+    id: ClipId,
+) -> Result<Vec<ContentHash>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT f.blob_hash, COALESCE(b.present, 0)
+         FROM clip_formats f
+         LEFT JOIN blobs b ON b.hash = f.blob_hash
+         WHERE f.clip_id = ?1 AND f.blob_hash IS NOT NULL",
+    )?;
+    let rows = stmt.query_map(params![id.as_bytes().as_slice()], |row| {
+        Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for item in rows {
+        let (raw, present) = item?;
+        let hash = parse_hash(&raw)?;
+        if present == 0 || !blobs::blob_file_path(blobs_dir, &hash).is_file() {
+            out.push(hash);
+        }
     }
     Ok(out)
 }

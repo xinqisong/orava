@@ -15,12 +15,14 @@ import {
   ViewOffSlashIcon,
 } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon, type IconSvgElement } from '@hugeicons/react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useReducer, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { GlassButton, GlassCard } from '@/components/glass'
 import type { ClipKindDto, ClipSummaryDto_Serialize } from '@/lib/ipc'
 import { clipImageUrl, clipThumbnailUrl } from '@/features/clips/clipImageUrl'
+import { INITIAL_IMAGE_LOAD_STATE, imageLoadReducer } from '@/features/clips/imageReload'
+import { useClipsStore } from '@/stores/clips'
 import {
   formatAppLabel,
   formatBytes,
@@ -394,31 +396,42 @@ function ImagePreview({
 }) {
   const { t } = useTranslation()
   const holder = useRef<HTMLSpanElement>(null)
-  const [requested, setRequested] = useState(false)
-  const [failed, setFailed] = useState(false)
-  const [ready, setReady] = useState(false)
+  const [loadState, dispatch] = useReducer(imageLoadReducer, INITIAL_IMAGE_LOAD_STATE)
   const [dimensions, setDimensions] = useState('')
-  const [fallbackId, setFallbackId] = useState<string | null>(null)
-  const hasThumbnailRequest = compact && '__ORAVA_COMPACT_PREVIEWS__' in window && fallbackId !== id
+  const imageRevision = useClipsStore((s) => s.imageRevisionById[id] ?? 0)
+  const prevRef = useRef({ id, revision: imageRevision })
+  const hasThumbnailRequest =
+    compact && '__ORAVA_COMPACT_PREVIEWS__' in window && !loadState.fallbackToFull
+
+  // 远端图片附件落盘后仅定向重置当前卡片的失败状态并递增 key 重试加载，不重刷整表
+  useEffect(() => {
+    if (prevRef.current.id !== id) {
+      prevRef.current = { id, revision: imageRevision }
+      return
+    }
+    if (prevRef.current.revision === imageRevision) return
+    prevRef.current.revision = imageRevision
+    dispatch({ type: 'blob_arrived' })
+  }, [id, imageRevision])
 
   // Mount only when the card may display pixels. No detail, hash or file path crosses IPC.
   useEffect(() => {
     const element = holder.current
     if (!element) return
     let active = true
+    dispatch({ type: 'reset' })
     const observer = new IntersectionObserver((entries) => {
       if (!active || document.hidden || !entries.some((entry) => entry.isIntersecting)) return
       observer.disconnect()
-      setRequested(true)
+      dispatch({ type: 'intersect' })
     })
     // 保留列表元数据与选择位置，不让隐藏的 WebView 解码新图片或持有原图节点。
     const onVisibilityChange = () => {
       if (document.hidden) {
         observer.disconnect()
-        setRequested(false)
-        setReady(false)
+        dispatch({ type: 'hide' })
       } else {
-        setFailed(false)
+        dispatch({ type: 'show' })
         observer.observe(element)
       }
     }
@@ -434,7 +447,7 @@ function ImagePreview({
   return (
     <span ref={holder} className="clip-media" data-image-thumbnail={compact} data-glass-skip="">
       <span className="clip-image-visual">
-        {!ready ? (
+        {!loadState.ready ? (
           <span className="clip-image-placeholder">
             <HugeiconsIcon
               icon={Image01Icon}
@@ -445,35 +458,36 @@ function ImagePreview({
             {!compact ? t('card.imagePlaceholder') : null}
           </span>
         ) : null}
-        {requested && !failed ? (
+        {loadState.requested && !loadState.failed ? (
           <img
+            key={`${id}-${String(loadState.attempt)}-${String(loadState.fallbackToFull)}`}
             src={hasThumbnailRequest ? clipThumbnailUrl(id) : clipImageUrl(id)}
             draggable={false}
             alt={t('card.imagePlaceholder')}
             referrerPolicy="no-referrer"
             decoding="async"
-            data-ready={ready}
+            data-ready={loadState.ready}
             onLoad={({ currentTarget: img }) => {
               void img
                 .decode()
                 .then(() => {
                   if (!img.isConnected || document.hidden) return
-                  setReady(true)
+                  dispatch({ type: 'load_ok' })
                   if (ordinarySize !== undefined)
                     setDimensions(String(img.naturalWidth) + ' × ' + String(img.naturalHeight))
                 })
                 .catch(() => {
-                  if (img.isConnected && !document.hidden) setFailed(true)
+                  if (img.isConnected && !document.hidden)
+                    dispatch({ type: 'load_error', canFallback: false })
                 })
             }}
             onError={() => {
               // An older Dev host has no /thumb route; retry the same permissioned image URL.
               if (hasThumbnailRequest && !document.hidden) {
-                setFallbackId(id)
+                dispatch({ type: 'load_error', canFallback: true })
                 return
               }
-              setFailed(true)
-              setReady(false)
+              dispatch({ type: 'load_error', canFallback: false })
               setDimensions('')
             }}
           />

@@ -120,11 +120,15 @@ impl ImagePreviews {
         self.revision.load(Ordering::Acquire)
     }
 
-    pub(crate) fn invalidate(&self) {
-        self.revision.fetch_add(1, Ordering::AcqRel);
+    pub(crate) fn clear_thumbnails(&self) {
         if let Ok(mut thumbs) = self.thumbnails.lock() {
             thumbs.clear();
         }
+    }
+
+    pub(crate) fn invalidate(&self) {
+        self.revision.fetch_add(1, Ordering::AcqRel);
+        self.clear_thumbnails();
         if let Ok(mut grant) = self.grant.lock() {
             *grant = None;
         }

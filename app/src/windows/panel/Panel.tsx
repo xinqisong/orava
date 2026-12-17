@@ -15,6 +15,7 @@ import { useScreenshotLauncher } from '@/features/screenshot/useScreenshotLaunch
 import { KindFilter, KindSelect } from '@/features/search/KindFilter'
 import { SearchBox } from '@/features/search/SearchBox'
 import {
+  onClipBlobArrived,
   onClipsChanged,
   onClipsCleared,
   onClipsRemoved,
@@ -137,6 +138,9 @@ export function Panel() {
     const subscribe = async () => {
       const fns = await Promise.all([
         onClipsChanged(scheduleRefresh),
+        onClipBlobArrived(({ clipIds }) => {
+          useClipsStore.getState().bumpImageRevision(clipIds)
+        }),
         onClipsRestored(scheduleRefresh),
         onClipsSensitiveChanged(({ id, sensitive: hidden }) => {
           invalidateSensitive(id)

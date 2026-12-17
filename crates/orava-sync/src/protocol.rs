@@ -13,8 +13,8 @@ pub const SYNC_PROTO_VERSION: u16 = 1;
 pub const MAX_OPS_BATCH_COUNT: usize = 256;
 /// 单批 `Ops` 消息最大字节数（1 MiB）。
 pub const MAX_OPS_BATCH_BYTES: usize = 1024 * 1024;
-/// 非计费网络下后台自动拉取大对象的体积上限（5 MiB，见 sync-design.md §5）。
-pub const AUTO_FETCH_BLOB_MAX_BYTES: u64 = 5 * 1024 * 1024;
+/// 非计费网络下后台自动拉取大对象的体积上限（16 MiB）。
+pub const AUTO_FETCH_BLOB_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// 同步用的格式清单项：小于 64 KB 直接内联，否则只传内容哈希与体积。
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]

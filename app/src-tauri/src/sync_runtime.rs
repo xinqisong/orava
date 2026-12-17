@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use orava_core::{CaptureContext, ClipboardSink, DeviceId, HlcClock, compute_primary_hash};
+use orava_core::{CaptureContext, ClipId, ClipboardSink, DeviceId, HlcClock, compute_primary_hash};
 use orava_net::{
     BlobReaderFn, IrohTransport, OnPeerPathLearnedFn, ProbeAuthorizer, RelaySelection,
     TransportOptions,
@@ -13,11 +13,12 @@ use orava_store::{DeviceRecord, Store, SyncMode};
 use orava_sync::{
     DeviceIdentity, GroupKey, MetaField, SyncConfig, SyncEngine, SyncEvent, SyncPermit, Transport,
 };
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::secrets;
 use crate::state::{
-    ClipsChangedEvent, ClipsRemovedEvent, ClipsUpdatedEvent, RelayModeSetting, current_unix_ms,
+    ClipBlobArrivedEvent, ClipsChangedEvent, ClipsRemovedEvent, ClipsUpdatedEvent,
+    RelayModeSetting, current_unix_ms,
 };
 
 type ActiveTransport = Option<(SyncPermit, Arc<IrohTransport>)>;
@@ -83,6 +84,7 @@ impl SyncRuntime {
         // 1. 订阅同步事件：刷新前端列表、触发通用剪贴板防回环写回
         let mut events_rx = engine.subscribe_events();
         let ev_app = app.clone();
+        let ev_store = store.clone();
         let ev_capture_ctx = Arc::clone(&capture_ctx);
         let ev_clipboard = Arc::clone(&clipboard);
         tauri::async_runtime::spawn(async move {
@@ -121,6 +123,28 @@ impl SyncRuntime {
                         }
                         _ => {}
                     },
+                    Ok(SyncEvent::BlobArrived { hash }) => {
+                        match ev_store.clip_ids_by_blob_hash(hash).await {
+                            Ok(clip_ids) if !clip_ids.is_empty() => {
+                                if let Some(state) = ev_app.try_state::<crate::state::AppState>() {
+                                    state.image_previews.clear_thumbnails();
+                                }
+                                let _ = ev_app.emit(
+                                    "clip_blob_arrived",
+                                    ClipBlobArrivedEvent {
+                                        clip_ids: clip_ids
+                                            .into_iter()
+                                            .map(|id| id.to_string())
+                                            .collect(),
+                                    },
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(_) => {
+                                tracing::warn!("failed to resolve clip ids for arrived blob");
+                            }
+                        }
+                    }
                     Ok(SyncEvent::UniversalClipboardWrite {
                         content_hash,
                         formats,
@@ -374,6 +398,21 @@ impl SyncRuntime {
             .as_ref()
             .filter(|(permit, _)| permit.is_current())
             .map(|(_, transport)| Arc::clone(transport))
+    }
+
+    /// 按需向当前在线对端补拉单条记录缺失的 Blob 附件。
+    pub async fn fetch_clip_missing_blobs(
+        &self,
+        clip_id: ClipId,
+        timeout: Duration,
+    ) -> Result<bool, orava_sync::SyncError> {
+        let Some(transport) = self.current_transport() else {
+            return Ok(false);
+        };
+        let dyn_transport: Arc<dyn Transport> = transport;
+        self.engine
+            .fetch_clip_missing_blobs(dyn_transport, clip_id, timeout)
+            .await
     }
 
     pub fn current_group_key(&self) -> GroupKey {

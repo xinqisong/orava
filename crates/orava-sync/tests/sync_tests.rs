@@ -2181,3 +2181,405 @@ async fn slow_blob_fetch_does_not_block_control_stream_or_keepalive() {
     .await
     .unwrap();
 }
+
+fn sample_large_png(seed: u8, len: usize) -> Vec<u8> {
+    let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    bytes.resize(len.max(INLINE_THRESHOLD_BYTES + 1024), seed);
+    bytes
+}
+
+async fn copy_large_image(node: &TestNode, png: Vec<u8>, now_ms: u64) -> orava_core::ClipId {
+    let raw = RawClip {
+        formats: vec![Format::new("image/png", png)],
+        source_app: Some("ScreenCapture".to_owned()),
+        is_sensitive: false,
+        captured_at_ms: now_ms,
+    };
+    let outcome = {
+        let mut ctx = node.capture_ctx.lock().unwrap();
+        prepare(raw, &mut ctx)
+    };
+    let CaptureOutcome::New(prepared) = outcome else {
+        panic!("expected new image clip");
+    };
+    let inserted = node.engine.store().insert(prepared.clone()).await.unwrap();
+    node.engine.record_local_clip(&prepared).await.unwrap();
+    inserted.summary.id
+}
+
+#[tokio::test]
+async fn blob_arrived_event_emitted_after_put_blob_and_resolves_clip_id() {
+    let net = MemoryNetwork::new();
+    let a = TestNode::new("A", &net, SyncConfig::default());
+    let b = TestNode::new("B", &net, SyncConfig::default());
+    pair_bidirectional(&a, &b, 1_000).await;
+
+    let png = sample_large_png(0xAB, 96 * 1024);
+    let expected_hash = ContentHash::compute(&png);
+    let clip_id = copy_large_image(&a, png, 2_000).await;
+
+    let mut events = b.engine.subscribe_events();
+    sync_pair(&a, &b).await;
+
+    let mut saw_blob_arrived = false;
+    while let Ok(ev) = events.try_recv() {
+        if let SyncEvent::BlobArrived { hash } = ev
+            && hash == expected_hash
+        {
+            saw_blob_arrived = true;
+            break;
+        }
+    }
+    assert!(saw_blob_arrived, "expected SyncEvent::BlobArrived");
+    assert_eq!(
+        b.engine
+            .store()
+            .clip_ids_by_blob_hash(expected_hash)
+            .await
+            .unwrap(),
+        vec![clip_id]
+    );
+    assert!(
+        b.engine
+            .store()
+            .missing_blobs_for_clip(clip_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+struct FlakyBlobTransport {
+    inner: Arc<dyn Transport>,
+    fail_times: std::sync::atomic::AtomicUsize,
+    delay: std::time::Duration,
+    fetch_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Transport for FlakyBlobTransport {
+    fn local_id(&self) -> orava_core::DeviceId {
+        self.inner.local_id()
+    }
+
+    fn connect(
+        &self,
+        peer: orava_core::DeviceId,
+    ) -> orava_sync::BoxFuture<'_, Result<Box<dyn orava_sync::Session>, orava_sync::TransportError>>
+    {
+        self.inner.connect(peer)
+    }
+
+    fn accept(
+        &self,
+    ) -> orava_sync::BoxFuture<'_, Result<Box<dyn orava_sync::Session>, orava_sync::TransportError>>
+    {
+        self.inner.accept()
+    }
+
+    fn fetch_blob(
+        &self,
+        peer: orava_core::DeviceId,
+        hash: ContentHash,
+    ) -> orava_sync::BoxFuture<'_, Result<Vec<u8>, orava_sync::TransportError>> {
+        self.fetch_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let remaining = self.fail_times.load(std::sync::atomic::Ordering::SeqCst);
+        if remaining > 0
+            && self
+                .fail_times
+                .compare_exchange(
+                    remaining,
+                    remaining - 1,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                )
+                .is_ok()
+        {
+            return Box::pin(async {
+                Err(orava_sync::TransportError::Io(
+                    "transient blob fetch failure".to_owned(),
+                ))
+            });
+        }
+        let inner = Arc::clone(&self.inner);
+        let delay = self.delay;
+        Box::pin(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            inner.fetch_blob(peer, hash).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn blob_fetch_retries_with_backoff_after_transient_failure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    const {
+        assert!(
+            orava_sync::AUTO_FETCH_BLOB_MAX_BYTES >= 16 * 1024 * 1024,
+            "auto fetch limit must be at least 16 MiB"
+        );
+    }
+
+    let net = MemoryNetwork::new();
+    let a = TestNode::new("A", &net, SyncConfig::default());
+    let b = TestNode::new("B", &net, SyncConfig::default());
+    pair_bidirectional(&a, &b, 1_000).await;
+
+    b.engine.set_blob_retry_backoff(vec![
+        Duration::from_millis(15),
+        Duration::from_millis(25),
+        Duration::from_millis(40),
+    ]);
+
+    let png = sample_large_png(0xCD, 80 * 1024);
+    let expected_hash = ContentHash::compute(&png);
+    let clip_id = copy_large_image(&a, png, 2_000).await;
+
+    let fetch_calls = Arc::new(AtomicUsize::new(0));
+    let flaky_b_transport: Arc<dyn Transport> = Arc::new(FlakyBlobTransport {
+        inner: Arc::clone(&b.transport),
+        fail_times: AtomicUsize::new(2),
+        delay: Duration::ZERO,
+        fetch_calls: Arc::clone(&fetch_calls),
+    });
+
+    let mut events = b.engine.subscribe_events();
+    let a_engine = a.engine.clone();
+    let a_tr = Arc::clone(&a.transport);
+    let accept_task = tokio::spawn(async move { a_engine.accept_once(a_tr).await });
+
+    b.engine
+        .sync_records_with_peer(Arc::clone(&flaky_b_transport), a.engine.local_id())
+        .await
+        .unwrap();
+    accept_task.await.unwrap().unwrap();
+
+    // 等待后台退避重试最终拉取成功并广播 BlobArrived
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match events.recv().await {
+                Ok(SyncEvent::BlobArrived { hash }) if hash == expected_hash => break,
+                Ok(_) => {}
+                Err(err) => panic!("event channel closed: {err}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(fetch_calls.load(Ordering::SeqCst), 3);
+    assert!(
+        b.engine
+            .store()
+            .missing_blobs_for_clip(clip_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn on_demand_fetch_clip_missing_blobs_coalesces_concurrent_requests() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let net = MemoryNetwork::new();
+    let a = TestNode::new("A", &net, SyncConfig::default());
+    let b = TestNode::new("B", &net, SyncConfig::default());
+    pair_bidirectional(&a, &b, 1_000).await;
+
+    let a_id = a.engine.local_id();
+    let a_tr = Arc::clone(&a.transport);
+    let b_tr = Arc::clone(&b.transport);
+    let a_engine = a.engine.clone();
+    let b_engine = b.engine.clone();
+    let a_live = tokio::spawn(async move {
+        let session = a_tr.accept().await.unwrap();
+        let _ = a_engine.handle_session(session, a_tr, false).await;
+    });
+    let b_live = tokio::spawn(async move {
+        let session = b_tr.connect(a_id).await.unwrap();
+        let _ = b_engine.handle_session(session, b_tr, true).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if b.engine.peer_states().get(&a_id) == Some(&orava_sync::PeerConnectionState::Live) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let on_demand_png = sample_large_png(0x5A, 100 * 1024);
+    let on_demand_hash = ContentHash::compute(&on_demand_png);
+    a.engine
+        .store()
+        .put_blob(on_demand_hash, on_demand_png.clone())
+        .await
+        .unwrap();
+    let on_demand_clip_id = orava_core::ClipId::new_v7(3_000);
+    let hlc = orava_core::Hlc::new(3_000, 0).unwrap();
+    b.engine
+        .store()
+        .apply_remote_op(
+            a.engine.local_id(),
+            999,
+            hlc,
+            b"manual_clip".to_vec(),
+            orava_store::RemoteOpMutation::ClipAdded {
+                id: on_demand_clip_id,
+                content_hash: on_demand_hash,
+                origin_device: a.engine.local_id(),
+                created_hlc: hlc,
+                kind: orava_core::Kind::Image,
+                preview_text: String::new(),
+                source_app: None,
+                total_size: on_demand_png.len() as u64,
+                formats: vec![orava_store::RemoteFormat::BlobRef {
+                    mime: "image/png".to_owned(),
+                    hash: on_demand_hash,
+                    size: on_demand_png.len() as u64,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+
+    let fetch_calls = Arc::new(AtomicUsize::new(0));
+    let counting_transport: Arc<dyn Transport> = Arc::new(FlakyBlobTransport {
+        inner: Arc::clone(&b.transport),
+        fail_times: AtomicUsize::new(0),
+        delay: Duration::from_millis(40),
+        fetch_calls: Arc::clone(&fetch_calls),
+    });
+
+    let (r1, r2, r3, r4) = tokio::join!(
+        b.engine.fetch_clip_missing_blobs(
+            Arc::clone(&counting_transport),
+            on_demand_clip_id,
+            Duration::from_secs(5),
+        ),
+        b.engine.fetch_clip_missing_blobs(
+            Arc::clone(&counting_transport),
+            on_demand_clip_id,
+            Duration::from_secs(5),
+        ),
+        b.engine.fetch_clip_missing_blobs(
+            Arc::clone(&counting_transport),
+            on_demand_clip_id,
+            Duration::from_secs(5),
+        ),
+        b.engine.fetch_clip_missing_blobs(
+            Arc::clone(&counting_transport),
+            on_demand_clip_id,
+            Duration::from_secs(5),
+        ),
+    );
+    assert!(r1.unwrap());
+    assert!(r2.unwrap());
+    assert!(r3.unwrap());
+    assert!(r4.unwrap());
+    assert_eq!(fetch_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        b.engine
+            .store()
+            .missing_blobs_for_clip(on_demand_clip_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    a_live.abort();
+    b_live.abort();
+}
+
+#[tokio::test]
+async fn universal_clipboard_emits_after_blob_arrives_and_skips_when_expired() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+
+    let net = MemoryNetwork::new();
+    let a = TestNode::new("A", &net, SyncConfig::default());
+    let b = TestNode::new(
+        "B",
+        &net,
+        SyncConfig {
+            enabled: true,
+            universal_clipboard: true,
+            universal_clipboard_window_ms: 30_000,
+        },
+    );
+    pair_bidirectional(&a, &b, now_ms.saturating_sub(150_000)).await;
+
+    // 1. 超时过期的大图（先于当前时刻产生，避免 HLC 单调时钟覆盖旧时间戳）：
+    //    Blob 会正常落盘并广播 BlobArrived，但绝不写回系统剪贴板
+    let stale_png = sample_large_png(0x88, 88 * 1024);
+    let stale_hash = ContentHash::compute(&stale_png);
+    let stale_ts = now_ms.saturating_sub(120_000);
+    copy_large_image(&a, stale_png, stale_ts).await;
+
+    let mut events_stale = b.engine.subscribe_events();
+    sync_pair(&a, &b).await;
+
+    let mut saw_blob = false;
+    let mut saw_universal = false;
+    while let Ok(ev) = events_stale.try_recv() {
+        match ev {
+            SyncEvent::BlobArrived { hash } if hash == stale_hash => saw_blob = true,
+            SyncEvent::UniversalClipboardWrite { content_hash, .. }
+                if content_hash == stale_hash =>
+            {
+                saw_universal = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_blob,
+        "stale blob should still download and emit BlobArrived"
+    );
+    assert!(
+        !saw_universal,
+        "expired >64KB image must not emit UniversalClipboardWrite"
+    );
+
+    // 2. 近期 >64KB 图片：Blob 落盘后应补发 UniversalClipboardWrite
+    let fresh_png = sample_large_png(0x77, 88 * 1024);
+    let fresh_hash = ContentHash::compute(&fresh_png);
+    copy_large_image(&a, fresh_png.clone(), now_ms).await;
+
+    let mut events = b.engine.subscribe_events();
+    sync_pair(&a, &b).await;
+
+    let mut fresh_written = false;
+    while let Ok(ev) = events.try_recv() {
+        if let SyncEvent::UniversalClipboardWrite {
+            content_hash,
+            formats,
+            ..
+        } = ev
+            && content_hash == fresh_hash
+        {
+            assert_eq!(formats.len(), 1);
+            assert_eq!(formats[0].mime, "image/png");
+            assert_eq!(formats[0].bytes, fresh_png);
+            fresh_written = true;
+            break;
+        }
+    }
+    assert!(
+        fresh_written,
+        "expected UniversalClipboardWrite after fresh >64KB image blob arrived"
+    );
+}

@@ -3,6 +3,7 @@
 //! 所有参数均视为不可信输入并在 Rust 端严格校验，错误信息绝不泄露剪贴板内容。
 
 use std::str::FromStr;
+use std::time::Duration;
 
 use orava_core::{ClipId, Format, Hlc, compute_primary_hash};
 use orava_store::{ImagePreviewAccess, PageCursor, PageQuery, SearchQuery, StoreError};
@@ -371,6 +372,23 @@ async fn write_clip_to_clipboard(
     plain_text_only: bool,
 ) -> Result<(), IpcError> {
     let clip_id = parse_clip_id(id)?;
+    let missing = state
+        .store
+        .missing_blobs_for_clip(clip_id)
+        .await
+        .map_err(map_store_err)?;
+    if !missing.is_empty() {
+        let fetched = state
+            .sync
+            .fetch_clip_missing_blobs(clip_id, Duration::from_secs(15))
+            .await
+            .unwrap_or(false);
+        if !fetched {
+            return Err(IpcError::NotFound(
+                "image attachment is still syncing or source device is offline".to_owned(),
+            ));
+        }
+    }
     let detail = state.store.get(clip_id).await.map_err(map_store_err)?;
 
     let formats_to_write: Vec<Format> = if plain_text_only {
