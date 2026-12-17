@@ -135,6 +135,8 @@ const CHECKS = [
   { fg: '--danger', bg: '--surface-card', min: 4.5 },
   // 强调色、焦点环、语义图标与内容类型图标（WCAG AA 非文本 / 大字 3.0:1）
   { fg: '--brand-ui-dark', bg: '--dock-coffee', min: 3.0 },
+  { fg: '--dock-close-fg', bg: '--dock-close-bg', base: '--bg-app-solid', min: 3.0 },
+  { fg: '--dock-close-hover-fg', bg: '--dock-close-hover-bg', min: 3.0 },
   { fg: '--accent', bg: '--bg-app-solid', min: 3.0 },
   { fg: '--accent', bg: '--surface-card', min: 3.0 },
   { fg: '--accent', bg: '--accent-soft', base: '--bg-app-solid', min: 3.0 },

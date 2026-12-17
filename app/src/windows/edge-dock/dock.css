@@ -212,6 +212,12 @@ main:not([data-open='true'], [data-dragging='true']):is(:hover, :focus-within) .
   transform: scale(1.08);
 }
 
+.handle-close:active .handle-close-dot {
+  background: var(--dock-close-hover-bg);
+  color: var(--dock-close-hover-fg);
+  transform: scale(0.94);
+}
+
 /* 自由悬浮收起态：完整红松鼠 / 深咖圆角徽标 / 极简微光圆球 */
 main[data-floating='true']:not([data-open='true']) .handle {
   left: 50%;
@@ -721,5 +727,13 @@ footer {
   .handle-close-dot,
   .dock-clip-actions {
     transition: none;
+  }
+
+  .handle-close:hover .handle-close-dot,
+  .handle-close:active .handle-close-dot,
+  main[data-floating='true']:not([data-open='true']) .handle[data-style='squirrel']:hover i,
+  main[data-floating='true']:not([data-open='true']) .handle[data-style='tab']:hover i,
+  main[data-floating='true']:not([data-open='true']) .handle[data-style='minimal']:hover i {
+    transform: none;
   }
 }

@@ -80,7 +80,6 @@ export function Dock() {
 
   const draggingRef = useRef(false)
   const pointerInsideRef = useRef(false)
-  const keyboardOpenRef = useRef(false)
   const noticeTimerRef = useRef(0)
   const surfaceSeqRef = useRef(0)
   const fadeControlRef = useRef<ReturnType<typeof animate> | null>(null)
@@ -128,7 +127,6 @@ export function Dock() {
     setAnchor(payload.anchor)
     setLayoutMeta({ floating: payload.floating, edge: payload.edge })
     if (payload.anchor === null) {
-      keyboardOpenRef.current = false
       setSurfaceMode('collapsed')
       setItems(null)
       setStatusKey('')
@@ -139,11 +137,10 @@ export function Dock() {
   }, [])
 
   const resize = useCallback(
-    async (mode: DockSurfaceMode, options?: { keepOpen?: boolean }) => {
+    async (mode: DockSurfaceMode) => {
       if (mode !== 'collapsed') {
         cancelFade()
         timersRef.current?.cancel()
-        if (options?.keepOpen) keyboardOpenRef.current = true
       }
       try {
         const nextLayout: DockLayoutPayload = isTauriEnvironment()
@@ -159,12 +156,7 @@ export function Dock() {
               edge: fallbackFloatingEdge,
             }
         applyLayout(nextLayout, nextLayout.anchor !== null ? mode : 'collapsed')
-        if (
-          mode === 'menu' &&
-          nextLayout.anchor !== null &&
-          !pointerInsideRef.current &&
-          !keyboardOpenRef.current
-        ) {
+        if (mode === 'menu' && nextLayout.anchor !== null && !pointerInsideRef.current) {
           timersRef.current?.leave(false)
         }
       } catch {
@@ -270,14 +262,7 @@ export function Dock() {
   }, [anchor, filter, showSensitivePreviews, surfaceMode])
 
   useEffect(() => {
-    if (
-      surfaceMode === 'menu' &&
-      open &&
-      !pointerInsideRef.current &&
-      !keyboardOpenRef.current &&
-      !busy &&
-      !statusKey
-    ) {
+    if (surfaceMode === 'menu' && open && !pointerInsideRef.current && !busy && !statusKey) {
       timersRef.current?.leave(false)
     }
   }, [busy, open, statusKey, surfaceMode])
@@ -385,7 +370,6 @@ export function Dock() {
       }}
       onPointerEnter={() => {
         pointerInsideRef.current = true
-        keyboardOpenRef.current = false
         timersRef.current?.cancel()
       }}
       onPointerLeave={() => {
@@ -404,7 +388,7 @@ export function Dock() {
           aria-expanded={open}
           onClick={(event) => {
             if (event.detail === 0) {
-              void (open ? closeSurface() : resize('drawer', { keepOpen: true }))
+              void (open ? closeSurface() : resize('drawer'))
             }
           }}
           data-muted={viewState.muted}
@@ -441,7 +425,7 @@ export function Dock() {
           }}
         >
           <span className="handle-close-dot" aria-hidden="true">
-            <HugeiconsIcon icon={Cancel01Icon} size={10} strokeWidth={2.2} />
+            <HugeiconsIcon icon={Cancel01Icon} size={10} strokeWidth={1.9} />
           </span>
         </button>
       )}

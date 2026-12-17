@@ -18,7 +18,7 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
               `>
  import { commands } from '/lib/ipc.ts'
  import { useSettingsStore as store } from '/stores/settings.ts'
- const settings={...store.getState().settings,language:'en',edgeDockHoverDelayMs:150}
+ const settings={...store.getState().settings,language:'en'}
  globalThis.change=patch=>store.getState().applyExternal({...Object.assign(settings,patch)})
  commands.settingsGet=async()=>({...settings})
  ${appInfoMock}
@@ -315,8 +315,17 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
   assert.equal(await page.evaluate(() => globalThis.settingsOpened), 1)
   await handle.waitFor()
 
-  // 收起态悬停松鼠浮现小 × → 点击彻底关闭悬浮条并弹出找回提示（高对比下退化实底无 blur）→ 恢复显示
+  // 收起态悬停松鼠浮现小 ×（高对比 + 减少动态下实底无阴影且关闭缩放）→ 点击彻底关闭悬浮条并弹出找回提示 → 恢复显示
   await handle.hover()
+  const closeDot = page.locator('.handle-close-dot')
+  const idleCloseStyle = await closeDot.evaluate((el) => {
+    const css = globalThis.getComputedStyle(el)
+    return { boxShadow: css.boxShadow, backgroundColor: css.backgroundColor }
+  })
+  assert.equal(idleCloseStyle.boxShadow, 'none')
+  assert.ok(!idleCloseStyle.backgroundColor.startsWith('rgba('))
+  await closeBadge.hover()
+  assert.equal(await closeDot.evaluate((el) => globalThis.getComputedStyle(el).transform), 'none')
   await closeBadge.click()
   const restore = page.getByText('Dock off.', { exact: false })
   await restore.waitFor()

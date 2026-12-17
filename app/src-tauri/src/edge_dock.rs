@@ -194,11 +194,6 @@ fn screens(app: &AppHandle) -> anyhow::Result<Vec<dock::Screen>> {
     Ok(list)
 }
 
-fn screen(app: &AppHandle, left: bool) -> anyhow::Result<dock::Screen> {
-    let list = screens(app)?;
-    dock::outer(&list, left).ok_or_else(|| anyhow::anyhow!("no monitor"))
-}
-
 // Tauri 仅在 Windows 暴露 WebviewWindow::hwnd() 与 no_redirection_bitmap()。
 #[cfg(target_os = "windows")]
 fn window_hwnd(win: &tauri::WebviewWindow) -> anyhow::Result<isize> {
@@ -409,7 +404,11 @@ fn emit_drag_state(app: &AppHandle, dragging: bool, floating: bool, edge: EdgeDo
     }
 }
 
-fn show_drag(app: &AppHandle, placement: dock::Placement) -> anyhow::Result<()> {
+fn show_drag_placement(
+    app: &AppHandle,
+    placement: dock::Placement,
+    preserve_drawer: bool,
+) -> anyhow::Result<()> {
     let state = app.state::<DockState>();
     let settings = app.state::<AppState>();
     let (allowed, floating, edge) = {
@@ -431,7 +430,8 @@ fn show_drag(app: &AppHandle, placement: dock::Placement) -> anyhow::Result<()> 
         return Ok(());
     }
     if let Some(win) = app.get_webview_window(LABEL) {
-        if state.mode() != DockMode::Collapsed {
+        // 展开抽屉拖动期间保持 DockMode::Drawer 不变，绝不缩回松鼠也不清空 anchor。
+        if !preserve_drawer && state.mode() != DockMode::Collapsed {
             state.set_mode(DockMode::Collapsed);
             win.emit(
                 "dock_layout",
@@ -444,47 +444,20 @@ fn show_drag(app: &AppHandle, placement: dock::Placement) -> anyhow::Result<()> 
         }
         anyhow::ensure!(
             dock::show(window_hwnd(&win)?, placement),
-            "dock placement failed"
+            "dock drag placement failed"
         );
     }
     Ok(())
 }
 
-fn show_drawer_drag(app: &AppHandle, placement: dock::Placement) -> anyhow::Result<()> {
-    let state = app.state::<DockState>();
-    let settings = app.state::<AppState>();
-    let allowed = {
-        let prefs = settings
-            .settings
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        visible(
-            &prefs,
-            state.temporarily_hidden.load(SeqCst),
-            state.fullscreen.load(SeqCst),
-        )
-    };
-    if !allowed {
-        return Ok(());
-    }
-    if let Some(win) = app.get_webview_window(LABEL) {
-        // 展开抽屉拖动期间保持 DockMode::Drawer 不变，绝不缩回松鼠也不清空 anchor。
-        anyhow::ensure!(
-            dock::show(window_hwnd(&win)?, placement),
-            "dock drawer drag placement failed"
-        );
-    }
-    Ok(())
-}
-
-fn dispatch_drawer_drag(app: &AppHandle, placement: dock::Placement) {
+fn dispatch_drag_placement(app: &AppHandle, placement: dock::Placement, preserve_drawer: bool) {
     let handle = app.clone();
     if let Err(error) = app.run_on_main_thread(move || {
-        if let Err(error) = show_drawer_drag(&handle, placement) {
-            tracing::warn!(%error, "dock drawer drag layout failed");
+        if let Err(error) = show_drag_placement(&handle, placement, preserve_drawer) {
+            tracing::warn!(%error, preserve_drawer, "dock drag layout failed");
         }
     }) {
-        tracing::warn!(%error, "dock UI thread unavailable during drawer drag");
+        tracing::warn!(%error, preserve_drawer, "dock UI thread unavailable during drag");
     }
 }
 
@@ -494,14 +467,26 @@ async fn current_window_rect(app: &AppHandle) -> Option<Rect> {
     if let Err(error) = app.run_on_main_thread(move || {
         let rect = handle
             .get_webview_window(LABEL)
-            .and_then(|win| window_hwnd(&win).ok())
+            .and_then(|win| match window_hwnd(&win) {
+                Ok(raw) => Some(raw),
+                Err(error) => {
+                    tracing::warn!(%error, "failed reading edge-dock hwnd for window rect");
+                    None
+                }
+            })
             .and_then(dock::window_rect);
         let _ = tx.send(rect);
     }) {
         tracing::warn!(%error, "dock UI thread unavailable while reading window rect");
         return None;
     }
-    rx.await.ok().flatten()
+    match rx.await {
+        Ok(rect) => rect,
+        Err(error) => {
+            tracing::warn!(%error, "dock window rect channel closed unexpectedly");
+            None
+        }
+    }
 }
 
 fn drag_edge(left: bool) -> EdgeDockEdge {
@@ -510,6 +495,90 @@ fn drag_edge(left: bool) -> EdgeDockEdge {
     } else {
         EdgeDockEdge::Right
     }
+}
+
+async fn finish_drag_drop(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    all_screens: &[dock::Screen],
+    dropped: dock::DragDrop,
+    minimal: bool,
+    preserve_drawer: bool,
+    tracking_guard: DragGuard<'_>,
+) -> Result<bool, IpcError> {
+    dispatch_drag_placement(app, dropped.placement, preserve_drawer);
+
+    let prefs = current(app);
+    let (changed_settings, next_floating, next_edge) = match dropped.anchor {
+        dock::DockAnchor::Docked { left, vertical_pct } => {
+            let edge = drag_edge(left);
+            let changed = edge != prefs.edge_dock_edge
+                || vertical_pct != prefs.edge_dock_vertical_pct
+                || prefs.edge_dock_float_x.is_some()
+                || prefs.edge_dock_float_y.is_some();
+            (changed, false, edge)
+        }
+        dock::DockAnchor::Floating {
+            x_permille,
+            y_permille,
+        } => {
+            let changed = prefs.edge_dock_float_x != Some(x_permille)
+                || prefs.edge_dock_float_y != Some(y_permille);
+            let edge = if preserve_drawer {
+                prefs.edge_dock_edge
+            } else {
+                dock::place_floating(
+                    all_screens,
+                    x_permille,
+                    y_permille,
+                    minimal,
+                    DockMode::Collapsed,
+                )
+                .map_or(prefs.edge_dock_edge, |l| drag_edge(l.handle_left))
+            };
+            (changed, true, edge)
+        }
+    };
+
+    if changed_settings {
+        let update_res = settings::update(app, state, |prev| match dropped.anchor {
+            dock::DockAnchor::Docked { left, vertical_pct } => AppSettings {
+                edge_dock_edge: drag_edge(left),
+                edge_dock_vertical_pct: vertical_pct,
+                edge_dock_float_x: None,
+                edge_dock_float_y: None,
+                ..prev.clone()
+            },
+            dock::DockAnchor::Floating {
+                x_permille,
+                y_permille,
+            } => AppSettings {
+                edge_dock_float_x: Some(x_permille),
+                edge_dock_float_y: Some(y_permille),
+                ..prev.clone()
+            },
+        })
+        .await;
+        // 直到设置持久化完成才释放 drag_tracking，防止跨屏 WM_DPICHANGED 在落库前把窗口拉回旧坐标。
+        drop(tracking_guard);
+        if let Err(error) = update_res {
+            let fallback = current(app);
+            refresh(app);
+            emit_drag_state(
+                app,
+                false,
+                fallback.edge_dock_float_pos().is_some(),
+                fallback.edge_dock_edge,
+            );
+            return Err(error);
+        }
+    } else {
+        drop(tracking_guard);
+    }
+    refresh(app);
+    // 等 settings_changed 与最终重排提交后才撤销预览，避免短暂恢复到旧形态。
+    emit_drag_state(app, false, next_floating, next_edge);
+    Ok(true)
 }
 
 async fn run_drawer_drag(
@@ -559,7 +628,7 @@ async fn run_drawer_drag(
                 emit_drag_state(app, true, initial_floating, initial_edge);
             }
             if pressed && latest != Some(preview) {
-                dispatch_drawer_drag(app, preview);
+                dispatch_drag_placement(app, preview, true);
             }
             latest = Some(preview);
         }
@@ -568,7 +637,6 @@ async fn run_drawer_drag(
         }
         tokio::time::sleep(std::time::Duration::from_millis(DRAG_POLL_INTERVAL_MS)).await;
     }
-    drop(tracking_guard);
 
     let Some(final_placement) = latest else {
         return Ok(false);
@@ -578,6 +646,7 @@ async fn run_drawer_drag(
         final_placement,
         initial_settings.edge_dock_vertical_pct,
     ) else {
+        drop(tracking_guard);
         let prefs = current(app);
         refresh(app);
         emit_drag_state(
@@ -588,63 +657,16 @@ async fn run_drawer_drag(
         );
         return Ok(false);
     };
-    dispatch_drawer_drag(app, dropped.placement);
-
-    let prefs = current(app);
-    let (changed_settings, next_floating, next_edge) = match dropped.anchor {
-        dock::DockAnchor::Docked { left, vertical_pct } => {
-            let edge = drag_edge(left);
-            let changed = edge != prefs.edge_dock_edge
-                || vertical_pct != prefs.edge_dock_vertical_pct
-                || prefs.edge_dock_float_x.is_some()
-                || prefs.edge_dock_float_y.is_some();
-            (changed, false, edge)
-        }
-        dock::DockAnchor::Floating {
-            x_permille,
-            y_permille,
-        } => {
-            let changed = prefs.edge_dock_float_x != Some(x_permille)
-                || prefs.edge_dock_float_y != Some(y_permille);
-            (changed, true, prefs.edge_dock_edge)
-        }
-    };
-
-    if changed_settings {
-        if let Err(error) = settings::update(app, &state, |prev| match dropped.anchor {
-            dock::DockAnchor::Docked { left, vertical_pct } => AppSettings {
-                edge_dock_edge: drag_edge(left),
-                edge_dock_vertical_pct: vertical_pct,
-                edge_dock_float_x: None,
-                edge_dock_float_y: None,
-                ..prev.clone()
-            },
-            dock::DockAnchor::Floating {
-                x_permille,
-                y_permille,
-            } => AppSettings {
-                edge_dock_float_x: Some(x_permille),
-                edge_dock_float_y: Some(y_permille),
-                ..prev.clone()
-            },
-        })
-        .await
-        {
-            let fallback = current(app);
-            refresh(app);
-            emit_drag_state(
-                app,
-                false,
-                fallback.edge_dock_float_pos().is_some(),
-                fallback.edge_dock_edge,
-            );
-            return Err(error);
-        }
-    } else {
-        refresh(app);
-    }
-    emit_drag_state(app, false, next_floating, next_edge);
-    Ok(true)
+    finish_drag_drop(
+        app,
+        &state,
+        all_screens,
+        dropped,
+        false,
+        true,
+        tracking_guard,
+    )
+    .await
 }
 
 /// 在原生层追踪鼠标左键二维自由拖动：展开抽屉时整窗平移并保持展开，收起态时实时跟随松鼠，松手按 48px 边缘磁吸或自由停靠持久化。
@@ -719,7 +741,7 @@ pub async fn edge_dock_drag_start(
                     emit_drag_state(&app, true, preview.floating, drag_edge(preview.handle_left));
                 }
                 if pressed && latest.is_none_or(|prev| prev.placement != preview.placement) {
-                    dispatch_drag(&app, preview.placement);
+                    dispatch_drag_placement(&app, preview.placement, false);
                 }
                 latest = Some(preview);
             }
@@ -729,7 +751,6 @@ pub async fn edge_dock_drag_start(
         }
         tokio::time::sleep(std::time::Duration::from_millis(DRAG_POLL_INTERVAL_MS)).await;
     }
-    drop(tracking_guard);
     if latest.is_none() {
         return Ok(false);
     }
@@ -739,6 +760,7 @@ pub async fn edge_dock_drag_start(
         initial_settings.edge_dock_vertical_pct,
         minimal,
     ) else {
+        drop(tracking_guard);
         let prefs = current(&app);
         refresh(&app);
         emit_drag_state(
@@ -749,83 +771,16 @@ pub async fn edge_dock_drag_start(
         );
         return Ok(false);
     };
-    dispatch_drag(&app, dropped.placement);
-
-    let prefs = current(&app);
-    let (changed_settings, next_floating, next_edge) = match dropped.anchor {
-        dock::DockAnchor::Docked { left, vertical_pct } => {
-            let edge = drag_edge(left);
-            let changed = edge != prefs.edge_dock_edge
-                || vertical_pct != prefs.edge_dock_vertical_pct
-                || prefs.edge_dock_float_x.is_some()
-                || prefs.edge_dock_float_y.is_some();
-            (changed, false, edge)
-        }
-        dock::DockAnchor::Floating {
-            x_permille,
-            y_permille,
-        } => {
-            let changed = prefs.edge_dock_float_x != Some(x_permille)
-                || prefs.edge_dock_float_y != Some(y_permille);
-            let edge = dock::place_floating(
-                &all_screens,
-                x_permille,
-                y_permille,
-                minimal,
-                DockMode::Collapsed,
-            )
-            .map_or(prefs.edge_dock_edge, |l| drag_edge(l.handle_left));
-            (changed, true, edge)
-        }
-    };
-
-    if changed_settings {
-        if let Err(error) = settings::update(&app, &state, |prev| match dropped.anchor {
-            dock::DockAnchor::Docked { left, vertical_pct } => AppSettings {
-                edge_dock_edge: drag_edge(left),
-                edge_dock_vertical_pct: vertical_pct,
-                edge_dock_float_x: None,
-                edge_dock_float_y: None,
-                ..prev.clone()
-            },
-            dock::DockAnchor::Floating {
-                x_permille,
-                y_permille,
-            } => AppSettings {
-                edge_dock_float_x: Some(x_permille),
-                edge_dock_float_y: Some(y_permille),
-                ..prev.clone()
-            },
-        })
-        .await
-        {
-            let fallback = current(&app);
-            refresh(&app);
-            emit_drag_state(
-                &app,
-                false,
-                fallback.edge_dock_float_pos().is_some(),
-                fallback.edge_dock_edge,
-            );
-            return Err(error);
-        }
-    } else {
-        refresh(&app);
-    }
-    // 等 settings_changed 送出后才撤销预览，避免短暂恢复到旧形态。
-    emit_drag_state(&app, false, next_floating, next_edge);
-    Ok(true)
-}
-
-fn dispatch_drag(app: &AppHandle, placement: dock::Placement) {
-    let handle = app.clone();
-    if let Err(error) = app.run_on_main_thread(move || {
-        if let Err(error) = show_drag(&handle, placement) {
-            tracing::warn!(%error,"dock drag layout failed");
-        }
-    }) {
-        tracing::warn!(%error,"dock UI thread unavailable during drag");
-    }
+    finish_drag_drop(
+        &app,
+        &state,
+        &all_screens,
+        dropped,
+        minimal,
+        false,
+        tracking_guard,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -921,28 +876,27 @@ fn show_hint(app: AppHandle) {
         {
             return;
         }
-        let left = settings_val.edge_dock_edge == EdgeDockEdge::Left;
-        let monitor = match screen(&handle, left) {
-            Ok(monitor) => monitor,
+        let all_screens = match screens(&handle) {
+            Ok(list) => list,
             Err(error) => {
-                tracing::warn!(%error, "monitor unavailable for dock restore hint");
+                tracing::warn!(%error, "monitors unavailable for dock restore hint");
                 return;
             }
+        };
+        let drawer_layout = match resolve_layout(&all_screens, &settings_val, DockMode::Drawer) {
+            Ok(computed) => computed,
+            Err(error) => {
+                tracing::warn!(%error, "dock restore hint layout unavailable");
+                return;
+            }
+        };
+        let Some(placement) = dock::place_hint(&all_screens, drawer_layout) else {
+            tracing::warn!("dock restore hint placement unavailable");
+            return;
         };
         let Some(win) = handle.get_webview_window(LABEL) else {
             return;
         };
-        let mut placement = dock::place(
-            monitor,
-            left,
-            settings_val.edge_dock_vertical_pct,
-            false,
-            DockMode::Drawer,
-        );
-        placement.height = placement.height.min((72.0 * monitor.scale) as i32);
-        placement.y = (placement.y + (placement.anchor * monitor.scale) as i32
-            - placement.height / 2)
-            .clamp(monitor.work.top, monitor.work.bottom - placement.height);
         if let Err(error) = win.set_ignore_cursor_events(true) {
             tracing::warn!(%error, "failed enabling click-through for dock restore hint");
             return;

@@ -619,6 +619,10 @@
     --settings-hairline: var(--border-subtle);
     --settings-shadow: none;
     --panel-glint: none;
+    --dock-close-bg: var(--text-primary);
+    --dock-close-fg: var(--bg-app-solid);
+    --dock-close-rim: var(--border-strong);
+    --dock-close-shadow: none;
   }
 }
 

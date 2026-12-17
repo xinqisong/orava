@@ -10,7 +10,6 @@
     "edge": "Dock edge",
     "left": "Left",
     "right": "Right",
-    "delay": "Hover delay",
     "fullscreen": "Hide in full screen",
     "hide": "Temporarily hide (restore from tray or restart)",
     "disable": "Turn off desktop edge dock",
