@@ -172,3 +172,15 @@ app/
 - **防回环**：任何写入系统剪贴板的代码路径，都必须先登记"自己写入"的内容哈希，否则监听器会再次捕获，同步时会出现死循环。
 - **macOS 权限**：自动回贴需要辅助功能权限。没有授权时要引导用户开启，不能静默失败。
 - **三个平台同等重要**：涉及路径、进程、快捷键的代码要处理每个平台的差异；Windows 上比较路径不区分大小写。
+
+## Agent skills
+
+本项目采用 Matt 精简 5 件套工程工作流：**`grilling`（需求拷打） → `to-spec`（落盘正式 Spec） → 施工（可选 `tdd`） → `diagnosing-bugs`（疑难排错） → `/code-review`（Standards + Spec 双轴并行评审）**。
+
+### Issue tracker
+
+本项目采用 Local Markdown 模式，所有中等/复杂需求的正式 Spec 统一存放在 `docs/specs/YYYY-MM-DD-<topic>.md`（随 Git 留档，不走 GitHub Issues / triage 标签流）。See `docs/agents/issue-tracker.md`.
+
+### Domain docs
+
+本项目为 single-context，核心领域、架构与关键决策文档直接复用既有 `docs/*.md`（不另建重复的 `docs/adr/`）。See `docs/agents/domain.md`.
