@@ -108,7 +108,7 @@ crates/
 app/
 ├── src-tauri/       组装、Command、窗口、托盘、热键、orava:// 协议
 └── src/             React 前端
-    ├── windows/     panel/、settings/（多入口）
+    ├── windows/     panel/、settings/、screenshot/、screenshot-pin/（多入口，含截图编辑窗与钉图窗）
     ├── features/    clips/、preview/、search/、devices/ ……每个领域一个目录
     ├── stores/      zustand，每个领域一个 store
     ├── components/ui/  shadcn 组件（由 shadcn CLI 管理）
@@ -133,8 +133,8 @@ app/
 
 **只测核心，测就测到位：**
 
-- **要测的**：领域逻辑（去重、敏感策略、保留策略、HLC）；存储与迁移；搜索；同步收敛（proptest 随机网络分区）与防回环；安全边界（HTML 清洗、IPC 参数校验、配对、加解密）；平台适配层中解析剪贴板格式的部分。
-- **不测的**：UI、样式、布局、文案、窗口外观、简单的胶水代码。
+- **要测的**：领域逻辑（去重、敏感策略、保留策略、HLC）；存储与迁移；搜索；同步收敛（proptest 随机网络分区）与防回环；安全边界（HTML 清洗、IPC 参数校验、配对、加解密）；平台适配层中解析剪贴板格式的部分；前端核心纯逻辑（如状态归约、同步配置映射、截图首帧就绪编排）可用 `node --test` 覆盖。
+- **不测的**：纯 UI 样式、布局、文案、窗口外观、简单的胶水代码。
 - **修 bug 先写一个会失败的测试**，再修复。
 - 同步引擎通过内存实现的 `Transport` 来测试，不依赖真实网络。
 
@@ -145,6 +145,7 @@ app/
 - [ ] 改动了配置、Tauri 设置或 capability 时，`pnpm tauri build` 通过
 - [ ] **UI 改动**：实际运行应用，在亮色和暗色主题下看过效果，至少在改动涉及的平台上验证过
 - [ ] **性能敏感的改动**：PR 中附上前后测量数据，且没有超出性能预算
+- [ ] **文档同步**：涉及架构、同步协议、表结构、交互/界面结构或关键技术决策的改动，已同步更新对应的 `docs/*.md`（以及双语 README）
 - [ ] 新增权限、放宽 CSP、新增依赖的，PR 中写明理由
 
 ## 六、约定
@@ -156,7 +157,7 @@ app/
 - **依赖**：新增任何 npm 包或 crate 之前，先和维护者确认；同时说明包体和内存影响。
 - **开发数据隔离**：开发构建使用独立的数据目录（`Orava Dev`），不碰已安装正式版的剪贴板历史，两者可以同时运行。
 - **文档**：`README.md` 与 `README.zh-CN.md` 同步修改。README 写给用户看；环境搭建和命令写在 CONTRIBUTING.md。
-- **Git**：Conventional Commits 1.0.0，英文，主题用祈使句、不超过 50 个字符，正文说明"为什么"。分支命名为 `<type>/<issue>-<slug>`，例如 `fix/42-paste-focus`。PR 标题遵循同样规则（squash 合并后就是 main 上的提交）。
+- **Git**：Conventional Commits 1.0.0，英文，主题用祈使句、不超过 50 个字符，正文说明"为什么"。采用 `main` / `dev` 双主线流程：`main` 仅作为正式发版基线，`dev` 为日常开发集成主线。新功能或修复从 `dev` 拉取临时分支（`<type>/<issue>-<slug>`，例如 `fix/42-paste-focus`），完成验收并同步文档后合入 `dev`，合入后立即删除临时分支并清理对应的 git worktree。发版时将 `dev` 合并到 `main` 并打 `vX.Y.Z` 标签，随后对齐 `dev`；若 `main` 有紧急热修，则同时合回 `main` 与 `dev`。PR 标题遵循同样的提交规范。
 - **语言**：代码、标识符、提交信息、PR 用英文；代码注释、文档和中文界面文案用中文。
 
 ## 七、常见坑

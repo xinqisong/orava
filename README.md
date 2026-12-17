@@ -6,22 +6,33 @@ English | [简体中文](./README.zh-CN.md)
 
 **Orava** (Finnish for "squirrel") is a cross-platform clipboard manager for Windows, macOS and Linux. It aims to be light on memory, fast to open, and pleasant to use, with rich-text previews and end-to-end encrypted sync between your devices.
 
-> [!WARNING]
-> Orava is in early development. There is no usable release yet.
+> [!NOTE]
+> Orava is in early release (`v0.1.x`). A Windows x64 installer is available today; macOS and Linux installers are planned.
 
-## Planned features
+## Implemented features
 
-- Clipboard history for text, rich text (HTML / RTF), images and files
-- Opens instantly with a global hotkey, with fast search across your history
-- Rich-text previews that keep the original formatting
-- Sensitive content (such as passwords from password managers) is never stored
-- Local-first: your history stays on your device. Optional peer-to-peer sync with end-to-end encryption and no account required
+- Clipboard history for text, rich text (HTML / RTF), links, code, colors, images and files
+- Instant panel via global hotkey with fast FTS5 + fuzzy (`nucleo`) search and category filters
+- Sandboxed rich-text previews, image thumbnails and encrypted local backups
+- Sensitive content (such as passwords from password managers) is excluded from history and sync
+- Local-first P2P cross-device sync (powered by `iroh`, end-to-end encrypted, no account required) with LAN discovery, configurable relay modes (Auto / Custom Relay / Direct Only), on-demand/auto image sync and optional Universal Clipboard
+- Built-in Windows screenshot capture, annotation editor and always-on-top pin windows
+- Lightweight pure CSS styling by default, with an optional Liquid Glass WebGL2 toggle in Labs
 - No telemetry
+
+## Roadmap
+
+- macOS and Linux release packages (including Wayland refinements and auto-updater)
+- Offline encrypted mailbox sync (WebDAV / S3)
+- SPAKE2 6-digit pairing code and group key rotation on device removal
+- CLI, MCP integration and mobile clients
 
 ## Design documents
 
 - [Architecture](./docs/architecture.md)
 - [Sync design](./docs/sync-design.md)
+- [UI design](./docs/ui-design.md)
+- [Windows screenshot design](./docs/screenshot-design.md)
 - [Key decisions](./docs/decisions.md)
 
 ## Windows x64 installer

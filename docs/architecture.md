@@ -1,6 +1,6 @@
 # Orava · 整体架构设计
 
-> Tauri 2 + Rust 核心 + React 19 ｜ v0.1 · 2026-12-10 ｜ 同步细节见 [sync-design.md](./sync-design.md)
+> Tauri 2 + Rust 核心 + React 19 ｜ v0.2 · 2026-12-17 ｜ 同步细节见 [sync-design.md](./sync-design.md)
 
 ## 1. 设计目标与约束
 
@@ -91,7 +91,9 @@ trait Paster          { fn remember_target(&self); fn paste_into_target(&self) -
 - **窗口**
   - `panel`：启动时创建，平时隐藏。无边框、透明、置顶、不在任务栏显示。macOS 上转成 NSPanel，可以浮在全屏应用上方。
   - `settings`：用到时才创建，关闭就销毁。
-  - 两个窗口是同一个 Vite 工程的两个入口，各自按需加载代码。
+  - `screenshot`（Windows 截图编辑窗）：按需在截屏定格后创建，完成复制/钉图或取消后立即销毁释放像素与 WebView。
+  - `pin`（钉图置顶窗，前端入口 `screenshot-pin`）：按需创建，独立置顶显示已钉住的截图，单独关闭并销毁。
+  - 以上窗口是同一个 Vite 工程的多入口，各自按需加载代码。
 - **数据怎么传**
   - 小数据（列表摘要、设置）走 Command 和 Event。
   - 大数据走自定义协议：`orava://thumb/{hash}`、`orava://blob/{hash}`、`orava://html/{id}`，由 Rust 从磁盘直接流式返回，不转 base64。
@@ -162,7 +164,7 @@ orava/
 ├─ app/
 │  ├─ src-tauri/              # 组装、命令、窗口、托盘、热键、orava:// 协议
 │  └─ src/                    # React 前端
-│     ├─ windows/panel/  windows/settings/
+│     ├─ windows/panel/  windows/settings/  windows/screenshot/  windows/screenshot-pin/
 │     ├─ components/ui/       # shadcn 组件源码
 │     ├─ features/            # clips / preview / search / devices
 │     ├─ stores/  lib/ipc.ts  # tauri-specta 生成的类型
@@ -174,9 +176,9 @@ orava/
 
 ## 10. 演进路线
 
-| 阶段 | 架构上要落地的部分 |
-| --- | --- |
-| M0 骨架（1–2 周） | workspace、端口定义、Windows / macOS / Linux X11 的监听、SQLite 入库、热键呼出、卡片列表；在三个平台上实测内存 |
-| M1 MVP | 富文本预览、搜索、回贴、置顶、敏感内容过滤、鼠标中键触发（可选）、Linux Wayland 支持（含兜底与提示）、自动更新 |
-| M2 同步 | orava-sync + orava-net：局域网同步，然后跨网络 |
-| M3 生态 | 离线信箱、CLI、MCP 服务（让 AI 工具读取剪贴板历史）、移动端 |
+| 阶段 | 状态 | 架构上要落地的部分 |
+| --- | --- | --- |
+| M0 骨架 | 已落地 | workspace、端口定义、Windows / macOS / Linux X11 的监听、SQLite 入库、热键呼出、卡片列表 |
+| M1 MVP | 已落地 | FTS5 + nucleo 搜索、富文本预览、缩略图、回贴、置顶、敏感内容过滤、加密备份、Windows 截图与钉图 |
+| M2 P2P 同步 | 已落地 | `orava-sync` + `orava-net`（`iroh` 1.7）：局域网发现、跨网打洞与可控中继、`orava-blob/1` 大对象拉取、通用剪贴板与防回环 |
+| M3 生态 | 后续规划 | 离线加密信箱（WebDAV / S3）、CLI、MCP 服务（让 AI 工具读取剪贴板历史）、移动端、自动更新与三平台完善 |

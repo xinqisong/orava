@@ -1,6 +1,6 @@
 # Orava · 代码架构与模块设计
 
-> v0.1 · 2026-12-11 ｜ 面向 M0，兼顾 M1–M2 不返工 ｜ 上位文档：[architecture.md](./architecture.md)（分层与路线）、[sync-design.md](./sync-design.md)（同步）、[ui-design.md](./ui-design.md)（界面）
+> v0.2 · 2026-12-17 ｜ 反映当前 M0–M2 已落地代码结构 ｜ 上位文档：[architecture.md](./architecture.md)（分层与路线）、[sync-design.md](./sync-design.md)（同步）、[ui-design.md](./ui-design.md)（界面）、[screenshot-design.md](./screenshot-design.md)（Windows 截图）
 >
 > 本文回答"代码具体怎么组织"：每个模块对外暴露什么、内部藏什么、模块之间怎么传数据、怎么测试。
 
@@ -28,22 +28,30 @@ FTS5 索引和剪贴记录在同一个数据库里、同一个事务里更新，
 **调整二：存储和搜索不定义端口 trait。**
 这样 `orava-core` 里的端口只剩平台相关的三个，接口更少。同步引擎 `orava-sync` 直接依赖 `orava-store` 的具体类型（sync-design.md 本来就写的是依赖 core 和 store）。
 
-## 3. Crate 一览（M0）
+## 3. Crate 一览（当前已落地）
 
 ```mermaid
 flowchart TD
-  app["app/src-tauri（组装、Command、窗口、托盘、热键、orava:// 协议）"]
+  app["app/src-tauri（组装、Command、窗口、托盘、热键、截图、同步运行时、orava:// 协议）"]
   core["orava-core（纯逻辑 + 平台端口 trait）"]
-  store["orava-store（SQLite + Blob + 搜索）"]
-  platform["orava-platform（Win / macOS / X11）"]
+  store["orava-store（SQLite + Blob + FTS5/nucleo 搜索）"]
+  platform["orava-platform（Win / macOS / X11 / Wayland + 窗口与截图适配）"]
+  sync["orava-sync（同步引擎 + Transport trait）"]
+  net["orava-net（iroh 1.7 实现的 Transport + orava-pair/1 + orava-blob/1）"]
   app --> core
   app --> store
   app --> platform
+  app --> sync
+  app --> net
   store --> core
   platform --> core
+  sync --> core
+  sync --> store
+  net --> core
+  net --> sync
 ```
 
-M2 再加 `orava-sync`（依赖 core、store）和 `orava-net`（实现 `orava-sync` 的 `Transport`）。
+后续 M3 规划按需新增 `orava-mailbox`（WebDAV / S3 离线信箱，同样实现 `orava-sync` 的 `Transport`）与 `orava-cli`。
 
 ## 4. orava-core：纯逻辑
 
@@ -129,8 +137,8 @@ impl Store {
 - **读连接池**：自己实现的小连接池（4 个连接，WAL 模式），读操作在 `spawn_blocking` 里执行。
 - **迁移**：`migrations/0001_init.sql` 等文件用 `include_str!` 嵌入，按 `PRAGMA user_version` 顺序执行；已发布的迁移文件不再修改。
 - **Blob 目录**：小于 64 KB 的内容内联在 `clip_formats` 表里；更大的内容写入 `blobs/ab/cd/<hash>`，先写临时文件再原子重命名，按哈希去重并维护引用计数。
-- **搜索**：M0 用 `LIKE` 查询；M1 换成 FTS5 trigram 召回 + nucleo 打分，接口不变。
-- 表结构按 sync-design.md §2.2 一次建好（含 `oplog`、`clip_meta`），M0 只是暂时不写 oplog。
+- **搜索**：已切换为 **SQLite FTS5 trigram 召回 + `nucleo` 模糊打分**，中英文子串与模糊匹配均在 Rust 端完成。
+- 表结构按 sync-design.md §2.2 建好并持续演进（含 `oplog`、`clip_meta`、`devices` 本地端点缓存列迁移 `0006` 等）。
 
 ### 5.3 "最近复制"的排序（已确认）
 
@@ -162,17 +170,28 @@ pub fn clipboard() -> Result<SystemClipboard, PlatformError>;  // 实现 Clipboa
 app/src-tauri/src/
 ├── main.rs            # 只调用 lib::run()
 ├── lib.rs             # Builder：插件、Command 注册、setup 里组装 AppState
-├── state.rs           # AppState { store, clipboard, echo_guard, settings }
-├── capture.rs         # 捕获循环：RawClip → core::prepare → store.insert → 发事件
+├── state.rs           # AppState、AppSettings 与跨 IPC DTO 定义
+├── capture.rs         # 捕获循环：RawClip → core::prepare → store.insert → 发事件 & 写 oplog
+├── sync_runtime.rs    # 同步运行时：桥接 orava-sync、orava-net、系统钥匙串与前端事件
+├── screenshot.rs      # Windows 截图会话、透明无闪编辑窗与提交输出
+├── screenshot/pin.rs  # 独立钉图置顶窗管理
+├── backup_crypto.rs   # 加密备份口令派生与加解密
+├── backup_format.rs   # 加密备份导出 / 预览 / 追加恢复格式处理
+├── image_preview.rs   # 图片缩略图生成与预览缓存
+├── secrets.rs         # 系统钥匙串读写（设备私钥、设备组密钥）
 ├── commands/
-│   ├── clips.rs       # clips_page / clips_search / clips_get / clips_copy / clips_delete
-│   ├── settings.rs    # settings_get / settings_set
-│   └── panel.rs       # panel_hide 等
+│   ├── app.rs         # app_info 等应用级命令
+│   ├── backup.rs      # 加密备份导出、预览与恢复命令
+│   ├── clips.rs       # clips_page / clips_search / clips_get / clips_copy / clips_delete 等
+│   ├── panel.rs       # panel_hide / 布局定位等
+│   ├── settings.rs    # settings_get / settings_set / 存储统计等
+│   ├── support.rs     # 日志目录与支持信息
+│   └── sync.rs        # 同步状态、配对邀请、加入设备、手动直连地址、路径探测、移除设备等
 ├── error.rs           # 带类型的 IPC 错误枚举（specta 导出），不返回 String
 ├── panel.rs           # 面板窗口：启动时创建并隐藏、定位到鼠标所在显示器的工作区、失焦关闭
-├── tray.rs            # 托盘菜单
-├── hotkey.rs          # tauri-plugin-global-shortcut 注册，失败时提示
-├── protocol.rs        # orava://blob/{hash}（M0）、thumb、html（M1）；校验参数、设置 CSP 响应头
+├── tray.rs            # 托盘菜单（含 tray/brand.rs 图标配色适配）
+├── hotkey.rs          # 全局快捷键注册与冲突反馈
+├── protocol.rs        # orava://blob、thumb、html、screenshot；校验参数、设置 CSP 响应头
 ├── paths.rs           # 数据目录：正式版 Orava，开发版 Orava Dev
 └── logging.rs         # tracing + 按天滚动
 ```
@@ -228,17 +247,23 @@ sequenceDiagram
 ```text
 app/src/
 ├── windows/
-│   ├── panel/       main.tsx、Panel.tsx（顶栏 + 卡片条）
-│   └── settings/    main.tsx、Settings.tsx
+│   ├── panel/           main.tsx、Panel.tsx、usePanelLayout.ts（顶栏 + 卡片条 / 居中列表 + 时间轴）
+│   ├── settings/        main.tsx、Settings.tsx、SettingsTitleBar.tsx
+│   ├── screenshot/      main.tsx、index.html（Windows 截图编辑窗入口）
+│   └── screenshot-pin/  main.tsx、index.html（钉图置顶窗入口）
 ├── features/
-│   ├── clips/       ClipStrip（横向虚拟列表）、ClipCard、cards/（Text、RichText、Link、ImagePlaceholder）、useClipKeyboard
-│   ├── search/      SearchBox（处理输入法组合状态）、KindFilter
-│   └── settings/    各设置页
-├── stores/          clips.ts、query.ts、selection.ts、settings.ts（zustand，每个领域一个）
-├── components/ui/   shadcn 组件
-├── lib/             ipc.ts（tauri-specta 生成）、events.ts（类型化的事件订阅）、time.ts、cn.ts
-├── i18n/            zh-CN.json、en.json
-└── styles/          tokens.css、globals.css
+│   ├── clips/           ClipStrip（虚拟列表）、ClipCard、ClipTimeline、useClipKeyboard、敏感内容确认等
+│   ├── screenshot/      Screenshot、CaptureEditor、CaptureChrome、ScreenshotPin、captureReady 等
+│   ├── search/          SearchBox（处理输入法组合状态）、KindFilter、LightKindSelect
+│   └── settings/        SyncSettings、GlassLabSettings、BackupSettings、ScreenshotSettings、ShortcutRecorder 等
+├── stores/              clips.ts、query.ts、selection.ts、settings.ts（zustand，每个领域一个）
+├── components/
+│   ├── glass/           轻量纯 CSS 控件与可选 WebGL2 液态玻璃适配层（默认纯 CSS，实验室开启 WebGL2）
+│   ├── glass-upstream/  上游 Liquid Glass 组件入口
+│   └── ui/              shadcn 组件与通用基础组件
+├── lib/                 ipc.ts（tauri-specta 生成）、events.ts（类型化的事件订阅）、theme.ts、time.ts、cn.ts
+├── i18n/                zh-CN.json、en.json
+└── styles/              tokens.css、globals.css、panel.css、settings.css、screenshot.css、screenshotPin.css
 ```
 
 - **clips store** 保存 `ids: ClipId[]` 和 `byId: Map`，事件来了只插入或更新一条，不整表重拉；组件用窄 selector 订阅单条记录，新内容到达时只有新卡片重新渲染。
@@ -255,10 +280,12 @@ app/src/
 | 模块 | 测什么 | 怎么测 |
 | --- | --- | --- |
 | `orava-core` | `prepare` 的每种跳过原因、规范化与去重、类型识别、`EchoGuard` 的 TTL、HLC 单调性、淘汰策略 | 单元测试 + proptest（HLC、去重） |
-| `orava-store` | 迁移、插入去重、分页游标、搜索、删除与 blob 引用计数、淘汰 | 临时目录里的真实 SQLite |
-| `orava-platform` | 敏感标记识别、主格式选择等纯函数 | 单元测试 |
-| app | 捕获循环（FakeClipboard → Store）、IPC 参数校验 | 集成测试 |
-| 前端 | 不测（AGENTS.md 第四节） | — |
+| `orava-store` | 迁移、插入去重、分页游标、FTS5 + nucleo 搜索、删除与 blob 引用计数、淘汰 | 临时目录里的真实 SQLite |
+| `orava-platform` | 敏感标记识别、主格式选择、窗口几何边界等纯函数 | 单元测试 |
+| `orava-sync` | 同步收敛、乱序缓冲、防回环、成员变更 LWW 与重配对保护、退避与大对象拉取策略 | 内存 `Transport` + 单元测试 / proptest |
+| `orava-net` | 分帧限额、配对挑战应答与失败次数限制、`orava-blob/1` 复用与断连恢复 | 本地回环 QUIC 集成测试 |
+| `app` | 捕获循环（FakeClipboard → Store）、IPC 参数校验、加密备份、热键与截图状态机 | 单元测试 + 集成测试 |
+| 前端 | 核心纯逻辑（如状态归约、同步配置映射、截图首帧就绪编排、时间轴尺度）；纯 UI 样式、布局、文案不写单测（AGENTS.md 第四节） | `node --test` |
 
 ## 11. M0 实施顺序
 
