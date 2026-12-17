@@ -6,6 +6,7 @@ import { applyAppearance } from '@/lib/theme'
 const DEFAULT_SETTINGS: AppSettings = {
   theme: 'system',
   glassMaterial: 'frosted',
+  liquidGlassEffect: false,
   language: 'system',
   density: 'auto',
   panelLayout: 'bottom_cards',

@@ -105,6 +105,8 @@ pub struct AppSettings {
     pub theme: ThemeMode,
     #[serde(default)]
     pub glass_material: GlassMaterial,
+    #[serde(default)]
+    pub liquid_glass_effect: bool,
     /// 本机 Windows 托盘前景色；null 跟随任务栏亮暗。
     #[serde(default, deserialize_with = "tray_color")]
     #[specta(type = Option<[u8; 3]>)]
@@ -167,6 +169,7 @@ impl Default for AppSettings {
         Self {
             theme: ThemeMode::System,
             glass_material: GlassMaterial::Frosted,
+            liquid_glass_effect: false,
             tray_color: None,
             language: "system".to_owned(),
             density: DensityMode::Auto,
@@ -532,6 +535,28 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn liquid_glass_is_opt_in_and_round_trips() {
+        let mut settings = AppSettings::default();
+        assert!(!settings.liquid_glass_effect);
+        let mut legacy = serde_json::to_value(&settings).unwrap();
+        assert_eq!(
+            legacy.as_object_mut().unwrap().remove("liquidGlassEffect"),
+            Some(serde_json::json!(false))
+        );
+        assert_eq!(
+            serde_json::from_value::<AppSettings>(legacy).unwrap(),
+            settings
+        );
+        settings.liquid_glass_effect = true;
+        let saved = serde_json::to_value(&settings).unwrap();
+        assert_eq!(saved["liquidGlassEffect"], true);
+        assert_eq!(
+            serde_json::from_value::<AppSettings>(saved).unwrap(),
+            settings
+        );
+    }
 
     #[tokio::test]
     async fn default_sensitive_preview_is_off_and_opt_in_roundtrips() {

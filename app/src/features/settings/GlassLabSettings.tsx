@@ -1,7 +1,7 @@
 import { useId, useState, type CSSProperties } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { GlassButton, GlassCard, GlassTabs } from '@/components/glass'
+import { GlassButton, GlassCard, GlassSwitch, GlassTabs } from '@/components/glass'
 import {
   COLOR_KEYS,
   GLASS_BASE_KEY,
@@ -163,13 +163,48 @@ function PercentInput({
   )
 }
 
+type OpticsProps = { theme: GlassTheme | 'system'; material: GlassMaterial }
+
 export function GlassLabSettings({
-  theme,
-  material,
-}: {
-  theme: GlassTheme | 'system'
-  material: GlassMaterial
+  enabled,
+  disabled,
+  canTuneGlass,
+  onChange,
+  ...optics
+}: OpticsProps & {
+  enabled: boolean
+  disabled: boolean
+  canTuneGlass: boolean
+  onChange: (enabled: boolean) => void
 }) {
+  const { t } = useTranslation()
+  const title = t('settings.glassLab.effect')
+  return (
+    <>
+      <GlassCard className="settings-surface" surface="group">
+        <div className="settings-row">
+          <div className="settings-label">
+            <p>{title}</p>
+            <p className="settings-note">{t('settings.glassLab.effectDesc')}</p>
+          </div>
+          <GlassSwitch
+            native
+            label={title}
+            checked={enabled}
+            disabled={disabled}
+            onChange={onChange}
+          />
+        </div>
+      </GlassCard>
+      {canTuneGlass && enabled ? (
+        <p className="settings-note">{t('settings.glassLab.inactive')}</p>
+      ) : null}
+      {canTuneGlass ? <GlassOptics {...optics} /> : null}
+    </>
+  )
+}
+
+function GlassOptics({ theme, material }: OpticsProps) {
   const { t } = useTranslation()
   const prefix = useId()
   const label = (key: string) => t('settings.glassLab.' + key)

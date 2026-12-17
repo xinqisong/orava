@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef } from 'react'
 
-import { lightweight } from './runtime'
+import { useLightweight } from './runtime'
 
 function place(track: HTMLDivElement, item: HTMLButtonElement) {
   if (!item.offsetWidth || !item.offsetHeight) return
@@ -14,6 +14,7 @@ function place(track: HTMLDivElement, item: HTMLButtonElement) {
 
 // 只移动选中底片。滚动容器、真实按钮和键盘焦点不随镜片移动。
 export function useLightLens(value?: string, orientation?: 'horizontal' | 'vertical') {
+  const lightweight = useLightweight()
   const track = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
     if (!lightweight) return
@@ -32,8 +33,9 @@ export function useLightLens(value?: string, orientation?: 'horizontal' | 'verti
     for (const button of node.querySelectorAll('button')) size.observe(button)
     return () => {
       size.disconnect()
+      node.removeAttribute('data-light-lens')
     }
-  }, [value, orientation])
+  }, [value, orientation, lightweight])
 
   function preview(x: number, y: number) {
     if (!lightweight || !track.current) return

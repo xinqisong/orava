@@ -17,10 +17,8 @@ export type GlassPresets = Partial<Record<GlassKey, GlassDraft>>
 
 // Both the frontend build and the native host must opt in to the packaged preview.
 export const glassTuningAvailable =
-  '__ORAVA_LIGHT_GLASS__' in window &&
-  (import.meta.env.DEV ||
-    (import.meta.env.VITE_ORAVA_DEV_PREVIEW_GLASS === '1' &&
-      '__ORAVA_DEV_GLASS_TUNING__' in window))
+  import.meta.env.DEV ||
+  (import.meta.env.VITE_ORAVA_DEV_PREVIEW_GLASS === '1' && '__ORAVA_DEV_GLASS_TUNING__' in window)
 
 const STORAGE =
   import.meta.env.DEV || import.meta.env.VITE_ORAVA_DEV_PREVIEW_GLASS === '1'
@@ -94,7 +92,10 @@ export function installGlassTuning(root: HTMLElement, darkScheme: MediaQueryList
     const theme = root.dataset.theme || (darkScheme.matches ? 'dark' : 'light')
     const material = root.dataset.material === 'clear' ? 'clear' : 'frosted'
     const key: GlassKey = `${theme === 'dark' ? 'dark' : 'light'}:${material}`
-    const preset = devAuthorized ? readGlassPresets()[key] : undefined
+    const preset =
+      devAuthorized && root.dataset.glassRenderer === 'lightweight'
+        ? readGlassPresets()[key]
+        : undefined
     const set = (name: string, value: string | undefined) => {
       if (value === undefined) root.style.removeProperty(name)
       else root.style.setProperty(name, value)
@@ -124,7 +125,10 @@ export function installGlassTuning(root: HTMLElement, darkScheme: MediaQueryList
     )
   }
   const observer = new MutationObserver(update)
-  observer.observe(root, { attributes: true, attributeFilter: ['data-theme', 'data-material'] })
+  observer.observe(root, {
+    attributes: true,
+    attributeFilter: ['data-theme', 'data-material', 'data-glass-renderer'],
+  })
   const onStorage = (event: StorageEvent) => {
     if (event.key === STORAGE || event.key === null) update()
   }

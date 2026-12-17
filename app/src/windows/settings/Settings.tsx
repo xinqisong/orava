@@ -245,7 +245,6 @@ export function Settings() {
 
   const saving = pendingSaves > 0
   const canTuneGlass = glassTuningAvailable && appInfo?.isDev === true
-  const navigation = NAV_ITEMS.filter(({ key }) => key !== 'glassLab' || canTuneGlass)
   const integrated = '__ORAVA_SETTINGS_FRAME__' in window
   return (
     <GlassCard
@@ -267,14 +266,14 @@ export function Settings() {
               className="settings-nav"
               orientation="vertical"
               label={t('settings.title')}
-              items={navigation.map(({ key, icon }) => ({
+              items={NAV_ITEMS.map(({ key, icon }) => ({
                 value: key,
                 label: t(`settings.nav.${key}`),
                 icon: <HugeiconsIcon icon={icon} strokeWidth={1.9} aria-hidden="true" />,
               }))}
               value={tab}
               onChange={(next) => {
-                const item = navigation.find(({ key }) => key === next)
+                const item = NAV_ITEMS.find(({ key }) => key === next)
                 if (!item) return
                 setTab(item.key)
                 setConfirmClear(false)
@@ -385,8 +384,14 @@ export function Settings() {
             </GlassCard>
           ) : null}
 
-          {tab === 'glassLab' && canTuneGlass ? (
+          {tab === 'glassLab' ? (
             <GlassLabSettings
+              enabled={settings.liquidGlassEffect ?? false}
+              disabled={!loaded || saving}
+              canTuneGlass={canTuneGlass}
+              onChange={(liquidGlassEffect) => {
+                void applyPartial({ liquidGlassEffect })
+              }}
               theme={settings.theme}
               material={settings.glassMaterial ?? 'frosted'}
             />

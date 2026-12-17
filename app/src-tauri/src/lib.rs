@@ -100,12 +100,7 @@ pub fn run() -> Result<()> {
     // 仅当前进程启用，不改写已保存的外观偏好。
     if PACKAGED_GLASS_TUNING {
         builder = builder.append_invoke_initialization_script(
-            ";Object.defineProperty(window, '__ORAVA_LIGHT_GLASS__', { value: true });\
-             Object.defineProperty(window, '__ORAVA_DEV_GLASS_TUNING__', { value: true });",
-        );
-    } else if std::env::args_os().any(|arg| arg == "--light-glass") {
-        builder = builder.append_invoke_initialization_script(
-            ";Object.defineProperty(window, '__ORAVA_LIGHT_GLASS__', { value: true });",
+            ";Object.defineProperty(window, '__ORAVA_DEV_GLASS_TUNING__', { value: true });",
         );
     }
     builder

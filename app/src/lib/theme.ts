@@ -11,6 +11,7 @@ export function applyAppearance(settings: AppSettings) {
     root.setAttribute('data-theme', settings.theme)
   }
 
+  root.dataset.glassRenderer = settings.liquidGlassEffect ? 'glass' : 'lightweight'
   root.dataset.material = settings.glassMaterial ?? 'frosted'
 
   const useCompact =

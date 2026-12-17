@@ -8,8 +8,6 @@ import {
   type ReactNode,
 } from 'react'
 
-import { flushSync } from 'react-dom'
-
 import { useSettingsStore } from '@/stores/settings'
 
 import { GlassContext, loadRegistry, readAppearance, snapshot, subscribe } from './runtime'
@@ -27,29 +25,28 @@ export function GlassRoot({ children, loading }: { children: ReactNode; loading?
   const [settled, setSettled] = useState(false)
   const [revealed, setRevealed] = useState(false)
 
+  // 启动画面只等一次。之后每次切换都重新选择渲染器，包括可见的主面板。
   useEffect(() => {
-    if (!settingsReady || !waitForSettings || settled) return
-    let finished = false
-    const complete = (next: Registry) => {
-      if (finished) return
-      finished = true
-      setRegistry(next)
-      setSettled(true)
-    }
-    if (!canRender) {
-      complete(null)
-      return
-    }
-    // 如果 GPU 启动慢，永久用本窗的可用样式，不在显示后换皮肤。
-    const timeout = window.setTimeout(() => {
-      complete(null)
-    }, SETTINGS_GLASS_BUDGET_MS)
-    void loadRegistry().then(complete)
+    if (!settingsReady) return
+    let cancelled = false
+    const timeout =
+      waitForSettings && canRender
+        ? window.setTimeout(() => {
+            setSettled(true)
+          }, SETTINGS_GLASS_BUDGET_MS)
+        : undefined
+    const next = canRender ? loadRegistry() : Promise.resolve(null)
+    void next.then((api) => {
+      if (cancelled) return
+      window.clearTimeout(timeout)
+      setRegistry(api)
+      if (waitForSettings) setSettled(true)
+    })
     return () => {
-      finished = true
+      cancelled = true
       window.clearTimeout(timeout)
     }
-  }, [canRender, settingsReady, settled, waitForSettings])
+  }, [canRender, settingsReady, waitForSettings])
 
   useLayoutEffect(() => {
     if (!settled || revealed) return
@@ -97,51 +94,6 @@ export function GlassRoot({ children, loading }: { children: ReactNode; loading?
       cancelAnimationFrame(second)
     }
   }, [registry, revealed, settled])
-
-  useEffect(() => {
-    if (!settingsReady || !canRender || registry || waitForSettings) return
-    let stopped = false
-    let pending: Registry = null
-    let frame = 0
-    let observer: PerformanceObserver | undefined
-    // 呼出优先。采用增强控件会重挂子树，只有窗口隐藏时才允许提交。
-    const applyWhileHidden = () => {
-      if (stopped || !pending || !document.hidden) return
-      const next = pending
-      pending = null
-      flushSync(() => {
-        setRegistry(next)
-      })
-    }
-    document.addEventListener('visibilitychange', applyWhileHidden)
-    const enhance = () => {
-      observer?.disconnect()
-      void loadRegistry().then((next) => {
-        pending = next
-        applyWhileHidden()
-      })
-    }
-    if (
-      typeof PerformanceObserver !== 'undefined' &&
-      Array.isArray(PerformanceObserver.supportedEntryTypes) &&
-      PerformanceObserver.supportedEntryTypes.includes('paint')
-    ) {
-      observer = new PerformanceObserver((entries) => {
-        if (entries.getEntriesByName('first-contentful-paint').length) enhance()
-      })
-      observer.observe({ type: 'paint', buffered: true })
-    } else {
-      frame = requestAnimationFrame(() => {
-        frame = requestAnimationFrame(enhance)
-      })
-    }
-    return () => {
-      stopped = true
-      document.removeEventListener('visibilitychange', applyWhileHidden)
-      observer?.disconnect()
-      cancelAnimationFrame(frame)
-    }
-  }, [canRender, registry, settingsReady, waitForSettings])
 
   const appearance = useMemo(() => readAppearance(mode, registry), [mode, registry])
   return (

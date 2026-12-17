@@ -82,9 +82,9 @@ export function GlassCard(props: CardProps) {
   return shell ? <api.UpstreamRoot>{card}</api.UpstreamRoot> : card
 }
 
-export function GlassSwitch(props: SwitchProps) {
+export function GlassSwitch({ native, ...props }: SwitchProps & { native?: boolean }) {
   const ctx = useContext(GlassContext)
-  if (!ctx?.api) return <NativeSwitch {...props} />
+  if (native || !ctx?.api) return <NativeSwitch {...props} />
   const { api } = ctx
   const { className, ...rest } = props
   return (

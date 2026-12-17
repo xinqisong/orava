@@ -1,4 +1,4 @@
-import { createContext } from 'react'
+import { createContext, useContext } from 'react'
 
 import { glassTuningAvailable, installGlassTuning } from './tuning'
 
@@ -9,18 +9,22 @@ const displayQuery =
 const display = matchMedia(displayQuery)
 const darkScheme = matchMedia('(prefers-color-scheme: dark)')
 const root = document.documentElement
-export const lightweight = '__ORAVA_LIGHT_GLASS__' in window
-if (lightweight) {
-  root.dataset.glassRenderer = 'lightweight'
-  if (glassTuningAvailable) {
-    const teardown = installGlassTuning(root, darkScheme)
-    if (import.meta.hot) import.meta.hot.dispose(teardown)
-  }
+root.dataset.glassRenderer ??= 'lightweight'
+if (glassTuningAvailable) {
+  const teardown = installGlassTuning(root, darkScheme)
+  if (import.meta.hot) import.meta.hot.dispose(teardown)
+}
+
+export function useLightweight() {
+  return useContext(GlassContext)?.lightweight ?? false
 }
 
 export function subscribe(update: () => void) {
   const observer = new MutationObserver(update)
-  observer.observe(root, { attributes: true, attributeFilter: ['data-theme', 'data-material'] })
+  observer.observe(root, {
+    attributes: true,
+    attributeFilter: ['data-theme', 'data-material', 'data-glass-renderer'],
+  })
   for (const media of [display, darkScheme]) media.addEventListener('change', update)
   return () => {
     observer.disconnect()
@@ -31,7 +35,7 @@ export function subscribe(update: () => void) {
 export function snapshot() {
   const dark = root.dataset.theme ? root.dataset.theme === 'dark' : darkScheme.matches
   return [
-    display.matches ? 'solid' : lightweight ? 'lightweight' : 'glass',
+    display.matches ? 'solid' : root.dataset.glassRenderer === 'glass' ? 'glass' : 'lightweight',
     dark ? 'dark' : 'light',
     root.dataset.material === 'clear' ? 'clear' : 'frost',
   ].join('/')
@@ -54,7 +58,8 @@ export function readAppearance(mode: string, registry: Registry | null) {
   const styles = getComputedStyle(root)
   const read = (token: string) => styles.getPropertyValue('--lg-' + token).trim()
   return {
-    api: profile === 'solid' ? null : registry,
+    api: profile === 'glass' ? registry : null,
+    lightweight: profile === 'lightweight',
     dark: scheme === 'dark',
     switchColor: read('switch-bg'),
     // 设置分组已有独立细分隔，避免原件深色亮边与之叠加。

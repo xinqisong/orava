@@ -81,7 +81,7 @@
     "saving": "Saving…",
     "title": "Orava Settings",
     "nav": {
-      "glassLab": "Glass Lab",
+      "glassLab": "Labs",
       "general": "General",
       "shortcuts": "Shortcuts",
       "privacy": "Privacy & Storage",
@@ -89,6 +89,9 @@
       "about": "About"
     },
     "glassLab": {
+      "effect": "Liquid glass effects",
+      "effectDesc": "Use WebGL refraction. Off by default to save resources.",
+      "inactive": "Liquid glass is on. The lightweight controls below have no effect.",
       "title": "Glass Lab",
       "hint": "A local Dev tool. Changes update the sample only until applied.",
       "modeHint": "This is translucent tinting, not native desktop blur. Switch the active theme and material in General.",

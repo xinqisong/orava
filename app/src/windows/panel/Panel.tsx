@@ -5,7 +5,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { GlassButton } from '@/components/glass'
-import { lightweight } from '@/components/glass/runtime'
+import { snapshot } from '@/components/glass/runtime'
 import { authorizeGlassTuning } from '@/components/glass/tuning'
 import { ClipStrip } from '@/features/clips/ClipStrip'
 import { SensitiveClipDialog } from '@/features/clips/SensitiveClipDialog'
@@ -161,6 +161,7 @@ export function Panel() {
         onPanelShown(() => {
           closeSensitive()
           // 重开选第一条，不能在加载到新截图后又恢复到上一次选择的 ID。
+          const lightweight = snapshot().startsWith('lightweight/')
           if (lightweight) cancelQueuedRefresh()
           useSelectionStore.getState().setActiveIndex(0)
           void refreshClips(!lightweight)

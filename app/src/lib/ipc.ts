@@ -247,6 +247,7 @@ export type AppSettings = AppSettings_Serialize | AppSettings_Deserialize
 export type AppSettings_Deserialize = {
   theme: ThemeMode
   glassMaterial?: GlassMaterial
+  liquidGlassEffect?: boolean
   /**  本机 Windows 托盘前景色；null 跟随任务栏亮暗。 */
   trayColor?: [number, number, number] | null
   /**  `"system"` | `"zh-CN"` | `"en"` */
@@ -272,6 +273,7 @@ export type AppSettings_Deserialize = {
 export type AppSettings_Serialize = {
   theme: ThemeMode
   glassMaterial: GlassMaterial
+  liquidGlassEffect: boolean
   /**  本机 Windows 托盘前景色；null 跟随任务栏亮暗。 */
   trayColor: [number, number, number] | null
   /**  `"system"` | `"zh-CN"` | `"en"` */
