@@ -232,6 +232,7 @@ mod tests {
                 expires: None,
                 ready: false,
                 finishing: false,
+                overlay_prepared: false,
             },
         );
         assert!(image(&frames, "screenshot_pin_a", "a").is_err());

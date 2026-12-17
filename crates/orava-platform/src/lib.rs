@@ -130,4 +130,7 @@ pub fn pick_backup_path(
 mod window_bounds;
 
 #[cfg(target_os = "windows")]
-pub use window_bounds::set_borderless_bounds;
+pub use window_bounds::{
+    disable_window_transitions, prepare_screenshot_overlay, reveal_screenshot_overlay,
+    set_borderless_bounds,
+};

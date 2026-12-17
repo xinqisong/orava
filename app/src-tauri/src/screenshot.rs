@@ -67,6 +67,7 @@ struct Frame {
     expires: Option<Instant>,
     ready: bool,
     finishing: bool,
+    overlay_prepared: bool,
 }
 
 #[derive(Debug, Serialize, Type)]
@@ -370,10 +371,11 @@ async fn begin(app: &AppHandle, target: Option<WindowTarget>) -> Result<(), IpcE
             expires: Some(Instant::now() + DRAFT_TTL),
             ready: false,
             finishing: false,
+            overlay_prepared: false,
         });
         (label, rect)
     };
-    if let Err(err) = build_window(app, &label, rect, false) {
+    if let Err(err) = build_window(app, &label, rect, false).await {
         close(app, &label, false);
         return Err(err);
     }
@@ -381,7 +383,90 @@ async fn begin(app: &AppHandle, target: Option<WindowTarget>) -> Result<(), IpcE
     Ok(())
 }
 
-fn build_window(app: &AppHandle, label: &str, rect: ScreenRect, pin: bool) -> Result<(), IpcError> {
+#[cfg(target_os = "windows")]
+const UI_THREAD_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[cfg(target_os = "windows")]
+async fn run_on_ui_thread<T, F>(window: &WebviewWindow, task: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce(WebviewWindow) -> T + Send + 'static,
+{
+    let target = window.clone();
+    let (reply, wait) = tokio::sync::oneshot::channel();
+    if window
+        .run_on_main_thread(move || {
+            let _ = reply.send(task(target));
+        })
+        .is_err()
+    {
+        return None;
+    }
+    tokio::time::timeout(UI_THREAD_TIMEOUT, wait)
+        .await
+        .ok()?
+        .ok()
+}
+
+#[cfg(target_os = "windows")]
+async fn prepare_overlay(window: &WebviewWindow, rect: ScreenRect) -> bool {
+    let (Ok(width), Ok(height)) = (i32::try_from(rect.width), i32::try_from(rect.height)) else {
+        return false;
+    };
+    run_on_ui_thread(window, move |w| {
+        let Ok(hwnd) = w.hwnd() else {
+            return false;
+        };
+        orava_platform::prepare_screenshot_overlay(hwnd.0 as isize, rect.x, rect.y, width, height)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "windows"))]
+async fn prepare_overlay(_: &WebviewWindow, _: ScreenRect) -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
+async fn reveal_overlay(window: &WebviewWindow, rect: ScreenRect) -> bool {
+    let (Ok(width), Ok(height)) = (i32::try_from(rect.width), i32::try_from(rect.height)) else {
+        return false;
+    };
+    run_on_ui_thread(window, move |w| {
+        let Ok(hwnd) = w.hwnd() else {
+            return false;
+        };
+        orava_platform::reveal_screenshot_overlay(hwnd.0 as isize, rect.x, rect.y, width, height)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "windows"))]
+async fn reveal_overlay(_: &WebviewWindow, _: ScreenRect) -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
+async fn disable_transitions(window: &WebviewWindow) {
+    let _ = run_on_ui_thread(window, |w| {
+        if let Ok(hwnd) = w.hwnd() {
+            let _ = orava_platform::disable_window_transitions(hwnd.0 as isize);
+        }
+    })
+    .await;
+}
+
+#[cfg(not(target_os = "windows"))]
+async fn disable_transitions(_: &WebviewWindow) {}
+
+async fn build_window(
+    app: &AppHandle,
+    label: &str,
+    rect: ScreenRect,
+    pin: bool,
+) -> Result<(), IpcError> {
     let page = if pin {
         "windows/screenshot-pin/index.html"
     } else {
@@ -403,9 +488,22 @@ fn build_window(app: &AppHandle, label: &str, rect: ScreenRect, pin: bool) -> Re
         .build()
         .map_err(|_| issue("screenshot_window_failed"))?;
     if pin {
+        disable_transitions(&window).await;
         if let Err(error) = pin::initialize(&window, rect) {
             let _ = window.destroy();
             return Err(error);
+        }
+        return Ok(());
+    }
+    if prepare_overlay(&window, rect).await {
+        let state = app.state::<ScreenshotState>();
+        if let Some(frame) = state
+            .frames()
+            .editor
+            .as_mut()
+            .filter(|f| label.strip_prefix("screenshot_") == Some(f.id.as_str()))
+        {
+            frame.overlay_prepared = true;
         }
         return Ok(());
     }
@@ -462,9 +560,9 @@ fn close(app: &AppHandle, label: &str, pin: bool) {
     }
 }
 
-fn ready(window: &WebviewWindow, id: &str, pin: bool) -> Result<(), IpcError> {
+async fn ready(window: &WebviewWindow, id: &str, pin: bool) -> Result<(), IpcError> {
     let state = window.state::<ScreenshotState>();
-    {
+    let (rect, overlay_prepared) = {
         let mut frames = state.frames();
         let (frame, is_pin) = frames.selected(window.label()).ok_or_else(not_ready)?;
         if frame.id != id || is_pin != pin || frame.ready {
@@ -477,8 +575,18 @@ fn ready(window: &WebviewWindow, id: &str, pin: bool) -> Result<(), IpcError> {
         }
         .ok_or_else(not_ready)?;
         frame.ready = true;
-    }
-    if window.show().and_then(|_| window.set_focus()).is_err() {
+        (frame.rect, frame.overlay_prepared)
+    };
+    let shown = if !pin && overlay_prepared {
+        if reveal_overlay(window, rect).await {
+            window.set_focus().is_ok()
+        } else {
+            window.show().and_then(|_| window.set_focus()).is_ok()
+        }
+    } else {
+        window.show().and_then(|_| window.set_focus()).is_ok()
+    };
+    if !shown {
         close(window.app_handle(), window.label(), pin);
         return Err(issue("screenshot_window_failed"));
     }
@@ -503,12 +611,12 @@ pub fn screenshot_pin_session(window: WebviewWindow) -> Option<ScreenshotSession
 
 #[tauri::command]
 pub async fn screenshot_ready(window: WebviewWindow, id: String) -> Result<(), IpcError> {
-    ready(&window, &id, false)
+    ready(&window, &id, false).await
 }
 
 #[tauri::command]
 pub async fn screenshot_pin_ready(window: WebviewWindow, id: String) -> Result<(), IpcError> {
-    ready(&window, &id, true)
+    ready(&window, &id, true).await
 }
 
 #[tauri::command]
@@ -647,6 +755,7 @@ pub async fn screenshot_finish(
                     },
                     bytes,
                 )
+                .await
             } else {
                 Err(not_ready())
             }
@@ -813,7 +922,7 @@ async fn save_history(app: &AppHandle, prepared: PreparedClip, sync_allowed: boo
     });
 }
 
-fn pin_image(
+async fn pin_image(
     app: &AppHandle,
     id: String,
     rect: ScreenRect,
@@ -831,9 +940,10 @@ fn pin_image(
             expires: None,
             ready: false,
             finishing: false,
+            overlay_prepared: false,
         },
     );
-    if let Err(error) = build_window(app, &label, rect, true) {
+    if let Err(error) = build_window(app, &label, rect, true).await {
         close(app, &label, true);
         return Err(error);
     }
@@ -859,6 +969,7 @@ mod tests {
             expires,
             ready: true,
             finishing: false,
+            overlay_prepared: false,
         }
     }
 
