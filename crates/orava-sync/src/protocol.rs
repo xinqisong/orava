@@ -10,9 +10,9 @@ use crate::error::SyncError;
 /// 当前同步协议版本号（ALPN `orava-sync/1`）。
 pub const SYNC_PROTO_VERSION: u16 = 1;
 /// 单批 `Ops` 消息最大条数（见 sync-design.md §4.1）。
-pub const MAX_OPS_BATCH_COUNT: usize = 256;
-/// 单批 `Ops` 消息最大字节数（1 MiB）。
-pub const MAX_OPS_BATCH_BYTES: usize = 1024 * 1024;
+pub const MAX_OPS_BATCH_COUNT: usize = 64;
+/// 单批 `Ops` 消息最大字节数（128 KiB）。
+pub const MAX_OPS_BATCH_BYTES: usize = 128 * 1024;
 /// 非计费网络下后台自动拉取大对象的体积上限（16 MiB）。
 pub const AUTO_FETCH_BLOB_MAX_BYTES: u64 = 16 * 1024 * 1024;
 

@@ -195,16 +195,78 @@ async fn production_cache_filters_non_unicast_and_mapped_addresses() {
         "[::ffff:0.0.0.0]:1",
         "[::ffff:224.0.0.1]:1",
         "[::ffff:255.255.255.255]:1",
+        "198.18.0.1:41842",
+        "198.19.255.254:41842",
+        "[::ffff:198.18.0.1]:41842",
+        "169.254.1.10:41842",
+        "[::ffff:169.254.1.10]:41842",
+        "[fe80::1]:41842",
         "[::ffff:192.168.0.2]:12",
         "192.168.0.2:12",
+        "100.64.0.1:41842",
+        "10.0.0.5:41842",
+        "172.16.1.5:41842",
+        "198.51.100.10:41842",
         "[fd00::2]:12",
+        "[2001:db8::1]:41842",
     ]
     .map(str::to_owned);
     tr.set_peer_known_addrs(peer, &addresses, None);
     let known = tr.known_peer_addrs();
     let ips: Vec<_> = known[0].ip_addrs().map(ToString::to_string).collect();
-    assert_eq!(ips, ["192.168.0.2:12", "[fd00::2]:12"]);
+    assert_eq!(
+        ips,
+        [
+            "10.0.0.5:41842",
+            "100.64.0.1:41842",
+            "172.16.1.5:41842",
+            "192.168.0.2:12",
+            "198.51.100.10:41842",
+            "[2001:db8::1]:41842",
+            "[fd00::2]:12",
+        ]
+    );
     tr.close().await;
+}
+
+#[test]
+fn usable_direct_filters_benchmarking_and_link_local_while_keeping_tailscale_and_lan() {
+    use orava_net::usable_direct;
+    use std::net::SocketAddr;
+
+    let rejected = [
+        "198.18.0.1:41842",
+        "198.18.128.42:41842",
+        "198.19.255.254:41842",
+        "[::ffff:198.18.0.1]:41842",
+        "[::ffff:198.19.0.1]:41842",
+        "169.254.0.1:41842",
+        "169.254.255.254:41842",
+        "[::ffff:169.254.1.2]:41842",
+        "[fe80::1]:41842",
+        "[febf::abcd]:41842",
+    ];
+    for raw in rejected {
+        let addr: SocketAddr = raw.parse().unwrap();
+        assert!(!usable_direct(&addr), "expected {raw} to be rejected");
+    }
+
+    let accepted = [
+        "100.64.0.1:41842",
+        "100.100.100.100:41842",
+        "10.0.0.1:41842",
+        "172.16.0.1:41842",
+        "192.168.1.20:41842",
+        "198.17.255.254:41842",
+        "198.20.0.1:41842",
+        "198.51.100.1:41842",
+        "[fd00::1]:41842",
+        "[2001:db8::1]:41842",
+    ];
+    for raw in accepted {
+        let addr: SocketAddr = raw.parse().unwrap();
+        assert!(usable_direct(&addr), "expected {raw} to be accepted");
+    }
 }
 
 #[test]

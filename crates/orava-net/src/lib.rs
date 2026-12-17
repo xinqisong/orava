@@ -803,6 +803,11 @@ fn canonical_addr(addr: SocketAddr) -> SocketAddr {
     }
 }
 
+fn is_benchmarking_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 198 && (b == 18 || b == 19)
+}
+
 /// 手动输入、地址缓存与路径学习共用的直连地址检查。
 pub fn usable_direct(addr: &SocketAddr) -> bool {
     let ip = addr.ip().to_canonical();
@@ -810,7 +815,10 @@ pub fn usable_direct(addr: &SocketAddr) -> bool {
         && !ip.is_loopback()
         && !ip.is_unspecified()
         && !ip.is_multicast()
-        && !matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
+        && match ip {
+            IpAddr::V4(v4) => !v4.is_broadcast() && !v4.is_link_local() && !is_benchmarking_v4(v4),
+            IpAddr::V6(v6) => !v6.is_unicast_link_local(),
+        }
 }
 
 fn direct_addrs(addr: &EndpointAddr) -> Vec<SocketAddr> {

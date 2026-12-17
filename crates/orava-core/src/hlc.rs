@@ -43,6 +43,7 @@ pub struct Hlc(u64);
 
 impl Hlc {
     pub const ZERO: Self = Self(0);
+    pub const MAX: Self = Self((MAX_PHYSICAL_MS << LOGICAL_BITS) | LOGICAL_MASK);
 
     /// 从物理毫秒与逻辑计数器构造 HLC。
     pub fn new(physical_ms: u64, logical: u16) -> Result<Self, HlcError> {

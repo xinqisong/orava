@@ -1,7 +1,7 @@
 //! 同步引擎核心（`SyncEngine`）：
 //! - 本地事件写入 `oplog` 并向在线会话实时推送
 //! - 远端 Op 验权（信任列表 / 已信任设备签名的成员 Op）、按 `(origin, seq)` 严格顺序应用 + 乱序缓冲
-//! - 握手交换版本向量 → 批量差量补发（≤256 条 / ≤1 MiB）→ 按需自动拉取 ≤16 MiB Blob → 实时 Push + 30s Ping 保活
+//! - 握手交换版本向量 → 批量差量补发（≤64 条 / ≤128 KiB）→ 按需自动拉取 ≤16 MiB Blob → 实时 Push + 30s Ping 保活
 //! - 连接退避状态机（1s → 2s → … → 5min；本地新 Op 或发现对端时立即唤醒重连）
 //! - 可选“通用剪贴板”模式（到达时间窗口内通知上层写回系统剪贴板，上层写回前登记 `EchoGuard` 防回环）
 
@@ -2062,7 +2062,8 @@ impl SyncEngine {
                         }
                         SyncMsg::Ack { vv } => {
                             if self.peer_allows_send(peer).await? {
-                                self.send_missing_ops(&mut *session, peer, &vv, false).await?;
+                                self.send_missing_ops(&mut *session, peer, &vv, None)
+                                    .await?;
                             }
                         }
                         SyncMsg::Ping => {
@@ -2301,14 +2302,17 @@ impl SyncEngine {
         is_initiator: bool,
         attempt: &PeerAttempt,
     ) -> Result<(usize, bool), SyncError> {
-        let timeout = *self
+        let step_timeout = *self
             .inner
             .handshake_timeout
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let total_timeout = step_timeout
+            .saturating_mul(20)
+            .max(HANDSHAKE_EXCHANGE_TIMEOUT);
         tokio::time::timeout(
-            timeout,
-            self.exchange_handshake(session, peer, is_initiator, attempt),
+            total_timeout,
+            self.exchange_handshake(session, peer, is_initiator, attempt, step_timeout),
         )
         .await
         .map_err(|_| {
@@ -2322,6 +2326,7 @@ impl SyncEngine {
         peer: DeviceId,
         is_initiator: bool,
         attempt: &PeerAttempt,
+        step_timeout: Duration,
     ) -> Result<(usize, bool), SyncError> {
         attempt.phase(PeerConnectionState::Handshaking);
         let local_vv = VersionVector::from_map(self.inner.store.version_vector().await?);
@@ -2334,11 +2339,11 @@ impl SyncEngine {
         };
 
         let remote_vv = if is_initiator {
-            session.send(hello).await?;
-            self.expect_hello(session).await?
+            handshake_send(session, hello, step_timeout).await?;
+            self.expect_hello(session, step_timeout).await?
         } else {
-            let rv = self.expect_hello(session).await?;
-            session.send(hello).await?;
+            let rv = self.expect_hello(session, step_timeout).await?;
+            handshake_send(session, hello, step_timeout).await?;
             rv
         };
 
@@ -2350,39 +2355,45 @@ impl SyncEngine {
         let mut applied_count = 0usize;
         if is_initiator {
             if allow_send {
-                self.send_missing_ops(session, peer, &remote_vv, true)
+                self.send_missing_ops(session, peer, &remote_vv, Some(step_timeout))
                     .await?;
             } else {
-                session
-                    .send(SyncMsg::Ops {
+                handshake_send(
+                    session,
+                    SyncMsg::Ops {
                         ops: Vec::new(),
                         has_more: false,
-                    })
-                    .await?;
+                    },
+                    step_timeout,
+                )
+                .await?;
             }
             applied_count += self
-                .recv_ops_batches(session, peer, allow_recv, attempt)
+                .recv_ops_batches(session, peer, allow_recv, attempt, step_timeout)
                 .await?;
         } else {
             applied_count += self
-                .recv_ops_batches(session, peer, allow_recv, attempt)
+                .recv_ops_batches(session, peer, allow_recv, attempt, step_timeout)
                 .await?;
             if allow_send {
-                self.send_missing_ops(session, peer, &remote_vv, true)
+                self.send_missing_ops(session, peer, &remote_vv, Some(step_timeout))
                     .await?;
             } else {
-                session
-                    .send(SyncMsg::Ops {
+                handshake_send(
+                    session,
+                    SyncMsg::Ops {
                         ops: Vec::new(),
                         has_more: false,
-                    })
-                    .await?;
+                    },
+                    step_timeout,
+                )
+                .await?;
             }
         }
 
         let final_vv = VersionVector::from_map(self.inner.store.version_vector().await?);
-        session.send(SyncMsg::Ack { vv: final_vv }).await?;
-        match session.recv().await? {
+        handshake_send(session, SyncMsg::Ack { vv: final_vv }, step_timeout).await?;
+        match handshake_recv(session, step_timeout).await? {
             Some(SyncMsg::Ack { .. }) => attempt.exchange(true),
             None => return Err(SyncError::Transport(crate::error::TransportError::Closed)),
             Some(_) => return Err(SyncError::Codec("expected Ack during catchup".to_owned())),
@@ -2391,8 +2402,12 @@ impl SyncEngine {
         Ok((applied_count, allow_recv))
     }
 
-    async fn expect_hello(&self, session: &mut dyn Session) -> Result<VersionVector, SyncError> {
-        let Some(msg) = session.recv().await? else {
+    async fn expect_hello(
+        &self,
+        session: &mut dyn Session,
+        step_timeout: Duration,
+    ) -> Result<VersionVector, SyncError> {
+        let Some(msg) = handshake_recv(session, step_timeout).await? else {
             return Err(SyncError::Transport(crate::error::TransportError::Closed));
         };
         match msg {
@@ -2416,27 +2431,36 @@ impl SyncEngine {
         session: &mut dyn Session,
         peer: DeviceId,
         remote_vv: &VersionVector,
-        during_handshake: bool,
+        handshake_step_timeout: Option<Duration>,
     ) -> Result<(), SyncError> {
         let mut cursor_vv = remote_vv.entries.clone();
+        let local_id = self.local_id();
         loop {
             let batch = self
                 .inner
                 .store
-                .ops_since(&cursor_vv, MAX_OPS_BATCH_COUNT, MAX_OPS_BATCH_BYTES)
+                .ops_since_trusted(
+                    &cursor_vv,
+                    local_id,
+                    MAX_OPS_BATCH_COUNT,
+                    MAX_OPS_BATCH_BYTES,
+                )
                 .await?;
 
             if batch.is_empty() || !self.peer_allows_send(peer).await? {
                 // 只有握手需要空批次标记结束，Live 下回复空批次会触发 Ack 回环。
-                if !during_handshake {
+                let Some(step_timeout) = handshake_step_timeout else {
                     break;
-                }
-                session
-                    .send(SyncMsg::Ops {
+                };
+                handshake_send(
+                    session,
+                    SyncMsg::Ops {
                         ops: Vec::new(),
                         has_more: false,
-                    })
-                    .await?;
+                    },
+                    step_timeout,
+                )
+                .await?;
                 break;
             }
 
@@ -2458,23 +2482,36 @@ impl SyncEngine {
             let probe = self
                 .inner
                 .store
-                .ops_since(&cursor_vv, 1, MAX_OPS_BATCH_BYTES)
+                .ops_since_trusted(&cursor_vv, local_id, 1, MAX_OPS_BATCH_BYTES)
                 .await?;
             let has_more = !probe.is_empty();
             // A direction change can occur while the database batch is loading.
             if !self.peer_allows_send(peer).await? {
-                if !during_handshake {
+                let Some(step_timeout) = handshake_step_timeout else {
                     break;
-                }
-                session
-                    .send(SyncMsg::Ops {
+                };
+                handshake_send(
+                    session,
+                    SyncMsg::Ops {
                         ops: Vec::new(),
                         has_more: false,
-                    })
-                    .await?;
+                    },
+                    step_timeout,
+                )
+                .await?;
                 break;
             }
-            if during_handshake || !envelopes.is_empty() {
+            if let Some(step_timeout) = handshake_step_timeout {
+                handshake_send(
+                    session,
+                    SyncMsg::Ops {
+                        ops: envelopes,
+                        has_more,
+                    },
+                    step_timeout,
+                )
+                .await?;
+            } else if !envelopes.is_empty() {
                 session
                     .send(SyncMsg::Ops {
                         ops: envelopes,
@@ -2495,6 +2532,7 @@ impl SyncEngine {
         peer: DeviceId,
         allow_recv: bool,
         attempt: &PeerAttempt,
+        step_timeout: Duration,
     ) -> Result<usize, SyncError> {
         const MAX_DEFERRED_UNTRUSTED: usize = 4096;
 
@@ -2506,7 +2544,7 @@ impl SyncEngine {
         // 延迟到本轮 catchup 结束后统一裁决，若后续同一签发者已有更新的 `DeviceAdded(local_id)` 则自动抵消。
         let mut deferred_self_revocations: BTreeMap<DeviceId, Hlc> = BTreeMap::new();
         loop {
-            let Some(msg) = session.recv().await? else {
+            let Some(msg) = handshake_recv(session, step_timeout).await? else {
                 return Err(SyncError::Transport(crate::error::TransportError::Closed));
             };
             match msg {
@@ -2645,7 +2683,7 @@ impl SyncEngine {
         if self.config().auto_fetch_blob_max_bytes == 0 {
             return Ok(BlobFetchStats::default());
         }
-        let mut cursor = None;
+        let mut cursor: Option<(Hlc, ContentHash)> = None;
         let mut stats = BlobFetchStats::default();
         loop {
             let page = self
@@ -2654,12 +2692,14 @@ impl SyncEngine {
                 .missing_blobs_after(cursor, PAGE_SIZE)
                 .await?;
             let full = page.len() == PAGE_SIZE;
-            for (hash, size) in page {
-                // 以扫描过的哈希推进。失败和超限项本轮只检查一次，避免首批占满队列。
-                if cursor.is_some_and(|previous| hash <= previous) {
+            for (hash, size, sort_hlc) in page {
+                // 以扫描过的 (sort_hlc DESC, hash ASC) 游标单调推进，避免翻页循环或漏项。
+                if cursor.is_some_and(|(prev_sort, prev_hash)| {
+                    sort_hlc > prev_sort || (sort_hlc == prev_sort && hash <= prev_hash)
+                }) {
                     return Ok(stats);
                 }
-                cursor = Some(hash);
+                cursor = Some((sort_hlc, hash));
                 let max_bytes = self.config().auto_fetch_blob_max_bytes;
                 if max_bytes == 0 {
                     return Ok(stats);
@@ -2671,13 +2711,22 @@ impl SyncEngine {
                     return Ok(stats);
                 }
                 // 每个附件单独计时，慢页不会耗尽后续页的时间。
-                let Ok(Ok(bytes)) =
-                    tokio::time::timeout(BLOB_FETCH_TIMEOUT, transport.fetch_blob(peer, hash))
-                        .await
-                else {
-                    stats.failed += 1;
-                    self.log_peer_diagnostic(peer, "attachment_failed");
-                    continue;
+                let bytes = match tokio::time::timeout(
+                    BLOB_FETCH_TIMEOUT,
+                    transport.fetch_blob(peer, hash),
+                )
+                .await
+                {
+                    Ok(Ok(bytes)) => bytes,
+                    Ok(Err(TransportError::BlobNotFound)) => {
+                        // 对端明确没有该 Blob（如已本地淘汰），跳过且不触发无意义退避重试。
+                        continue;
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        stats.failed += 1;
+                        self.log_peer_diagnostic(peer, "attachment_failed");
+                        continue;
+                    }
                 };
                 if !self.peer_allows_recv(peer).await? {
                     return Ok(stats);
@@ -2886,10 +2935,22 @@ impl SyncEngine {
             }
         };
 
+        let local_sort_cap = Hlc::new(
+            now_ms.min(orava_core::MAX_PHYSICAL_MS),
+            orava_core::MAX_LOGICAL,
+        )
+        .unwrap_or(Hlc::MAX);
         let applied = self
             .inner
             .store
-            .apply_remote_op(env.origin, env.seq, env.hlc, raw_bytes, mutation)
+            .apply_remote_op_capped(
+                env.origin,
+                env.seq,
+                env.hlc,
+                raw_bytes,
+                mutation,
+                local_sort_cap,
+            )
             .await?;
 
         // 推进本地混合逻辑时钟（即使时钟漂移超出默认窗口也不阻塞数据应用）
@@ -2985,7 +3046,7 @@ impl SyncEngine {
         let Some((content_hash, formats, created_hlc)) = payload else {
             return;
         };
-        let age_ms = now_ms.saturating_sub(created_hlc.physical_ms());
+        let age_ms = now_ms.abs_diff(created_hlc.physical_ms());
         if age_ms <= cfg.universal_clipboard_window_ms {
             let _ = self
                 .inner
@@ -3013,7 +3074,7 @@ impl SyncEngine {
         if !cfg.universal_clipboard {
             return;
         }
-        let age_ms = now_ms.saturating_sub(created_hlc.physical_ms());
+        let age_ms = now_ms.abs_diff(created_hlc.physical_ms());
         if age_ms > cfg.universal_clipboard_window_ms {
             return;
         }
@@ -3028,7 +3089,7 @@ impl SyncEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         queue.retain(|item| {
             item.clip_id != clip_id
-                && now_ms.saturating_sub(item.created_hlc.physical_ms())
+                && now_ms.abs_diff(item.created_hlc.physical_ms())
                     <= cfg.universal_clipboard_window_ms
         });
         while queue.len() >= MAX_PENDING_UNIVERSAL {
@@ -3058,7 +3119,7 @@ impl SyncEngine {
             let mut completed = Vec::new();
             let mut remaining = VecDeque::with_capacity(queue.len());
             while let Some(mut item) = queue.pop_front() {
-                if now_ms.saturating_sub(item.created_hlc.physical_ms())
+                if now_ms.abs_diff(item.created_hlc.physical_ms())
                     > cfg.universal_clipboard_window_ms
                 {
                     continue;
@@ -3086,7 +3147,7 @@ impl SyncEngine {
                 break;
             }
             let latest_now = current_unix_ms();
-            if latest_now.saturating_sub(item.created_hlc.physical_ms())
+            if latest_now.abs_diff(item.created_hlc.physical_ms())
                 > latest_cfg.universal_clipboard_window_ms
             {
                 continue;
@@ -3374,6 +3435,31 @@ async fn run_peer_dialer(
     }
 
     set_retry(None);
+}
+
+async fn handshake_send(
+    session: &mut dyn Session,
+    msg: SyncMsg,
+    step_timeout: Duration,
+) -> Result<(), SyncError> {
+    tokio::time::timeout(step_timeout, session.send(msg))
+        .await
+        .map_err(|_| {
+            SyncError::Transport(TransportError::Io("catchup handshake timed out".to_owned()))
+        })??;
+    Ok(())
+}
+
+async fn handshake_recv(
+    session: &mut dyn Session,
+    step_timeout: Duration,
+) -> Result<Option<SyncMsg>, SyncError> {
+    tokio::time::timeout(step_timeout, session.recv())
+        .await
+        .map_err(|_| {
+            SyncError::Transport(TransportError::Io("catchup handshake timed out".to_owned()))
+        })?
+        .map_err(SyncError::from)
 }
 
 fn current_unix_ms() -> u64 {

@@ -182,15 +182,28 @@ pub(crate) fn exec_append_local_op(
     Ok(next_seq)
 }
 
+pub(crate) struct RemoteOpApply<'a> {
+    pub origin: DeviceId,
+    pub seq: u64,
+    pub hlc: Hlc,
+    pub raw_op: &'a [u8],
+    pub mutation: RemoteOpMutation,
+    pub local_sort_cap: Hlc,
+}
+
 pub(crate) fn exec_apply_remote_op(
     conn: &mut Connection,
     blobs_dir: &Path,
-    origin: DeviceId,
-    seq: u64,
-    hlc: Hlc,
-    raw_op: &[u8],
-    mutation: RemoteOpMutation,
+    apply: RemoteOpApply<'_>,
 ) -> Result<AppliedRemoteOp, StoreError> {
+    let RemoteOpApply {
+        origin,
+        seq,
+        hlc,
+        raw_op,
+        mutation,
+        local_sort_cap,
+    } = apply;
     let tx = conn.transaction()?;
 
     // 幂等检查：若 (origin, seq) 已存在直接跳过
@@ -248,7 +261,8 @@ pub(crate) fn exec_apply_remote_op(
                 .optional()?;
 
             if let Some(mut summary) = existing {
-                let new_sort = summary.sort_hlc.max(created_hlc);
+                let incoming_sort = created_hlc.min(local_sort_cap);
+                let new_sort = summary.sort_hlc.max(incoming_sort);
                 if new_sort > summary.sort_hlc {
                     tx.execute(
                         "UPDATE clips SET sort_hlc = ?1 WHERE id = ?2",
@@ -258,7 +272,7 @@ pub(crate) fn exec_apply_remote_op(
                 }
                 AppliedRemoteOp::ClipMerged { summary }
             } else {
-                // 若此前已先到达过同一 clip_id 的 touched 元数据，sort_hlc 取较大值
+                // 若此前已先到达过同一 clip_id 的 touched 元数据，sort_hlc 取较小上限后再取较大值
                 let existing_touched: Option<i64> = tx
                     .query_row(
                         "SELECT hlc FROM clip_meta WHERE clip_id = ?1 AND field = 'touched'",
@@ -266,9 +280,12 @@ pub(crate) fn exec_apply_remote_op(
                         |row| row.get(0),
                     )
                     .optional()?;
+                let capped_created = created_hlc.min(local_sort_cap);
                 let sort_hlc = existing_touched
                     .and_then(|raw| Hlc::from_i64(raw).ok())
-                    .map_or(created_hlc, |t| t.max(created_hlc));
+                    .map_or(capped_created, |t| {
+                        t.min(local_sort_cap).max(capped_created)
+                    });
 
                 tx.execute(
                     "INSERT OR IGNORE INTO clips (
@@ -401,9 +418,10 @@ pub(crate) fn exec_apply_remote_op(
                 )?;
 
                 if field == "touched" {
+                    let effective_touch = meta_hlc.min(local_sort_cap);
                     tx.execute(
                         "UPDATE clips SET sort_hlc = MAX(sort_hlc, ?1) WHERE id = ?2",
-                        params![meta_hlc.to_i64(), clip_id.as_bytes().as_slice()],
+                        params![effective_touch.to_i64(), clip_id.as_bytes().as_slice()],
                     )?;
                 }
             }
@@ -688,44 +706,68 @@ pub(crate) fn query_version_vector(
 pub(crate) fn query_ops_since(
     conn: &Connection,
     vv: &BTreeMap<DeviceId, u64>,
+    local_id: Option<DeviceId>,
     max_count: usize,
     max_bytes: usize,
 ) -> Result<Vec<StoredOp>, StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT origin_device, seq, hlc, op FROM oplog ORDER BY origin_device ASC, seq ASC",
+    // 先仅扫描 oplog 主键覆盖索引拿到来源设备集合，排除已被明确撤销（trusted = 0）的旧设备；
+    // 本机 local_id 或无 devices 记录的孤立测试来源保留。
+    let mut origin_stmt = conn.prepare(
+        "SELECT o.origin_device
+         FROM (SELECT DISTINCT origin_device FROM oplog) o
+         LEFT JOIN devices d ON d.device_id = o.origin_device
+         WHERE (?1 IS NOT NULL AND o.origin_device = ?1) OR COALESCE(d.trusted, 1) = 1
+         ORDER BY o.origin_device ASC",
     )?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, Vec<u8>>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, Vec<u8>>(3)?,
-        ))
-    })?;
+    let local_param = local_id.as_ref().map(|id| id.as_bytes().as_slice());
+    let origin_rows =
+        origin_stmt.query_map(params![local_param], |row| row.get::<_, Vec<u8>>(0))?;
+    let mut origins = Vec::new();
+    for entry in origin_rows {
+        origins.push(parse_device_id(&entry?)?);
+    }
+
+    // 对每个受信任来源直接走 (origin_device, seq) 主键索引定位 seq > peer_seq，避免全表扫描。
+    let mut op_stmt = conn.prepare(
+        "SELECT seq, hlc, op
+         FROM oplog
+         WHERE origin_device = ?1 AND seq > ?2
+         ORDER BY seq ASC",
+    )?;
 
     let mut out = Vec::new();
     let mut total_bytes = 0usize;
-    for entry in rows {
-        let (dev_raw, seq_raw, hlc_raw, payload) = entry?;
-        let origin = parse_device_id(&dev_raw)?;
-        let seq = u64::try_from(seq_raw).unwrap_or(0);
+    for origin in origins {
         let peer_seq = vv.get(&origin).copied().unwrap_or(0);
-        if seq <= peer_seq {
-            continue;
+        let peer_seq_i64 = i64::try_from(peer_seq).unwrap_or(i64::MAX);
+        let rows =
+            op_stmt.query_map(params![origin.as_bytes().as_slice(), peer_seq_i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })?;
+        for entry in rows {
+            let (seq_raw, hlc_raw, payload) = entry?;
+            let seq = u64::try_from(seq_raw).unwrap_or(0);
+            let hlc = Hlc::from_i64(hlc_raw)
+                .map_err(|e| StoreError::Corrupted(format!("invalid oplog hlc: {e}")))?;
+            let next_bytes = total_bytes.saturating_add(payload.len());
+            if !out.is_empty() && (out.len() >= max_count || next_bytes > max_bytes) {
+                return Ok(out);
+            }
+            total_bytes = next_bytes;
+            out.push(StoredOp {
+                origin,
+                seq,
+                hlc,
+                payload,
+            });
+            if out.len() >= max_count {
+                return Ok(out);
+            }
         }
-        let hlc = Hlc::from_i64(hlc_raw)
-            .map_err(|e| StoreError::Corrupted(format!("invalid oplog hlc: {e}")))?;
-        let next_bytes = total_bytes.saturating_add(payload.len());
-        if !out.is_empty() && (out.len() >= max_count || next_bytes > max_bytes) {
-            break;
-        }
-        total_bytes = next_bytes;
-        out.push(StoredOp {
-            origin,
-            seq,
-            hlc,
-            payload,
-        });
     }
     Ok(out)
 }
@@ -762,23 +804,46 @@ pub(crate) fn query_get_device(
 
 pub(crate) fn query_missing_blobs(
     conn: &Connection,
-    after: Option<ContentHash>,
+    after: Option<(Hlc, ContentHash)>,
     limit: usize,
-) -> Result<Vec<(ContentHash, u64)>, StoreError> {
+) -> Result<Vec<(ContentHash, u64, Hlc)>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT hash, size FROM blobs WHERE present = 0 AND refcount > 0 AND hash > ?1
-         ORDER BY hash LIMIT ?2",
+        "SELECT b.hash, b.size, MAX(c.sort_hlc) AS latest_sort_hlc
+         FROM blobs b
+         JOIN clip_formats f ON f.blob_hash = b.hash
+         JOIN clips c ON c.id = f.clip_id
+         LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
+         LEFT JOIN devices d ON d.device_id = c.origin_device
+         WHERE b.present = 0
+           AND b.refcount > 0
+           AND (dm.value IS NULL OR dm.value != X'01')
+           AND COALESCE(d.trusted, 1) = 1
+         GROUP BY b.hash, b.size
+         HAVING (?1 IS NULL)
+             OR (MAX(c.sort_hlc) < ?1)
+             OR (MAX(c.sort_hlc) = ?1 AND b.hash > ?2)
+         ORDER BY latest_sort_hlc DESC, b.hash ASC
+         LIMIT ?3",
     )?;
-    let cursor = after.as_ref().map_or(&[][..], |h| h.as_bytes().as_slice());
+    let cursor_hlc = after.map(|(hlc, _)| hlc.to_i64());
+    let cursor_hash = after
+        .as_ref()
+        .map_or(&[][..], |(_, h)| h.as_bytes().as_slice());
     let limit = i64::try_from(limit.max(1)).unwrap_or(64);
-    let rows = stmt.query_map(params![cursor, limit], |row| {
-        Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+    let rows = stmt.query_map(params![cursor_hlc, cursor_hash, limit], |row| {
+        Ok((
+            row.get::<_, Vec<u8>>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
     })?;
     let mut out = Vec::new();
     for item in rows {
-        let (raw, size) = item?;
+        let (raw, size, sort_raw) = item?;
         let hash = parse_hash(&raw)?;
-        out.push((hash, u64::try_from(size).unwrap_or(0)));
+        let sort_hlc = Hlc::from_i64(sort_raw)
+            .map_err(|e| StoreError::Corrupted(format!("invalid clip sort_hlc: {e}")))?;
+        out.push((hash, u64::try_from(size).unwrap_or(0), sort_hlc));
     }
     Ok(out)
 }

@@ -3030,3 +3030,528 @@ async fn universal_clipboard_window_ms_uses_configured_value_not_hardcoded_defau
         "45s-old clip must trigger universal clipboard when window is 60s"
     );
 }
+
+#[tokio::test]
+async fn catchup_filters_revoked_device_ops_while_keeping_removal_and_trusted_ops() {
+    use orava_sync::{Op, SYNC_PROTO_VERSION, SyncMsg, VersionVector};
+
+    let net = MemoryNetwork::new();
+    let a = TestNode::new("A", &net, SyncConfig::default());
+    let b = TestNode::new("B", &net, SyncConfig::default());
+    let c = TestNode::new("C", &net, SyncConfig::default());
+
+    pair_bidirectional(&a, &b, 1_000).await;
+    pair_bidirectional(&a, &c, 1_100).await;
+    sync_pair(&a, &b).await;
+
+    // C 产生一批历史剪贴板 Op 并同步到 A
+    for i in 0..40u64 {
+        c.copy_text(&format!("revoked-c-clip-{i}"), 2_000 + i).await;
+    }
+    sync_pair(&c, &a).await;
+
+    // A 撤销 C（签发 DeviceRemoved(C)），并在撤销后产生新记录
+    let c_id = c.engine.local_id();
+    let a_id = a.engine.local_id();
+    a.engine.record_device_removed(c_id, 5_000).await.unwrap();
+    a.copy_text("trusted-a-after-revoke", 5_100).await;
+
+    // B 与 A 握手（B 尚未同步过 C 的任何 Op）：直接检查线路上收到的所有 OpEnvelope
+    let b_vv = VersionVector::from_map(b.engine.store().version_vector().await.unwrap());
+    let a_engine = a.engine.clone();
+    let a_transport = Arc::clone(&a.transport);
+    let accept_task = tokio::spawn(async move { a_engine.accept_once(a_transport).await });
+
+    let mut wire = b.transport.connect(a_id).await.unwrap();
+    wire.send(SyncMsg::Hello {
+        device_id: b.engine.local_id(),
+        proto_ver: SYNC_PROTO_VERSION,
+        vv: b_vv.clone(),
+        device_name: "B".into(),
+        platform: "test".into(),
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        wire.recv().await.unwrap(),
+        Some(SyncMsg::Hello { .. })
+    ));
+    wire.send(SyncMsg::Ops {
+        ops: Vec::new(),
+        has_more: false,
+    })
+    .await
+    .unwrap();
+
+    let mut received_ops = Vec::new();
+    loop {
+        match wire.recv().await.unwrap() {
+            Some(SyncMsg::Ops { ops, has_more }) => {
+                received_ops.extend(ops);
+                if !has_more {
+                    break;
+                }
+            }
+            other => panic!("expected Ops, got {other:?}"),
+        }
+    }
+    wire.send(SyncMsg::Ack { vv: b_vv }).await.unwrap();
+    assert!(matches!(
+        wire.recv().await.unwrap(),
+        Some(SyncMsg::Ack { .. })
+    ));
+    accept_task.await.unwrap().unwrap();
+
+    // 断言：已撤销设备 C 名下的历史 Op 一条都不应发送
+    assert!(
+        received_ops.iter().all(|env| env.origin != c_id),
+        "revoked device C's historical ops must not be sent during catchup"
+    );
+    // 断言：A 签发的 DeviceRemoved(C) 与受信任设备 A 的新剪贴板 Op 正常发送
+    assert!(
+        received_ops.iter().any(|env| {
+            env.origin == a_id
+                && matches!(env.op, Op::DeviceRemoved { device_id, .. } if device_id == c_id)
+        }),
+        "DeviceRemoved(C) signed by trusted A must still be sent"
+    );
+    assert!(
+        received_ops.iter().any(|env| {
+            env.origin == a_id
+                && matches!(&env.op, Op::ClipAdded { preview_text, .. } if preview_text == "trusted-a-after-revoke")
+        }),
+        "trusted device A's new clip op must still be sent"
+    );
+}
+
+#[tokio::test]
+async fn catchup_handshake_times_out_on_hang_but_completes_slow_multi_batch_transfer() {
+    use orava_core::DeviceId;
+    use orava_sync::{
+        BoxFuture, MAX_OPS_BATCH_COUNT, PeerConnectionState, Session, SyncMsg, TransportError,
+    };
+    use std::time::Duration;
+
+    struct SlowSession {
+        inner: Box<dyn Session>,
+        delay: Duration,
+    }
+
+    impl Session for SlowSession {
+        fn peer_id(&self) -> DeviceId {
+            self.inner.peer_id()
+        }
+
+        fn send(&mut self, msg: SyncMsg) -> BoxFuture<'_, Result<(), TransportError>> {
+            let delay = self.delay;
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                self.inner.send(msg).await
+            })
+        }
+
+        fn recv(&mut self) -> BoxFuture<'_, Result<Option<SyncMsg>, TransportError>> {
+            let delay = self.delay;
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                self.inner.recv().await
+            })
+        }
+    }
+
+    struct HangingSession {
+        peer: DeviceId,
+    }
+
+    impl Session for HangingSession {
+        fn peer_id(&self) -> DeviceId {
+            self.peer
+        }
+
+        fn send(&mut self, _msg: SyncMsg) -> BoxFuture<'_, Result<(), TransportError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn recv(&mut self) -> BoxFuture<'_, Result<Option<SyncMsg>, TransportError>> {
+            Box::pin(async { std::future::pending().await })
+        }
+    }
+
+    let net = MemoryNetwork::new();
+    let a = TestNode::new("A", &net, SyncConfig::default());
+    let b = TestNode::new("B", &net, SyncConfig::default());
+    pair_bidirectional(&a, &b, 1_000).await;
+
+    // ① 挂起对端仍在单步 handshake_timeout 内超时返回 "catchup handshake timed out"
+    b.engine.set_handshake_timeout(Duration::from_millis(120));
+    let start = tokio::time::Instant::now();
+    let err = b
+        .engine
+        .handle_session(
+            Box::new(HangingSession {
+                peer: a.engine.local_id(),
+            }),
+            Arc::clone(&b.transport),
+            true,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("catchup handshake timed out"),
+        "expected handshake timeout error, got: {err}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "hanging peer must time out within handshake_timeout, elapsed={:?}",
+        start.elapsed()
+    );
+
+    // ② 慢速但持续按批传输多批 Ops（总耗时超过单次 handshake_timeout，每步小于 handshake_timeout）
+    let total_clips = MAX_OPS_BATCH_COUNT * 3 + 10; // 至少 4 批 Ops
+    for i in 0..total_clips {
+        a.copy_text(&format!("batch-clip-{i}"), 2_000 + i as u64)
+            .await;
+    }
+
+    let step_timeout = Duration::from_millis(220);
+    let step_delay = Duration::from_millis(45);
+    a.engine.set_handshake_timeout(step_timeout);
+    b.engine.set_handshake_timeout(step_timeout);
+
+    let a_id = a.engine.local_id();
+    let a_tr = Arc::clone(&a.transport);
+    let b_tr = Arc::clone(&b.transport);
+    let a_engine = a.engine.clone();
+    let b_engine = b.engine.clone();
+
+    let slow_start = tokio::time::Instant::now();
+    let a_live = tokio::spawn(async move {
+        let raw = a_tr.accept().await.unwrap();
+        let slow: Box<dyn Session> = Box::new(SlowSession {
+            inner: raw,
+            delay: step_delay,
+        });
+        let _ = a_engine.handle_session(slow, a_tr, false).await;
+    });
+    let b_live = tokio::spawn(async move {
+        let raw = b_tr.connect(a_id).await.unwrap();
+        let slow: Box<dyn Session> = Box::new(SlowSession {
+            inner: raw,
+            delay: step_delay,
+        });
+        let _ = b_engine.handle_session(slow, b_tr, true).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if b.engine.peer_states().get(&a_id) == Some(&PeerConnectionState::Live) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // 验证总耗时确实超过了单次 handshake_timeout，但因为按批持续收发而成功进入 Live
+    assert!(
+        slow_start.elapsed() > step_timeout,
+        "multi-batch slow transfer should exceed a single step_timeout ({step_timeout:?}), elapsed={:?}",
+        slow_start.elapsed()
+    );
+    assert_eq!(b.engine.store().count().await.unwrap(), total_clips as u64);
+
+    a_live.abort();
+    b_live.abort();
+}
+
+#[tokio::test]
+async fn future_clock_skew_caps_sort_hlc_and_blocks_false_universal_clipboard() {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+
+    let net = MemoryNetwork::new();
+    let fast_a = TestNode::new("FastA", &net, SyncConfig::default());
+    let local_b = TestNode::new(
+        "LocalB",
+        &net,
+        SyncConfig {
+            enabled: true,
+            universal_clipboard: true,
+            universal_clipboard_window_ms: 30_000,
+            ..SyncConfig::default()
+        },
+    );
+    pair_bidirectional(&fast_a, &local_b, now_ms.saturating_sub(10_000)).await;
+
+    // 先在 B 本地写入一条用于测试 ClipMerged 的已有记录
+    local_b.copy_text("shared-merge-text", now_ms - 5_000).await;
+
+    // FastA 时钟超前 150 秒产生两条记录：一条新记录 + 一条同内容合并记录
+    let future_ts = now_ms + 150_000;
+    fast_a.copy_text("future-clip-from-fast-a", future_ts).await;
+    fast_a
+        .copy_text("shared-merge-text", future_ts + 1_000)
+        .await;
+
+    let mut b_events = local_b.engine.subscribe_events();
+    sync_pair(&fast_a, &local_b).await;
+
+    // ② 超前 150 秒的远端记录不应误触发 30 秒窗口的通用剪贴板
+    let mut saw_universal = false;
+    while let Ok(ev) = b_events.try_recv() {
+        if matches!(ev, SyncEvent::UniversalClipboardWrite { .. }) {
+            saw_universal = true;
+        }
+    }
+    assert!(
+        !saw_universal,
+        "remote clip 150s in the future must not trigger 30s universal clipboard"
+    );
+
+    // ① 随后本机 B 正常插入一条新记录（时间略晚于 sync 完成时刻），必须稳稳排在最前面
+    let local_after_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 10;
+    local_b.copy_text("local-newest-clip", local_after_ms).await;
+
+    let page = local_b
+        .engine
+        .store()
+        .page(PageQuery {
+            limit: 10,
+            ..PageQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 3);
+    assert_eq!(
+        page.items[0].preview_text, "local-newest-clip",
+        "local clip inserted after skewed remote clips must rank first"
+    );
+
+    // 验证远端记录的 created_hlc 保留原始值，但 sort_hlc 已被封顶不晚于本机新记录
+    let future_item = page
+        .items
+        .iter()
+        .find(|i| i.preview_text == "future-clip-from-fast-a")
+        .unwrap();
+    assert_eq!(future_item.created_hlc.physical_ms(), future_ts);
+    assert!(future_item.sort_hlc < page.items[0].sort_hlc);
+
+    let merged_item = page
+        .items
+        .iter()
+        .find(|i| i.preview_text == "shared-merge-text")
+        .unwrap();
+    assert!(merged_item.sort_hlc < page.items[0].sort_hlc);
+}
+
+#[tokio::test]
+async fn missing_blob_fetch_excludes_orphans_orders_newest_first_and_skips_not_found_retry() {
+    use orava_core::DeviceId;
+    use orava_sync::{BoxFuture, Session, TransportError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct RecordingBlobTransport {
+        inner: Arc<dyn Transport>,
+        recorded: Arc<Mutex<Vec<ContentHash>>>,
+        not_found_hash: ContentHash,
+        flaky_hash: ContentHash,
+        flaky_failures_left: AtomicUsize,
+    }
+
+    impl Transport for RecordingBlobTransport {
+        fn local_id(&self) -> DeviceId {
+            self.inner.local_id()
+        }
+
+        fn connect(
+            &self,
+            peer: DeviceId,
+        ) -> BoxFuture<'_, Result<Box<dyn Session>, TransportError>> {
+            self.inner.connect(peer)
+        }
+
+        fn accept(&self) -> BoxFuture<'_, Result<Box<dyn Session>, TransportError>> {
+            self.inner.accept()
+        }
+
+        fn fetch_blob(
+            &self,
+            peer: DeviceId,
+            hash: ContentHash,
+        ) -> BoxFuture<'_, Result<Vec<u8>, TransportError>> {
+            self.recorded.lock().unwrap().push(hash);
+            if hash == self.not_found_hash {
+                return Box::pin(async { Err(TransportError::BlobNotFound) });
+            }
+            if hash == self.flaky_hash
+                && self
+                    .flaky_failures_left
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+                    .is_ok()
+            {
+                return Box::pin(async { Err(TransportError::Io("transient timeout".to_owned())) });
+            }
+            self.inner.fetch_blob(peer, hash)
+        }
+    }
+
+    let net = MemoryNetwork::new();
+    let a = TestNode::new("A", &net, SyncConfig::default());
+    let b = TestNode::new("B", &net, SyncConfig::default());
+    let revoked_c = TestNode::new("RevokedC", &net, SyncConfig::default());
+    pair_bidirectional(&a, &b, 1_000).await;
+    pair_bidirectional(&revoked_c, &b, 1_100).await;
+
+    let a_id = a.engine.local_id();
+    let c_id = revoked_c.engine.local_id();
+
+    let mk_blob = |seed: u8| {
+        let bytes = sample_large_png(seed, 72 * 1024);
+        let hash = ContentHash::compute(&bytes);
+        (bytes, hash)
+    };
+    let (old_bytes, old_hash) = mk_blob(0x11);
+    let (mid_bytes, mid_hash) = mk_blob(0x22);
+    let (new_bytes, new_hash) = mk_blob(0x33);
+    let (_deleted_bytes, deleted_hash) = mk_blob(0x44);
+    let (_revoked_bytes, revoked_hash) = mk_blob(0x55);
+    let (_missing_on_peer_bytes, not_found_hash) = mk_blob(0x66);
+
+    // 在 A 端准备好可提供的 3 个正常 Blob（old/mid/new），不包含 not_found_hash
+    for (bytes, hash) in [
+        (&old_bytes, old_hash),
+        (&mid_bytes, mid_hash),
+        (&new_bytes, new_hash),
+    ] {
+        a.engine
+            .store()
+            .put_blob(hash, bytes.clone())
+            .await
+            .unwrap();
+    }
+
+    let insert_missing_on_b =
+        |store: Store, origin: DeviceId, seq: u64, ts: u64, hash: ContentHash| async move {
+            let clip_id = orava_core::ClipId::new_v7(ts);
+            let hlc = orava_core::Hlc::new(ts, 0).unwrap();
+            store
+                .apply_remote_op(
+                    origin,
+                    seq,
+                    hlc,
+                    format!("clip-{seq}").into_bytes(),
+                    orava_store::RemoteOpMutation::ClipAdded {
+                        id: clip_id,
+                        content_hash: hash,
+                        origin_device: origin,
+                        created_hlc: hlc,
+                        kind: orava_core::Kind::Image,
+                        preview_text: String::new(),
+                        source_app: None,
+                        total_size: 72 * 1024,
+                        formats: vec![orava_store::RemoteFormat::BlobRef {
+                            mime: "image/png".to_owned(),
+                            hash,
+                            size: 72 * 1024,
+                        }],
+                    },
+                )
+                .await
+                .unwrap();
+            clip_id
+        };
+
+    let b_store = b.engine.store().clone();
+    insert_missing_on_b(b_store.clone(), a_id, 10, 10_000, old_hash).await;
+    insert_missing_on_b(b_store.clone(), a_id, 11, 20_000, mid_hash).await;
+    insert_missing_on_b(b_store.clone(), a_id, 12, 30_000, new_hash).await;
+    let deleted_clip = insert_missing_on_b(b_store.clone(), a_id, 13, 40_000, deleted_hash).await;
+    insert_missing_on_b(b_store.clone(), c_id, 10, 50_000, revoked_hash).await;
+    insert_missing_on_b(b_store.clone(), a_id, 14, 15_000, not_found_hash).await;
+
+    // 墓碑删除 deleted_clip，并撤销 revoked_c
+    b_store
+        .tombstone_delete(deleted_clip, orava_core::Hlc::new(41_000, 0).unwrap(), a_id)
+        .await
+        .unwrap();
+    b.engine.record_device_removed(c_id, 55_000).await.unwrap();
+
+    // 验证 Store 查询顺序：排除 deleted_hash 与 revoked_hash，严格按 sort_hlc DESC 排序
+    let queued: Vec<ContentHash> = b_store
+        .missing_blobs(20)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(h, _)| h)
+        .collect();
+    assert_eq!(queued, vec![new_hash, mid_hash, not_found_hash, old_hash]);
+
+    // 场景 A：仅存在 BlobNotFound 时，不触发后台退避重试（仅请求 1 次且不记录 attachment_failed）
+    b.engine
+        .set_blob_retry_backoff(vec![Duration::from_millis(20), Duration::from_millis(20)]);
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let recording_tr: Arc<dyn Transport> = Arc::new(RecordingBlobTransport {
+        inner: Arc::clone(&b.transport),
+        recorded: Arc::clone(&recorded),
+        not_found_hash,
+        flaky_hash: mid_hash,
+        flaky_failures_left: AtomicUsize::new(1),
+    });
+
+    let a_engine = a.engine.clone();
+    let a_tr = Arc::clone(&a.transport);
+    let accept_task = tokio::spawn(async move { a_engine.accept_once(a_tr).await });
+    b.engine
+        .sync_records_with_peer(Arc::clone(&recording_tr), a_id)
+        .await
+        .unwrap();
+    accept_task.await.unwrap().unwrap();
+
+    // 等待临时出错的 mid_hash 重试拉取成功
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if b_store.read_blob(mid_hash).await.unwrap().is_some()
+                && b_store.read_blob(new_hash).await.unwrap().is_some()
+                && b_store.read_blob(old_hash).await.unwrap().is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let calls = recorded.lock().unwrap().clone();
+    // 首轮必须按 sort_hlc DESC 顺序发起拉取，且绝不拉取已删记录与已删设备的孤儿图
+    assert_eq!(&calls[..4], &[new_hash, mid_hash, not_found_hash, old_hash]);
+    assert!(!calls.contains(&deleted_hash));
+    assert!(!calls.contains(&revoked_hash));
+
+    // 再单独验证只有 BlobNotFound（无临时网络错）时不会触发退避重试
+    let calls_before_only_nf = calls.len();
+    let a_engine2 = a.engine.clone();
+    let a_tr2 = Arc::clone(&a.transport);
+    let accept_task2 = tokio::spawn(async move { a_engine2.accept_once(a_tr2).await });
+    b.engine
+        .sync_records_with_peer(Arc::clone(&recording_tr), a_id)
+        .await
+        .unwrap();
+    accept_task2.await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let calls_after = recorded.lock().unwrap().clone();
+    assert_eq!(
+        calls_after.len(),
+        calls_before_only_nf + 1,
+        "BlobNotFound alone must be attempted once and must not trigger backoff retries"
+    );
+    assert_eq!(calls_after.last().copied(), Some(not_found_hash));
+}

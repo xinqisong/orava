@@ -162,6 +162,7 @@ enum WriteCmd {
         hlc: Hlc,
         raw_op: Vec<u8>,
         mutation: RemoteOpMutation,
+        local_sort_cap: Hlc,
         reply: oneshot::Sender<Result<AppliedRemoteOp, StoreError>>,
     },
     TombstoneDelete {
@@ -558,17 +559,21 @@ impl Store {
             .await
     }
 
-    /// 查询尚未拉取（`present = 0` 且 `refcount > 0`）的 Blob 列表。
+    /// 查询尚未拉取（`present = 0` 且 `refcount > 0`，排除已删记录与已撤销设备孤儿图）的 Blob 列表，按最新记录优先。
     pub async fn missing_blobs(&self, limit: usize) -> Result<Vec<(ContentHash, u64)>, StoreError> {
-        self.missing_blobs_after(None, limit).await
+        let rows = self.missing_blobs_after(None, limit).await?;
+        Ok(rows
+            .into_iter()
+            .map(|(hash, size, _)| (hash, size))
+            .collect())
     }
 
-    /// 按哈希升序翻页，已完成项从结果中消失时不会跳过下一页。
+    /// 按 `(MAX(sort_hlc) DESC, hash ASC)` 翻页，最新截图优先且已完成项消失时不会跳过下一页。
     pub async fn missing_blobs_after(
         &self,
-        after: Option<ContentHash>,
+        after: Option<(Hlc, ContentHash)>,
         limit: usize,
-    ) -> Result<Vec<(ContentHash, u64)>, StoreError> {
+    ) -> Result<Vec<(ContentHash, u64, Hlc)>, StoreError> {
         let pool = Arc::clone(&self.inner.read_pool);
         spawn_read(move || pool.with_conn(|conn| sync::query_missing_blobs(conn, after, limit)))
             .await
@@ -611,6 +616,7 @@ impl Store {
     }
 
     /// 在单个事务内幂等应用远端 Op（记录 `oplog` 并执行对应的数据变更）。
+    /// 不传 `local_sort_cap` 时使用 `Hlc::MAX`（不做本地排序封顶）；同步引擎请使用 [`Self::apply_remote_op_capped`]。
     pub async fn apply_remote_op(
         &self,
         origin: DeviceId,
@@ -619,12 +625,27 @@ impl Store {
         raw_op: Vec<u8>,
         mutation: RemoteOpMutation,
     ) -> Result<AppliedRemoteOp, StoreError> {
+        self.apply_remote_op_capped(origin, seq, hlc, raw_op, mutation, Hlc::MAX)
+            .await
+    }
+
+    /// 在单个事务内幂等应用远端 Op，并将本地派生排序列 `sort_hlc` 封顶在 `local_sort_cap` 内（防止快钟远端插队）。
+    pub async fn apply_remote_op_capped(
+        &self,
+        origin: DeviceId,
+        seq: u64,
+        hlc: Hlc,
+        raw_op: Vec<u8>,
+        mutation: RemoteOpMutation,
+        local_sort_cap: Hlc,
+    ) -> Result<AppliedRemoteOp, StoreError> {
         self.send_write(|reply| WriteCmd::ApplyRemoteOp {
             origin,
             seq,
             hlc,
             raw_op,
             mutation,
+            local_sort_cap,
             reply,
         })
         .await
@@ -652,7 +673,7 @@ impl Store {
         spawn_read(move || pool.with_conn(sync::query_version_vector)).await
     }
 
-    /// 按对端版本向量查询本机多出的 Op（受批大小与字节上限约束）。
+    /// 按对端版本向量查询本机多出的 Op（自动排除已撤销设备名下 Op，受批大小与字节上限约束）。
     pub async fn ops_since(
         &self,
         vv: &BTreeMap<DeviceId, u64>,
@@ -662,7 +683,25 @@ impl Store {
         let pool = Arc::clone(&self.inner.read_pool);
         let vv = vv.clone();
         spawn_read(move || {
-            pool.with_conn(|conn| sync::query_ops_since(conn, &vv, max_count, max_bytes))
+            pool.with_conn(|conn| sync::query_ops_since(conn, &vv, None, max_count, max_bytes))
+        })
+        .await
+    }
+
+    /// 面向同步发送的增量查询：仅包含本机 `local_id` 与未被撤销设备的 Op，并走 `(origin_device, seq)` 主键索引。
+    pub async fn ops_since_trusted(
+        &self,
+        vv: &BTreeMap<DeviceId, u64>,
+        local_id: DeviceId,
+        max_count: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<StoredOp>, StoreError> {
+        let pool = Arc::clone(&self.inner.read_pool);
+        let vv = vv.clone();
+        spawn_read(move || {
+            pool.with_conn(|conn| {
+                sync::query_ops_since(conn, &vv, Some(local_id), max_count, max_bytes)
+            })
         })
         .await
     }
@@ -837,10 +876,20 @@ fn run_writer_loop(mut conn: Connection, blobs_dir: PathBuf, rx: mpsc::Receiver<
                 hlc,
                 raw_op,
                 mutation,
+                local_sort_cap,
                 reply,
             } => {
                 let _ = reply.send(sync::exec_apply_remote_op(
-                    &mut conn, &blobs_dir, origin, seq, hlc, &raw_op, mutation,
+                    &mut conn,
+                    &blobs_dir,
+                    sync::RemoteOpApply {
+                        origin,
+                        seq,
+                        hlc,
+                        raw_op: &raw_op,
+                        mutation,
+                        local_sort_cap,
+                    },
                 ));
             }
             WriteCmd::TombstoneDelete {
