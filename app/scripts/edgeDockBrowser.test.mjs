@@ -3,6 +3,7 @@ import test from 'node:test'
 import { chromium } from 'playwright-core'
 import { createServer } from 'vite'
 
+const appInfoMock = `commands.appInfo=async()=>({isDev:false,version:'0.1.2',dataDir:'',shortcutError:null,screenshotShortcutError:null,edgeDockSupported:true,screenshotSupported:true,trayColorSupported:true,trayContrastSupported:true,glassMaterialSupported:true,liquidGlassEffectSupported:true})`
 test('dock geometry, transparent hover, skeleton, context menu, paste, close and settings', async (t) => {
   const server = await createServer({
     cacheDir: '../node_modules/.vite-edge-dock',
@@ -20,11 +21,11 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
  const settings={...store.getState().settings,language:'en',edgeDockHoverDelayMs:150}
  globalThis.change=patch=>store.getState().applyExternal({...Object.assign(settings,patch)})
  commands.settingsGet=async()=>({...settings})
- commands.appInfo=async()=>({isDev:false,version:'0.1.2',dataDir:'',shortcutError:null,screenshotShortcutError:null,edgeDockSupported:true,screenshotSupported:true,trayColorSupported:true,trayContrastSupported:true,glassMaterialSupported:true,liquidGlassEffectSupported:true})
+ ${appInfoMock}
  globalThis.delayClips=false
  commands.clipsPage=async()=>{
    if(globalThis.delayClips) await new Promise(r=>setTimeout(r,160))
-   return {items:Array.from({length:21},(_,i)=>({id:String(i),kind:i===2?'code':i===3?'color':'text',previewText:i===1?'secret sample':i===2?'const x = 1':i===3?'#a54623':'Note '+i,sensitive:i===1,sourceApp:'Notes.exe',sortAtMs:Date.now()-60_000,pinned:i===0})),nextCursor:null}
+   return {items:Array.from({length:21},(_,i)=>({id:String(i),kind:i===2?'code':i===3?'color':i===4?'link':'text',previewText:i===1?'secret sample':i===2?'const x = 1':i===3?'#a54623':i===4?'https://example.com/docs/edge-dock':'Note '+i,sensitive:i===1,sourceApp:i===0?'VeryLongSourceApplicationName.exe':'Notes.exe',sortAtMs:Date.now()-60_000,pinned:i===0})),nextCursor:null}
  }
  globalThis.pastes=[]
  commands.edgeDockPaste=async(id,plain,copy)=>{globalThis.pastes.push([id,plain,copy]);return {copied:true,pasted:!plain}}
@@ -42,7 +43,7 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
  let settings={...store.getState().settings,language:'en'}
  commands.settingsGet=async()=>({...settings})
  commands.settingsSet=async next=>{settings=next;return next}
- commands.appInfo=async()=>({isDev:false,version:'0.1.2',dataDir:'',shortcutError:null,screenshotShortcutError:null,edgeDockSupported:true,screenshotSupported:true,trayColorSupported:true,trayContrastSupported:true,glassMaterialSupported:true,liquidGlassEffectSupported:true})
+ ${appInfoMock}
  commands.storageStats=async()=>({count:0,totalBytes:0,dataDir:''})
  commands.syncStatus=async()=>({enabled:false,state:'idle',deviceId:'dev',deviceName:'dev',listenAddrs:[],devices:[],relayMode:'default',customRelayUrl:null})
  await import('/windows/settings/main.tsx')
@@ -57,12 +58,13 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
   t.after(() => server.close())
   await server.listen()
   const browser = await chromium.launch({
+    args: ['--enable-unsafe-swiftshader'],
     channel: process.env.BROWSER_CHANNEL ?? (process.platform === 'win32' ? 'msedge' : 'chrome'),
   })
   t.after(() => browser.close())
   const page = await browser.newPage({
     viewport: { width: 480, height: 520 },
-    reducedMotion: 'reduce',
+    reducedMotion: 'no-preference',
   })
   page.setDefaultTimeout(6000)
   const errors = []
@@ -71,6 +73,15 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
     if (m.type() === 'error') errors.push(m.text())
   })
 
+  await page.addInitScript(() => {
+    const gl = globalThis.WebGL2RenderingContext.prototype
+    globalThis.draws = 0
+    const draw = gl.drawArrays
+    gl.drawArrays = function (...args) {
+      globalThis.draws++
+      return draw.apply(this, args)
+    }
+  })
   await page.goto(new URL('/windows/edge-dock/index.html', server.resolvedUrls.local[0]).href)
   const handle = page.locator('.handle')
   await handle.waitFor()
@@ -105,8 +116,18 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
   await handle.click({ button: 'right' })
   const menu = page.getByRole('menu')
   await menu.waitFor()
-  const menuBox = await page.locator('main').boundingBox()
-  assert.equal(menuBox.width, 232)
+  const shell = page.locator('.dock-shell')
+  async function checkGutters(width, height) {
+    const box = await page.locator('main').boundingBox()
+    assert.deepEqual([box.width, box.height], [width, height])
+    const surface = await shell.boundingBox()
+    assert.ok(
+      surface.x - box.x >= 28 &&
+        surface.y - box.y >= 16 &&
+        box.y + height - surface.y - surface.height >= 36,
+    )
+  }
+  await checkGutters(252, 188)
   assert.equal(await page.locator('header').count(), 0)
   assert.equal(await page.getByRole('menuitem').count(), 3)
   await handle.click()
@@ -123,6 +144,25 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
   assert.equal(await page.locator('header button').count(), 3)
   assert.equal(await page.locator('article').count(), 20)
   assert.equal(await page.getByText('secret sample').count(), 0)
+  assert.equal(await page.locator('[data-glass-skip] article').count(), 20)
+  assert.equal(await page.getByText('example.com', { exact: true }).count(), 1)
+  assert.equal(await page.getByText('/docs/edge-dock', { exact: true }).count(), 1)
+  await checkGutters(404, 510)
+  const firstHead = page.locator('article').first().locator('.dock-clip-head')
+  await page.locator('article').first().hover()
+  const headPaddingEnd = await firstHead.evaluate((el) =>
+    Number.parseFloat(globalThis.getComputedStyle(el).paddingInlineEnd),
+  )
+  assert.ok(headPaddingEnd >= 48)
+  await page.evaluate(() => globalThis.change({ density: 'standard' }))
+  const card = page.locator('article').first()
+  const standard = await card.boundingBox()
+  await page.evaluate(() => globalThis.change({ density: 'compact' }))
+  await page.waitForFunction(
+    (h) => globalThis.document.querySelector('article')?.offsetHeight < h,
+    standard.height,
+  )
+  await page.evaluate(() => globalThis.change({ density: 'standard' }))
   assert.ok(
     await page
       .locator('section')
@@ -143,6 +183,25 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
               (p.liquidGlassEffect ? 'glass' : 'lightweight'),
           patch,
         )
+        if (liquidGlassEffect) {
+          await page.locator('.dock-shell[data-glass-ready]').waitFor()
+          assert.ok(await page.evaluate(() => globalThis.draws > 0))
+        } else {
+          await page.locator('.dock-shell.lg-dom').waitFor()
+          const style = await shell.evaluate((el) => {
+            const css = globalThis.getComputedStyle(el)
+            const reference = el.ownerDocument.createElement('div')
+            reference.style.boxShadow = 'var(--shadow-panel)'
+            el.append(reference)
+            const expected = globalThis.getComputedStyle(reference).boxShadow
+            reference.remove()
+            return [css.backdropFilter, css.boxShadow, expected]
+          })
+          assert.equal(style[0], glassMaterial === 'frosted' ? 'blur(12px)' : 'blur(2px)')
+          assert.notEqual(style[1], 'none')
+          assert.equal(style[1], style[2])
+        }
+        assert.equal(await page.locator('.history canvas').count(), 0)
         const ok = await page
           .locator('section')
           .evaluate(
@@ -155,17 +214,39 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
       }
     }
   }
-  await page.evaluate(() =>
-    globalThis.change({ theme: 'light', glassMaterial: 'frosted', liquidGlassEffect: false }),
-  )
 
+  // 仅离开窗口时延迟淡出，回到抽屉可取消收起。
+  await first.hover()
+  await page.mouse.move(0, 0)
+  await page.locator('main[data-closing="true"]').waitFor()
+  await page.mouse.move(240, 240)
+  await page.waitForTimeout(260)
+  assert.equal(await handle.getAttribute('aria-expanded'), 'true')
+  await page.mouse.move(0, 0)
+  await page.waitForFunction(() => {
+    const surface = globalThis.document.querySelector('.dock-surface')
+    if (!surface) return false
+    const opacity = Number(globalThis.getComputedStyle(surface).opacity)
+    return opacity > 0 && opacity < 1
+  })
+  await shell.waitFor({ state: 'detached' })
+  await handle.hover()
   // 单击直贴自动收起，Shift+单击降级提示
   await page.evaluate(() => {
     globalThis.delayClips = false
   })
   await first.click()
   await first.waitFor({ state: 'hidden' })
+  await shell.waitFor({ state: 'detached' })
+  assert.equal(await page.locator('[data-glass-host]').count(), 0)
+  const draws = await page.evaluate(() => globalThis.draws)
+  await page.waitForTimeout(250)
+  assert.equal(await page.evaluate(() => globalThis.draws), draws)
+  await page.emulateMedia({ contrast: 'more', reducedMotion: 'reduce' })
   await handle.hover()
+  await first.waitFor()
+  assert.equal(await shell.evaluate((el) => globalThis.getComputedStyle(el).backdropFilter), 'none')
+  assert.equal(await page.locator('header button[aria-label]').count(), 3)
   await first.click({ modifiers: ['Shift'] })
   await page.getByText('Copied. Press Ctrl+V to paste.').waitFor()
   assert.deepEqual(await page.evaluate(() => globalThis.pastes), [
@@ -173,14 +254,20 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
     ['0', true, false],
   ])
 
-  // 框边一键关闭 + 找回提示 + 恢复显示
+  // 框边一键关闭 + 找回提示（高对比下退化实底无 blur）+ 恢复显示
   await page.getByRole('button', { name: 'Turn off desktop edge dock' }).click()
-  await page.getByText('Dock off.', { exact: false }).waitFor()
+  const restore = page.getByText('Dock off.', { exact: false })
+  await restore.waitFor()
+  assert.equal(
+    await restore.evaluate((el) => globalThis.getComputedStyle(el).backdropFilter),
+    'none',
+  )
   await page.evaluate(() => globalThis.change({ edgeDockEnabled: true }))
   await handle.waitFor()
 
   // 亮/暗主题验证设置页桌面悬浮条卡片无报错、无横向溢出
   await page.setViewportSize({ width: 920, height: 700 })
+  await page.emulateMedia({ contrast: 'no-preference', reducedMotion: 'reduce' })
   await page.goto(new URL('/windows/settings/index.html', server.resolvedUrls.local[0]).href)
   const dockCard = page.locator('#edge-dock')
   await dockCard.waitFor()

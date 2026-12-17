@@ -3,43 +3,23 @@ import {
   Delete02Icon,
   File01Icon,
   Image01Icon,
-  Link01Icon,
-  ColorPickerIcon,
   Tick02Icon,
   PinIcon,
-  SourceCodeIcon,
-  TextFontIcon,
-  TextIcon,
   ShieldOffIcon,
   ViewIcon,
   ViewOffSlashIcon,
 } from '@hugeicons/core-free-icons'
-import { HugeiconsIcon, type IconSvgElement } from '@hugeicons/react'
+import { HugeiconsIcon } from '@hugeicons/react'
 import { useEffect, useReducer, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { GlassButton, GlassCard } from '@/components/glass'
-import type { ClipKindDto, ClipSummaryDto_Serialize } from '@/lib/ipc'
+import type { ClipSummaryDto_Serialize } from '@/lib/ipc'
 import { clipImageUrl, clipThumbnailUrl } from '@/features/clips/clipImageUrl'
+import { CLIP_KIND_META, resolveClipAppLabel } from '@/features/clips/clipMeta'
 import { INITIAL_IMAGE_LOAD_STATE, imageLoadReducer } from '@/features/clips/imageReload'
 import { useClipsStore } from '@/stores/clips'
-import {
-  formatAppLabel,
-  formatBytes,
-  formatRelativeTime,
-  modKeyLabel,
-  parseLinkParts,
-} from '@/lib/time'
-
-const KIND_META: Record<ClipKindDto, { icon: IconSvgElement; colorClass: string }> = {
-  text: { icon: TextIcon, colorClass: 'text-kind-text' },
-  rich_text: { icon: TextFontIcon, colorClass: 'text-kind-rich' },
-  link: { icon: Link01Icon, colorClass: 'text-kind-link' },
-  code: { icon: SourceCodeIcon, colorClass: 'text-kind-code' },
-  image: { icon: Image01Icon, colorClass: 'text-kind-image' },
-  files: { icon: File01Icon, colorClass: 'text-kind-file' },
-  color: { icon: ColorPickerIcon, colorClass: 'text-accent' },
-}
+import { formatBytes, formatRelativeTime, modKeyLabel, parseLinkParts } from '@/lib/time'
 
 interface ClipCardProps {
   list: boolean
@@ -74,9 +54,8 @@ export function ClipCard({
 }: ClipCardProps) {
   const { t, i18n } = useTranslation()
   const [hovered, setHovered] = useState(false)
-  const meta = KIND_META[clip.kind]
-  const appLabel =
-    formatAppLabel(clip.sourceApp?.split(/[\\/]/).pop() ?? null) ?? t('card.unknownApp')
+  const meta = CLIP_KIND_META[clip.kind]
+  const appLabel = resolveClipAppLabel(clip.sourceApp, t('card.unknownApp'))
   const relTime = formatRelativeTime(clip.sortAtMs, i18n.language)
   const kind = t(`kind.${clip.kind}`)
   const picture = clip.kind === 'image'

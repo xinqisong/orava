@@ -18,10 +18,6 @@ mod native {
         None
     }
 
-    pub fn cursor_y() -> Option<i32> {
-        None
-    }
-
     pub fn paste(_dock_hwnd: isize) -> bool {
         false
     }
@@ -41,9 +37,7 @@ mod native {
 
 #[cfg(windows)]
 pub(crate) use native::can_inject_into;
-pub use native::{
-    cursor_pos, cursor_y, dragging, foreground_fullscreen, install, paste, show, supported,
-};
+pub use native::{cursor_pos, dragging, foreground_fullscreen, install, paste, show, supported};
 
 /// 物理像素矩形区域（左、上、右、下）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,49 +115,56 @@ fn screen_at_point(screens: &[Screen], x: i32, y: i32) -> Option<Screen> {
         .or_else(|| screens.iter().copied().find(|s| x >= s.left && x < s.right))
 }
 
+const VERTICAL_PCT_MIN: u8 = 15;
+const VERTICAL_PCT_MAX: u8 = 85;
+
+fn valid_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
 fn collapsed_logical_size(minimal: bool) -> (f64, f64) {
     if minimal { (12.0, 80.0) } else { (22.0, 52.0) }
 }
 
-/// 根据二维拖动起点与当前光标物理坐标，计算自由跟随的悬浮窗位置与松手吸附预览。
-/// 尚未进入拖动且位移未达到阈值时返回 `None`。
-#[allow(clippy::too_many_arguments)]
+pub struct DragStart {
+    pub position: (i32, i32),
+    pub vertical_pct: u8,
+    pub minimal: bool,
+    pub threshold_px: f64,
+}
+
+/// 按下和释放都使用物理坐标，进入拖动后允许回到起点。
 pub fn drag_preview(
     screens: &[Screen],
-    initial_left: bool,
-    initial_pct: u8,
-    start: (i32, i32),
+    start: &DragStart,
     current: (i32, i32),
-    minimal: bool,
-    min_delta_px: i32,
     already_dragging: bool,
 ) -> Option<DragPreview> {
-    let dx = i64::from(current.0.saturating_sub(start.0));
-    let dy = i64::from(current.1.saturating_sub(start.1));
-    let threshold = i64::from(min_delta_px.max(1));
-    if !already_dragging && dx * dx + dy * dy < threshold * threshold {
+    let dx = f64::from(current.0) - f64::from(start.position.0);
+    let dy = f64::from(current.1) - f64::from(start.position.1);
+    if !already_dragging && dx * dx + dy * dy <= start.threshold_px.powi(2) {
         return None;
     }
-
-    let snap_left = virtual_desktop_is_left(screens, current.0).unwrap_or(initial_left);
+    let snap_left = virtual_desktop_is_left(screens, current.0)?;
     let target_screen = outer(screens, snap_left)?;
-    let clamped_initial = initial_pct.clamp(15, 85);
+    let clamped_initial = start.vertical_pct.clamp(VERTICAL_PCT_MIN, VERTICAL_PCT_MAX);
     let work_h = target_screen.work.height();
     let vertical_pct = if work_h <= 0 {
         clamped_initial
     } else {
         let pct =
             100.0 * f64::from(current.1.saturating_sub(target_screen.work.top)) / f64::from(work_h);
-        pct.round().clamp(15.0, 85.0) as u8
+        pct.round()
+            .clamp(f64::from(VERTICAL_PCT_MIN), f64::from(VERTICAL_PCT_MAX)) as u8
     };
 
     let active_screen = screen_at_point(screens, current.0, current.1).unwrap_or(target_screen);
-    let scale = if active_screen.scale.is_finite() && active_screen.scale > 0.0 {
-        active_screen.scale
-    } else {
-        1.0
-    };
-    let (logical_w, logical_h) = collapsed_logical_size(minimal);
+    let scale = valid_scale(active_screen.scale);
+    let (logical_w, logical_h) = collapsed_logical_size(start.minimal);
     let width = ((logical_w * scale).round() as i32).max(1);
     let height = ((logical_h * scale).round() as i32).max(1);
 
@@ -205,7 +206,7 @@ pub fn drag_snap(
     Some(place(
         target,
         snap_left,
-        vertical_pct.clamp(15, 85),
+        vertical_pct.clamp(VERTICAL_PCT_MIN, VERTICAL_PCT_MAX),
         minimal,
         DockMode::Collapsed,
     ))
@@ -230,21 +231,16 @@ pub fn place(
 ) -> Placement {
     let work = screen.work;
     let (logical_w, logical_h) = match mode {
-        DockMode::Drawer => (384.0, 480.0),
-        DockMode::Menu => (232.0, 148.0),
-        DockMode::Collapsed if minimal => (12.0, 80.0),
-        DockMode::Collapsed => (22.0, 52.0),
+        DockMode::Drawer => (404.0, 510.0),
+        DockMode::Menu => (252.0, 188.0),
+        DockMode::Collapsed => collapsed_logical_size(minimal),
     };
     let work_w = work.width().max(1);
     let work_h = work.height().max(1);
-    let scale = if screen.scale.is_finite() && screen.scale > 0.0 {
-        screen.scale
-    } else {
-        1.0
-    };
+    let scale = valid_scale(screen.scale);
     let width = ((logical_w * scale).round() as i32).clamp(1, work_w);
     let height = ((logical_h * scale).round() as i32).clamp(1, work_h);
-    let clamped_pct = vertical_pct.clamp(15, 85);
+    let clamped_pct = vertical_pct.clamp(VERTICAL_PCT_MIN, VERTICAL_PCT_MAX);
     let center = work.top + (f64::from(work_h) * f64::from(clamped_pct) / 100.0).round() as i32;
     let y = (center - height / 2).clamp(work.top, work.bottom - height);
     Placement {
@@ -254,31 +250,6 @@ pub fn place(
         height,
         anchor: f64::from(center - y) / scale,
     }
-}
-
-/// 根据拖动起点与当前物理 Y 坐标计算夹紧在 `15..=85` 的新垂直百分比。
-/// 未超过拖动阈值时返回 `None`，工作区高度无效时安全返回当前夹紧值。
-pub fn drag_vertical_pct(
-    initial_pct: u8,
-    start_y: i32,
-    current_y: i32,
-    work: Rect,
-    min_delta_px: i32,
-) -> Option<u8> {
-    let delta_y = current_y.saturating_sub(start_y);
-    if delta_y.abs() < min_delta_px.max(1) {
-        return None;
-    }
-    let clamped_initial = initial_pct.clamp(15, 85);
-    let work_height = work.height();
-    if work_height <= 0 {
-        return Some(clamped_initial);
-    }
-    let delta_pct = 100.0 * f64::from(delta_y) / f64::from(work_height);
-    let next = (f64::from(clamped_initial) + delta_pct)
-        .round()
-        .clamp(15.0, 85.0) as u8;
-    Some(next)
 }
 
 pub fn fullscreen(window: Rect, monitor: Rect, is_shell: bool) -> bool {
@@ -345,8 +316,8 @@ mod tests {
                 let placement = place(a, true, pct, false, mode);
                 assert_eq!(placement.x, -1600);
                 let expected_width = match mode {
-                    DockMode::Drawer => 576,
-                    DockMode::Menu => 348,
+                    DockMode::Drawer => 606,
+                    DockMode::Menu => 378,
                     DockMode::Collapsed => 33,
                 };
                 assert_eq!(placement.width, expected_width);
@@ -356,19 +327,35 @@ mod tests {
         }
     }
 
-    #[test]
-    fn drag_vertical_pct_handles_threshold_clamping_and_zero_height() {
-        let work = Rect::new(0, 0, 1920, 1000);
-        assert_eq!(drag_vertical_pct(50, 500, 503, work, 4), None);
-        assert_eq!(drag_vertical_pct(50, 500, 600, work, 4), Some(60));
-        assert_eq!(drag_vertical_pct(50, 500, 0, work, 4), Some(15));
-        assert_eq!(drag_vertical_pct(50, 500, 2000, work, 4), Some(85));
+    fn drag_start() -> DragStart {
+        DragStart {
+            position: (1910, 500),
+            vertical_pct: 50,
+            minimal: false,
+            threshold_px: 4.0,
+        }
+    }
 
-        // 零高度工作区绝不能产出 NaN 或 0，必须保持在 15..=85 合法区间。
-        let degenerate = Rect::new(0, 100, 1920, 100);
-        assert_eq!(drag_vertical_pct(50, 100, 200, degenerate, 4), Some(50));
-        assert_eq!(drag_vertical_pct(5, 100, 200, degenerate, 4), Some(15));
-        assert_eq!(drag_vertical_pct(95, 100, 200, degenerate, 4), Some(85));
+    #[test]
+    fn zero_height_preserves_safe_percentage() {
+        let screens = [Screen {
+            left: 0,
+            right: 1920,
+            work: Rect::new(0, 100, 1920, 100),
+            scale: 1.0,
+        }];
+        for (vertical_pct, expected) in [(50, 50), (5, 15), (95, 85)] {
+            let start = DragStart {
+                vertical_pct,
+                ..drag_start()
+            };
+            assert_eq!(
+                drag_preview(&screens, &start, (0, 200), false)
+                    .unwrap()
+                    .vertical_pct,
+                expected
+            );
+        }
     }
 
     #[test]
@@ -381,42 +368,27 @@ mod tests {
         };
         let screens = [screen];
 
+        assert_eq!(
+            drag_preview(&screens, &drag_start(), (1906, 500), false),
+            None
+        );
         // 位移未超过 4px 阈值时不进入拖动
         assert_eq!(
-            drag_preview(
-                &screens,
-                false,
-                50,
-                (1910, 500),
-                (1907, 502),
-                false,
-                4,
-                false
-            ),
+            drag_preview(&screens, &drag_start(), (1907, 502), false),
             None
         );
 
         // 未过水平中线（960）保持原右侧
-        let stay_right = drag_preview(
-            &screens,
-            false,
-            50,
-            (1910, 500),
-            (1200, 300),
-            false,
-            4,
-            false,
-        )
-        .expect("should enter drag");
+        let stay_right =
+            drag_preview(&screens, &drag_start(), (1200, 300), false).expect("should enter drag");
         assert!(!stay_right.snap_left);
         assert_eq!(stay_right.vertical_pct, 30);
         assert_eq!(stay_right.placement.x, 1200 - 11);
         assert_eq!(stay_right.placement.y, 300 - 26);
 
         // 拖过水平中线切换到左侧，且垂直比例钳制到 15..=85
-        let switch_left_top =
-            drag_preview(&screens, false, 50, (1910, 500), (400, 20), false, 4, true)
-                .expect("should preview left snap");
+        let switch_left_top = drag_preview(&screens, &drag_start(), (400, 20), true)
+            .expect("should preview left snap");
         assert!(switch_left_top.snap_left);
         assert_eq!(switch_left_top.vertical_pct, 15);
 
@@ -431,9 +403,17 @@ mod tests {
         assert_eq!(snapped_left.y, 150 - 26);
 
         // 拖回右半边并超出底部上限，钳制在 85% 并吸附右缘
-        let switch_right_bottom =
-            drag_preview(&screens, true, 15, (10, 150), (1500, 990), false, 4, true)
-                .expect("should preview right snap");
+        let switch_right_bottom = drag_preview(
+            &screens,
+            &DragStart {
+                position: (10, 150),
+                vertical_pct: 15,
+                ..drag_start()
+            },
+            (1500, 990),
+            true,
+        )
+        .expect("should preview right snap");
         assert!(!switch_right_bottom.snap_left);
         assert_eq!(switch_right_bottom.vertical_pct, 85);
 
@@ -466,17 +446,8 @@ mod tests {
         let screens = [left_screen, right_screen];
 
         // 光标在拼缝附近但位于中线右侧（x = 200 >= 160），保持吸附最右屏右缘（1920），不贴拼缝 0
-        let near_seam_right = drag_preview(
-            &screens,
-            false,
-            50,
-            (1910, 500),
-            (200, 400),
-            false,
-            4,
-            false,
-        )
-        .expect("should stay right");
+        let near_seam_right =
+            drag_preview(&screens, &drag_start(), (200, 400), false).expect("should stay right");
         assert!(!near_seam_right.snap_left);
         assert_eq!(near_seam_right.vertical_pct, 40);
         let snapped_r = drag_snap(
@@ -490,8 +461,7 @@ mod tests {
 
         // 光标越过虚拟桌面中线（x = 159 < 160），切到左侧并吸附最左屏最外侧左缘（-1600），严格避开拼缝 0
         let cross_mid_left =
-            drag_preview(&screens, false, 50, (1910, 500), (159, 400), false, 4, true)
-                .expect("should switch left");
+            drag_preview(&screens, &drag_start(), (159, 400), true).expect("should switch left");
         assert!(cross_mid_left.snap_left);
         // 左屏 work.top = -100, height = 1000 => (400 - (-100)) / 1000 = 50%
         assert_eq!(cross_mid_left.vertical_pct, 50);

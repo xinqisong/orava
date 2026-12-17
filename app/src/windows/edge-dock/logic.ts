@@ -1,3 +1,13 @@
+export const LEAVE_CLOSE_DELAY_MS = 240
+export const LEAVE_FADE_DELAY_MS = 100
+export const CLOSE_FADE_MS = 120
+export const NOTICE_DURATION_MS = 2000
+// 非 Tauri 浏览器预览模式下的抽屉/菜单垂直锚点（对应原生高度一半）。
+export const BROWSER_PREVIEW_ANCHOR = {
+  drawer: 255,
+  menu: 94,
+} as const
+
 export type Filter = 'recent' | 'pinned' | 'image'
 
 export interface ClipQueryParams {
@@ -19,10 +29,15 @@ export interface DockViewState {
   masked: boolean
 }
 
-export function hoverTimers(open: () => void, close: () => void) {
+export function hoverTimers(
+  open: () => void,
+  close: () => void,
+  onLeaving?: (leaving: boolean) => void,
+) {
   let timer: ReturnType<typeof setTimeout> | undefined
   function cancel() {
     clearTimeout(timer)
+    onLeaving?.(false)
   }
   return {
     cancel,
@@ -32,7 +47,10 @@ export function hoverTimers(open: () => void, close: () => void) {
     },
     leave(holdOpen: boolean) {
       cancel()
-      if (!holdOpen) timer = setTimeout(close, 240)
+      if (!holdOpen) {
+        onLeaving?.(true)
+        timer = setTimeout(close, LEAVE_CLOSE_DELAY_MS)
+      }
     },
   }
 }
@@ -44,10 +62,6 @@ export function resolveClipQuery(filter: Filter): ClipQueryParams {
     kind: filter === 'image' ? 'image' : null,
     pinnedOnly: filter === 'pinned',
   }
-}
-
-export function dragDistance(startY: number, endY: number) {
-  return Math.abs(endY - startY) >= 4 ? endY - startY : 0
 }
 
 export function resolvePasteParams(id: string, shiftKey: boolean, copyOnly: boolean): PasteParams {

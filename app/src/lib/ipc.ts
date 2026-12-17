@@ -12,7 +12,7 @@ export const commands = {
     __TAURI_INVOKE<null>('edge_dock_action', { action }, options),
   edgeDockPaste: (id: string, plainText: boolean, copyOnly: boolean, options?: InvokeOptions) =>
     __TAURI_INVOKE<PasteResultDto>('edge_dock_paste', { id, plainText, copyOnly }, options),
-  /** 在原生层追踪鼠标左键垂直拖动：无需 SetCapture、不激活窗口，拖动时实时跟随，松手后持久化。 */
+  /** 在原生层追踪鼠标左键二维自由拖动：无需 SetCapture、不激活窗口，拖动时实时跟随并翻转预览边，松手后贴边吸附并持久化。 */
   edgeDockDragStart: (options?: InvokeOptions) =>
     __TAURI_INVOKE<boolean>('edge_dock_drag_start', undefined, options),
   /** 返回当前应用名称、版本号、开发态标识、数据目录与热键冲突状态。 */

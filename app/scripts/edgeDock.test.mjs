@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  dragDistance,
   hoverTimers,
   outcome,
   resolveClipQuery,
@@ -40,9 +39,7 @@ for (const delay of [150, 250, 400]) {
   })
 }
 
-test('drag threshold and Shift dispatch', () => {
-  assert.equal(dragDistance(50, 53), 0)
-  assert.equal(dragDistance(50, 46), -4)
+test('Shift dispatch', () => {
   assert.deepEqual(resolvePasteParams('a', true, false), {
     id: 'a',
     plainText: true,

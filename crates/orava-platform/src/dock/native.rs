@@ -70,10 +70,6 @@ pub fn cursor_pos() -> Option<(i32, i32)> {
         .map(|()| (point.x, point.y))
 }
 
-pub fn cursor_y() -> Option<i32> {
-    cursor_pos().map(|(_, y)| y)
-}
-
 fn foreground_hwnd() -> HWND {
     // SAFETY: 仅查询系统前台窗口句柄，不持有资源。
     unsafe { GetForegroundWindow() }

@@ -51,6 +51,7 @@ struct DockState {
     mode: AtomicU8,
     fullscreen: AtomicBool,
     dragging: AtomicBool,
+    drag_tracking: AtomicBool,
 }
 
 impl DockState {
@@ -121,7 +122,7 @@ pub fn init(app: &AppHandle) {
 fn refresh(app: &AppHandle) {
     let handle = app.clone();
     if let Err(error) = app.run_on_main_thread(move || {
-        if let Err(error) = layout(&handle, None, None) {
+        if let Err(error) = layout(&handle, None) {
             tracing::warn!(%error, "dock layout unavailable");
         }
     }) {
@@ -256,11 +257,15 @@ fn create(app: &AppHandle) -> anyhow::Result<tauri::WebviewWindow> {
     Ok(win)
 }
 
-fn layout(
-    app: &AppHandle,
-    request: Option<DockMode>,
-    override_pct: Option<u8>,
-) -> anyhow::Result<Option<f64>> {
+fn should_skip_layout_during_drag(request: Option<DockMode>, drag_tracking: bool) -> bool {
+    request.is_none() && drag_tracking
+}
+
+fn visible(settings: &AppSettings, hidden: bool, fullscreen: bool) -> bool {
+    settings.edge_dock_enabled && !hidden && !(settings.edge_dock_hide_fullscreen && fullscreen)
+}
+
+fn layout(app: &AppHandle, request: Option<DockMode>) -> anyhow::Result<Option<f64>> {
     if !dock::supported() {
         return Ok(None);
     }
@@ -274,12 +279,21 @@ fn layout(
         None if checked(app, &settings_val) => Some(create(app)?),
         other => other,
     };
-    if !checked(app, &settings_val) || (settings_val.edge_dock_hide_fullscreen && full) {
+    if !visible(
+        &settings_val,
+        dock_state.temporarily_hidden.load(SeqCst),
+        full,
+    ) {
         dock_state.set_mode(DockMode::Collapsed);
         if let Some(win) = existing {
             win.hide()?;
             win.emit("dock_layout", None::<f64>)?;
         }
+        return Ok(None);
+    }
+
+    // 跨不同 DPI 屏幕自由拖动时会触发 WM_DPICHANGED，此时跳过被动重排，避免把窗口拉回旧边。
+    if should_skip_layout_during_drag(request, dock_state.drag_tracking.load(SeqCst)) {
         return Ok(None);
     }
 
@@ -297,11 +311,10 @@ fn layout(
         } else {
             desired
         };
-    let vertical_pct = override_pct.unwrap_or(settings_val.edge_dock_vertical_pct);
     let placement = dock::place(
         monitor,
         left,
-        vertical_pct,
+        settings_val.edge_dock_vertical_pct,
         settings_val.edge_dock_style == EdgeDockStyle::Minimal,
         mode,
     );
@@ -323,7 +336,7 @@ pub async fn edge_dock_expand(
     let handle = app.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.run_on_main_thread(move || {
-        let _ = tx.send(layout(&handle, Some(mode.into()), None));
+        let _ = tx.send(layout(&handle, Some(mode.into())));
     })
     .map_err(|error| {
         tracing::warn!(%error, "failed dispatching dock expand to UI thread");
@@ -348,6 +361,44 @@ fn emit_drag_state(app: &AppHandle, dragging: bool, edge: EdgeDockEdge) {
     }
 }
 
+fn show_drag(app: &AppHandle, placement: dock::Placement) -> anyhow::Result<()> {
+    let state = app.state::<DockState>();
+    let settings = app.state::<AppState>();
+    let allowed = {
+        let prefs = settings
+            .settings
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        visible(
+            &prefs,
+            state.temporarily_hidden.load(SeqCst),
+            state.fullscreen.load(SeqCst),
+        )
+    };
+    if !allowed {
+        return Ok(());
+    }
+    if let Some(win) = app.get_webview_window(LABEL) {
+        if state.mode() != DockMode::Collapsed {
+            state.set_mode(DockMode::Collapsed);
+            win.emit("dock_layout", None::<f64>)?;
+        }
+        anyhow::ensure!(
+            dock::show(window_hwnd(&win)?, placement),
+            "dock placement failed"
+        );
+    }
+    Ok(())
+}
+
+fn drag_edge(left: bool) -> EdgeDockEdge {
+    if left {
+        EdgeDockEdge::Left
+    } else {
+        EdgeDockEdge::Right
+    }
+}
+
 /// 在原生层追踪鼠标左键二维自由拖动：无需 SetCapture、不激活窗口，拖动时实时跟随并翻转预览边，松手后贴边吸附并持久化。
 #[tauri::command]
 pub async fn edge_dock_drag_start(
@@ -367,6 +418,11 @@ pub async fn edge_dock_drag_start(
     }
     let _guard = DragGuard(&dock_state.dragging);
 
+    let Some(start_pos) = dock::cursor_pos() else {
+        tracing::warn!("cursor position unavailable while starting dock drag");
+        return Ok(false);
+    };
+
     let initial_settings = current(&app);
     let initial_left = initial_settings.edge_dock_edge == EdgeDockEdge::Left;
     let minimal = initial_settings.edge_dock_style == EdgeDockStyle::Minimal;
@@ -377,97 +433,73 @@ pub async fn edge_dock_drag_start(
     let Some(initial_monitor) = dock::outer(&all_screens, initial_left) else {
         return Err(IpcError::Platform("monitor unavailable".into()));
     };
-    let Some(start_pos) = dock::cursor_pos() else {
-        tracing::warn!("cursor position unavailable while starting dock drag");
-        return Ok(false);
+    let start = dock::DragStart {
+        position: start_pos,
+        vertical_pct: initial_settings.edge_dock_vertical_pct,
+        minimal,
+        threshold_px: DRAG_MIN_DELTA_LOGICAL_PX * initial_monitor.scale.max(1.0),
     };
-
-    let initial_pct = initial_settings.edge_dock_vertical_pct.clamp(15, 85);
-    let min_delta_px = (DRAG_MIN_DELTA_LOGICAL_PX * initial_monitor.scale.max(1.0)).round() as i32;
-    let mut moved = false;
-    let mut latest_left = initial_left;
-    let mut latest_pct = initial_pct;
-    let mut last_placement: Option<dock::Placement> = None;
-
-    while dock::dragging() {
-        if let Some(current_pos) = dock::cursor_pos()
-            && let Some(preview) = dock::drag_preview(
-                &all_screens,
-                initial_left,
-                initial_pct,
-                start_pos,
-                current_pos,
-                minimal,
-                min_delta_px,
-                moved,
-            )
+    let mut latest: Option<dock::DragPreview> = None;
+    dock_state.drag_tracking.store(true, SeqCst);
+    let tracking_guard = DragGuard(&dock_state.drag_tracking);
+    loop {
+        // 先读按键再取坐标，最后一次采样覆盖松手前不足一帧的移动。
+        let pressed = dock::dragging();
+        if let Some(pos) = dock::cursor_pos()
+            && let Some(preview) = dock::drag_preview(&all_screens, &start, pos, latest.is_some())
         {
-            let first_move = !moved;
-            moved = true;
-            let edge_changed = first_move || preview.snap_left != latest_left;
-            latest_left = preview.snap_left;
-            latest_pct = preview.vertical_pct;
-
-            if edge_changed {
-                let preview_edge = if latest_left {
-                    EdgeDockEdge::Left
-                } else {
-                    EdgeDockEdge::Right
-                };
-                emit_drag_state(&app, true, preview_edge);
+            if latest.is_none_or(|prev| prev.snap_left != preview.snap_left) {
+                emit_drag_state(&app, true, drag_edge(preview.snap_left));
             }
-
-            if first_move || last_placement != Some(preview.placement) {
-                last_placement = Some(preview.placement);
-                let handle = app.clone();
-                let placement = preview.placement;
-                if let Err(error) = app.run_on_main_thread(move || {
-                    let state_ref = handle.state::<DockState>();
-                    if first_move && state_ref.mode() != DockMode::Collapsed {
-                        state_ref.set_mode(DockMode::Collapsed);
-                        if let Some(win) = handle.get_webview_window(LABEL) {
-                            let _ = win.emit("dock_layout", None::<f64>);
-                        }
-                    }
-                    if let Some(win) = handle.get_webview_window(LABEL) {
-                        match window_hwnd(&win) {
-                            Ok(raw) => {
-                                if !dock::show(raw, placement) {
-                                    tracing::warn!("dock live drag placement failed");
-                                }
-                            }
-                            Err(error) => {
-                                tracing::warn!(%error, "dock hwnd unavailable during drag");
-                            }
-                        }
-                    }
-                }) {
-                    tracing::warn!(%error, "dock UI thread unavailable during drag");
-                }
+            if pressed && latest.is_none_or(|prev| prev.placement != preview.placement) {
+                dispatch_drag(&app, preview.placement);
             }
+            latest = Some(preview);
+        }
+        if !pressed {
+            break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(DRAG_POLL_INTERVAL_MS)).await;
     }
-
-    let next_edge = if latest_left {
-        EdgeDockEdge::Left
-    } else {
-        EdgeDockEdge::Right
+    drop(tracking_guard);
+    let Some(final_preview) = latest else {
+        return Ok(false);
     };
-    if moved {
-        emit_drag_state(&app, false, next_edge);
-        if next_edge != initial_settings.edge_dock_edge || latest_pct != initial_pct {
-            settings::update(&app, &state, |prev| AppSettings {
-                edge_dock_edge: next_edge,
-                edge_dock_vertical_pct: latest_pct,
-                ..prev.clone()
-            })
-            .await?;
-        } else {
-            refresh(&app);
-        }
+    let next_edge = drag_edge(final_preview.snap_left);
+    let pct = final_preview.vertical_pct;
+    if let Some(snap) = dock::drag_snap(&all_screens, final_preview.snap_left, pct, minimal) {
+        dispatch_drag(&app, snap);
     }
-    Ok(moved)
+    let prefs = current(&app);
+    if next_edge != prefs.edge_dock_edge || pct != prefs.edge_dock_vertical_pct {
+        if let Err(error) = settings::update(&app, &state, |prev| AppSettings {
+            edge_dock_edge: next_edge,
+            edge_dock_vertical_pct: pct,
+            ..prev.clone()
+        })
+        .await
+        {
+            refresh(&app);
+            emit_drag_state(&app, false, current(&app).edge_dock_edge);
+            return Err(error);
+        }
+    } else {
+        refresh(&app);
+    }
+    // 等 settings_changed 送出后才撤销预览，避免短暂恢复到旧方向。
+    emit_drag_state(&app, false, next_edge);
+    Ok(true)
+}
+
+fn dispatch_drag(app: &AppHandle, placement: dock::Placement) {
+    let handle = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || {
+        if let Err(error) = show_drag(&handle, placement) {
+            tracing::warn!(%error,"dock drag layout failed");
+        }
+    }) {
+        tracing::warn!(%error,"dock UI thread unavailable during drag");
+    }
 }
 
 #[tauri::command]
@@ -610,6 +642,32 @@ fn show_hint(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_dock_stays_hidden_during_drag() {
+        let mut prefs = AppSettings {
+            edge_dock_enabled: true,
+            edge_dock_hide_fullscreen: true,
+            ..AppSettings::default()
+        };
+        assert!(visible(&prefs, false, false));
+        assert!(!visible(&prefs, true, false));
+        assert!(!visible(&prefs, false, true));
+        prefs.edge_dock_hide_fullscreen = false;
+        assert!(visible(&prefs, false, true));
+        prefs.edge_dock_enabled = false;
+        assert!(!visible(&prefs, false, false));
+    }
+
+    #[test]
+    fn passive_layout_skips_reposition_while_drag_tracking() {
+        assert!(should_skip_layout_during_drag(None, true));
+        assert!(!should_skip_layout_during_drag(None, false));
+        assert!(!should_skip_layout_during_drag(
+            Some(DockMode::Collapsed),
+            true
+        ));
+    }
 
     #[test]
     fn dock_permissions() {
