@@ -573,6 +573,26 @@ impl Store {
             .await
     }
 
+    /// 按 Blob 哈希查询引用该附件且未删除的剪贴记录 ID，用于在附件落盘后定向通知前端刷新。
+    pub async fn clip_ids_by_blob_hash(
+        &self,
+        hash: ContentHash,
+    ) -> Result<Vec<ClipId>, StoreError> {
+        let pool = Arc::clone(&self.inner.read_pool);
+        spawn_read(move || pool.with_conn(|conn| sync::query_clip_ids_by_blob_hash(conn, hash)))
+            .await
+    }
+
+    /// 查询单条剪贴记录尚未落盘（`present = 0` 或磁盘文件缺失）的 Blob 哈希列表。
+    pub async fn missing_blobs_for_clip(&self, id: ClipId) -> Result<Vec<ContentHash>, StoreError> {
+        let pool = Arc::clone(&self.inner.read_pool);
+        let blobs_dir = self.inner.blobs_dir.clone();
+        spawn_read(move || {
+            pool.with_conn(|conn| sync::query_missing_blobs_for_clip(conn, &blobs_dir, id))
+        })
+        .await
+    }
+
     /// 追加一条本机产生的同步 Op 并分配单调递增的 `seq`。
     pub async fn append_local_op(
         &self,
@@ -1512,7 +1532,7 @@ fn row_to_summary(row: &Row<'_>) -> rusqlite::Result<ClipSummary> {
     })
 }
 
-fn parse_clip_id(raw: &[u8]) -> Result<ClipId, StoreError> {
+pub(crate) fn parse_clip_id(raw: &[u8]) -> Result<ClipId, StoreError> {
     let arr = <[u8; 16]>::try_from(raw)
         .map_err(|_| StoreError::Corrupted("invalid ClipId byte length".to_owned()))?;
     Ok(ClipId::from_bytes(arr))

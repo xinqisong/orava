@@ -442,6 +442,12 @@ pub struct ClipsRemovedEvent {
     pub id: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipBlobArrivedEvent {
+    pub clip_ids: Vec<String>,
+}
+
 /// Low bit is the policy; higher bits invalidate queries across toggles, even
 /// when the preference returns to the same value while an old query is pending.
 pub(crate) struct SensitivePreviewPolicy(AtomicU64);

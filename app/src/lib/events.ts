@@ -16,6 +16,10 @@ export interface ClipsRemovedPayload {
   id: string
 }
 
+export interface ClipBlobArrivedPayload {
+  clipIds: string[]
+}
+
 function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 }
@@ -111,5 +115,14 @@ export function onPanelHidden(handler: () => void): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return Promise.resolve(noopUnlisten)
   return listen<null>('panel_hidden', () => {
     handler()
+  })
+}
+
+export function onClipBlobArrived(
+  handler: (payload: ClipBlobArrivedPayload) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return Promise.resolve(noopUnlisten)
+  return listen<ClipBlobArrivedPayload>('clip_blob_arrived', (ev) => {
+    handler(ev.payload)
   })
 }

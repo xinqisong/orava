@@ -583,3 +583,83 @@ async fn corrupted_endpoint_json_falls_back_to_empty_vec() {
     assert!(rec.last_direct_addrs.is_empty());
     assert!(rec.manual_direct_addrs.is_empty());
 }
+
+#[tokio::test]
+async fn clip_ids_by_blob_hash_and_missing_blobs_for_clip_track_presence_and_deletion() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let origin = DeviceId::from_bytes([7; 32]);
+    let clip_id = ClipId::new_v7(10_000);
+    let hlc = Hlc::new(10_000, 0).unwrap();
+    let payload = vec![0x42u8; 80 * 1024];
+    let blob_hash = ContentHash::compute(&payload);
+
+    let applied = store
+        .apply_remote_op(
+            origin,
+            1,
+            hlc,
+            b"clip_added".to_vec(),
+            RemoteOpMutation::ClipAdded {
+                id: clip_id,
+                content_hash: blob_hash,
+                origin_device: origin,
+                created_hlc: hlc,
+                kind: Kind::Image,
+                preview_text: String::new(),
+                source_app: None,
+                total_size: payload.len() as u64,
+                formats: vec![RemoteFormat::BlobRef {
+                    mime: "image/png".to_owned(),
+                    hash: blob_hash,
+                    size: payload.len() as u64,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        applied,
+        AppliedRemoteOp::ClipInserted {
+            ref missing_blobs,
+            ..
+        } if missing_blobs == &[blob_hash]
+    ));
+
+    // 落盘前：clip_ids_by_blob_hash 精确命中，missing_blobs_for_clip 返回缺失哈希
+    assert_eq!(
+        store.clip_ids_by_blob_hash(blob_hash).await.unwrap(),
+        vec![clip_id]
+    );
+    assert_eq!(
+        store.missing_blobs_for_clip(clip_id).await.unwrap(),
+        vec![blob_hash]
+    );
+
+    // 落盘后：missing_blobs_for_clip 清空，clip_ids_by_blob_hash 仍命中
+    store.put_blob(blob_hash, payload).await.unwrap();
+    assert!(
+        store
+            .missing_blobs_for_clip(clip_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store.clip_ids_by_blob_hash(blob_hash).await.unwrap(),
+        vec![clip_id]
+    );
+
+    // 墓碑删除后：clip_ids_by_blob_hash 不再返回已删除记录
+    store
+        .tombstone_delete(clip_id, Hlc::new(10_001, 0).unwrap(), origin)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .clip_ids_by_blob_hash(blob_hash)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

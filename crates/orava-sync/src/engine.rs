@@ -1,11 +1,11 @@
 //! 同步引擎核心（`SyncEngine`）：
 //! - 本地事件写入 `oplog` 并向在线会话实时推送
 //! - 远端 Op 验权（信任列表 / 已信任设备签名的成员 Op）、按 `(origin, seq)` 严格顺序应用 + 乱序缓冲
-//! - 握手交换版本向量 → 批量差量补发（≤256 条 / ≤1 MiB）→ 按需自动拉取 <5 MiB Blob → 实时 Push + 30s Ping 保活
+//! - 握手交换版本向量 → 批量差量补发（≤256 条 / ≤1 MiB）→ 按需自动拉取 ≤16 MiB Blob → 实时 Push + 30s Ping 保活
 //! - 连接退避状态机（1s → 2s → … → 5min；本地新 Op 或发现对端时立即唤醒重连）
 //! - 可选“通用剪贴板”模式（到达时间窗口内通知上层写回系统剪贴板，上层写回前登记 `EchoGuard` 防回环）
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -36,6 +36,10 @@ const BLOB_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 const LIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// 单设备独立退避阶梯（秒）：1s → 2s → 4s → 8s → 16s → 32s → 60s → 120s → 300s。
 const BACKOFF_SCHEDULE_SECS: &[u64] = &[1, 2, 4, 8, 16, 32, 60, 120, 300];
+/// 后台 Blob 拉取失败后的有界退避阶梯（秒）：5s → 15s → 45s → 120s（最多重试 4 轮）。
+const BLOB_RETRY_BACKOFF_SECS: &[u64] = &[5, 15, 45, 120];
+/// 通用剪贴板等待大对象 Blob 落盘的待写回队列上限（防内存无界增长）。
+const MAX_PENDING_UNIVERSAL: usize = 8;
 
 /// 同步引擎运行配置。
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -156,6 +160,10 @@ pub enum SyncEvent {
         clip_id: ClipId,
         field: MetaField,
         value: Vec<u8>,
+    },
+    /// 远端大对象附件完成落盘，供上层定向刷新受影响卡片的图片加载状态。
+    BlobArrived {
+        hash: ContentHash,
     },
     /// 通用剪贴板模式触发：调用方写回系统剪贴板前必须先用 `content_hash` 登记 `EchoGuard`！
     UniversalClipboardWrite {
@@ -562,6 +570,47 @@ struct BlobJobState {
     pending_rerun: bool,
     transport: Arc<dyn Transport>,
     generation: u64,
+    wake_tx: watch::Sender<u64>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct BlobFetchStats {
+    failed: usize,
+}
+
+struct PendingUniversalClip {
+    clip_id: ClipId,
+    content_hash: ContentHash,
+    created_hlc: Hlc,
+    missing_blobs: BTreeSet<ContentHash>,
+}
+
+struct InflightBlobGuard {
+    engine: SyncEngine,
+    hash: ContentHash,
+    tx: watch::Sender<Option<bool>>,
+    succeeded: bool,
+}
+
+impl InflightBlobGuard {
+    fn succeed(&mut self) {
+        self.succeeded = true;
+    }
+}
+
+impl Drop for InflightBlobGuard {
+    fn drop(&mut self) {
+        {
+            let mut inflight = self
+                .engine
+                .inner
+                .inflight_blob_fetches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inflight.remove(&self.hash);
+        }
+        let _ = self.tx.send(Some(self.succeeded));
+    }
 }
 
 struct BlobJobGuard {
@@ -605,6 +654,7 @@ struct EngineInner {
     clock: Arc<Mutex<HlcClock>>,
     config: Arc<RwLock<SyncConfig>>,
     keepalive_timings: RwLock<(Duration, Duration)>,
+    blob_retry_backoff: RwLock<Vec<Duration>>,
     sync_switch: watch::Sender<SyncSwitch>,
     out_of_order: Mutex<BTreeMap<DeviceId, BTreeMap<u64, OpEnvelope>>>,
     local_append_lock: tokio::sync::Mutex<()>,
@@ -616,6 +666,8 @@ struct EngineInner {
     supervisor_wake: watch::Sender<u64>,
     blob_jobs: Mutex<BTreeMap<DeviceId, BlobJobState>>,
     next_blob_job_id: AtomicU64,
+    inflight_blob_fetches: Mutex<HashMap<ContentHash, watch::Receiver<Option<bool>>>>,
+    pending_universal: Mutex<VecDeque<PendingUniversalClip>>,
 }
 
 impl SyncEngine {
@@ -646,6 +698,13 @@ impl SyncEngine {
                 clock,
                 config: Arc::new(RwLock::new(config)),
                 keepalive_timings: RwLock::new((KEEPALIVE_INTERVAL, PING_PONG_TIMEOUT)),
+                blob_retry_backoff: RwLock::new(
+                    BLOB_RETRY_BACKOFF_SECS
+                        .iter()
+                        .copied()
+                        .map(Duration::from_secs)
+                        .collect(),
+                ),
                 sync_switch,
                 out_of_order: Mutex::new(BTreeMap::new()),
                 local_append_lock: tokio::sync::Mutex::new(()),
@@ -657,6 +716,8 @@ impl SyncEngine {
                 supervisor_wake,
                 blob_jobs: Mutex::new(BTreeMap::new()),
                 next_blob_job_id: AtomicU64::new(1),
+                inflight_blob_fetches: Mutex::new(HashMap::new()),
+                pending_universal: Mutex::new(VecDeque::new()),
             }),
         }
     }
@@ -719,7 +780,15 @@ impl SyncEngine {
         update(&mut new_transport);
         let toggled = guard.enabled != config.enabled || prior_transport != new_transport;
         let enabled = config.enabled;
+        let universal_enabled = config.universal_clipboard;
         *guard = config;
+        if !enabled || !universal_enabled {
+            self.inner
+                .pending_universal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
         if toggled {
             // Block permit reads while advancing the epoch and clearing the old sessions.
             // Lock order is also switch then peer_status in PeerAttempt::update.
@@ -838,6 +907,25 @@ impl SyncEngine {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = (interval, timeout);
+    }
+
+    /// 覆盖后台 Blob 拉取退避阶梯（生产环境默认 5s→15s→45s→120s，仅用于确定性测试缩短等待窗口）。
+    #[doc(hidden)]
+    pub fn set_blob_retry_backoff(&self, schedule: Vec<Duration>) {
+        let mut guard = self
+            .inner
+            .blob_retry_backoff
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = schedule;
+    }
+
+    fn blob_retry_schedule(&self) -> Vec<Duration> {
+        self.inner
+            .blob_retry_backoff
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// 检查某对端是否已记录指定类型的诊断事件（供确定性测试断言）。
@@ -1372,7 +1460,7 @@ impl SyncEngine {
         peer: DeviceId,
         permit: SyncPermit,
     ) {
-        let Some(Some(job_id)) = permit.if_current(|| {
+        let Some(Some((job_id, mut wake_rx))) = permit.if_current(|| {
             let mut jobs = self
                 .inner
                 .blob_jobs
@@ -1383,9 +1471,11 @@ impl SyncEngine {
             {
                 job.pending_rerun = true;
                 job.transport = Arc::clone(&transport);
+                job.wake_tx.send_modify(|n| *n = n.wrapping_add(1));
                 return None;
             }
             let job_id = self.inner.next_blob_job_id.fetch_add(1, Ordering::Relaxed);
+            let (wake_tx, wake_rx) = watch::channel(0u64);
             jobs.insert(
                 peer,
                 BlobJobState {
@@ -1393,9 +1483,10 @@ impl SyncEngine {
                     pending_rerun: false,
                     transport: Arc::clone(&transport),
                     generation: permit.generation,
+                    wake_tx,
                 },
             );
-            Some(job_id)
+            Some((job_id, wake_rx))
         }) else {
             return;
         };
@@ -1408,16 +1499,88 @@ impl SyncEngine {
                 job_id,
             };
             let mut cur_transport = transport;
+            let mut retry_idx = 0usize;
 
             loop {
-                if permit
+                let stats = match permit
                     .run(engine.fetch_missing_blobs_from(&cur_transport, peer))
                     .await
-                    .is_err()
                 {
-                    break;
+                    Ok(Ok(stats)) => stats,
+                    _ => break,
+                };
+
+                // 若拉取过程中收到了新 Push 或重连请求，立刻以最新 transport 重置退避并开拉
+                let pending = {
+                    let mut jobs = engine
+                        .inner
+                        .blob_jobs
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(job) = jobs.get_mut(&peer)
+                        && job.job_id == job_id
+                        && job.pending_rerun
+                    {
+                        job.pending_rerun = false;
+                        Some(Arc::clone(&job.transport))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(next_transport) = pending {
+                    cur_transport = next_transport;
+                    retry_idx = 0;
+                    continue;
                 }
 
+                // 若本轮存在可重试的拉取失败项，按有界退避阶梯重试，避免跨网抖动导致永久 present = 0
+                let schedule = engine.blob_retry_schedule();
+                if stats.failed > 0 && retry_idx < schedule.len() {
+                    if !engine.peer_allows_recv(peer).await.unwrap_or(false) {
+                        break;
+                    }
+                    let delay = schedule[retry_idx];
+                    retry_idx += 1;
+                    let _ = wake_rx.borrow_and_update();
+                    tokio::select! {
+                        biased;
+                        _ = permit.cancelled() => break,
+                        res = wake_rx.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
+                            let next = {
+                                let mut jobs = engine
+                                    .inner
+                                    .blob_jobs
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if let Some(job) = jobs.get_mut(&peer)
+                                    && job.job_id == job_id
+                                    && job.pending_rerun
+                                {
+                                    job.pending_rerun = false;
+                                    Some(Arc::clone(&job.transport))
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(next_transport) = next {
+                                cur_transport = next_transport;
+                            }
+                            retry_idx = 0;
+                            continue;
+                        }
+                        _ = tokio::time::sleep(delay) => {
+                            if !engine.peer_allows_recv(peer).await.unwrap_or(false) {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                // 没有失败项或已达最大重试轮数：退出前再检查一次锁内是否有新到达的 rerun 请求
                 let next = {
                     let mut jobs = engine
                         .inner
@@ -1439,8 +1602,155 @@ impl SyncEngine {
                 };
                 let Some(next) = next else { break };
                 cur_transport = next;
+                retry_idx = 0;
             }
         });
+    }
+
+    /// 按需向当前在线且允许接收的对端补拉指定剪贴记录缺失的 Blob（含同 hash 并发合并去重）。
+    /// 返回 `Ok(true)` 表示全部缺失 Blob 已补齐（或原本就不缺）；`Ok(false)` 表示对端不可达或超时仍有缺失。
+    pub async fn fetch_clip_missing_blobs(
+        &self,
+        transport: Arc<dyn Transport>,
+        clip_id: ClipId,
+        timeout: Duration,
+    ) -> Result<bool, SyncError> {
+        let missing = self.inner.store.missing_blobs_for_clip(clip_id).await?;
+        if missing.is_empty() {
+            return Ok(true);
+        }
+        let Ok(permit) = self.sync_permit() else {
+            return Ok(false);
+        };
+        let local_id = self.local_id();
+        let peers: Vec<DeviceId> = self
+            .inner
+            .store
+            .list_devices()
+            .await?
+            .into_iter()
+            .filter(|dev| {
+                dev.device_id != local_id
+                    && dev.trusted
+                    && dev.sync_mode.allows_recv()
+                    && self.is_peer_live(dev.device_id)
+            })
+            .map(|dev| dev.device_id)
+            .collect();
+        if peers.is_empty() {
+            return Ok(false);
+        }
+
+        let _ = permit
+            .run(tokio::time::timeout(timeout, async {
+                for hash in missing {
+                    let _ = self
+                        .fetch_single_blob_coalesced(&transport, &peers, hash)
+                        .await;
+                }
+            }))
+            .await;
+
+        Ok(self
+            .inner
+            .store
+            .missing_blobs_for_clip(clip_id)
+            .await?
+            .is_empty())
+    }
+
+    async fn fetch_single_blob_coalesced(
+        &self,
+        transport: &Arc<dyn Transport>,
+        peers: &[DeviceId],
+        hash: ContentHash,
+    ) -> bool {
+        if self
+            .inner
+            .store
+            .read_blob(hash)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return true;
+        }
+
+        enum Role {
+            Leader(InflightBlobGuard),
+            Follower(watch::Receiver<Option<bool>>),
+        }
+
+        let role = {
+            let mut inflight = self
+                .inner
+                .inflight_blob_fetches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = inflight.get(&hash) {
+                Role::Follower(existing.clone())
+            } else {
+                let (tx, rx) = watch::channel(None);
+                inflight.insert(hash, rx);
+                Role::Leader(InflightBlobGuard {
+                    engine: self.clone(),
+                    hash,
+                    tx,
+                    succeeded: false,
+                })
+            }
+        };
+
+        match role {
+            Role::Follower(mut rx) => rx
+                .wait_for(|done| done.is_some())
+                .await
+                .ok()
+                .and_then(|v| *v)
+                .unwrap_or(false),
+            Role::Leader(mut guard) => {
+                // 拿到 leader 身份后再快速复查一次磁盘，避免刚好与后台落盘擦肩
+                if self
+                    .inner
+                    .store
+                    .read_blob(hash)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    guard.succeed();
+                    return true;
+                }
+                for &peer in peers {
+                    if !self.peer_allows_recv(peer).await.unwrap_or(false) {
+                        continue;
+                    }
+                    let Ok(bytes) = transport.fetch_blob(peer, hash).await else {
+                        self.log_peer_diagnostic(peer, "attachment_failed");
+                        continue;
+                    };
+                    if !self.peer_allows_recv(peer).await.unwrap_or(false) {
+                        continue;
+                    }
+                    if self.store_fetched_blob(hash, bytes).await.is_ok() {
+                        self.log_peer_diagnostic(peer, "attachment_applied");
+                        guard.succeed();
+                        return true;
+                    }
+                    self.log_peer_diagnostic(peer, "attachment_failed");
+                }
+                false
+            }
+        }
+    }
+
+    async fn store_fetched_blob(&self, hash: ContentHash, bytes: Vec<u8>) -> Result<(), SyncError> {
+        self.inner.store.put_blob(hash, bytes).await?;
+        let _ = self.inner.event_tx.send(SyncEvent::BlobArrived { hash });
+        self.on_blob_arrived_for_universal(hash).await;
+        Ok(())
     }
 
     /// 处理一条已建立的同步会话：握手 → 差量追赶 → 自动拉取 Blob → 实时 `Push` + `Ping`/`Pong`。
@@ -2117,9 +2427,10 @@ impl SyncEngine {
         &self,
         transport: &Arc<dyn Transport>,
         peer: DeviceId,
-    ) -> Result<(), SyncError> {
+    ) -> Result<BlobFetchStats, SyncError> {
         const PAGE_SIZE: usize = 32;
         let mut cursor = None;
+        let mut stats = BlobFetchStats::default();
         loop {
             let page = self
                 .inner
@@ -2130,34 +2441,36 @@ impl SyncEngine {
             for (hash, size) in page {
                 // 以扫描过的哈希推进。失败和超限项本轮只检查一次，避免首批占满队列。
                 if cursor.is_some_and(|previous| hash <= previous) {
-                    return Ok(());
+                    return Ok(stats);
                 }
                 cursor = Some(hash);
                 if size > AUTO_FETCH_BLOB_MAX_BYTES {
                     continue;
                 }
                 if !self.peer_allows_recv(peer).await? {
-                    return Ok(());
+                    return Ok(stats);
                 }
                 // 每个附件单独计时，慢页不会耗尽后续页的时间。
                 let Ok(Ok(bytes)) =
                     tokio::time::timeout(BLOB_FETCH_TIMEOUT, transport.fetch_blob(peer, hash))
                         .await
                 else {
+                    stats.failed += 1;
                     self.log_peer_diagnostic(peer, "attachment_failed");
                     continue;
                 };
                 if !self.peer_allows_recv(peer).await? {
-                    return Ok(());
+                    return Ok(stats);
                 }
-                if self.inner.store.put_blob(hash, bytes).await.is_err() {
+                if self.store_fetched_blob(hash, bytes).await.is_err() {
+                    stats.failed += 1;
                     self.log_peer_diagnostic(peer, "attachment_failed");
                 } else {
                     self.log_peer_diagnostic(peer, "attachment_applied");
                 }
             }
             if !full {
-                return Ok(());
+                return Ok(stats);
             }
         }
     }
@@ -2233,6 +2546,7 @@ impl SyncEngine {
     async fn apply_in_order(&self, env: OpEnvelope, now_ms: u64) -> Result<(), SyncError> {
         let raw_bytes = env.encode()?;
         let mut universal_payload: Option<(ContentHash, Vec<Format>, Hlc)> = None;
+        let mut universal_blob_meta: Option<(ContentHash, Hlc)> = None;
 
         let mutation = match &env.op {
             Op::ClipAdded {
@@ -2248,6 +2562,7 @@ impl SyncEngine {
             } => {
                 let mut remote_formats = Vec::with_capacity(formats.len());
                 let mut inline_formats = Vec::new();
+                let mut has_blob = false;
                 for f in formats {
                     match f {
                         FormatManifest::Inline { mime, bytes } => {
@@ -2258,6 +2573,7 @@ impl SyncEngine {
                             });
                         }
                         FormatManifest::Blob { mime, hash, size } => {
+                            has_blob = true;
                             remote_formats.push(RemoteFormat::BlobRef {
                                 mime: mime.clone(),
                                 hash: *hash,
@@ -2266,7 +2582,9 @@ impl SyncEngine {
                         }
                     }
                 }
-                if !inline_formats.is_empty() {
+                if has_blob {
+                    universal_blob_meta = Some((*content_hash, *created_hlc));
+                } else if !inline_formats.is_empty() {
                     universal_payload = Some((*content_hash, inline_formats, *created_hlc));
                 }
                 RemoteOpMutation::ClipAdded {
@@ -2330,12 +2648,39 @@ impl SyncEngine {
 
         match applied {
             AppliedRemoteOp::AlreadyApplied => {}
-            AppliedRemoteOp::ClipInserted { summary, .. } => {
+            AppliedRemoteOp::ClipInserted {
+                summary,
+                missing_blobs,
+            } => {
+                let clip_id = summary.id;
                 let _ = self.inner.event_tx.send(SyncEvent::RemoteClipArrived {
                     summary,
                     merged: false,
                 });
-                self.maybe_emit_universal_clipboard(universal_payload, now_ms);
+                if !missing_blobs.is_empty() {
+                    if let Some((content_hash, created_hlc)) = universal_blob_meta {
+                        self.register_pending_universal(
+                            clip_id,
+                            content_hash,
+                            created_hlc,
+                            missing_blobs,
+                            now_ms,
+                        );
+                    }
+                } else if let Some((content_hash, created_hlc)) = universal_blob_meta {
+                    // Blob 已在本地磁盘就绪时直接读取完整格式并尝试触发通用剪贴板写回
+                    if self.config().universal_clipboard
+                        && let Ok(detail) = self.inner.store.get(clip_id).await
+                        && !detail.formats.is_empty()
+                    {
+                        self.maybe_emit_universal_clipboard(
+                            Some((content_hash, detail.formats, created_hlc)),
+                            now_ms,
+                        );
+                    }
+                } else {
+                    self.maybe_emit_universal_clipboard(universal_payload, now_ms);
+                }
             }
             AppliedRemoteOp::ClipMerged { summary } => {
                 let _ = self.inner.event_tx.send(SyncEvent::RemoteClipArrived {
@@ -2389,6 +2734,114 @@ impl SyncEngine {
                     formats,
                     permit,
                 });
+        }
+    }
+
+    fn register_pending_universal(
+        &self,
+        clip_id: ClipId,
+        content_hash: ContentHash,
+        created_hlc: Hlc,
+        missing_blobs: Vec<ContentHash>,
+        now_ms: u64,
+    ) {
+        if self.sync_permit().is_err() {
+            return;
+        }
+        let cfg = self.config();
+        if !cfg.universal_clipboard {
+            return;
+        }
+        let age_ms = now_ms.saturating_sub(created_hlc.physical_ms());
+        if age_ms > cfg.universal_clipboard_window_ms {
+            return;
+        }
+        let missing_set: BTreeSet<ContentHash> = missing_blobs.into_iter().collect();
+        if missing_set.is_empty() {
+            return;
+        }
+        let mut queue = self
+            .inner
+            .pending_universal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.retain(|item| {
+            item.clip_id != clip_id
+                && now_ms.saturating_sub(item.created_hlc.physical_ms())
+                    <= cfg.universal_clipboard_window_ms
+        });
+        while queue.len() >= MAX_PENDING_UNIVERSAL {
+            queue.pop_front();
+        }
+        queue.push_back(PendingUniversalClip {
+            clip_id,
+            content_hash,
+            created_hlc,
+            missing_blobs: missing_set,
+        });
+    }
+
+    async fn on_blob_arrived_for_universal(&self, hash: ContentHash) {
+        let cfg = self.config();
+        let now_ms = current_unix_ms();
+        let ready: Vec<PendingUniversalClip> = {
+            let mut queue = self
+                .inner
+                .pending_universal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !cfg.universal_clipboard {
+                queue.clear();
+                return;
+            }
+            let mut completed = Vec::new();
+            let mut remaining = VecDeque::with_capacity(queue.len());
+            while let Some(mut item) = queue.pop_front() {
+                if now_ms.saturating_sub(item.created_hlc.physical_ms())
+                    > cfg.universal_clipboard_window_ms
+                {
+                    continue;
+                }
+                item.missing_blobs.remove(&hash);
+                if item.missing_blobs.is_empty() {
+                    completed.push(item);
+                } else {
+                    remaining.push_back(item);
+                }
+            }
+            *queue = remaining;
+            completed
+        };
+
+        if ready.is_empty() {
+            return;
+        }
+        let Ok(permit) = self.sync_permit() else {
+            return;
+        };
+        for item in ready {
+            let latest_cfg = self.config();
+            if !latest_cfg.universal_clipboard {
+                break;
+            }
+            let latest_now = current_unix_ms();
+            if latest_now.saturating_sub(item.created_hlc.physical_ms())
+                > latest_cfg.universal_clipboard_window_ms
+            {
+                continue;
+            }
+            if let Ok(detail) = self.inner.store.get(item.clip_id).await
+                && !detail.formats.is_empty()
+            {
+                let _ = self
+                    .inner
+                    .event_tx
+                    .send(SyncEvent::UniversalClipboardWrite {
+                        content_hash: item.content_hash,
+                        formats: detail.formats,
+                        permit: permit.clone(),
+                    });
+            }
         }
     }
 
