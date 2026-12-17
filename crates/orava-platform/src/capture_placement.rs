@@ -76,9 +76,9 @@ impl From<RECT> for Bounds {
     }
 }
 
-struct DpiScope(DPI_AWARENESS_CONTEXT);
+pub(crate) struct DpiScope(DPI_AWARENESS_CONTEXT);
 impl DpiScope {
-    fn physical() -> Result<Self, ScreenshotError> {
+    pub(crate) fn physical() -> Result<Self, ScreenshotError> {
         // SAFETY: the DPI context change is thread-local; Drop restores the previous value.
         let old =
             unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };

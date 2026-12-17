@@ -25,10 +25,7 @@ struct CapturePlacement;
 use serde::Serialize;
 use specta::Type;
 use tauri::ipc::{InvokeBody, Request};
-use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder,
-};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 use crate::error::IpcError;
 #[cfg(any(windows, test))]
@@ -58,7 +55,6 @@ struct Frames {
     pins: HashMap<String, Frame>,
 }
 
-#[derive(Clone)]
 struct Frame {
     id: String,
     rect: ScreenRect,
@@ -67,7 +63,7 @@ struct Frame {
     expires: Option<Instant>,
     ready: bool,
     finishing: bool,
-    overlay_prepared: bool,
+    prepared: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 #[derive(Debug, Serialize, Type)]
@@ -179,6 +175,29 @@ impl ScreenshotState {
 }
 
 impl Frames {
+    fn matching_mut(&mut self, label: &str, id: &str, pin: bool) -> Result<&mut Frame, IpcError> {
+        let (frame, is_pin) = self.selected(label).ok_or_else(not_ready)?;
+        if frame.id != id || is_pin != pin || frame.ready {
+            return Err(not_ready());
+        }
+        if pin {
+            self.pins.get_mut(label)
+        } else {
+            self.editor.as_mut()
+        }
+        .ok_or_else(not_ready)
+    }
+
+    fn claim_ready(
+        &mut self,
+        label: &str,
+        id: &str,
+        pin: bool,
+    ) -> Result<(ScreenRect, tokio::sync::oneshot::Receiver<()>), IpcError> {
+        let frame = self.matching_mut(label, id, pin)?;
+        Ok((frame.rect, frame.prepared.take().ok_or_else(not_ready)?))
+    }
+
     fn selected(&self, label: &str) -> Option<(&Frame, bool)> {
         if let Some(pin) = self.pins.get(label) {
             return Some((pin, true));
@@ -358,6 +377,7 @@ async fn begin(app: &AppHandle, target: Option<WindowTarget>) -> Result<(), IpcE
     .map_err(|_| failed())?
     .map_err(|_| failed())?
     .map_err(|_| failed())?;
+    let (prepared, pending) = tokio::sync::oneshot::channel();
     let (label, rect) = {
         let mut frames = state.frames();
         let rect = frame.rect;
@@ -371,7 +391,7 @@ async fn begin(app: &AppHandle, target: Option<WindowTarget>) -> Result<(), IpcE
             expires: Some(Instant::now() + DRAFT_TTL),
             ready: false,
             finishing: false,
-            overlay_prepared: false,
+            prepared: Some(pending),
         });
         (label, rect)
     };
@@ -379,7 +399,7 @@ async fn begin(app: &AppHandle, target: Option<WindowTarget>) -> Result<(), IpcE
         close(app, &label, false);
         return Err(err);
     }
-    arm_expiration(app, label, false);
+    let _ = prepared.send(());
     Ok(())
 }
 
@@ -396,7 +416,16 @@ where
     let (reply, wait) = tokio::sync::oneshot::channel();
     if window
         .run_on_main_thread(move || {
-            let _ = reply.send(task(target));
+            // A queued task can outlive its caller on a busy UI thread.
+            if !reply.is_closed()
+                && target
+                    .state::<ScreenshotState>()
+                    .frames()
+                    .selected(target.label())
+                    .is_some()
+            {
+                let _ = reply.send(task(target));
+            }
         })
         .is_err()
     {
@@ -421,11 +450,6 @@ async fn prepare_overlay(window: &WebviewWindow, rect: ScreenRect) -> bool {
     })
     .await
     .unwrap_or(false)
-}
-
-#[cfg(not(target_os = "windows"))]
-async fn prepare_overlay(_: &WebviewWindow, _: ScreenRect) -> bool {
-    false
 }
 
 #[cfg(target_os = "windows")]
@@ -487,36 +511,27 @@ async fn build_window(
         .focused(false)
         .build()
         .map_err(|_| issue("screenshot_window_failed"))?;
+    arm_expiration(app, label.to_owned(), pin);
     if pin {
         disable_transitions(&window).await;
-        if let Err(error) = pin::initialize(&window, rect) {
-            let _ = window.destroy();
-            return Err(error);
-        }
-        return Ok(());
+        return pin::initialize(&window, rect);
     }
-    if prepare_overlay(&window, rect).await {
-        let state = app.state::<ScreenshotState>();
-        if let Some(frame) = state
-            .frames()
-            .editor
-            .as_mut()
-            .filter(|f| label.strip_prefix("screenshot_") == Some(f.id.as_str()))
-        {
-            frame.overlay_prepared = true;
-        }
-        return Ok(());
+    // A partially layered HWND must never fall back to ordinary show().
+    if !prepare_overlay(&window, rect).await {
+        return Err(issue("screenshot_window_failed"));
     }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+async fn prepare_overlay(window: &WebviewWindow, rect: ScreenRect) -> bool {
+    use tauri::{PhysicalPosition, PhysicalSize};
     let sized = window
         .set_position(PhysicalPosition::new(rect.x, rect.y))
         .and_then(|_| window.set_size(PhysicalSize::new(rect.width, rect.height)))
         // Moving across DPI domains can cause Windows to adjust the first position.
         .and_then(|_| window.set_position(PhysicalPosition::new(rect.x, rect.y)));
-    if sized.is_err() {
-        let _ = window.destroy();
-        return Err(issue("screenshot_window_failed"));
-    }
-    Ok(())
+    sized.is_ok()
 }
 
 fn arm_expiration(app: &AppHandle, label: String, pin: bool) {
@@ -555,34 +570,30 @@ fn close(app: &AppHandle, label: &str, pin: bool) {
             frames.editor = None;
         }
     }
-    if let Some(window) = app.get_webview_window(label) {
-        let _ = window.destroy();
+    if let Some(window) = app.get_webview_window(label)
+        && window.destroy().is_err()
+    {
+        tracing::warn!("screenshot window destruction failed; retrying");
+        if window.hide().is_err() && window.set_ignore_cursor_events(true).is_err() {
+            tracing::warn!("failed to hide screenshot window or disable hit testing");
+        }
+        if window.destroy().is_err() {
+            tracing::warn!("screenshot window destruction retry failed");
+        }
     }
 }
 
 async fn ready(window: &WebviewWindow, id: &str, pin: bool) -> Result<(), IpcError> {
     let state = window.state::<ScreenshotState>();
-    let (rect, overlay_prepared) = {
-        let mut frames = state.frames();
-        let (frame, is_pin) = frames.selected(window.label()).ok_or_else(not_ready)?;
-        if frame.id != id || is_pin != pin || frame.ready {
-            return Err(not_ready());
-        }
-        let frame = if pin {
-            frames.pins.get_mut(window.label())
-        } else {
-            frames.editor.as_mut()
-        }
-        .ok_or_else(not_ready)?;
-        frame.ready = true;
-        (frame.rect, frame.overlay_prepared)
-    };
-    let shown = if !pin && overlay_prepared {
-        if reveal_overlay(window, rect).await {
-            window.set_focus().is_ok()
-        } else {
-            window.show().and_then(|_| window.set_focus()).is_ok()
-        }
+    // The first IPC can arrive while build_window is still preparing the HWND.
+    // Taking the receiver reserves exactly one reveal without disabling READY_TTL.
+    let (rect, pending) = state.frames().claim_ready(window.label(), id, pin)?;
+    pending.await.map_err(|_| not_ready())?;
+    if state.frames().selected(window.label()).is_none() {
+        return Err(not_ready());
+    }
+    let shown = if cfg!(windows) && !pin {
+        reveal_overlay(window, rect).await && window.set_focus().is_ok()
     } else {
         window.show().and_then(|_| window.set_focus()).is_ok()
     };
@@ -590,6 +601,8 @@ async fn ready(window: &WebviewWindow, id: &str, pin: bool) -> Result<(), IpcErr
         close(window.app_handle(), window.label(), pin);
         return Err(issue("screenshot_window_failed"));
     }
+    let mut frames = state.frames();
+    frames.matching_mut(window.label(), id, pin)?.ready = true;
     Ok(())
 }
 
@@ -930,6 +943,7 @@ async fn pin_image(
 ) -> Result<(), IpcError> {
     let state = app.state::<ScreenshotState>();
     let label = label_for(&id, true);
+    let (prepared, pending) = tokio::sync::oneshot::channel();
     state.frames().pins.insert(
         label.clone(),
         Frame {
@@ -940,14 +954,14 @@ async fn pin_image(
             expires: None,
             ready: false,
             finishing: false,
-            overlay_prepared: false,
+            prepared: Some(pending),
         },
     );
     if let Err(error) = build_window(app, &label, rect, true).await {
         close(app, &label, true);
         return Err(error);
     }
-    arm_expiration(app, label, true);
+    let _ = prepared.send(());
     Ok(())
 }
 
@@ -969,7 +983,7 @@ mod tests {
             expires,
             ready: true,
             finishing: false,
-            overlay_prepared: false,
+            prepared: None,
         }
     }
 
@@ -1021,6 +1035,30 @@ mod tests {
             broker.read_image("screenshot_pin_p", "p").as_deref(),
             Some(b"fake-pin".as_slice())
         );
+    }
+
+    #[test]
+    fn early_ready_claim_is_exclusive_and_cancellation_revokes_reveal() {
+        let broker = ScreenshotState::default();
+        let (send, pending) = tokio::sync::oneshot::channel();
+        let mut frame = fixture("a", Some(Instant::now() + DRAFT_TTL), b"draft");
+        frame.ready = false;
+        frame.prepared = Some(pending);
+        let mut frames = broker.frames();
+        frames.editor = Some(frame);
+        let label = "screenshot_a";
+        assert!(frames.claim_ready(label, "wrong", false).is_err());
+        let Ok((_, mut pending)) = frames.claim_ready(label, "a", false) else {
+            panic!("expected claim")
+        };
+        assert!(frames.claim_ready(label, "a", false).is_err());
+        assert!(frames.selected(label).is_some_and(|(f, _)| !f.ready));
+        assert!(pending.try_recv().is_err());
+        drop(frames);
+        broker.on_destroy(label);
+        assert!(send.send(()).is_ok());
+        assert!(pending.try_recv().is_ok());
+        assert!(broker.frames().matching_mut(label, "a", false).is_err());
     }
 
     #[test]

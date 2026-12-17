@@ -1,17 +1,20 @@
-//! Atomic physical geometry and transition-free overlay helpers for Orava's Windows windows.
+//! Atomic physical geometry and transition-free overlay helpers for Orava's Windows panels.
 #![allow(unsafe_code)]
 
-use windows::Win32::Foundation::{COLORREF, ERROR_SUCCESS, GetLastError, HWND, SetLastError};
+use windows::Win32::Foundation::{
+    COLORREF, E_INVALIDARG, ERROR_SUCCESS, GetLastError, HWND, RECT, SetLastError,
+};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
     DwmSetWindowAttribute,
 };
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_TOPMOST, LWA_ALPHA,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, WINDOW_LONG_PTR_INDEX, WS_BORDER,
-    WS_CAPTION, WS_DLGFRAME, WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
+    GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    HWND_TOPMOST, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+    WINDOW_LONG_PTR_INDEX, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    WS_POPUP, WS_THICKFRAME,
 };
 
 fn owned_on_current_thread(owner: isize) -> Option<HWND> {
@@ -86,20 +89,16 @@ pub fn prepare_screenshot_overlay(owner: isize, x: i32, y: i32, width: i32, heig
         return false;
     };
 
-    let disable_transitions: i32 = 1;
-    // SAFETY: hwnd 已校验归属当前进程当前线程，传入栈上 4 字节 BOOL 禁用 DWM 过渡动画。
-    let _ = unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_TRANSITIONS_FORCEDISABLED,
-            (&raw const disable_transitions).cast(),
-            std::mem::size_of::<i32>() as u32,
-        )
+    let Ok(_dpi) = crate::capture_placement::DpiScope::physical() else {
+        return false;
     };
+    if !disable_window_transitions(owner) {
+        return false;
+    }
 
     let corner = DWMWCP_DONOTROUND;
     // SAFETY: hwnd 已校验归属当前进程当前线程；旧版 Windows 不支持圆角属性时忽略错误。
-    let _ = unsafe {
+    let corners = unsafe {
         DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -107,6 +106,10 @@ pub fn prepare_screenshot_overlay(owner: isize, x: i32, y: i32, width: i32, heig
             std::mem::size_of_val(&corner) as u32,
         )
     };
+    // DWM on Windows 10 does not recognize the corner attribute.
+    if corners.is_err_and(|error| error.code() != E_INVALIDARG) {
+        return false;
+    }
 
     // SAFETY: hwnd 已校验归属当前进程当前线程，读取窗口基础样式。
     let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
@@ -152,6 +155,9 @@ pub fn reveal_screenshot_overlay(owner: isize, x: i32, y: i32, width: i32, heigh
         return false;
     };
 
+    let Ok(_dpi) = crate::capture_placement::DpiScope::physical() else {
+        return false;
+    };
     // SAFETY: hwnd 已校验归属当前进程当前线程，读取扩展样式以移除鼠标穿透并保留分层属性。
     let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
     let new_ex_style = (ex_style & !(WS_EX_TRANSPARENT.0 as isize)) | (WS_EX_LAYERED.0 as isize);
@@ -168,10 +174,30 @@ pub fn reveal_screenshot_overlay(owner: isize, x: i32, y: i32, width: i32, heigh
             y,
             width,
             height,
-            SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            SWP_NOACTIVATE | SWP_FRAMECHANGED,
         )
     }
     .is_err()
+    {
+        return false;
+    }
+
+    // WM_DPICHANGED may have adjusted the bounds during SetWindowPos.
+    // Never expose a displaced capture or a click-through editor.
+    let mut actual = RECT::default();
+    // SAFETY: read back the owned HWND in the same physical DPI scope.
+    let (bounds, style) = unsafe {
+        (
+            GetWindowRect(hwnd, &mut actual),
+            GetWindowLongPtrW(hwnd, GWL_EXSTYLE),
+        )
+    };
+    if bounds.is_err()
+        || actual.left != x
+        || actual.top != y
+        || actual.right.checked_sub(x) != Some(width)
+        || actual.bottom.checked_sub(y) != Some(height)
+        || style & (WS_EX_TRANSPARENT | WS_EX_LAYERED).0 as isize != WS_EX_LAYERED.0 as isize
     {
         return false;
     }
@@ -183,9 +209,9 @@ pub fn reveal_screenshot_overlay(owner: isize, x: i32, y: i32, width: i32, heigh
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GetWindowRect, IsWindowVisible, WS_EX_NOACTIVATE, WS_POPUP,
+        CreateWindowExW, DestroyWindow, GetLayeredWindowAttributes, IsWindowVisible,
+        WS_EX_NOACTIVATE, WS_POPUP,
     };
     use windows::core::w;
 
@@ -232,6 +258,8 @@ mod tests {
     #[test]
     fn prepare_and_reveal_screenshot_overlay_aligns_geometry_and_clears_transparent()
     -> windows::core::Result<()> {
+        let _dpi = crate::capture_placement::DpiScope::physical()
+            .map_err(|_| windows::core::Error::from_thread())?;
         // SAFETY: 在当前测试线程创建一个私有的 STATIC 顶层窗口用于校验样式与矩形，不触碰应用窗口。
         let hwnd = unsafe {
             CreateWindowExW(
@@ -250,8 +278,9 @@ mod tests {
             )
         }?;
         let owner = hwnd.0 as isize;
-        let (x, y, width, height) = (120, 90, 640, 360);
+        let (x, y, width, height) = (-760, -400, 640, 360);
 
+        let mut alpha = 255;
         let prepared = prepare_screenshot_overlay(owner, x, y, width, height);
         let mut prepared_rect = RECT::default();
         // SAFETY: hwnd 归属当前线程；读取样式、可见性与物理矩形。
@@ -264,6 +293,9 @@ mod tests {
             )
         };
 
+        // SAFETY: the test owns hwnd and the output byte.
+        let read_alpha = unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), None) };
+        let mut visible_alpha = 0;
         let revealed = reveal_screenshot_overlay(owner, x, y, width, height);
         let mut revealed_rect = RECT::default();
         // SAFETY: hwnd 归属当前线程；读取显形后的可见性、扩展样式与矩形，并检查非 UI 线程保护。
@@ -274,6 +306,9 @@ mod tests {
                 GetWindowLongPtrW(hwnd, GWL_EXSTYLE),
             )
         };
+        // SAFETY: the test owns hwnd and the output byte.
+        let read_visible =
+            unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut visible_alpha), None) };
         let transition_disabled = disable_window_transitions(owner);
         let cross_thread_rejected = std::thread::spawn(move || {
             !prepare_screenshot_overlay(owner, x, y, width, height)
@@ -285,6 +320,9 @@ mod tests {
 
         // SAFETY: 断言前先销毁测试窗口，避免断言失败时残留窗口句柄。
         unsafe { DestroyWindow(hwnd) }?;
+        read_alpha?;
+        read_visible?;
+        assert_eq!((alpha, visible_alpha), (0, 255));
         prepared_read?;
         revealed_read?;
 
