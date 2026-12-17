@@ -4,6 +4,12 @@ import { type AppSettings, commands } from '@/lib/ipc'
 import { applyAppearance } from '@/lib/theme'
 
 const DEFAULT_SETTINGS: AppSettings = {
+  edgeDockEnabled: true,
+  edgeDockEdge: 'right',
+  edgeDockStyle: 'squirrel',
+  edgeDockHoverDelayMs: 250,
+  edgeDockVerticalPct: 50,
+  edgeDockHideFullscreen: true,
   theme: 'system',
   glassMaterial: 'frosted',
   liquidGlassEffect: false,

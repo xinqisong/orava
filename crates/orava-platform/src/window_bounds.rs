@@ -104,25 +104,9 @@ pub fn prepare_screenshot_overlay(owner: isize, x: i32, y: i32, width: i32, heig
     let Ok(_dpi) = crate::capture_placement::DpiScope::physical() else {
         return false;
     };
-    if !disable_window_transitions(owner) {
+    if !disable_effects(owner, hwnd) {
         return false;
     }
-
-    let corner = DWMWCP_DONOTROUND;
-    // SAFETY: hwnd 已校验归属当前进程当前线程；旧版 Windows 不支持圆角属性时忽略错误。
-    let corners = unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&raw const corner).cast(),
-            std::mem::size_of_val(&corner) as u32,
-        )
-    };
-    // DWM on Windows 10 does not recognize the corner attribute.
-    if corners.is_err_and(|error| error.code() != E_INVALIDARG) {
-        return false;
-    }
-
     // SAFETY: hwnd 已校验归属当前进程当前线程，读取窗口基础样式。
     let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
     let strip = (WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME).0 as isize;
@@ -213,6 +197,43 @@ pub fn reveal_screenshot_overlay(owner: isize, x: i32, y: i32, width: i32, heigh
     set_overlay_cloak(hwnd, false)
 }
 
+fn disable_effects(owner: isize, hwnd: HWND) -> bool {
+    if !disable_window_transitions(owner) {
+        return false;
+    }
+
+    let corner = DWMWCP_DONOTROUND;
+    // SAFETY: hwnd 已校验归属当前进程当前线程；旧版 Windows 不支持圆角属性时忽略错误。
+    let corners = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corner).cast(),
+            std::mem::size_of_val(&corner) as u32,
+        )
+    };
+    // DWM on Windows 10 does not recognize the corner attribute.
+    !corners.is_err_and(|error| error.code() != E_INVALIDARG)
+}
+
+pub(crate) fn configure_dock(owner: isize) -> bool {
+    let Some(hwnd) = owned_on_current_thread(owner) else {
+        return false;
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    };
+    // SAFETY: 仅访问本线程拥有的窗口扩展样式。
+    let old = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    // 置顶位必须由 SetWindowPos(HWND_TOPMOST) 改动。
+    let flags = (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW).0 as isize;
+    disable_effects(owner, hwnd)
+        && set_window_long_ptr(
+            hwnd,
+            GWL_EXSTYLE,
+            (old & !(WS_EX_APPWINDOW.0 as isize)) | flags,
+        )
+}
 #[cfg(test)]
 mod tests {
     use super::*;

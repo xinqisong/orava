@@ -6,6 +6,8 @@ import {
   Shield01Icon,
   SlidersHorizontalIcon,
 } from '@hugeicons/core-free-icons'
+import { listen } from '@tauri-apps/api/event'
+import { GeneralSettings } from '@/features/settings/GeneralSettings'
 import { HugeiconsIcon, type IconSvgElement } from '@hugeicons/react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -72,6 +74,30 @@ export function Settings() {
 
   const [tab, setTab] = useState<NavTab>('general')
   const [appInfo, setAppInfo] = useState<AppInfo_Serialize | null>(null)
+  const [jump, setJump] = useState(location.hash === '#edge-dock')
+  useEffect(() => {
+    if (!('__TAURI_INTERNALS__' in window)) return
+    const off = listen('dock_settings', () => {
+      setTab('general')
+      setJump(true)
+    })
+    return () => {
+      void off.then((fn) => {
+        fn()
+      })
+    }
+  }, [])
+  useEffect(() => {
+    if (jump && appInfo?.edgeDockSupported && tab === 'general') {
+      const frame = requestAnimationFrame(() => {
+        document.getElementById('edge-dock')?.scrollIntoView({ block: 'center' })
+        setJump(false)
+      })
+      return () => {
+        cancelAnimationFrame(frame)
+      }
+    }
+  }, [jump, appInfo, tab])
   const [stats, setStats] = useState<StorageStatsDto | null>(null)
   const [maxItemsDraft, setMaxItemsDraft] = useState(String(settings.maxItems))
   const [maxAgeDraft, setMaxAgeDraft] = useState(String(settings.maxAgeDays))
@@ -305,87 +331,96 @@ export function Settings() {
             </div>
           ) : null}
           {tab === 'general' ? (
-            <GlassCard surface="group" className="settings-surface">
-              <SettingRow
-                title={t('settings.general.theme')}
-                desc={t('settings.general.themeDesc')}
-              >
-                <GlassTabs
-                  label={t('settings.general.theme')}
-                  items={THEME_OPTIONS.map(({ value, labelKey }) => ({
-                    value,
-                    label: t(labelKey),
-                  }))}
-                  value={settings.theme}
+            <>
+              <GlassCard surface="group" className="settings-surface">
+                <SettingRow
+                  title={t('settings.general.theme')}
+                  desc={t('settings.general.themeDesc')}
+                >
+                  <GlassTabs
+                    label={t('settings.general.theme')}
+                    items={THEME_OPTIONS.map(({ value, labelKey }) => ({
+                      value,
+                      label: t(labelKey),
+                    }))}
+                    value={settings.theme}
+                    disabled={!loaded}
+                    onChange={(value) => {
+                      const option = THEME_OPTIONS.find((opt) => opt.value === value)
+                      if (option) void applyPartial({ theme: option.value })
+                    }}
+                  />
+                </SettingRow>
+                <PanelLayoutPicker
+                  value={settings.panelLayout ?? 'bottom_cards'}
                   disabled={!loaded}
-                  onChange={(value) => {
-                    const option = THEME_OPTIONS.find((opt) => opt.value === value)
-                    if (option) void applyPartial({ theme: option.value })
+                  onChange={(panelLayout) => {
+                    void applyPartial({ panelLayout })
                   }}
                 />
-              </SettingRow>
-              <PanelLayoutPicker
-                value={settings.panelLayout ?? 'bottom_cards'}
-                disabled={!loaded}
-                onChange={(panelLayout) => {
-                  void applyPartial({ panelLayout })
-                }}
-              />
-              <GlassMaterialPicker
-                value={settings.glassMaterial ?? 'frosted'}
-                disabled={!loaded}
-                onChange={(glassMaterial) => {
-                  void applyPartial({ glassMaterial })
-                }}
-              />
-              {appInfo?.trayColorSupported ? (
-                <TrayColorPicker
-                  value={settings.trayColor ?? null}
-                  contrastSafe={appInfo.trayContrastSupported}
+                <GlassMaterialPicker
+                  value={settings.glassMaterial ?? 'frosted'}
                   disabled={!loaded}
-                  saving={saving}
-                  onChange={(trayColor) => {
-                    void applyPartial({ trayColor })
+                  onChange={(glassMaterial) => {
+                    void applyPartial({ glassMaterial })
                   }}
                 />
-              ) : null}
-              <SettingRow
-                title={t('settings.general.density')}
-                desc={t('settings.general.densityDesc')}
-              >
-                <GlassTabs
-                  label={t('settings.general.density')}
-                  items={DENSITY_OPTIONS.map(({ value, labelKey }) => ({
-                    value,
-                    label: t(labelKey),
-                  }))}
-                  value={settings.density}
-                  disabled={!loaded}
-                  onChange={(value) => {
-                    const option = DENSITY_OPTIONS.find((opt) => opt.value === value)
-                    if (option) void applyPartial({ density: option.value })
-                  }}
+                {appInfo?.trayColorSupported ? (
+                  <TrayColorPicker
+                    value={settings.trayColor ?? null}
+                    contrastSafe={appInfo.trayContrastSupported}
+                    disabled={!loaded}
+                    saving={saving}
+                    onChange={(trayColor) => {
+                      void applyPartial({ trayColor })
+                    }}
+                  />
+                ) : null}
+                <SettingRow
+                  title={t('settings.general.density')}
+                  desc={t('settings.general.densityDesc')}
+                >
+                  <GlassTabs
+                    label={t('settings.general.density')}
+                    items={DENSITY_OPTIONS.map(({ value, labelKey }) => ({
+                      value,
+                      label: t(labelKey),
+                    }))}
+                    value={settings.density}
+                    disabled={!loaded}
+                    onChange={(value) => {
+                      const option = DENSITY_OPTIONS.find((opt) => opt.value === value)
+                      if (option) void applyPartial({ density: option.value })
+                    }}
+                  />
+                </SettingRow>
+                <SettingRow
+                  title={t('settings.general.language')}
+                  desc={t('settings.general.languageDesc')}
+                >
+                  <GlassTabs
+                    label={t('settings.general.language')}
+                    items={[
+                      { value: 'system', label: t('settings.general.langSystem') },
+                      { value: 'zh-CN', label: '简体中文' },
+                      { value: 'en', label: 'English' },
+                    ]}
+                    value={settings.language}
+                    disabled={!loaded}
+                    onChange={(language) => {
+                      void applyPartial({ language })
+                    }}
+                  />
+                </SettingRow>
+              </GlassCard>
+              {appInfo?.edgeDockSupported && (
+                <GeneralSettings
+                  settings={settings}
+                  disabled={!loaded || saving}
+                  save={applyPartial}
                 />
-              </SettingRow>
-              <SettingRow
-                title={t('settings.general.language')}
-                desc={t('settings.general.languageDesc')}
-              >
-                <GlassTabs
-                  label={t('settings.general.language')}
-                  items={[
-                    { value: 'system', label: t('settings.general.langSystem') },
-                    { value: 'zh-CN', label: '简体中文' },
-                    { value: 'en', label: 'English' },
-                  ]}
-                  value={settings.language}
-                  disabled={!loaded}
-                  onChange={(language) => {
-                    void applyPartial({ language })
-                  }}
-                />
-              </SettingRow>
-            </GlassCard>
+              )}
+            </>
           ) : null}
 
           {tab === 'glassLab' ? (

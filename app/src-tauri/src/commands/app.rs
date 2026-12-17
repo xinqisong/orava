@@ -17,6 +17,7 @@ pub struct AppInfo {
     pub data_dir: String,
     pub shortcut_error: Option<String>,
     pub screenshot_shortcut_error: Option<String>,
+    pub edge_dock_supported: bool,
     pub screenshot_supported: bool,
     pub tray_color_supported: bool,
     pub tray_contrast_supported: bool,
@@ -49,6 +50,7 @@ pub async fn app_info(app: AppHandle, state: State<'_, AppState>) -> Result<AppI
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone(),
+        edge_dock_supported: cfg!(windows),
         screenshot_supported: cfg!(windows),
         tray_color_supported: crate::tray::color_supported(&app),
         tray_contrast_supported: crate::tray::color_supported(&app),

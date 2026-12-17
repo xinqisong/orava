@@ -433,6 +433,15 @@
 
 /* 材质独立于明暗主题。两扇窗口使用同一层着色，卡片保留实底。 */
 :root {
+  --dock-coffee: #42252a;
+  --dock-w: 384px;
+  --dock-h: 480px;
+  --dock-tab: 22px;
+  --dock-tab-h: 52px;
+  --dock-line: 12px;
+  --dock-line-h: 80px;
+  --dock-ear: 40px;
+
   /* Lightweight capture and pin chrome. Annotations use stable, theme-independent inks. */
   --capture-bg: #171719;
   --capture-surface: var(--surface-card);

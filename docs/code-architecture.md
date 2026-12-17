@@ -111,6 +111,10 @@ pub trait Paster: Send + Sync {           // M1
 
 core 里同时提供一个 `FakeClipboard`（`#[cfg(any(test, feature = "fake"))]`），供 app 层的集成测试使用。
 
+### Windows 桌面悬浮条
+
+`orava-platform::dock` 负责屏幕选择、缩放、窗口样式和事件钩子。`app/src-tauri/src/edge_dock.rs` 管理窗口和 IPC。设置、托盘与抽屉通过同一设置写锁保存并广播。直贴复用剪贴板回写、附件下载与防回环登记，等待期间目标改变就只复制，不恢复旧窗口焦点。
+
 ## 5. orava-store：存储与搜索
 
 ### 5.1 对外接口
@@ -250,6 +254,7 @@ app/src/
 │   ├── panel/           main.tsx、Panel.tsx、usePanelLayout.ts（顶栏 + 卡片条 / 居中列表 + 时间轴）
 │   ├── settings/        main.tsx、Settings.tsx、SettingsTitleBar.tsx
 │   ├── screenshot/      main.tsx、index.html（Windows 截图编辑窗入口）
+│   ├── edge-dock/  Windows 桌面悬浮条，入口 app/edge-dock.html
 │   └── screenshot-pin/  main.tsx、index.html（钉图置顶窗入口）
 ├── features/
 │   ├── clips/           ClipStrip（虚拟列表）、ClipCard、ClipTimeline、useClipKeyboard、敏感内容确认等

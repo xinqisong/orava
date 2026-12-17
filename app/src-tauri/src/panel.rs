@@ -522,8 +522,17 @@ pub fn handle_panel_blur(app: &AppHandle) {
 
 /// 按需打开（或聚焦）设置窗口；关闭即销毁，不常驻占用内存。
 pub fn open_settings_window(app: &AppHandle) {
+    open_settings(app, false);
+}
+pub fn open_dock_settings(app: &AppHandle) {
+    open_settings(app, true);
+}
+fn open_settings(app: &AppHandle, dock: bool) {
     crate::screenshot::remember_foreground(app);
     if let Some(existing) = app.get_webview_window("settings") {
+        if dock {
+            let _ = existing.emit("dock_settings", ());
+        }
         let _ = existing.show();
         let _ = existing.unminimize();
         let _ = existing.set_focus();
@@ -535,6 +544,11 @@ pub fn open_settings_window(app: &AppHandle) {
         "settings",
         WebviewUrl::App("windows/settings/index.html".into()),
     )
+    .initialization_script(if dock {
+        "location.hash='edge-dock'"
+    } else {
+        ""
+    })
     .title("Orava 设置")
     .initialization_script(
         "Object.defineProperty(window, '__ORAVA_SHORTCUT_RECORDER__', { value: true });",

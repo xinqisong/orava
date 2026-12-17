@@ -128,9 +128,13 @@ async fn resolve_request<R: tauri::Runtime>(
         Resource::ClipImage { id, token } if label == "panel" => {
             clip_image(&state, id, token, false).await
         }
-        Resource::ClipThumbnail(id) if label == "panel" => clip_image(&state, id, None, true).await,
+        Resource::ClipThumbnail(id) if matches!(label, "panel" | "edge-dock") => {
+            clip_image(&state, id, None, true).await
+        }
         Resource::ClipImage { .. } | Resource::ClipThumbnail(_) => unavailable(),
-        Resource::Blob(_) if label.starts_with("screenshot_") => unavailable(),
+        Resource::Blob(_) if label == "edge-dock" || label.starts_with("screenshot_") => {
+            unavailable()
+        }
         Resource::Blob(hash) => {
             // Legacy browser-only paths keep their existing sensitive-image block; sync reads
             // use Store::read_blob independently, not this webview protocol.

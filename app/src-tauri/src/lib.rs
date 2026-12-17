@@ -4,6 +4,7 @@ mod backup_crypto;
 mod backup_format;
 pub mod capture;
 mod commands;
+mod edge_dock;
 pub mod error;
 mod hotkey;
 mod image_preview;
@@ -39,6 +40,10 @@ pub fn is_dev_build() -> bool {
 /// 构建带全部 IPC Command 的 `tauri-specta` 构造器，供运行时和类型导出复用。
 fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new().commands(collect_commands![
+        edge_dock::edge_dock_expand,
+        edge_dock::edge_dock_action,
+        edge_dock::edge_dock_paste,
+        edge_dock::edge_dock_drag,
         commands::app::app_info,
         commands::support::support_diagnostics,
         commands::support::support_open_issue,
@@ -126,7 +131,9 @@ pub fn run() -> Result<()> {
         .register_asynchronous_uri_scheme_protocol("orava", protocol::handle_request)
         .invoke_handler(move |invoke| {
             let label = invoke.message.webview();
-            if !screenshot::allows_app_ipc(label.label(), invoke.message.command()) {
+            if !edge_dock::allows(label.label(), invoke.message.command())
+                || !screenshot::allows_app_ipc(label.label(), invoke.message.command())
+            {
                 invoke.resolver.reject("not permitted");
                 return true;
             }
@@ -151,7 +158,7 @@ pub fn run() -> Result<()> {
                     .await
                     .ok()
                     .flatten()
-                    .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
+                    .and_then(|raw| AppSettings::from_disk(&raw))
                     .unwrap_or_default();
                 (hlc, settings)
             });
@@ -223,6 +230,7 @@ pub fn run() -> Result<()> {
                 &loaded_settings.shortcut,
                 loaded_settings.screenshot_shortcut.as_deref(),
             );
+            edge_dock::init(app.handle());
             if let Err(err) = tray::init_tray(app.handle()) {
                 tracing::warn!(error = %err, "failed to initialize system tray");
             }

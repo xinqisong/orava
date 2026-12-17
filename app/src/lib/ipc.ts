@@ -6,6 +6,14 @@ import * as __TAURI_EVENT from '@tauri-apps/api/event'
 
 /** Commands */
 export const commands = {
+  edgeDockExpand: (expanded: boolean, options?: InvokeOptions) =>
+    __TAURI_INVOKE<number | null>('edge_dock_expand', { expanded }, options),
+  edgeDockAction: (action: DockAction, options?: InvokeOptions) =>
+    __TAURI_INVOKE<null>('edge_dock_action', { action }, options),
+  edgeDockPaste: (id: string, plainText: boolean, copyOnly: boolean, options?: InvokeOptions) =>
+    __TAURI_INVOKE<PasteResultDto>('edge_dock_paste', { id, plainText, copyOnly }, options),
+  edgeDockDrag: (deltaY: number | null, options?: InvokeOptions) =>
+    __TAURI_INVOKE<null>('edge_dock_drag', { deltaY }, options),
   /** 返回当前应用名称、版本号、开发态标识、数据目录与热键冲突状态。 */
   appInfo: (options?: InvokeOptions) =>
     __TAURI_INVOKE<AppInfo_Serialize>('app_info', undefined, options),
@@ -222,6 +230,7 @@ export type AppInfo_Deserialize = {
   dataDir: string
   shortcutError?: string | null
   screenshotShortcutError?: string | null
+  edgeDockSupported: boolean
   screenshotSupported: boolean
   trayColorSupported: boolean
   trayContrastSupported: boolean
@@ -236,6 +245,7 @@ export type AppInfo_Serialize = {
   dataDir: string
   shortcutError: string | null
   screenshotShortcutError: string | null
+  edgeDockSupported: boolean
   screenshotSupported: boolean
   trayColorSupported: boolean
   trayContrastSupported: boolean
@@ -245,6 +255,12 @@ export type AppInfo_Serialize = {
 export type AppSettings = AppSettings_Serialize | AppSettings_Deserialize
 
 export type AppSettings_Deserialize = {
+  edgeDockEnabled?: boolean
+  edgeDockEdge?: EdgeDockEdge
+  edgeDockStyle?: EdgeDockStyle
+  edgeDockHoverDelayMs?: number
+  edgeDockVerticalPct?: number
+  edgeDockHideFullscreen?: boolean
   theme: ThemeMode
   glassMaterial?: GlassMaterial
   liquidGlassEffect?: boolean
@@ -273,6 +289,12 @@ export type AppSettings_Deserialize = {
 }
 
 export type AppSettings_Serialize = {
+  edgeDockEnabled: boolean
+  edgeDockEdge: EdgeDockEdge
+  edgeDockStyle: EdgeDockStyle
+  edgeDockHoverDelayMs: number
+  edgeDockVerticalPct: number
+  edgeDockHideFullscreen: boolean
   theme: ThemeMode
   glassMaterial: GlassMaterial
   liquidGlassEffect: boolean
@@ -474,6 +496,12 @@ export type DiagnosticEvent =
   | 'applicationFailed'
 
 export type DiagnosticLevel = 'info' | 'warn' | 'error'
+
+export type DockAction = 'hide' | 'disable' | 'switch' | 'settings'
+
+export type EdgeDockEdge = 'left' | 'right'
+
+export type EdgeDockStyle = 'squirrel' | 'tab' | 'minimal'
 
 export type GlassMaterial = 'frosted' | 'clear'
 

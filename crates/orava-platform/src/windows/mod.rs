@@ -387,33 +387,37 @@ impl WindowsPaster {
             }
         }
 
-        let inputs = [
-            key_input(VK_CONTROL, false),
-            key_input(VK_V, false),
-            key_input(VK_V, true),
-            key_input(VK_CONTROL, true),
-        ];
-
-        // SAFETY: final foreground comparison immediately before injection.
-        if unsafe { GetForegroundWindow() } != expected {
-            return Err(PlatformError::PasteFailed(
-                "foreground window changed before paste".to_owned(),
-            ));
-        }
-        // SAFETY: `inputs` 为合法的栈上固定数组，大小与 `INPUT` 结构体尺寸严格匹配。
-        let sent = unsafe {
-            SendInput(
-                &inputs,
-                i32::try_from(std::mem::size_of::<INPUT>()).unwrap_or(0),
-            )
-        };
-        if sent != u32::try_from(inputs.len()).unwrap_or(0) {
-            return Err(PlatformError::PasteFailed(
-                "SendInput did not inject all Ctrl+V events".to_owned(),
-            ));
-        }
-        Ok(())
+        send_paste(expected)
     }
+}
+
+pub(crate) fn send_paste(expected: HWND) -> Result<(), PlatformError> {
+    let inputs = [
+        key_input(VK_CONTROL, false),
+        key_input(VK_V, false),
+        key_input(VK_V, true),
+        key_input(VK_CONTROL, true),
+    ];
+
+    // SAFETY: final foreground comparison immediately before injection.
+    if unsafe { GetForegroundWindow() } != expected {
+        return Err(PlatformError::PasteFailed(
+            "foreground window changed before paste".to_owned(),
+        ));
+    }
+    // SAFETY: `inputs` 为合法的栈上固定数组，大小与 `INPUT` 结构体尺寸严格匹配。
+    let sent = unsafe {
+        SendInput(
+            &inputs,
+            i32::try_from(std::mem::size_of::<INPUT>()).unwrap_or(0),
+        )
+    };
+    if sent != u32::try_from(inputs.len()).unwrap_or(0) {
+        return Err(PlatformError::PasteFailed(
+            "SendInput did not inject all Ctrl+V events".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {

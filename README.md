@@ -11,6 +11,7 @@ English | [简体中文](./README.zh-CN.md)
 
 ## Implemented features
 
+- Windows desktop edge dock. Hover to browse, click to paste or Shift-click for plain text. Customize it in Settings → General or restore it from the tray.
 - Clipboard history for text, rich text (HTML / RTF), links, code, colors, images and files
 - Instant panel via global hotkey with fast FTS5 + fuzzy (`nucleo`) search and category filters
 - Sandboxed rich-text previews, image thumbnails and encrypted local backups

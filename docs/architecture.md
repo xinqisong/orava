@@ -93,6 +93,7 @@ trait Paster          { fn remember_target(&self); fn paste_into_target(&self) -
   - `settings`：用到时才创建，关闭就销毁。
   - `screenshot`（Windows 截图编辑窗）：按需在截屏定格后创建，完成复制/钉图或取消后立即销毁释放像素与 WebView。
   - `pin`（钉图置顶窗，前端入口 `screenshot-pin`）：按需创建，独立置顶显示已钉住的截图，单独关闭并销毁。
+  - `edge-dock`（Windows 桌面悬浮条）：启用时创建独立透明置顶窗。原生窗口不激活，按悬停状态切换物理尺寸。监听前台、窗口边界和显示配置变化，不轮询指针。仅授权事件订阅，宿主另行限制应用命令和缩略图读取。
   - 以上窗口是同一个 Vite 工程的多入口，各自按需加载代码。
 - **数据怎么传**
   - 小数据（列表摘要、设置）走 Command 和 Event。

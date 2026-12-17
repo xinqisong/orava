@@ -366,7 +366,7 @@ pub async fn clips_clear_history(
     Ok(u32::try_from(removed).unwrap_or(u32::MAX))
 }
 
-async fn write_clip_to_clipboard(
+pub(crate) async fn write_clip_to_clipboard(
     state: &AppState,
     id: &str,
     plain_text_only: bool,

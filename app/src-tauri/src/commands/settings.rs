@@ -107,6 +107,7 @@ pub(crate) async fn update(
         .engine
         .set_config_and_transport(next.to_sync_config(), next.to_sync_transport_config());
 
+    crate::edge_dock::changed(app, &prev, &next);
     crate::tray::refresh_labels(app, &next);
     let _ = app.emit("settings_changed", &next);
     let _ = app.emit("sync_changed", ());

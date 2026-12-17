@@ -8,6 +8,7 @@
 #[cfg(target_os = "windows")]
 pub mod capture_placement;
 mod codec;
+pub mod dock;
 #[cfg(not(target_os = "windows"))]
 mod fallback;
 pub mod parse;

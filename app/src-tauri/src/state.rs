@@ -81,6 +81,29 @@ fn tray_color<'de, D: serde::Deserializer<'de>>(
     Ok(serde_json::from_value(serde_json::Value::deserialize(deserializer)?).ok())
 }
 
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "lowercase")]
+pub enum EdgeDockEdge {
+    Left,
+    #[default]
+    Right,
+}
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "lowercase")]
+pub enum EdgeDockStyle {
+    #[default]
+    Squirrel,
+    Tab,
+    Minimal,
+}
+
+fn dock_delay() -> u32 {
+    250
+}
+fn dock_height() -> u8 {
+    50
+}
+
 fn default_true() -> bool {
     true
 }
@@ -115,6 +138,18 @@ fn default_universal_clipboard_window_secs() -> u32 {
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, Type)]
 #[serde(remote = "Self", rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default = "default_true")]
+    pub edge_dock_enabled: bool,
+    #[serde(default)]
+    pub edge_dock_edge: EdgeDockEdge,
+    #[serde(default)]
+    pub edge_dock_style: EdgeDockStyle,
+    #[serde(default = "dock_delay")]
+    pub edge_dock_hover_delay_ms: u32,
+    #[serde(default = "dock_height")]
+    pub edge_dock_vertical_pct: u8,
+    #[serde(default = "default_true")]
+    pub edge_dock_hide_fullscreen: bool,
     pub theme: ThemeMode,
     #[serde(default)]
     pub glass_material: GlassMaterial,
@@ -171,6 +206,11 @@ impl<'de> Deserialize<'de> for AppSettings {
         let legacy_flag_missing = value.get("allowRelay").is_none();
         let mut settings = AppSettings::deserialize(value)
             .map_err(|_| serde::de::Error::custom("invalid application settings"))?;
+        if !matches!(settings.edge_dock_hover_delay_ms, 150 | 250 | 400)
+            || !(15..=85).contains(&settings.edge_dock_vertical_pct)
+        {
+            return Err(serde::de::Error::custom("invalid dock settings"));
+        }
         settings.sync_port = settings.sync_port.filter(|port| *port != 0);
         if legacy_relay && !settings.allow_relay {
             settings.relay_mode = RelayModeSetting::Disabled;
@@ -181,9 +221,44 @@ impl<'de> Deserialize<'de> for AppSettings {
     }
 }
 
+impl AppSettings {
+    // 本地旧版本/损坏数据逐字段恢复，IPC 仍严格拒绝非法输入。
+    pub(crate) fn from_disk(raw: &str) -> Option<Self> {
+        let mut value: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let obj = value.as_object_mut()?;
+        for key in [
+            "edgeDockEnabled",
+            "edgeDockHideFullscreen",
+            "edgeDockEdge",
+            "edgeDockStyle",
+            "edgeDockHoverDelayMs",
+            "edgeDockVerticalPct",
+        ] {
+            if let Some(v) = obj.get(key) {
+                let valid = match key {
+                    "edgeDockEdge" => matches!(v.as_str(), Some("left" | "right")),
+                    "edgeDockStyle" => matches!(v.as_str(), Some("squirrel" | "tab" | "minimal")),
+                    "edgeDockHoverDelayMs" => matches!(v.as_u64(), Some(150 | 250 | 400)),
+                    "edgeDockVerticalPct" => matches!(v.as_u64(), Some(15..=85)),
+                    _ => v.is_boolean(),
+                };
+                if !valid {
+                    obj.remove(key);
+                }
+            }
+        }
+        serde_json::from_value(value).ok()
+    }
+}
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            edge_dock_enabled: true,
+            edge_dock_edge: Default::default(),
+            edge_dock_style: Default::default(),
+            edge_dock_hover_delay_ms: dock_delay(),
+            edge_dock_vertical_pct: dock_height(),
+            edge_dock_hide_fullscreen: true,
             theme: ThemeMode::System,
             glass_material: GlassMaterial::Frosted,
             liquid_glass_effect: false,
@@ -575,6 +650,52 @@ impl AppState {
 mod tests {
     use super::*;
 
+    #[test]
+    fn edge_dock_settings() {
+        let defaults = AppSettings::default();
+        let mut json = serde_json::to_value(&defaults).unwrap();
+        json.as_object_mut()
+            .unwrap()
+            .retain(|k, _| !k.starts_with("edgeDock"));
+        assert_eq!(
+            serde_json::from_value::<AppSettings>(json.clone()).unwrap(),
+            defaults
+        );
+        for (key, bad) in [
+            ("edgeDockEnabled", "1"),
+            ("edgeDockEdge", "top"),
+            ("edgeDockStyle", "cat"),
+            ("edgeDockHideFullscreen", "yes"),
+            ("edgeDockHoverDelayMs", "200"),
+            ("edgeDockVerticalPct", "86"),
+        ] {
+            let mut value = json.clone();
+            value["paused"] = true.into();
+            value[key] = bad
+                .parse::<u64>()
+                .map(Into::into)
+                .unwrap_or_else(|_| bad.into());
+            assert!(serde_json::from_value::<AppSettings>(value.clone()).is_err());
+            assert!(AppSettings::from_disk(&value.to_string()).unwrap().paused);
+        }
+        for delay in [150, 250, 400] {
+            for pct in [15, 50, 85] {
+                let s = AppSettings {
+                    edge_dock_enabled: false,
+                    edge_dock_hide_fullscreen: false,
+                    edge_dock_style: EdgeDockStyle::Minimal,
+                    edge_dock_edge: EdgeDockEdge::Left,
+                    edge_dock_hover_delay_ms: delay,
+                    edge_dock_vertical_pct: pct,
+                    ..defaults.clone()
+                };
+                assert_eq!(
+                    AppSettings::from_disk(&serde_json::to_string(&s).unwrap()).unwrap(),
+                    s
+                );
+            }
+        }
+    }
     #[test]
     fn liquid_glass_is_opt_in_and_round_trips() {
         let mut settings = AppSettings::default();

@@ -21,6 +21,7 @@ const MENU_SCREENSHOT: &str = "tray_screenshot";
 const MENU_QUIT: &str = "tray_quit";
 
 struct TrayLabels {
+    dock: Option<tauri::menu::CheckMenuItem<tauri::Wry>>,
     open: MenuItem<tauri::Wry>,
     pause: MenuItem<tauri::Wry>,
 }
@@ -43,6 +44,11 @@ pub(crate) fn refresh_labels(app: &AppHandle, next: &AppSettings) {
     let Some(labels) = app.try_state::<TrayLabels>() else {
         return;
     };
+    if let Some(item) = &labels.dock
+        && let Err(error) = item.set_checked(crate::edge_dock::checked(app, next))
+    {
+        tracing::warn!(%error,"dock tray state unavailable");
+    }
     if let Err(error) = labels.open.set_text(open_label(app, &next.shortcut)) {
         tracing::warn!(%error, "could not refresh tray shortcut");
     }
@@ -103,7 +109,27 @@ pub fn init_tray(app: &AppHandle) -> Result<()> {
         menu.insert(&screenshot_item, 1)?;
     }
 
+    let dock = if cfg!(windows) {
+        let checked = state
+            .settings
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .edge_dock_enabled;
+        let item = tauri::menu::CheckMenuItem::with_id(
+            app,
+            "tray_dock",
+            "显示桌面悬浮条 / Show Desktop Edge Dock",
+            true,
+            checked,
+            None::<&str>,
+        )?;
+        menu.insert(&item, 2)?;
+        Some(item)
+    } else {
+        None
+    };
     app.manage(TrayLabels {
+        dock,
         open: open_item,
         pause: pause_item,
     });
@@ -112,6 +138,7 @@ pub fn init_tray(app: &AppHandle) -> Result<()> {
         .tooltip("Orava")
         .show_menu_on_left_click(false)
         .on_menu_event(move |app_handle, event| match event.id().as_ref() {
+            "tray_dock" => crate::edge_dock::toggle(app_handle.clone()),
             MENU_OPEN => panel::show_panel(app_handle),
             MENU_TOGGLE_PAUSE => {
                 toggle_pause_from_tray(app_handle);
