@@ -458,6 +458,9 @@ pub async fn sync_set_device_mode(
     }
     state.sync.refresh_peer_addrs(&device);
     drop(updates);
+    if device.sync_mode == SyncMode::Off {
+        state.sync.engine.disconnect_peer(peer);
+    }
     state.sync.engine.notify_peer_discovered();
     let _ = app.emit("sync_changed", ());
     Ok(())

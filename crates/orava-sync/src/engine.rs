@@ -1072,6 +1072,11 @@ impl SyncEngine {
             .upgrade()
     }
 
+    /// 立即断开指定对端的活跃同步会话与缓存的 Blob 连接（例如将该设备设为 `SyncMode::Off` 时）。
+    pub fn disconnect_peer(&self, peer: DeviceId) {
+        self.cancel_peer_sessions(peer);
+    }
+
     fn cancel_peer_sessions(&self, peer: DeviceId) {
         if let Some(transport) = self.background_transport() {
             transport.evict_peer_connections(peer);
@@ -1396,6 +1401,15 @@ impl SyncEngine {
         env: OpEnvelope,
         now_ms: u64,
     ) -> Result<ApplyOutcome, SyncError> {
+        self.apply_envelope_inner(env, now_ms, None).await
+    }
+
+    async fn apply_envelope_inner(
+        &self,
+        env: OpEnvelope,
+        now_ms: u64,
+        mut defer_self_revocation: Option<&mut BTreeMap<DeviceId, Hlc>>,
+    ) -> Result<ApplyOutcome, SyncError> {
         // 1. 信任与签名校验：来源设备必须已在可信列表，或是由已信任设备签名的成员变更 Op
         self.verify_envelope_trust(&env).await?;
 
@@ -1422,7 +1436,8 @@ impl SyncEngine {
 
         // 3. 顺序应用当前 Op，并连带排空后续已经连续到齐的缓存 Op
         let origin = env.origin;
-        self.apply_in_order(env, now_ms).await?;
+        self.apply_in_order(env, now_ms, defer_self_revocation.as_deref_mut())
+            .await?;
 
         let mut next_seq = expected_seq + 1;
         loop {
@@ -1446,7 +1461,8 @@ impl SyncEngine {
                 tracing::warn!("dropped buffered untrusted op");
                 break;
             }
-            self.apply_in_order(queued, now_ms).await?;
+            self.apply_in_order(queued, now_ms, defer_self_revocation.as_deref_mut())
+                .await?;
             next_seq += 1;
         }
 
@@ -1890,11 +1906,14 @@ impl SyncEngine {
         &self,
         attempt: &PeerAttempt,
         op: OpEnvelope,
+        defer_self_revocation: Option<&mut BTreeMap<DeviceId, Hlc>>,
     ) -> Result<ApplyOutcome, SyncError> {
         let self_contained = matches!(&op.op, Op::ClipAdded{formats,..}
             if !formats.is_empty() && formats.iter().all(|fmt|matches!(fmt,FormatManifest::Inline{bytes,..} if !bytes.is_empty())));
         let when = current_unix_ms();
-        let result = self.apply_envelope(op, when).await?;
+        let result = self
+            .apply_envelope_inner(op, when, defer_self_revocation)
+            .await?;
         if self_contained && result == ApplyOutcome::Applied {
             attempt.note_receive(when);
         }
@@ -1996,7 +2015,7 @@ impl SyncEngine {
                     match msg {
                         SyncMsg::Push { op } => {
                             if self.direct_revocation(peer, &op).await? || self.peer_allows_recv(peer).await? {
-                                if let Err(err) = self.apply_received_clip_or_meta(attempt, op).await {
+                                if let Err(err) = self.apply_received_clip_or_meta(attempt, op, None).await {
                                     let _ = err;
                                     self.log_peer_diagnostic(peer, "content_rejected");
                                 }
@@ -2011,7 +2030,7 @@ impl SyncEngine {
                             if !ops.is_empty() && self.peer_allows_recv(peer).await? {
                                 for op in ops {
                                     if !self.peer_allows_recv(peer).await? { break; }
-                                    if let Err(err) = self.apply_received_clip_or_meta(attempt, op).await {
+                                    if let Err(err) = self.apply_received_clip_or_meta(attempt, op, None).await {
                                         let _ = err;
                                         self.log_peer_diagnostic(peer, "content_rejected");
                                     }
@@ -2469,6 +2488,9 @@ impl SyncEngine {
         // 同一轮 catchup 中，新加入设备 C 的 Op 可能按 origin_device 字典序排在
         // A 签发的 `DeviceAdded(C)` 之前到达；暂存待本轮结束后做不动点重试。
         let mut deferred_untrusted: Vec<OpEnvelope> = Vec::new();
+        // 重配对后若两机存在时钟偏差，历史 `DeviceRemoved(local_id)` 的 HLC 可能晚于本机新配对时间；
+        // 延迟到本轮 catchup 结束后统一裁决，若后续同一签发者已有更新的 `DeviceAdded(local_id)` 则自动抵消。
+        let mut deferred_self_revocations: BTreeMap<DeviceId, Hlc> = BTreeMap::new();
         loop {
             let Some(msg) = session.recv().await? else {
                 return Err(SyncError::Transport(crate::error::TransportError::Closed));
@@ -2480,7 +2502,14 @@ impl SyncEngine {
                             if !self.peer_allows_recv(peer).await? {
                                 break;
                             }
-                            match self.apply_received_clip_or_meta(attempt, env.clone()).await {
+                            match self
+                                .apply_received_clip_or_meta(
+                                    attempt,
+                                    env.clone(),
+                                    Some(&mut deferred_self_revocations),
+                                )
+                                .await
+                            {
                                 Ok(ApplyOutcome::Applied) => applied += 1,
                                 Ok(ApplyOutcome::AlreadyApplied | ApplyOutcome::Buffered) => {}
                                 Err(SyncError::UntrustedDevice(_))
@@ -2514,9 +2543,16 @@ impl SyncEngine {
             let mut progressed = false;
             for env in deferred_untrusted {
                 if !self.peer_allows_recv(peer).await? {
-                    return Ok(applied);
+                    break;
                 }
-                match self.apply_received_clip_or_meta(attempt, env.clone()).await {
+                match self
+                    .apply_received_clip_or_meta(
+                        attempt,
+                        env.clone(),
+                        Some(&mut deferred_self_revocations),
+                    )
+                    .await
+                {
                     Ok(ApplyOutcome::Applied) => {
                         applied += 1;
                         progressed = true;
@@ -2543,6 +2579,20 @@ impl SyncEngine {
                 break;
             }
             deferred_untrusted = next_deferred;
+        }
+
+        // 本轮 catchup 全部收齐后再应用未被更新的 `DeviceAdded(local_id)` 抵消的自身吊销。
+        for (signer, removed_hlc) in deferred_self_revocations {
+            if self
+                .inner
+                .store
+                .remove_device_at(signer, removed_hlc)
+                .await?
+            {
+                self.cancel_peer_sessions(signer);
+                let _ = self.inner.event_tx.send(SyncEvent::DeviceListChanged);
+                self.notify_supervisor();
+            }
         }
 
         Ok(applied)
@@ -2669,7 +2719,12 @@ impl SyncEngine {
         }
     }
 
-    async fn apply_in_order(&self, env: OpEnvelope, now_ms: u64) -> Result<(), SyncError> {
+    async fn apply_in_order(
+        &self,
+        env: OpEnvelope,
+        now_ms: u64,
+        defer_self_revocation: Option<&mut BTreeMap<DeviceId, Hlc>>,
+    ) -> Result<(), SyncError> {
         let raw_bytes = env.encode()?;
         let mut universal_payload: Option<(ContentHash, Vec<Format>, Hlc)> = None;
         let mut universal_blob_meta: Option<(ContentHash, Hlc)> = None;
@@ -2736,30 +2791,54 @@ impl SyncEngine {
                 hlc: env.hlc,
                 device: env.origin,
             },
-            Op::DeviceAdded { device, signer, .. } => RemoteOpMutation::DeviceAdded {
-                device: DeviceRecord {
-                    device_id: device.device_id,
-                    name: device.name.clone(),
-                    platform: device.platform.clone(),
-                    trusted: true,
-                    sync_mode: SyncMode::Both,
-                    added_by: Some(*signer),
-                    added_hlc: Some(env.hlc),
-                    last_seen_ms: Some(now_ms),
-                    last_direct_addrs: Vec::new(),
-                    last_relay_url: None,
-                    manual_direct_addrs: Vec::new(),
-                },
-            },
+            Op::DeviceAdded { device, signer, .. } => {
+                if device.device_id == self.local_id()
+                    && let Some(deferred) = defer_self_revocation
+                    && deferred
+                        .get(signer)
+                        .is_some_and(|&removed_hlc| env.hlc > removed_hlc)
+                {
+                    deferred.remove(signer);
+                }
+                RemoteOpMutation::DeviceAdded {
+                    device: DeviceRecord {
+                        device_id: device.device_id,
+                        name: device.name.clone(),
+                        platform: device.platform.clone(),
+                        trusted: true,
+                        sync_mode: SyncMode::Both,
+                        added_by: Some(*signer),
+                        added_hlc: Some(env.hlc),
+                        last_seen_ms: Some(now_ms),
+                        last_direct_addrs: Vec::new(),
+                        last_relay_url: None,
+                        manual_direct_addrs: Vec::new(),
+                    },
+                }
+            }
             Op::DeviceRemoved {
                 device_id, signer, ..
-            } => RemoteOpMutation::DeviceRemoved {
-                device_id: if *device_id == self.local_id() {
-                    *signer
+            } => {
+                if *device_id == self.local_id() {
+                    if let Some(deferred) = defer_self_revocation {
+                        deferred
+                            .entry(*signer)
+                            .and_modify(|prev| {
+                                if env.hlc > *prev {
+                                    *prev = env.hlc;
+                                }
+                            })
+                            .or_insert(env.hlc);
+                        RemoteOpMutation::OplogOnly
+                    } else {
+                        RemoteOpMutation::DeviceRemoved { device_id: *signer }
+                    }
                 } else {
-                    *device_id
-                },
-            },
+                    RemoteOpMutation::DeviceRemoved {
+                        device_id: *device_id,
+                    }
+                }
+            }
         };
 
         let applied = self

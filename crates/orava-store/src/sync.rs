@@ -130,6 +130,8 @@ pub enum RemoteOpMutation {
     DeviceRemoved {
         device_id: DeviceId,
     },
+    /// 仅记录 `oplog` 推进版本向量，不直接修改 `devices` 表（用于 catchup 阶段延迟裁决自身吊销）。
+    OplogOnly,
 }
 
 /// 远端 Op 应用结果。
@@ -424,6 +426,7 @@ pub(crate) fn exec_apply_remote_op(
                 AppliedRemoteOp::AlreadyApplied
             }
         }
+        RemoteOpMutation::OplogOnly => AppliedRemoteOp::AlreadyApplied,
     };
 
     tx.commit()?;

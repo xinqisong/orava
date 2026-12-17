@@ -2728,3 +2728,141 @@ async fn universal_clipboard_emits_after_blob_arrives_and_skips_when_expired() {
         "expected UniversalClipboardWrite after fresh >64KB image blob arrived"
     );
 }
+
+#[tokio::test]
+async fn offline_removal_and_repair_survive_clock_skew_during_catchup() {
+    let net = MemoryNetwork::new();
+    let a = TestNode::new("a", &net, SyncConfig::default());
+    let b = TestNode::new("b", &net, SyncConfig::default());
+    let base = 1_700_000_000_000u64;
+    pair_bidirectional(&a, &b, base).await;
+    sync_pair(&a, &b).await;
+
+    let aid = a.engine.local_id();
+    let bid = b.engine.local_id();
+
+    // A 在较快时钟下离线删除 B
+    let removal = a
+        .engine
+        .record_device_removed(bid, base + 20_000)
+        .await
+        .unwrap();
+    // 随后双方立即重新配对：A 签发更新的 DeviceAdded(B)，而 B 的本地时钟比 A 慢 15 秒
+    let readd_a = a
+        .engine
+        .record_device_added(b.engine.local_device_info(), base + 21_000)
+        .await
+        .unwrap();
+    b.engine
+        .record_device_added(a.engine.local_device_info(), base + 5_000)
+        .await
+        .unwrap();
+
+    // 建连 catchup 重放 A 的历史 DeviceRemoved(B) + DeviceAdded(B)
+    sync_pair(&a, &b).await;
+
+    // B 必须保持对 A 的信任，不因时钟偏慢被历史 DeviceRemoved(B) 误杀，且版本向量推进无空洞
+    let a_on_b = b.engine.store().get_device(aid).await.unwrap().unwrap();
+    assert!(a_on_b.trusted, "re-paired inviter must remain trusted");
+    assert_eq!(a_on_b.sync_mode, orava_store::SyncMode::Both);
+    let b_vv = b.engine.store().version_vector().await.unwrap();
+    assert!(
+        b_vv.get(&aid).copied().unwrap_or(0) >= readd_a.seq,
+        "version vector must advance past both removal ({}) and re-add ({})",
+        removal.seq,
+        readd_a.seq
+    );
+
+    // 重配对后的新剪贴板内容可正常同步
+    a.copy_text("after-clock-skew-repair", base + 25_000).await;
+    sync_pair(&a, &b).await;
+    let texts = b
+        .engine
+        .store()
+        .page(PageQuery::default())
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|i| i.preview_text)
+        .collect::<Vec<_>>();
+    assert!(texts.iter().any(|t| t == "after-clock-skew-repair"));
+}
+
+#[tokio::test]
+async fn offline_removal_without_repair_still_revokes_signer_after_catchup() {
+    use orava_sync::{SYNC_PROTO_VERSION, SyncMsg, VersionVector};
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let net = MemoryNetwork::new();
+    let a = TestNode::new("a", &net, SyncConfig::default());
+    let b = TestNode::new("b", &net, SyncConfig::default());
+    let base = 1_700_000_100_000u64;
+    pair_bidirectional(&a, &b, base).await;
+    sync_pair(&a, &b).await;
+
+    let aid = a.engine.local_id();
+    let bid = b.engine.local_id();
+
+    // A 离线删除 B 且未重新配对
+    let removal = a
+        .engine
+        .record_device_removed(bid, base + 5_000)
+        .await
+        .unwrap();
+
+    // 通过底层会话向 B 的 catchup 投递该条历史 DeviceRemoved(B)（不含后续 DeviceAdded(B)）
+    let mut wire = a.transport.connect(bid).await.unwrap();
+    let b_engine = b.engine.clone();
+    let b_transport = b.transport.clone();
+    let accept_task = tokio::spawn(async move { b_engine.accept_once(b_transport).await });
+
+    let a_vv = VersionVector::from_map(a.engine.store().version_vector().await.unwrap());
+    wire.send(SyncMsg::Hello {
+        device_id: aid,
+        proto_ver: SYNC_PROTO_VERSION,
+        vv: a_vv.clone(),
+        device_name: "a".into(),
+        platform: "test".into(),
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        wire.recv().await.unwrap(),
+        Some(SyncMsg::Hello { .. })
+    ));
+    wire.send(SyncMsg::Ops {
+        ops: vec![removal],
+        has_more: false,
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        wire.recv().await.unwrap(),
+        Some(SyncMsg::Ops { .. })
+    ));
+    assert!(matches!(
+        wire.recv().await.unwrap(),
+        Some(SyncMsg::Ack { .. })
+    ));
+    wire.send(SyncMsg::Ack { vv: a_vv }).await.unwrap();
+    let _ = timeout(Duration::from_secs(2), accept_task).await.unwrap();
+
+    // Catchup 结束后，未被 DeviceAdded(B) 抵消的离线删除必须生效，把 A 标为不可信
+    let a_on_b = b.engine.store().get_device(aid).await.unwrap().unwrap();
+    assert!(
+        !a_on_b.trusted,
+        "unpaired offline removal must revoke signer"
+    );
+    assert_eq!(a_on_b.sync_mode, orava_store::SyncMode::Off);
+    // B 自己的行（如果存在）绝不能被标为不可信
+    assert!(
+        b.engine
+            .store()
+            .get_device(bid)
+            .await
+            .unwrap()
+            .is_none_or(|d| d.trusted)
+    );
+}

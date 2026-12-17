@@ -168,3 +168,137 @@ async fn pairing_errors_distinguish_expiry_no_route_and_attempt_limit() {
     a.close().await;
     b.close().await;
 }
+
+#[tokio::test]
+async fn concurrent_blob_fetches_do_not_head_of_line_block_on_reused_connection() {
+    let slow_bytes = vec![0x11u8; 32 * 1024];
+    let fast_bytes = vec![0x22u8; 4 * 1024];
+    let slow_hash = ContentHash::compute(&slow_bytes);
+    let fast_hash = ContentHash::compute(&fast_bytes);
+
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let (slow_started_tx, slow_started_rx) = tokio::sync::oneshot::channel();
+    let slow_started = Arc::new(Mutex::new(Some(slow_started_tx)));
+
+    let slow_payload = slow_bytes.clone();
+    let fast_payload = fast_bytes.clone();
+    let server = IrohTransport::bind_loopback_for_test(
+        DeviceIdentity::generate().secret_bytes(),
+        Arc::new(move |_, hash| {
+            let mut rx = release_rx.clone();
+            let slow_started = Arc::clone(&slow_started);
+            let slow_payload = slow_payload.clone();
+            let fast_payload = fast_payload.clone();
+            Box::pin(async move {
+                if hash == slow_hash {
+                    if let Some(tx) = slow_started
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    let _ = rx.wait_for(|&done| done).await;
+                    Some(slow_payload)
+                } else if hash == fast_hash {
+                    Some(fast_payload)
+                } else {
+                    None
+                }
+            })
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+    let client = node().await;
+    client.remember_peer_addr(server.endpoint_addr());
+
+    // 先预热一条复用 BLOB_ALPN 连接
+    assert_eq!(
+        client
+            .fetch_blob(server.local_id(), fast_hash)
+            .await
+            .unwrap(),
+        fast_bytes
+    );
+
+    let client_for_slow = Arc::clone(&client);
+    let server_id = server.local_id();
+    let slow_task =
+        tokio::spawn(async move { client_for_slow.fetch_blob(server_id, slow_hash).await });
+
+    // 等慢流已经进入服务端 reader 阻塞态
+    tokio::time::timeout(Duration::from_secs(3), slow_started_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // 在慢流仍在阻塞时，复用同一条连接拉取 fast_hash 必须立即完成，不被队头阻塞
+    let fast_got = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.fetch_blob(server.local_id(), fast_hash),
+    )
+    .await
+    .expect("fast blob fetch must not be blocked by slow blob stream")
+    .unwrap();
+    assert_eq!(fast_got, fast_bytes);
+
+    let _ = release_tx.send(true);
+    let slow_got = tokio::time::timeout(Duration::from_secs(3), slow_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(slow_got, slow_bytes);
+
+    client.close().await;
+    server.close().await;
+}
+
+#[tokio::test]
+async fn stale_reused_blob_connection_recovers_automatically() {
+    let payload = vec![0xABu8; 8 * 1024];
+    let hash = ContentHash::compute(&payload);
+    let payload_for_reader = payload.clone();
+    let server = IrohTransport::bind_loopback_for_test(
+        DeviceIdentity::generate().secret_bytes(),
+        Arc::new(move |_, requested| {
+            let out = (requested == hash).then(|| payload_for_reader.clone());
+            Box::pin(async move { out })
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+    let client = node().await;
+    client.remember_peer_addr(server.endpoint_addr());
+
+    // 建立缓存连接并完成首次拉取
+    assert_eq!(
+        client.fetch_blob(server.local_id(), hash).await.unwrap(),
+        payload
+    );
+    // 强制关闭缓存连接，模拟跨网长连接半断/重置
+    {
+        let slots = client.blobs.lock().unwrap();
+        let conn = slots
+            .get(&server.local_id())
+            .and_then(Option::as_ref)
+            .and_then(|slot| slot.connection.as_ref())
+            .unwrap();
+        conn.close(0_u32.into(), b"simulated_drop");
+    }
+    // 再次拉取应自动重拨新连接并成功取回
+    let recovered = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.fetch_blob(server.local_id(), hash),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(recovered, payload);
+
+    client.close().await;
+    server.close().await;
+}

@@ -43,6 +43,8 @@ pub const PAIR_ALPN: &[u8] = b"orava-pair/1";
 const PATH_PROBE_ALPN: &[u8] = b"orava-path-probe/1";
 const CONTROL_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 const BLOB_FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
+const PAIRING_INBOUND_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CONCURRENT_BLOB_STREAMS: usize = 4;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RelaySelection {
@@ -913,10 +915,25 @@ async fn guarded<T, E>(
 }
 
 impl IrohTransport {
+    fn clear_cached_blob_connection(&self, peer: DeviceId, conn_id: usize) {
+        let mut slots = self
+            .blobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(Some(slot)) = slots.get_mut(&peer)
+            && slot
+                .connection
+                .as_ref()
+                .is_some_and(|c| c.stable_id() == conn_id)
+        {
+            slot.connection = None;
+        }
+    }
+
     async fn open_blob_stream(
         &self,
         peer: DeviceId,
-    ) -> Result<(SendStream, RecvStream), TransportError> {
+    ) -> Result<(Connection, SendStream, RecvStream, bool), TransportError> {
         let slots = || {
             self.blobs
                 .lock()
@@ -941,9 +958,9 @@ impl IrohTransport {
             .clone();
         if let Some(conn) = cached
             && conn.close_reason().is_none()
-            && let Ok(stream) = conn.open_bi().await
+            && let Ok((send, recv)) = conn.open_bi().await
         {
-            return Ok(stream);
+            return Ok((conn, send, recv, true));
         }
         let conn = self
             .endpoint
@@ -958,9 +975,77 @@ impl IrohTransport {
             };
             slot.connection = Some(conn.clone());
         }
-        conn.open_bi()
+        let (send, recv) = conn
+            .open_bi()
             .await
-            .map_err(|e| TransportError::Io(e.to_string()))
+            .map_err(|e| TransportError::Io(e.to_string()))?;
+        Ok((conn, send, recv, false))
+    }
+
+    async fn fetch_blob_once(
+        &self,
+        peer: DeviceId,
+        hash: ContentHash,
+    ) -> Result<Vec<u8>, (TransportError, bool)> {
+        let (conn, mut send, mut recv, reused) = self
+            .open_blob_stream(peer)
+            .await
+            .map_err(|err| (err, false))?;
+
+        // 若在读到首个响应字节前发生 I/O 错误或被外层超时取消，摘除可能已静默半断的复用连接引用；
+        // 不调用 conn.close()，避免误杀同一连接上正在健康传输的其他并发流。
+        struct StaleConnGuard<'a> {
+            transport: &'a IrohTransport,
+            peer: DeviceId,
+            conn_id: usize,
+            armed: bool,
+        }
+        impl Drop for StaleConnGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.transport
+                        .clear_cached_blob_connection(self.peer, self.conn_id);
+                }
+            }
+        }
+        let mut stale_guard = StaleConnGuard {
+            transport: self,
+            peer,
+            conn_id: conn.stable_id(),
+            armed: true,
+        };
+
+        send.write_all(hash.as_bytes())
+            .await
+            .map_err(|e| (TransportError::Io(e.to_string()), reused))?;
+        let _ = send.finish();
+
+        let mut status = [0u8; 1];
+        recv.read_exact(&mut status)
+            .await
+            .map_err(|e| (TransportError::Io(e.to_string()), reused))?;
+        stale_guard.armed = false;
+
+        if status[0] != 1 {
+            return Err((TransportError::BlobNotFound, false));
+        }
+
+        let Some(bytes) = read_raw_frame(&mut recv, MAX_BLOB_FRAME_BYTES)
+            .await
+            .map_err(|err| (err, false))?
+        else {
+            return Err((TransportError::BlobNotFound, false));
+        };
+        let actual = ContentHash::compute(&bytes);
+        if actual != hash {
+            return Err((
+                TransportError::Codec(format!(
+                    "blob blake3 mismatch: expected {hash}, got {actual}"
+                )),
+                false,
+            ));
+        }
+        Ok(bytes)
     }
 
     /// Dedicated one-byte echo, never falls back to sync on an older endpoint.
@@ -1089,30 +1174,14 @@ impl Transport for IrohTransport {
         hash: ContentHash,
     ) -> BoxFuture<'_, Result<Vec<u8>, TransportError>> {
         Box::pin(guarded(&self.permit, TransportError::Closed, async move {
-            let (mut send, mut recv) = self.open_blob_stream(peer).await?;
-            send.write_all(hash.as_bytes())
-                .await
-                .map_err(|e| TransportError::Io(e.to_string()))?;
-            let _ = send.finish();
-
-            let mut status = [0u8; 1];
-            recv.read_exact(&mut status)
-                .await
-                .map_err(|e| TransportError::Io(e.to_string()))?;
-            if status[0] != 1 {
-                return Err(TransportError::BlobNotFound);
+            match self.fetch_blob_once(peer, hash).await {
+                Ok(bytes) => Ok(bytes),
+                Err((TransportError::Io(_), true)) => self
+                    .fetch_blob_once(peer, hash)
+                    .await
+                    .map_err(|(err, _)| err),
+                Err((err, _)) => Err(err),
             }
-
-            let Some(bytes) = read_raw_frame(&mut recv, MAX_BLOB_FRAME_BYTES).await? else {
-                return Err(TransportError::BlobNotFound);
-            };
-            let actual = ContentHash::compute(&bytes);
-            if actual != hash {
-                return Err(TransportError::Codec(format!(
-                    "blob blake3 mismatch: expected {hash}, got {actual}"
-                )));
-            }
-            Ok(bytes)
         }))
     }
 }
@@ -1274,7 +1343,11 @@ async fn run_accept_router(
                         .await;
                     }
                 } else if alpn == PAIR_ALPN {
-                    handle_inbound_pairing(conn, peer_id, peer_addrs, pending_invite).await;
+                    let _ = tokio::time::timeout(
+                        PAIRING_INBOUND_TIMEOUT,
+                        handle_inbound_pairing(conn, peer_id, peer_addrs, pending_invite),
+                    )
+                    .await;
                 }
             };
             if let Some(permit) = permit {
@@ -1306,12 +1379,22 @@ async fn answer_path_probe(conn: Connection, peer: DeviceId, authorize: ProbeAut
 }
 
 async fn handle_inbound_blob(conn: Connection, peer_id: DeviceId, blob_reader: BlobReaderFn) {
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BLOB_STREAMS));
+    let mut active = JoinSet::new();
     while let Ok((send, recv)) = conn.accept_bi().await {
-        let _ = tokio::time::timeout(
-            BLOB_FLUSH_TIMEOUT,
-            serve_blob_stream(send, recv, peer_id, &blob_reader),
-        )
-        .await;
+        while active.try_join_next().is_some() {}
+        let Ok(permit) = Arc::clone(&semaphore).acquire_owned().await else {
+            break;
+        };
+        let reader = Arc::clone(&blob_reader);
+        active.spawn(async move {
+            let _permit = permit;
+            let _ = tokio::time::timeout(
+                BLOB_FLUSH_TIMEOUT,
+                serve_blob_stream(send, recv, peer_id, &reader),
+            )
+            .await;
+        });
     }
 }
 
