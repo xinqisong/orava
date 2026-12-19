@@ -18,6 +18,7 @@ mod secrets;
 pub mod state;
 pub mod sync_runtime;
 mod tray;
+mod updater;
 
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 
@@ -47,6 +48,10 @@ fn specta_builder() -> Builder<tauri::Wry> {
         edge_dock::edge_dock_paste,
         edge_dock::edge_dock_drag_start,
         commands::app::app_info,
+        commands::updater::update_snapshot,
+        commands::updater::update_check,
+        commands::updater::update_download_and_install,
+        commands::updater::update_open_release_page,
         commands::support::support_diagnostics,
         commands::support::support_open_issue,
         screenshot::screenshot_start,
@@ -115,6 +120,7 @@ pub fn run() -> Result<()> {
         );
     }
     builder
+        .manage(commands::updater::Updates::default())
         .manage(panel::PanelWidth::default())
         .manage(screenshot::ScreenshotState::default())
         .manage(commands::backup::BackupBroker::default())
@@ -137,7 +143,8 @@ pub fn run() -> Result<()> {
         .register_asynchronous_uri_scheme_protocol("orava", protocol::handle_request)
         .invoke_handler(move |invoke| {
             let label = invoke.message.webview();
-            if !edge_dock::allows(label.label(), invoke.message.command())
+            if (invoke.message.command().starts_with("update_") && label.label() != "settings")
+                || !edge_dock::allows(label.label(), invoke.message.command())
                 || !screenshot::allows_app_ipc(label.label(), invoke.message.command())
             {
                 invoke.resolver.reject("not permitted");
@@ -251,6 +258,10 @@ pub fn run() -> Result<()> {
             edge_dock::init(app.handle());
             if let Err(err) = tray::init_tray(app.handle()) {
                 tracing::warn!(error = %err, "failed to initialize system tray");
+            }
+
+            if loaded_settings.auto_check_updates {
+                commands::updater::schedule(app.handle().clone());
             }
 
             // 启动时先完成已保存布局的原生定位，再显示，不短暂暴露配置文件中的默认尺寸。

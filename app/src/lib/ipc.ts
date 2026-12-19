@@ -18,6 +18,14 @@ export const commands = {
   /** 返回当前应用名称、版本号、开发态标识、数据目录与热键冲突状态。 */
   appInfo: (options?: InvokeOptions) =>
     __TAURI_INVOKE<AppInfo_Serialize>('app_info', undefined, options),
+  updateSnapshot: (options?: InvokeOptions) =>
+    __TAURI_INVOKE<UpdateSnapshot_Serialize>('update_snapshot', undefined, options),
+  updateCheck: (options?: InvokeOptions) =>
+    __TAURI_INVOKE<UpdateCheckDto_Serialize>('update_check', undefined, options),
+  updateDownloadAndInstall: (expectedVersion: string, options?: InvokeOptions) =>
+    __TAURI_INVOKE<null>('update_download_and_install', { expectedVersion }, options),
+  updateOpenReleasePage: (url: string, options?: InvokeOptions) =>
+    __TAURI_INVOKE<null>('update_open_release_page', { url }, options),
   supportDiagnostics: (options?: InvokeOptions) =>
     __TAURI_INVOKE<DiagnosticEntry_Serialize[]>('support_diagnostics', undefined, options),
   supportOpenIssue: (options?: InvokeOptions) =>
@@ -268,6 +276,7 @@ export type AppInfo_Serialize = {
 export type AppSettings = AppSettings_Serialize | AppSettings_Deserialize
 
 export type AppSettings_Deserialize = {
+  autoCheckUpdates?: boolean
   edgeDockEnabled?: boolean
   edgeDockEdge?: EdgeDockEdge
   edgeDockStyle?: EdgeDockStyle
@@ -316,6 +325,7 @@ export type AppSettings_Deserialize = {
 }
 
 export type AppSettings_Serialize = {
+  autoCheckUpdates: boolean
   edgeDockEnabled: boolean
   edgeDockEdge: EdgeDockEdge
   edgeDockStyle: EdgeDockStyle
@@ -865,6 +875,71 @@ export type SyncStatusDto_Serialize = {
 export type ThemeMode = 'system' | 'light' | 'dark'
 
 export type TransportPathDto = 'unknown' | 'direct' | 'relay' | 'mixed'
+
+export type UpdateCheckDto = UpdateCheckDto_Serialize | UpdateCheckDto_Deserialize
+
+export type UpdateCheckDto_Deserialize = {
+  status: UpdateStatus
+  currentVersion: string
+  latestVersion?: string | null
+  releaseUrl?: string | null
+  releaseNotes?: string | null
+  assetName?: string | null
+  assetSizeBytes?: number | null
+  publishedAt?: string | null
+  canAutoInstall: boolean
+  errorCode?: UpdateError | null
+}
+
+export type UpdateCheckDto_Serialize = {
+  status: UpdateStatus
+  currentVersion: string
+  latestVersion: string | null
+  releaseUrl: string | null
+  releaseNotes: string | null
+  assetName: string | null
+  assetSizeBytes: number | null
+  publishedAt: string | null
+  canAutoInstall: boolean
+  errorCode: UpdateError | null
+}
+
+export type UpdateError =
+  | 'update_not_found_or_private'
+  | 'update_rate_limited'
+  | 'update_network_error'
+  | 'update_timeout'
+  | 'update_invalid_metadata'
+  | 'update_asset_missing'
+  | 'update_checksum_mismatch'
+  | 'update_busy'
+  | 'update_install_failed'
+
+export type UpdatePhase = 'downloading' | 'verifying' | 'installing'
+
+export type UpdateProgress = {
+  phase: UpdatePhase
+  downloadedBytes: number
+  totalBytes: number
+}
+
+export type UpdateSnapshot = UpdateSnapshot_Serialize | UpdateSnapshot_Deserialize
+
+export type UpdateSnapshot_Deserialize = {
+  requested: boolean
+  available?: UpdateCheckDto_Deserialize | null
+  progress?: UpdateProgress | null
+  error?: UpdateError | null
+}
+
+export type UpdateSnapshot_Serialize = {
+  requested: boolean
+  available: UpdateCheckDto_Serialize | null
+  progress: UpdateProgress | null
+  error: UpdateError | null
+}
+
+export type UpdateStatus = 'up_to_date' | 'available' | 'error'
 
 /* Tauri Specta runtime */
 type EventEmit<T> = [T] extends [null] ? () => Promise<void> : (payload: T) => Promise<void>

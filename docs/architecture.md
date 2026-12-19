@@ -142,7 +142,7 @@ Wayland 下"记住目标窗口并自动回贴"受合成器限制。兜底方案�
 | --- | --- |
 | 配置 | 存在 SQLite 的 settings 表里，按 schema 做版本迁移；导出 / 导入用 JSON |
 | 日志 | tracing + 按天滚动的文件；日志里不记录剪贴板内容 |
-| 更新 | tauri-plugin-updater，更新包签名校验；分稳定版和测试版两个通道 |
+| 更新 | [公开稳定版更新](specs/2026-12-19-in-app-updater.md)。默认手动检查，可选启动时仅查一次。宿主访问 GitHub Releases 并校验 SHA-256，Windows x64 平台层等待退出后静默安装并重启。其他平台使用浏览器。清单与安装包同源，信任边界包括发布账号。 |
 | 崩溃报告 | 默认关闭，用户同意后才上报，内容脱敏 |
 | 遥测 | 不做 |
 | 国际化 | i18next（前端）；托盘菜单等原生部分用简单的字符串表 |
@@ -183,4 +183,4 @@ orava/
 | M0 骨架 | 已落地 | workspace、端口定义、Windows / macOS / Linux X11 的监听、SQLite 入库、热键呼出、卡片列表 |
 | M1 MVP | 已落地 | FTS5 + nucleo 搜索、富文本预览、缩略图、回贴、置顶、敏感内容过滤、加密备份、Windows 截图与钉图 |
 | M2 P2P 同步 | 已落地 | `orava-sync` + `orava-net`（`iroh` 1.7）：局域网发现、跨网打洞与可控中继、`orava-blob/1` 大对象拉取、通用剪贴板与防回环 |
-| M3 生态 | 进行中 | S3 / R2 离线加密信箱（`orava-mailbox` + `orava-cfg/1` 配置同步）已落地；后续规划包含 WebDAV 后端、CLI、MCP 服务（让 AI 工具读取剪贴板历史）、移动端、自动更新与三平台完善 |
+| M3 生态 | 进行中 | S3 / R2 离线加密信箱（`orava-mailbox` + `orava-cfg/1` 配置同步）与 Windows x64 手动升级已落地。后续规划包含 WebDAV 后端、CLI、MCP 服务（让 AI 工具读取剪贴板历史）、移动端与三平台完善 |

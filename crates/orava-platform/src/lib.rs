@@ -16,6 +16,7 @@ pub mod raster_preview;
 pub mod screenshot;
 pub mod support;
 pub mod tray;
+pub mod updater;
 pub mod window_selection;
 #[cfg(target_os = "windows")]
 mod windows;

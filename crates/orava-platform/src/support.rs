@@ -1,15 +1,19 @@
-//! 只允许在系统浏览器打开固定的问题反馈页，不接受外部 URL 或正文。
+//! 浏览器入口仅接受固定反馈页或经过校验的项目发布页。
 
 const NEW_ISSUE: &str = "https://github.com/xinqisong/orava/issues/new";
 
+pub fn open_issue() -> std::io::Result<()> {
+    open_url(NEW_ISSUE)
+}
+
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
-pub fn open_issue() -> std::io::Result<()> {
+pub(crate) fn open_url(url: &str) -> std::io::Result<()> {
     use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
     use windows::core::{HSTRING, w};
 
-    let url = HSTRING::from(NEW_ISSUE);
-    // SAFETY: 固定的 HTTPS 地址和操作名在调用期间均为有效的 NUL 结尾宽字符串；
+    let url = HSTRING::from(url);
+    // SAFETY: 已校验的 HTTPS 地址和操作名在调用期间均为有效的 NUL 结尾宽字符串；
     // 不传可执行文件参数和父窗口，返回值仅用作 ShellExecute 的状态码。
     let result = unsafe { ShellExecuteW(None, w!("open"), &url, None, None, SW_SHOWNORMAL) };
     if result.0 as isize > 32 {
@@ -20,13 +24,13 @@ pub fn open_issue() -> std::io::Result<()> {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn open_issue() -> std::io::Result<()> {
+pub(crate) fn open_url(url: &str) -> std::io::Result<()> {
     let opener = if cfg!(target_os = "macos") {
         "/usr/bin/open"
     } else {
         "/usr/bin/xdg-open"
     };
-    let status = std::process::Command::new(opener).arg(NEW_ISSUE).status()?;
+    let status = std::process::Command::new(opener).arg(url).status()?;
     if status.success() {
         Ok(())
     } else {

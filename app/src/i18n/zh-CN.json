@@ -628,6 +628,33 @@
         "unknown": "离线信箱操作未能完成，请重试。"
       }
     },
+    "updates": {
+      "check": "检查更新",
+      "checking": "正在检查…",
+      "current": "已是最新版",
+      "available": "发现新版本 v{{version}}",
+      "auto": "启动时自动检查更新",
+      "privacy": "默认不主动联网检查。开启后，每次启动仅向 GitHub 查询一次版本，不会自动下载。",
+      "notes": "更新日志",
+      "install": "下载并升级",
+      "browser": "在浏览器中查看",
+      "restart": "安装完成后 Orava 将自动重启。",
+      "downloading": "正在下载…",
+      "verifying": "正在校验 SHA-256…",
+      "installing": "正在启动安装程序…",
+      "size": "{{size}} MB",
+      "progress": "{{done}} / {{total}} MB",
+      "update_not_found_or_private": "没找到公开版本。仓库可能是私有的，或还没有发布正式版。",
+      "update_rate_limited": "GitHub 暂时限制了请求次数，请稍后重试。",
+      "update_network_error": "无法连接 GitHub，请检查网络或系统代理。",
+      "update_timeout": "请求超时，请稍后重试。",
+      "update_invalid_metadata": "版本信息或校验清单无效，已停止更新。",
+      "update_asset_missing": "缺少安装包或对应的 SHA-256 校验信息。",
+      "update_checksum_mismatch": "安装包校验失败，已停止安装并清理临时文件。",
+      "update_busy": "正在处理另一项更新任务，请稍后再试。",
+      "update_install_failed": "无法保存安装包或启动安装程序。请检查磁盘空间及权限。",
+      "browserError": "无法打开浏览器。"
+    },
     "about": {
       "diagnostics": "查看诊断日志",
       "diagnosticPeer": "诊断号 {{id}}",

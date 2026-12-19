@@ -1,0 +1,56 @@
+.about-updates .settings-row {
+  padding: 0;
+}
+
+.about-updates .update-auto {
+  padding-top: var(--space-3);
+  border-top: var(--panel-stroke) solid var(--lg-line);
+}
+
+.update-error,
+.update-notes {
+  padding: var(--space-3);
+  border-radius: var(--radius-card-inset);
+  background: var(--lg-solid-frost);
+  font-size: var(--text-sm);
+  line-height: var(--leading-base);
+  overflow-wrap: anywhere;
+}
+
+.update-error {
+  border: var(--panel-stroke) solid var(--danger);
+}
+
+.update-error p {
+  flex: 1 1 var(--settings-sidebar-w);
+}
+
+.update-notes {
+  max-height: min(24vh, calc(4 * var(--space-8)));
+  overflow: auto;
+  white-space: pre-wrap;
+  user-select: text;
+}
+
+.update-notes:focus-visible {
+  outline: var(--panel-focus) solid var(--focus-ring);
+}
+
+.about-updates progress {
+  width: 100%;
+  height: var(--space-2);
+  border: 0;
+  border-radius: var(--radius-card);
+  overflow: hidden;
+  appearance: none;
+  background: var(--lg-line);
+  color: var(--lg-selected);
+}
+
+.about-updates progress::-webkit-progress-bar {
+  background: var(--lg-line);
+}
+
+.about-updates progress::-webkit-progress-value {
+  background: var(--lg-selected);
+}

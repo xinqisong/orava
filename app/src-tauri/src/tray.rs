@@ -17,12 +17,28 @@ const MENU_DOCK: &str = "tray_dock";
 const MENU_TOGGLE_PAUSE: &str = "tray_toggle_pause";
 const MENU_SETTINGS: &str = "tray_settings";
 const MENU_SCREENSHOT: &str = "tray_screenshot";
+const MENU_UPDATE: &str = "tray_update";
 const MENU_QUIT: &str = "tray_quit";
 
 struct TrayLabels {
     dock: Option<tauri::menu::CheckMenuItem<tauri::Wry>>,
     open: MenuItem<tauri::Wry>,
+    update: MenuItem<tauri::Wry>,
     pause: MenuItem<tauri::Wry>,
+}
+
+const CHECK: &str = "检查更新… / Check for Updates…";
+
+pub(crate) fn update_available(app: &AppHandle, available: bool) {
+    if let Some(labels) = app.try_state::<TrayLabels>()
+        && let Err(error) = labels.update.set_text(if available {
+            "发现新版本… / Update Available…"
+        } else {
+            CHECK
+        })
+    {
+        tracing::warn!(%error,"could not refresh update label");
+    }
 }
 
 fn open_label(app: &AppHandle, shortcut: &str) -> String {
@@ -82,6 +98,7 @@ pub fn init_tray(app: &AppHandle) -> Result<()> {
     let pause_item = MenuItem::with_id(app, MENU_TOGGLE_PAUSE, pause_label, true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let settings_item = MenuItem::with_id(app, MENU_SETTINGS, "设置…", true, None::<&str>)?;
+    let update_item = MenuItem::with_id(app, MENU_UPDATE, CHECK, true, None::<&str>)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, MENU_QUIT, "退出 Orava", true, None::<&str>)?;
 
@@ -99,6 +116,7 @@ pub fn init_tray(app: &AppHandle) -> Result<()> {
             &pause_item,
             &sep1,
             &settings_item,
+            &update_item,
             &sep2,
             &quit_item,
         ],
@@ -131,6 +149,7 @@ pub fn init_tray(app: &AppHandle) -> Result<()> {
         dock,
         open: open_item,
         pause: pause_item,
+        update: update_item,
     });
     let builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
@@ -142,6 +161,7 @@ pub fn init_tray(app: &AppHandle) -> Result<()> {
             MENU_TOGGLE_PAUSE => {
                 toggle_pause_from_tray(app_handle);
             }
+            MENU_UPDATE => crate::commands::updater::from_tray(app_handle),
             MENU_SETTINGS => panel::open_settings_window(app_handle),
             MENU_SCREENSHOT if cfg!(windows) => crate::screenshot::launch_from_tray(app_handle),
             MENU_QUIT => app_handle.exit(0),

@@ -3840,9 +3840,12 @@ dependencies = [
  "orava-platform",
  "orava-store",
  "orava-sync",
+ "reqwest",
  "ring",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "specta",
  "specta-typescript",
  "tauri",
@@ -3856,6 +3859,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "url",
  "zeroize",
 ]
 

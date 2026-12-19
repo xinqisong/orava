@@ -255,10 +255,10 @@ fn is_tun_fake_ipv6(ip: std::net::Ipv6Addr) -> bool {
     segs[0] == 0xfc00 || (segs[0] == 0xfdfe && segs[1] == 0xdcba && segs[2] == 0x9876)
 }
 
-/// 仅用于 `EndpointResolver` 过滤已校验公网域名的 DNS 解析结果。
+/// 用于 `EndpointResolver` 过滤已校验公网域名的 DNS 解析结果。
 /// 连接层仍强制 `https_only(true)` 与公网 TLS 证书校验，因此放行 TUN Fake-IP 段安全可控；
 /// 手填字面量 URL 仍由 `config::validate_public_https_url` 严格拒绝非公网 IP。
-fn is_allowed_resolved_ip(ip: IpAddr) -> bool {
+pub fn is_allowed_resolved_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_public_ipv4(v4) || is_tun_fake_ipv4(v4),
         IpAddr::V6(v6) => {

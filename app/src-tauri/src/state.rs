@@ -263,6 +263,8 @@ fn deserialize_optional_hlc<'de, D: serde::Deserializer<'de>>(
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, Type)]
 #[serde(remote = "Self", rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default)]
+    pub auto_check_updates: bool,
     #[serde(default = "default_true")]
     pub edge_dock_enabled: bool,
     #[serde(default)]
@@ -391,6 +393,7 @@ impl AppSettings {
         let mut value: serde_json::Value = serde_json::from_str(raw).ok()?;
         let obj = value.as_object_mut()?;
         for key in [
+            "autoCheckUpdates",
             "edgeDockEnabled",
             "edgeDockHideFullscreen",
             "edgeDockEdge",
@@ -520,6 +523,7 @@ impl AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            auto_check_updates: false,
             edge_dock_enabled: true,
             edge_dock_edge: Default::default(),
             edge_dock_style: Default::default(),

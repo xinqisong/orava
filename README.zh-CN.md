@@ -4,7 +4,7 @@
 
 > **随处复制，处处可用。**
 
-**Orava**（芬兰语"松鼠"）是一款跨平台剪贴板管理器，支持 Windows、macOS 和 Linux。目标是占用低、呼出快、好看好用，能预览富文本，并在你的多台设备之间端到端加密同步。
+**Orava** 是一款跨平台剪贴板管理器，支持 Windows、macOS 和 Linux。目标是占用低、呼出快、好看好用，能预览富文本，并在你的多台设备之间端到端加密同步。
 
 > [!NOTE]
 > Orava 当前处于早期版本阶段（`v0.1.x`），已提供 Windows x64 安装包；macOS 与 Linux 安装包将在后续阶段提供。
@@ -38,6 +38,8 @@
 - [关键决策](./docs/decisions.md)
 
 ## Windows x64 安装包
+
+在**设置 → 关于 → 检查更新**或托盘菜单查询 GitHub 公开版本。启动检查默认关闭，开启后每次启动只查一次，下载仍需手动确认。Windows x64 选择**下载并升级**后，Orava 使用同一版本的 `SHA256SUMS.txt` 校验安装包，退出后静默安装并重启。其他平台可打开发布页。校验和能发现文件损坏，无法验证发布者身份。
 
 打开 **Actions → Release Windows x64 → Run workflow**，选择 `main`。留空 `version` 会读取源码版本。填写时须与 `Cargo.toml`、`app/package.json` 和 `app/src-tauri/tauri.conf.json` 完全一致。手动构建只上传 Actions 构件，保留 14 天。
 

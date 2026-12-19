@@ -8,3 +8,4 @@ pub mod panel;
 pub mod settings;
 pub mod support;
 pub mod sync;
+pub mod updater;

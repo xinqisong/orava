@@ -176,6 +176,15 @@ pub fn clipboard() -> Result<SystemClipboard, PlatformError>;  // 实现 Clipboa
 
 ## 7. app/src-tauri：组装层
 
+### 客户端更新
+
+`updater/` 解析稳定版、限定 GitHub HTTPS 下载域和每次跳转、复用信箱的 DNS 地址策略，流式下载并复核磁盘文件。`commands/updater.rs` 管理单飞任务、内存缓存和本机启动偏好 `autoCheckUpdates`。宿主仅允许 settings 窗口调用 `update_*`，沿用现有事件权限与 CSP。
+
+- `update_check` 返回版本状态和可展示信息。安装 URL 仅保留在 Rust。
+- `update_snapshot` 读取缓存并消费一次托盘请求。设置窗先监听 `update_changed` 再取快照，兼容新建和已打开的窗口。
+- `update_download_and_install(expectedVersion)` 匹配缓存版本，发出 `update_progress`（phase、downloadedBytes、totalBytes），交给 `orava-platform::updater` 后退出。
+- `update_open_release_page(url)` 仅允许项目稳定版标签页。协议、失败路径和校验边界见[规格](specs/2026-12-19-in-app-updater.md)。
+
 ```text
 app/src-tauri/src/
 ├── main.rs            # 只调用 lib::run()

@@ -14,6 +14,8 @@ import appIconUrl from '@/assets/app-icon-128.png'
 import { GlassButton, GlassCard, GlassSwitch, GlassTabs } from '@/components/glass'
 import { authorizeGlassTuning, glassTuningAvailable } from '@/components/glass/tuning'
 import { GlassLabSettings } from '@/features/settings/GlassLabSettings'
+import { AboutUpdates } from '@/features/settings/AboutUpdates'
+import { useUpdates } from '@/features/settings/useUpdates'
 import { AboutSupport } from '@/features/settings/AboutSupport'
 import { BackupSettings } from '@/features/settings/BackupSettings'
 import { EdgeDockSettings } from '@/features/settings/EdgeDockSettings'
@@ -70,6 +72,7 @@ export function Settings() {
   const loaded = useSettingsStore((s) => s.loaded)
 
   const [tab, setTab] = useState<NavTab>('general')
+  const updates = useUpdates(setTab)
   const [appInfo, setAppInfo] = useState<AppInfo_Serialize | null>(null)
   const [stats, setStats] = useState<StorageStatsDto | null>(null)
   const [maxItemsDraft, setMaxItemsDraft] = useState(String(settings.maxItems))
@@ -616,34 +619,37 @@ export function Settings() {
             />
           ) : null}
           {tab === 'about' ? (
-            <GlassCard surface="group" className="settings-surface settings-block settings-about">
-              <img src={appIconUrl} alt="" />
-              <h2>
-                {appInfo?.name ?? t('app.name')}
-                {appInfo?.isDev ? (
-                  <span className="settings-badge">{t('app.devBadge')}</span>
-                ) : null}
-              </h2>
-              <p className="settings-note">
-                {appInfo
-                  ? t('app.versionLabel', { version: appInfo.version })
-                  : appInfoFailed
-                    ? null
-                    : t('app.loading')}
-              </p>
-              <p>{t('settings.about.tagline')}</p>
-              <dl className="settings-details">
-                <div>
-                  <dt>{t('settings.about.license')}</dt>
-                  <dd>{t('settings.about.licenseValue')}</dd>
-                </div>
-                <div>
-                  <dt>{t('settings.about.repository')}</dt>
-                  <dd>github.com/xinqisong/orava</dd>
-                </div>
-              </dl>
-              {appInfo?.aboutSupportAvailable ? <AboutSupport /> : null}
-            </GlassCard>
+            <>
+              <AboutUpdates
+                updates={updates}
+                version={appInfo?.version}
+                auto={settings.autoCheckUpdates === true}
+                disabled={!loaded || saving}
+                onAuto={(autoCheckUpdates) => void applyPartial({ autoCheckUpdates })}
+              />
+              <GlassCard surface="group" className="settings-surface settings-block settings-about">
+                <img src={appIconUrl} alt="" />
+                <h2>
+                  {appInfo?.name ?? t('app.name')}
+                  {appInfo?.isDev ? (
+                    <span className="settings-badge">{t('app.devBadge')}</span>
+                  ) : null}
+                </h2>
+                {!appInfo && !appInfoFailed && <p className="settings-note">{t('app.loading')}</p>}
+                <p>{t('settings.about.tagline')}</p>
+                <dl className="settings-details">
+                  <div>
+                    <dt>{t('settings.about.license')}</dt>
+                    <dd>{t('settings.about.licenseValue')}</dd>
+                  </div>
+                  <div>
+                    <dt>{t('settings.about.repository')}</dt>
+                    <dd>github.com/xinqisong/orava</dd>
+                  </div>
+                </dl>
+                {appInfo?.aboutSupportAvailable ? <AboutSupport /> : null}
+              </GlassCard>
+            </>
           ) : null}
         </div>
       </main>

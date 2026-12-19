@@ -628,6 +628,33 @@
         "unknown": "Mailbox operation could not be completed. Try again."
       }
     },
+    "updates": {
+      "check": "Check for updates",
+      "checking": "Checking…",
+      "current": "You’re up to date",
+      "available": "Version {{version}} is available",
+      "auto": "Check for updates at startup",
+      "privacy": "No update requests by default. When enabled, Orava checks GitHub once at startup and never downloads automatically.",
+      "notes": "Release notes",
+      "install": "Download and upgrade",
+      "browser": "View in browser",
+      "restart": "Orava will restart automatically after installation.",
+      "downloading": "Downloading…",
+      "verifying": "Verifying SHA-256…",
+      "installing": "Starting the installer…",
+      "size": "{{size}} MB",
+      "progress": "{{done}} / {{total}} MB",
+      "update_not_found_or_private": "No public release found. The repository may be private or have no stable releases yet.",
+      "update_rate_limited": "GitHub has limited requests. Try again later.",
+      "update_network_error": "Cannot reach GitHub. Check your connection or system proxy.",
+      "update_timeout": "The request timed out. Try again later.",
+      "update_invalid_metadata": "Invalid release information or checksum file. Update stopped.",
+      "update_asset_missing": "The installer or its SHA-256 checksum is missing.",
+      "update_checksum_mismatch": "Checksum mismatch. Installation stopped and the temporary file was removed.",
+      "update_busy": "Another update task is in progress. Try again later.",
+      "update_install_failed": "Could not save or start the installer. Check disk space and permissions.",
+      "browserError": "Could not open the browser."
+    },
     "about": {
       "diagnostics": "View diagnostics",
       "diagnosticPeer": "Diagnostic ID {{id}}",

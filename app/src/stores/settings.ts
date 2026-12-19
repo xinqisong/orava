@@ -5,6 +5,7 @@ import { DOCK_SIZE_DEFAULT } from '@/lib/edgeDock'
 import { applyAppearance } from '@/lib/theme'
 
 const DEFAULT_SETTINGS: AppSettings = {
+  autoCheckUpdates: false,
   edgeDockEnabled: true,
   edgeDockEdge: 'right',
   edgeDockStyle: 'squirrel',
