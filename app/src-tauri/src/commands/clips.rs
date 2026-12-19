@@ -294,6 +294,7 @@ pub async fn clips_delete(
     {
         tracing::warn!(error = %err, "failed to append delete sync op");
     }
+    state.mailbox.notify_local_change();
 
     let _ = app.emit(
         "clips_removed",
@@ -339,6 +340,7 @@ pub async fn clips_set_pinned(
     {
         tracing::warn!(error = %err, "failed to append pin sync op");
     }
+    state.mailbox.notify_local_change();
 
     let _ = app.emit(
         "clips_updated",
@@ -379,10 +381,8 @@ pub(crate) async fn write_clip_to_clipboard(
         .map_err(map_store_err)?;
     if !missing.is_empty() {
         let fetched = state
-            .sync
-            .fetch_clip_missing_blobs(clip_id, Duration::from_secs(15))
-            .await
-            .unwrap_or(false);
+            .fetch_clip_missing_blobs_with_fallback(clip_id, Duration::from_secs(15))
+            .await;
         if !fetched {
             return Err(IpcError::NotFound(
                 "image attachment is still syncing or source device is offline".to_owned(),

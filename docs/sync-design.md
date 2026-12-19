@@ -157,7 +157,7 @@ enum Op {
 2. 若目标设备当前在线，先尽最大努力将 `DeviceRemoved` 发送给对端（最多等待 250 ms），随后立即断开其同步会话，并立即关闭与该设备复用的 `orava-blob/1`（`BLOB_ALPN`）通道，同时禁止后续再对其发起 blob 拨号，直到重新配对恢复信任。
 3. 成员变更按 HLC LWW 处理（同一时间戳下删除优先）。在追差量（catchup）重放阶段，若收到针对本机的历史 `DeviceRemoved`，会先延迟到本轮追差量全部处理完毕后再统一裁决，避免两台设备存在时钟偏差时，刚重新配对就被历史删除记录误杀。
 4. 握手差量发送时自动排除已被撤销（`devices.trusted = 0`）设备名下的历史 Op（仅保留受信任设备签发的 `DeviceRemoved` 及受信任设备的新 Op），避免旧设备历史 Op 在每次重连时循环重发；若该设备日后重新配对恢复为 `trusted = 1`，会自动恢复同步。
-5. **后续规划 / 待实现**：移除设备后的**设备组密钥轮换**目前尚未实现，列为后续安全增强（离线信箱上线前补齐）。
+5. **设备组密钥轮换**：移除设备时已在本机生成新的 256-bit `GroupKey` 并写入系统钥匙串，同步重建离线加密信箱密码学上下文（派生新 `group_id` 隔离旧目录）；若本机曾同步过离线信箱配置（`mailboxEverSyncedConfig = true`），界面会在移除确认步骤明确提醒前往 R2 / S3 控制台吊销并轮换旧 API Token。
 
 ## 4. 同步协议
 
@@ -217,19 +217,21 @@ fn apply(op, origin, seq):
 - **防回环**：写回前把 `content_hash`（以及实际写回格式的主哈希）放进"远端来源 LRU"（`EchoGuard`，TTL 10 秒）。监听器捕获到变化时先算哈希，命中就跳过，不产生新 Op。
 - 入库时按 `content_hash` 去重作为第二道保险。两台设备几乎同时复制同一段内容，也只会留下一条。
 
-## 7. 离线信箱（第三阶段，可选）
+## 7. 离线加密信箱（Cloudflare R2 / S3 兼容，已实现）
 
-解决 P2P 的固有短板：两台设备必须同时在线。信箱只是另一个 `Transport` 实现，复用同一套 Op 格式。
+解决 P2P 的固有短板：两台设备必须同时在线。核心逻辑位于 `crates/orava-mailbox`，通过 `MailboxObjectStore` trait 抽象对象存储（首版实现纯 Rust AWS SigV4 `S3ObjectStore`，为后续 WebDAV 预留扩展接缝），复用同一套 `OpEnvelope` 与 `Store::apply_remote_op_capped`，与 P2P 共享 `(origin, seq)` 版本向量和 `content_hash` 去重。
 
 ```text
-/{group_id}/ops/{device_id}/{seq_from}-{seq_to}.bin   -- 一批 Op，XChaCha20-Poly1305 加密
-/{group_id}/blobs/{blob_id}.bin                       -- blob 加密后存储（文件名不用内容哈希，避免泄露）
-/{group_id}/heads/{device_id}.json.enc                -- 各设备最新 seq，方便快速判断有没有新数据
+{prefix}{group_id}/heads/{device_id}.json.enc          -- 单设备加密头索引（AES-256-GCM）
+{prefix}{group_id}/ops/{device_id}/{from}-{to}.bin     -- 加密 Op 批次（≤64 条 / ≤128 KiB）
+{prefix}{group_id}/blobs/{blob_key}.bin                -- 加密 Blob（blob_key = keyed_blake3(blobs_key, content_hash)）
+{prefix}{group_id}/probes/{random_hex}.bin             -- 连接探针临时对象（验证后立即删除）
 ```
 
-- 加密密钥来自设备组密钥，用 HKDF 按用途派生出 ops / blobs 两把子密钥；每个文件使用随机 nonce。
-- 服务端（WebDAV / S3 / 官方托管）只能看到密文和文件大小。
-- 读取方列出 `ops/` 下各设备超出自己版本向量的文件，拉回来解密后照常 `apply`。
+- **密钥派生与端到端加密**：以已配对设备共享的 256-bit `GroupKey` 经 HKDF-SHA256 派生 `group_id`、`ops_key`、`blobs_key`、`cfg_key` 4 把域隔离密钥；所有密文采用统一帧头 `ORMB\x01` + 12 字节随机 nonce + `AES-256-GCM`（AAD 绑定逻辑路径或用途）。云端仅可见密文与体积，无法获知明文或真实 `content_hash`。
+- **严格 3 步原子投放与大图解耦**：本机有新剪贴变化时 3 秒防抖触发，按「① 上传缺失小图 → ② 上传加密 ops 批次 → ③ 更新加密 head → 持久化游标 `mailbox_pushed_seq_v1`」顺序执行；大图超限/超时不阻断文字投递；查看或粘贴缺失大图时优先走 P2P `orava-blob/1`，无在线对端或失败时自动回退从信箱补拉。
+- **5 层弱网容错**：分层超时（建连 10s / 小对象 30s / 大对象 60s）、单飞互斥、临时错误指数退避（`15s → 45s → 2m → 5m → 15m`）、硬错误立即熔断（`401/403`、`404`、组密钥不匹配）以及本机过期批次定期清理（默认 30 天，可选 `7 / 30 / 90` 天，绝不删他机目录与本机历史）。
+- **带 4 条硬保护的 `orava-cfg/1` 配置同步**：独立于 `orava-sync/1` 与 `oplog`（100% 兼容旧版节点），凭据仅存系统钥匙串 `mailbox_s3_credentials_v1` 绝不写盘或进 `oplog`：① 强制公网 HTTPS 且先通过 `PUT → GET → 校验 → DELETE` 探针才允许保存与推送；② 界面显著提示创建单 Bucket 最小权限 API Token；③ 单机 `mailboxSyncConfig` 开关可随时独立退出同步；④ 移除设备时若曾同步过配置，强制提醒吊销并轮换云端 API Token。详细规格见 [2026-12-19-s3-offline-mailbox.md](./specs/2026-12-19-s3-offline-mailbox.md)。
 
 ## 8. 连接与传输（每个对端一个状态机）
 

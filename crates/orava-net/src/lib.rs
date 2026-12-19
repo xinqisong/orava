@@ -40,10 +40,16 @@ pub const SYNC_ALPN: &[u8] = b"orava-sync/1";
 pub const BLOB_ALPN: &[u8] = b"orava-blob/1";
 /// 一次性邀请码 / 二维码配对 ALPN。
 pub const PAIR_ALPN: &[u8] = b"orava-pair/1";
+/// 离线加密信箱加密配置同步 ALPN（独立于 `orava-sync/1`，兼容旧版节点）。
+pub const CFG_ALPN: &[u8] = b"orava-cfg/1";
+/// `orava-cfg/1` 单帧硬上限（16 KiB）。
+pub const MAX_CFG_FRAME_BYTES: usize = 16 * 1024;
 const PATH_PROBE_ALPN: &[u8] = b"orava-path-probe/1";
 const CONTROL_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 const BLOB_FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
 const PAIRING_INBOUND_TIMEOUT: Duration = Duration::from_secs(30);
+const CFG_INBOUND_TIMEOUT: Duration = Duration::from_secs(5);
+const CFG_OUTBOUND_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_BLOB_STREAMS: usize = 4;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -128,6 +134,18 @@ pub async fn test_relay_url(raw_url: &str) -> Result<u32, NetError> {
 pub type OnPeerPathLearnedFn =
     Arc<dyn Fn(DeviceId, Vec<String>, Option<String>) -> BoxFuture<'static, ()> + Send + Sync>;
 
+/// 入站 `orava-cfg/1` 加密配置信封回调：由宿主验证组密钥解密、LWW 裁决并原子落盘。
+pub type OnConfigEnvelopeFn =
+    Arc<dyn Fn(DeviceId, Vec<u8>) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// 发送 `orava-cfg/1` 加密配置信封的结果（对端为不支持该 ALPN 的旧版节点时优雅跳过）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConfigSendOutcome {
+    Sent,
+    Unsupported,
+    Unreachable,
+}
+
 #[derive(Clone, Default)]
 pub struct TransportOptions {
     pub preferred_port: Option<u16>,
@@ -135,6 +153,8 @@ pub struct TransportOptions {
     pub on_peer_path_learned: Option<OnPeerPathLearnedFn>,
     pub on_peer_discovered: Option<Arc<dyn Fn(DeviceId) + Send + Sync>>,
     pub on_network_changed: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub cfg_authorizer: Option<ProbeAuthorizer>,
+    pub on_config_envelope: Option<OnConfigEnvelopeFn>,
 }
 
 #[derive(Clone, Default)]
@@ -394,6 +414,24 @@ impl IrohTransport {
         .await
     }
 
+    #[doc(hidden)]
+    pub async fn bind_loopback_with_options_for_test(
+        secret_bytes: [u8; 32],
+        blob_reader: BlobReaderFn,
+        options: TransportOptions,
+    ) -> Result<Arc<Self>, NetError> {
+        Self::bind_inner(
+            secret_bytes,
+            RelaySelection::Disabled,
+            blob_reader,
+            None,
+            true,
+            None,
+            options,
+        )
+        .await
+    }
+
     async fn bind_inner(
         secret_bytes: [u8; 32],
         relay: RelaySelection,
@@ -407,6 +445,9 @@ impl IrohTransport {
         let mut alpns = vec![SYNC_ALPN.to_vec(), BLOB_ALPN.to_vec(), PAIR_ALPN.to_vec()];
         if probe_authorizer.is_some() {
             alpns.push(PATH_PROBE_ALPN.to_vec());
+        }
+        if options.on_config_envelope.is_some() {
+            alpns.push(CFG_ALPN.to_vec());
         }
         let peer_addrs = PeerAddresses {
             allow_relay: relay != RelaySelection::Disabled,
@@ -507,6 +548,8 @@ impl IrohTransport {
         let accept_ep = endpoint.clone();
         let accept_addrs = peer_addrs.clone();
         let inbound_learned = options.on_peer_path_learned.clone();
+        let cfg_authorizer = options.cfg_authorizer.clone();
+        let on_config_envelope = options.on_config_envelope.clone();
         let accept_pending = Arc::clone(&pending_invite);
         let inbound_permit = permit.clone();
         tasks.spawn(run_until_revoked(permit.clone(), async move {
@@ -517,7 +560,12 @@ impl IrohTransport {
                 blob_reader,
                 inbound_sync_tx,
                 inbound_permit,
-                (probe_authorizer, inbound_learned),
+                InboundHandlers {
+                    probe_authorizer,
+                    on_learned: inbound_learned,
+                    cfg_authorizer,
+                    on_config_envelope,
+                },
             )
             .await;
         }));
@@ -1056,6 +1104,67 @@ impl IrohTransport {
         Ok(bytes)
     }
 
+    /// 通过独立 ALPN `orava-cfg/1` 向可信对端发送加密配置信封（硬上限 16 KiB）。
+    ///
+    /// 若对端是不支持 `orava-cfg/1` 的旧版节点，则优雅记录调试日志并跳过，不影响正常 P2P 同步。
+    pub async fn send_config_envelope(
+        &self,
+        peer: DeviceId,
+        payload_bytes: &[u8],
+    ) -> Result<ConfigSendOutcome, TransportError> {
+        if payload_bytes.len() > MAX_CFG_FRAME_BYTES {
+            return Err(TransportError::Codec(format!(
+                "config envelope size {} exceeds limit {}",
+                payload_bytes.len(),
+                MAX_CFG_FRAME_BYTES
+            )));
+        }
+        let payload = payload_bytes.to_vec();
+        let run = guarded(&self.permit, TransportError::Closed, async move {
+            let conn = match self
+                .endpoint
+                .connect(self.resolve_peer_addr(peer)?, CFG_ALPN)
+                .await
+            {
+                Ok(conn) => conn,
+                Err(err) if alpn_unsupported(&err) => {
+                    tracing::debug!(
+                        peer = %peer,
+                        "peer does not support orava-cfg/1; skipping mailbox config sync"
+                    );
+                    return Ok(ConfigSendOutcome::Unsupported);
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        peer = %peer,
+                        "peer unreachable for orava-cfg/1 mailbox config sync"
+                    );
+                    return Ok(ConfigSendOutcome::Unreachable);
+                }
+            };
+            let (mut send, mut recv) = conn
+                .open_bi()
+                .await
+                .map_err(|e| TransportError::Io(e.to_string()))?;
+            write_raw_frame(&mut send, &payload, MAX_CFG_FRAME_BYTES).await?;
+            finish_and_flush(&mut send).await;
+            let mut ack = [0u8; 1];
+            let _ = tokio::time::timeout(Duration::from_secs(2), recv.read_exact(&mut ack)).await;
+            conn.close(0_u32.into(), b"cfg_done");
+            Ok(ConfigSendOutcome::Sent)
+        });
+        match tokio::time::timeout(CFG_OUTBOUND_TIMEOUT, run).await {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::debug!(
+                    peer = %peer,
+                    "timed out sending orava-cfg/1 mailbox config envelope"
+                );
+                Ok(ConfigSendOutcome::Unreachable)
+            }
+        }
+    }
+
     /// Dedicated one-byte echo, never falls back to sync on an older endpoint.
     pub async fn probe_path(&self, peer: DeviceId) -> PathProbeResult {
         tokio::time::timeout(
@@ -1067,7 +1176,7 @@ impl IrohTransport {
                     .await;
                 let conn = match conn {
                     Ok(conn) => conn,
-                    Err(err) if path_probe_unsupported(&err) => {
+                    Err(err) if alpn_unsupported(&err) => {
                         return Ok(PathProbeResult::Unsupported);
                     }
                     Err(_) => return Err(TransportError::Unreachable(peer)),
@@ -1095,7 +1204,7 @@ impl IrohTransport {
     }
 }
 
-fn path_probe_unsupported(error: &ConnectError) -> bool {
+fn alpn_unsupported(error: &ConnectError) -> bool {
     let conn = match error {
         ConnectError::Connection { source, .. }
         | ConnectError::Connecting {
@@ -1276,6 +1385,14 @@ impl Session for IrohSession {
     }
 }
 
+#[derive(Clone)]
+struct InboundHandlers {
+    probe_authorizer: Option<ProbeAuthorizer>,
+    on_learned: Option<OnPeerPathLearnedFn>,
+    cfg_authorizer: Option<ProbeAuthorizer>,
+    on_config_envelope: Option<OnConfigEnvelopeFn>,
+}
+
 async fn run_accept_router(
     endpoint: Endpoint,
     peer_addrs: PeerAddresses,
@@ -1283,15 +1400,14 @@ async fn run_accept_router(
     blob_reader: BlobReaderFn,
     inbound_sync_tx: mpsc::UnboundedSender<Box<dyn Session>>,
     permit: Option<orava_sync::SyncPermit>,
-    (probe_authorizer, on_learned): (Option<ProbeAuthorizer>, Option<OnPeerPathLearnedFn>),
+    handlers: InboundHandlers,
 ) {
     while let Some(incoming) = endpoint.accept().await {
         let peer_addrs = peer_addrs.clone();
-        let on_learned = on_learned.clone();
+        let handlers = handlers.clone();
         let pending_invite = Arc::clone(&pending_invite);
         let blob_reader = Arc::clone(&blob_reader);
         let inbound_sync_tx = inbound_sync_tx.clone();
-        let probe_authorizer = probe_authorizer.clone();
         let permit = permit.clone();
 
         tokio::spawn(async move {
@@ -1326,7 +1442,7 @@ async fn run_accept_router(
                                 peer_id,
                                 path_task: watch_peer_paths(
                                     &conn,
-                                    on_learned.as_ref(),
+                                    handlers.on_learned.as_ref(),
                                     session_permit.clone(),
                                 ),
                                 _conn: conn,
@@ -1342,8 +1458,17 @@ async fn run_accept_router(
                     }
                 } else if alpn == BLOB_ALPN {
                     handle_inbound_blob(conn, peer_id, blob_reader).await;
+                } else if alpn == CFG_ALPN {
+                    if let Some(on_cfg) = handlers.on_config_envelope {
+                        let authorize = handlers.cfg_authorizer.or(handlers.probe_authorizer);
+                        let _ = tokio::time::timeout(
+                            CFG_INBOUND_TIMEOUT,
+                            handle_inbound_cfg(conn, peer_id, authorize, on_cfg),
+                        )
+                        .await;
+                    }
                 } else if alpn == PATH_PROBE_ALPN {
-                    if let Some(authorize) = probe_authorizer {
+                    if let Some(authorize) = handlers.probe_authorizer {
                         let _ = tokio::time::timeout(
                             Duration::from_secs(3),
                             answer_path_probe(conn, peer_id, authorize),
@@ -1366,6 +1491,43 @@ async fn run_accept_router(
                 route.await;
             }
         });
+    }
+}
+
+async fn handle_inbound_cfg(
+    conn: Connection,
+    peer_id: DeviceId,
+    authorize: Option<ProbeAuthorizer>,
+    on_config_envelope: OnConfigEnvelopeFn,
+) {
+    // 强制校验对端必须为可信设备（未提供授权回调时默认拒绝）
+    let Some(authorize) = authorize else {
+        conn.close(0_u32.into(), b"untrusted");
+        return;
+    };
+    if !authorize(peer_id).await {
+        tracing::debug!(peer = %peer_id, "rejected orava-cfg/1 from untrusted peer");
+        conn.close(0_u32.into(), b"untrusted");
+        return;
+    }
+    let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+        return;
+    };
+    let payload = match read_raw_frame(&mut recv, MAX_CFG_FRAME_BYTES).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return,
+        Err(err) => {
+            tracing::warn!(peer = %peer_id, error = %err, "rejected oversized or malformed orava-cfg/1 frame");
+            return;
+        }
+    };
+    if !authorize(peer_id).await {
+        conn.close(0_u32.into(), b"untrusted");
+        return;
+    }
+    on_config_envelope(peer_id, payload).await;
+    if send.write_all(&[0x01]).await.is_ok() {
+        finish_and_flush(&mut send).await;
     }
 }
 

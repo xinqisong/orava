@@ -17,6 +17,7 @@ English | [简体中文](./README.zh-CN.md)
 - Sandboxed rich-text previews, image thumbnails and encrypted local backups
 - Sensitive content (such as passwords from password managers) is excluded from history and sync
 - Local-first P2P cross-device sync (powered by `iroh`, end-to-end encrypted, no account required) with LAN discovery, configurable relay modes (Auto / Custom Relay / Direct Only), on-demand/auto image sync and optional Universal Clipboard
+- Optional offline encrypted mailbox sync (Cloudflare R2 preset & custom public HTTPS S3-compatible storage) with OS keyring credentials, P2P-first image fallback, least-privilege token guidance and encrypted `orava-cfg/1` peer config sync
 - Built-in Windows screenshot capture, annotation editor and always-on-top pin windows
 - Lightweight pure CSS styling by default, with an optional Liquid Glass WebGL2 toggle in Labs
 - No telemetry
@@ -24,8 +25,8 @@ English | [简体中文](./README.zh-CN.md)
 ## Roadmap
 
 - macOS and Linux release packages (including Wayland refinements and auto-updater)
-- Offline encrypted mailbox sync (WebDAV / S3)
-- SPAKE2 6-digit pairing code and group key rotation on device removal
+- WebDAV backend for the offline encrypted mailbox
+- SPAKE2 6-digit pairing code
 - CLI, MCP integration and mobile clients
 
 ## Design documents

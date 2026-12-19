@@ -33,6 +33,19 @@ const DEFAULT_SETTINGS: AppSettings = {
   universalClipboard: false,
   universalClipboardWindowSecs: 30,
   autoFetchImageMaxMb: 16,
+  mailboxEnabled: false,
+  mailboxProvider: 'r2',
+  mailboxAccountId: null,
+  mailboxEndpoint: null,
+  mailboxRegion: 'auto',
+  mailboxBucket: null,
+  mailboxPrefix: 'orava/',
+  mailboxPathStyle: true,
+  mailboxRetentionDays: 30,
+  mailboxPollIntervalSecs: 60,
+  mailboxSyncConfig: true,
+  mailboxConfigHlc: null,
+  mailboxEverSyncedConfig: false,
 }
 
 interface SettingsState {

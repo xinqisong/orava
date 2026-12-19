@@ -3,17 +3,19 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use orava_core::{
-    CaptureContext, CapturePolicy, ClipSummary, ClipboardSink, Kind, Paster, RetentionPolicy,
-    WatchHandle,
+    CaptureContext, CapturePolicy, ClipId, ClipSummary, ClipboardSink, Kind, Paster,
+    RetentionPolicy, WatchHandle,
 };
+use orava_mailbox::{MailboxConfig, MailboxProvider};
 use orava_store::{ClipDetail, Page, PageCursor, Store};
 use orava_sync::SyncConfig;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
+use crate::mailbox_runtime::MailboxRuntime;
 use crate::sync_runtime::SyncRuntime;
 
 pub const SETTINGS_KEY: &str = "app_settings_v1";
@@ -156,6 +158,37 @@ pub const ALLOWED_AUTO_FETCH_IMAGE_MAX_MB: [u32; 4] = [0, 5, 16, 32];
 pub const DEFAULT_AUTO_FETCH_IMAGE_MAX_MB: u32 = 16;
 pub const ALLOWED_UNIVERSAL_CLIPBOARD_WINDOW_SECS: [u32; 3] = [15, 30, 60];
 pub const DEFAULT_UNIVERSAL_CLIPBOARD_WINDOW_SECS: u32 = 30;
+pub const ALLOWED_MAILBOX_RETENTION_DAYS: [u16; 3] = orava_mailbox::ALLOWED_RETENTION_DAYS;
+pub const DEFAULT_MAILBOX_RETENTION_DAYS: u16 = orava_mailbox::DEFAULT_RETENTION_DAYS;
+pub const ALLOWED_MAILBOX_POLL_INTERVAL_SECS: [u32; 4] = [30, 60, 180, 300];
+pub const DEFAULT_MAILBOX_POLL_INTERVAL_SECS: u32 = 60;
+
+/// 离线加密信箱后端预设类型（对应规格 §7.1）。
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum MailboxProviderSetting {
+    #[default]
+    R2,
+    CustomS3,
+}
+
+impl From<MailboxProviderSetting> for MailboxProvider {
+    fn from(value: MailboxProviderSetting) -> Self {
+        match value {
+            MailboxProviderSetting::R2 => Self::R2,
+            MailboxProviderSetting::CustomS3 => Self::CustomS3,
+        }
+    }
+}
+
+impl From<MailboxProvider> for MailboxProviderSetting {
+    fn from(value: MailboxProvider) -> Self {
+        match value {
+            MailboxProvider::R2 => Self::R2,
+            MailboxProvider::CustomS3 => Self::CustomS3,
+        }
+    }
+}
 
 fn default_sync_port() -> Option<u16> {
     Some(41842)
@@ -167,6 +200,61 @@ fn default_auto_fetch_image_max_mb() -> u32 {
 
 fn default_universal_clipboard_window_secs() -> u32 {
     DEFAULT_UNIVERSAL_CLIPBOARD_WINDOW_SECS
+}
+
+fn default_mailbox_region() -> String {
+    "auto".to_owned()
+}
+
+fn default_mailbox_prefix() -> String {
+    orava_mailbox::DEFAULT_PREFIX.to_owned()
+}
+
+fn default_mailbox_retention_days() -> u16 {
+    DEFAULT_MAILBOX_RETENTION_DAYS
+}
+
+fn default_mailbox_poll_interval_secs() -> u32 {
+    DEFAULT_MAILBOX_POLL_INTERVAL_SECS
+}
+
+/// 序列化 63 位 HLC 为十进制字符串，避免 JS `Number` 超过 53 位精度导致往返截断。
+fn serialize_optional_hlc<S: serde::Serializer>(
+    value: &Option<i64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(v) => serializer.serialize_some(&v.to_string()),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// 兼容反序列化 JSON 整数、十进制字符串或 `null` 形式的 HLC。
+fn deserialize_optional_hlc<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<i64>, D::Error> {
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match raw {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(n)) => n
+            .as_i64()
+            .filter(|&v| v >= 0)
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom("invalid mailboxConfigHlc integer")),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            trimmed
+                .parse::<i64>()
+                .ok()
+                .filter(|&v| v >= 0)
+                .map(Some)
+                .ok_or_else(|| serde::de::Error::custom("invalid mailboxConfigHlc string"))
+        }
+        Some(_) => Err(serde::de::Error::custom("invalid mailboxConfigHlc type")),
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, Type)]
@@ -229,6 +317,37 @@ pub struct AppSettings {
     pub auto_fetch_image_max_mb: u32,
     #[serde(default)]
     pub show_sensitive_previews: bool,
+    #[serde(default)]
+    pub mailbox_enabled: bool,
+    #[serde(default)]
+    pub mailbox_provider: MailboxProviderSetting,
+    #[serde(default)]
+    pub mailbox_account_id: Option<String>,
+    #[serde(default)]
+    pub mailbox_endpoint: Option<String>,
+    #[serde(default = "default_mailbox_region")]
+    pub mailbox_region: String,
+    #[serde(default)]
+    pub mailbox_bucket: Option<String>,
+    #[serde(default = "default_mailbox_prefix")]
+    pub mailbox_prefix: String,
+    #[serde(default = "default_true")]
+    pub mailbox_path_style: bool,
+    #[serde(default = "default_mailbox_retention_days")]
+    pub mailbox_retention_days: u16,
+    #[serde(default = "default_mailbox_poll_interval_secs")]
+    pub mailbox_poll_interval_secs: u32,
+    #[serde(default = "default_true")]
+    pub mailbox_sync_config: bool,
+    #[serde(
+        default,
+        serialize_with = "serialize_optional_hlc",
+        deserialize_with = "deserialize_optional_hlc"
+    )]
+    #[specta(type = Option<String>)]
+    pub mailbox_config_hlc: Option<i64>,
+    #[serde(default)]
+    pub mailbox_ever_synced_config: bool,
 }
 
 impl Serialize for AppSettings {
@@ -249,6 +368,11 @@ impl<'de> Deserialize<'de> for AppSettings {
             || !is_valid_dock_float_pos(settings.edge_dock_float_x, settings.edge_dock_float_y)
         {
             return Err(serde::de::Error::custom("invalid dock settings"));
+        }
+        if !ALLOWED_MAILBOX_RETENTION_DAYS.contains(&settings.mailbox_retention_days)
+            || !ALLOWED_MAILBOX_POLL_INTERVAL_SECS.contains(&settings.mailbox_poll_interval_secs)
+        {
+            return Err(serde::de::Error::custom("invalid mailbox settings"));
         }
         settings.sync_port = settings.sync_port.filter(|port| *port != 0);
         if legacy_relay && !settings.allow_relay {
@@ -303,6 +427,55 @@ impl AppSettings {
             obj.remove("edgeDockFloatX");
             obj.remove("edgeDockFloatY");
         }
+        for key in [
+            "mailboxEnabled",
+            "mailboxProvider",
+            "mailboxAccountId",
+            "mailboxEndpoint",
+            "mailboxRegion",
+            "mailboxBucket",
+            "mailboxPrefix",
+            "mailboxPathStyle",
+            "mailboxRetentionDays",
+            "mailboxPollIntervalSecs",
+            "mailboxSyncConfig",
+            "mailboxConfigHlc",
+            "mailboxEverSyncedConfig",
+        ] {
+            if let Some(v) = obj.get(key) {
+                let valid = match key {
+                    "mailboxEnabled"
+                    | "mailboxPathStyle"
+                    | "mailboxSyncConfig"
+                    | "mailboxEverSyncedConfig" => v.is_boolean(),
+                    "mailboxProvider" => {
+                        serde_json::from_value::<MailboxProviderSetting>(v.clone()).is_ok()
+                    }
+                    "mailboxAccountId" | "mailboxEndpoint" | "mailboxBucket" => {
+                        v.is_null() || v.is_string()
+                    }
+                    "mailboxRegion" | "mailboxPrefix" => v.is_string(),
+                    "mailboxRetentionDays" => v
+                        .as_u64()
+                        .and_then(|n| u16::try_from(n).ok())
+                        .is_some_and(|d| ALLOWED_MAILBOX_RETENTION_DAYS.contains(&d)),
+                    "mailboxPollIntervalSecs" => v
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .is_some_and(|s| ALLOWED_MAILBOX_POLL_INTERVAL_SECS.contains(&s)),
+                    "mailboxConfigHlc" => {
+                        v.is_null()
+                            || v.as_i64().is_some_and(|n| n >= 0)
+                            || v.as_str()
+                                .is_some_and(|s| s.trim().parse::<i64>().is_ok_and(|n| n >= 0))
+                    }
+                    _ => true,
+                };
+                if !valid {
+                    obj.remove(key);
+                }
+            }
+        }
         serde_json::from_value(value).ok()
     }
 
@@ -349,6 +522,19 @@ impl Default for AppSettings {
             universal_clipboard_window_secs: default_universal_clipboard_window_secs(),
             auto_fetch_image_max_mb: default_auto_fetch_image_max_mb(),
             show_sensitive_previews: false,
+            mailbox_enabled: false,
+            mailbox_provider: MailboxProviderSetting::default(),
+            mailbox_account_id: None,
+            mailbox_endpoint: None,
+            mailbox_region: default_mailbox_region(),
+            mailbox_bucket: None,
+            mailbox_prefix: default_mailbox_prefix(),
+            mailbox_path_style: true,
+            mailbox_retention_days: default_mailbox_retention_days(),
+            mailbox_poll_interval_secs: default_mailbox_poll_interval_secs(),
+            mailbox_sync_config: true,
+            mailbox_config_hlc: None,
+            mailbox_ever_synced_config: false,
         }
     }
 }
@@ -401,6 +587,33 @@ impl AppSettings {
             universal_clipboard_window_ms: u64::from(window_secs) * 1_000,
             auto_fetch_blob_max_bytes: u64::from(auto_fetch_mb) * 1024 * 1024,
         }
+    }
+
+    /// 构造非敏感的 `MailboxConfig`（若未配置 Bucket 则返回 `None`）。
+    pub fn to_mailbox_config(&self) -> Option<MailboxConfig> {
+        let bucket = self
+            .mailbox_bucket
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_owned();
+        let auto_fetch_mb =
+            if ALLOWED_AUTO_FETCH_IMAGE_MAX_MB.contains(&self.auto_fetch_image_max_mb) {
+                self.auto_fetch_image_max_mb
+            } else {
+                DEFAULT_AUTO_FETCH_IMAGE_MAX_MB
+            };
+        Some(MailboxConfig {
+            provider: self.mailbox_provider.into(),
+            account_id: self.mailbox_account_id.clone(),
+            endpoint: self.mailbox_endpoint.clone(),
+            region: self.mailbox_region.clone(),
+            bucket,
+            prefix: self.mailbox_prefix.clone(),
+            path_style: self.mailbox_path_style,
+            retention_days: self.mailbox_retention_days,
+            auto_fetch_blob_max_bytes: u64::from(auto_fetch_mb) * 1024 * 1024,
+        })
     }
 }
 
@@ -670,6 +883,7 @@ pub struct AppState {
     pub capture_ctx: Arc<Mutex<CaptureContext>>,
     pub settings: Arc<RwLock<AppSettings>>,
     pub sync: SyncRuntime,
+    pub mailbox: MailboxRuntime,
     pub data_dir: PathBuf,
     pub shortcut_error: Arc<RwLock<Option<String>>>,
     pub screenshot_shortcut_error: Arc<RwLock<Option<String>>>,
@@ -688,6 +902,7 @@ impl AppState {
         capture_ctx: Arc<Mutex<CaptureContext>>,
         settings: Arc<RwLock<AppSettings>>,
         sync: SyncRuntime,
+        mailbox: MailboxRuntime,
         data_dir: PathBuf,
         watch_handle: Option<WatchHandle>,
     ) -> Self {
@@ -702,6 +917,7 @@ impl AppState {
             capture_ctx,
             settings,
             sync,
+            mailbox,
             data_dir,
             shortcut_error: Arc::new(RwLock::new(None)),
             screenshot_shortcut_error: Arc::new(RwLock::new(None)),
@@ -710,6 +926,23 @@ impl AppState {
             image_previews: crate::image_preview::ImagePreviews::default(),
             _watch_handle: Mutex::new(watch_handle),
         }
+    }
+
+    /// 按需拉取缺失大图片附件：「P2P `orava-blob/1` 优先 + 离线加密信箱自动回退」。
+    pub async fn fetch_clip_missing_blobs_with_fallback(
+        &self,
+        clip_id: ClipId,
+        p2p_timeout: Duration,
+    ) -> bool {
+        if self
+            .sync
+            .fetch_clip_missing_blobs(clip_id, p2p_timeout)
+            .await
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        self.mailbox.fetch_clip_missing_blobs(clip_id).await
     }
 }
 
@@ -1183,6 +1416,85 @@ mod tests {
             let recovered = AppSettings::from_disk(&bad.to_string()).unwrap();
             assert_eq!(recovered.theme, ThemeMode::Dark);
             assert_eq!(recovered.edge_dock_float_pos(), None);
+        }
+    }
+
+    #[test]
+    fn mailbox_settings_compatibility_hlc_precision_and_recovery() {
+        let defaults = AppSettings::default();
+        assert!(!defaults.mailbox_enabled);
+        assert_eq!(defaults.mailbox_provider, MailboxProviderSetting::R2);
+        assert_eq!(defaults.mailbox_account_id, None);
+        assert_eq!(defaults.mailbox_endpoint, None);
+        assert_eq!(defaults.mailbox_region, "auto");
+        assert_eq!(defaults.mailbox_bucket, None);
+        assert_eq!(defaults.mailbox_prefix, "orava/");
+        assert!(defaults.mailbox_path_style);
+        assert_eq!(defaults.mailbox_retention_days, 30);
+        assert_eq!(defaults.mailbox_poll_interval_secs, 60);
+        assert!(defaults.mailbox_sync_config);
+        assert_eq!(defaults.mailbox_config_hlc, None);
+        assert!(!defaults.mailbox_ever_synced_config);
+
+        // 旧 settings.json 完全不含 13 个 mailbox* 字段时平滑补齐默认值
+        let mut legacy = serde_json::to_value(&defaults).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .retain(|k, _| !k.starts_with("mailbox"));
+        assert_eq!(
+            serde_json::from_value::<AppSettings>(legacy.clone()).unwrap(),
+            defaults
+        );
+
+        // 超过 JS 53 位安全整数的 63 位 HLC 序列化为字符串且整数/字符串两种格式均可无损反序列化
+        let hlc_63bit: i64 = (1_797_000_000_000_i64 << 15) | 12345;
+        let with_hlc = AppSettings {
+            mailbox_enabled: true,
+            mailbox_provider: MailboxProviderSetting::CustomS3,
+            mailbox_endpoint: Some("https://s3.example.com".into()),
+            mailbox_region: "us-east-1".into(),
+            mailbox_bucket: Some("orava-box".into()),
+            mailbox_prefix: "team/".into(),
+            mailbox_path_style: false,
+            mailbox_retention_days: 90,
+            mailbox_poll_interval_secs: 180,
+            mailbox_sync_config: false,
+            mailbox_config_hlc: Some(hlc_63bit),
+            mailbox_ever_synced_config: true,
+            ..defaults.clone()
+        };
+        let encoded = serde_json::to_value(&with_hlc).unwrap();
+        assert_eq!(encoded["mailboxConfigHlc"], hlc_63bit.to_string());
+        assert_eq!(
+            serde_json::from_value::<AppSettings>(encoded).unwrap(),
+            with_hlc
+        );
+
+        let mut int_hlc = legacy.clone();
+        int_hlc["mailboxConfigHlc"] = serde_json::json!(hlc_63bit);
+        assert_eq!(
+            serde_json::from_value::<AppSettings>(int_hlc)
+                .unwrap()
+                .mailbox_config_hlc,
+            Some(hlc_63bit)
+        );
+
+        // 非法保留天数或轮询间隔：IPC 拒绝，from_disk 容错恢复且不丢失其他设置
+        for (key, bad) in [
+            ("mailboxRetentionDays", serde_json::json!(14)),
+            ("mailboxPollIntervalSecs", serde_json::json!(45)),
+            ("mailboxProvider", serde_json::json!("dropbox")),
+            ("mailboxConfigHlc", serde_json::json!(-5)),
+        ] {
+            let mut corrupted = legacy.clone();
+            corrupted["paused"] = serde_json::json!(true);
+            corrupted[key] = bad;
+            assert!(serde_json::from_value::<AppSettings>(corrupted.clone()).is_err());
+            let recovered = AppSettings::from_disk(&corrupted.to_string()).unwrap();
+            assert!(recovered.paused);
+            assert_eq!(recovered.mailbox_retention_days, 30);
+            assert_eq!(recovered.mailbox_poll_interval_secs, 60);
         }
     }
 }

@@ -106,6 +106,15 @@ export function onSyncChanged(handler: () => void): Promise<UnlistenFn> {
   })
 }
 
+export function onMailboxStatusChanged(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return Promise.resolve(noopUnlisten)
+  }
+  return listen<null>('mailbox_status_changed', () => {
+    handler()
+  })
+}
+
 export function onClipsSensitiveChanged(
   handler: (payload: { id: string; sensitive: boolean }) => void,
 ): Promise<UnlistenFn> {

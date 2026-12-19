@@ -33,7 +33,8 @@ flowchart TB
   subgraph AD["适配层"]
     PL["orava-platform：Win / Mac / X11 / Wayland"]
     ST["orava-store：SQLite + Blob + 搜索"]
-    SY["orava-sync + orava-net：iroh"]
+    SY["orava-sync + orava-net：iroh（含 orava-cfg/1）"]
+    MB["orava-mailbox：R2 / S3 离线加密信箱"]
   end
   UI --> IPC --> APP --> CORE
   AD -. "依赖" .-> CORE
@@ -60,7 +61,7 @@ trait ClipboardSink   { fn write(&self, formats: &[Format]) -> Result<()>; }    
 trait Paster          { fn remember_target(&self); fn paste_into_target(&self) -> Result<()>; } // 记住目标窗口并回贴
 ```
 
-`Transport` 不是领域层的端口：只有同步引擎用到它，core 不应该知道网络。它定义在 `orava-sync` 里，由 `orava-net`（iroh）和 `orava-mailbox`（WebDAV / S3）实现，见 [sync-design.md](./sync-design.md)。
+`Transport` 定义在 `orava-sync` 中，由 `orava-net`（iroh，承载 `orava-sync/1`、`orava-blob/1`、`orava-pair/1`、`orava-cfg/1`）实现；离线加密信箱位于 `orava-mailbox`，内部定义 `MailboxObjectStore` 端口 trait（首版内置 `S3ObjectStore`，为后续 WebDAV 预留接缝），并与 `orava-store` 共享版本向量，见 [sync-design.md](./sync-design.md)。
 
 ## 3. 进程与线程模型
 

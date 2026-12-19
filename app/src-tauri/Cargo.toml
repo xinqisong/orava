@@ -20,6 +20,7 @@ tauri-build = { workspace = true }
 anyhow = { workspace = true }
 keyring = { workspace = true }
 orava-core = { workspace = true }
+orava-mailbox = { workspace = true }
 orava-net = { workspace = true }
 orava-platform = { workspace = true }
 orava-store = { workspace = true }

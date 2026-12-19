@@ -18,7 +18,8 @@
 | 端口 | 实现个数 | 结论 |
 | --- | --- | --- |
 | `ClipboardWatcher` / `ClipboardWriter` / `Paster`（本文改名为 `ClipboardSource` / `ClipboardSink` / `Paster`） | Windows、macOS、X11、Wayland + 测试替身 | **保留 trait**，是真正的接缝 |
-| `Transport` | iroh、离线信箱、内存实现 | **保留 trait**（在 `orava-sync`） |
+| `Transport` | iroh、内存测试实现 | **保留 trait**（在 `orava-sync`） |
+| `MailboxObjectStore` | `S3ObjectStore`（R2 / S3）、内存故障注入测试替身、规划 WebDAV | **保留 trait**（在 `orava-mailbox`） |
 | `ClipRepo` / `BlobStore` | 只有 SQLite + 磁盘目录 | **不抽 trait**，`orava-store` 直接提供具体的 `Store` 类型；测试用临时目录里的真实 SQLite |
 | `SearchIndex` | 只有 SQLite FTS5 + nucleo | **不抽 trait**，并且**并入 `orava-store`**（见下） |
 
@@ -37,21 +38,26 @@ flowchart TD
   store["orava-store（SQLite + Blob + FTS5/nucleo 搜索）"]
   platform["orava-platform（Win / macOS / X11 / Wayland + 窗口与截图适配）"]
   sync["orava-sync（同步引擎 + Transport trait）"]
-  net["orava-net（iroh 1.7 实现的 Transport + orava-pair/1 + orava-blob/1）"]
+  net["orava-net（iroh 1.7：orava-sync/1 + orava-blob/1 + orava-pair/1 + orava-cfg/1）"]
+  mailbox["orava-mailbox（R2 / S3 离线加密信箱 + MailboxObjectStore trait）"]
   app --> core
   app --> store
   app --> platform
   app --> sync
   app --> net
+  app --> mailbox
   store --> core
   platform --> core
   sync --> core
   sync --> store
   net --> core
   net --> sync
+  mailbox --> core
+  mailbox --> store
+  mailbox --> sync
 ```
 
-后续 M3 规划按需新增 `orava-mailbox`（WebDAV / S3 离线信箱，同样实现 `orava-sync` 的 `Transport`）与 `orava-cli`。
+后续规划按需新增 WebDAV `MailboxObjectStore` 实现与 `orava-cli`。
 
 ## 4. orava-core：纯逻辑
 

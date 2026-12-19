@@ -411,6 +411,7 @@ pub async fn sync_pair_with_token(
         })
         .await
         .map_err(paused_ipc_error)??;
+    state.mailbox.rebuild_engine().await;
     let _ = app.emit("sync_changed", ());
 
     Ok(SyncDeviceDto {
@@ -490,6 +491,7 @@ pub async fn sync_remove_device(
     state.sync.refresh_peer_addrs(&device);
     drop(updates);
     state.sync.replace_group_key(GroupKey::generate());
+    state.mailbox.rebuild_engine().await;
     let _ = app.emit("sync_changed", ());
     Ok(())
 }

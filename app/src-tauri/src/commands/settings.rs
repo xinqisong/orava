@@ -5,8 +5,9 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::error::IpcError;
 use crate::hotkey;
 use crate::state::{
-    ALLOWED_AUTO_FETCH_IMAGE_MAX_MB, ALLOWED_UNIVERSAL_CLIPBOARD_WINDOW_SECS, AppSettings,
-    AppState, RelayModeSetting, StorageStatsDto, is_valid_dock_float_pos,
+    ALLOWED_AUTO_FETCH_IMAGE_MAX_MB, ALLOWED_MAILBOX_POLL_INTERVAL_SECS,
+    ALLOWED_MAILBOX_RETENTION_DAYS, ALLOWED_UNIVERSAL_CLIPBOARD_WINDOW_SECS, AppSettings, AppState,
+    RelayModeSetting, StorageStatsDto, is_valid_dock_float_pos,
 };
 
 /// 读取当前应用设置。
@@ -43,6 +44,10 @@ pub(crate) async fn update(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     let mut next = change(&prev);
+    // 离线信箱配置版本与粘性同步标志仅由 mailbox_save_config / orava-cfg/1 管理，普通 settings_set 不得覆盖或清空
+    next.mailbox_config_hlc = prev.mailbox_config_hlc;
+    next.mailbox_ever_synced_config =
+        prev.mailbox_ever_synced_config || next.mailbox_ever_synced_config;
     validate_dock_settings(&next)?;
     validate_sync_settings(&prev, &mut next)?;
     if next.max_items > 100_000 {
@@ -107,6 +112,13 @@ pub(crate) async fn update(
         .sync
         .engine
         .set_config_and_transport(next.to_sync_config(), next.to_sync_transport_config());
+    if prev.auto_fetch_image_max_mb != next.auto_fetch_image_max_mb
+        || prev.mailbox_poll_interval_secs != next.mailbox_poll_interval_secs
+        || prev.mailbox_retention_days != next.mailbox_retention_days
+        || prev.mailbox_enabled != next.mailbox_enabled
+    {
+        state.mailbox.rebuild_engine().await;
+    }
 
     crate::edge_dock::changed(app, &prev, &next);
     crate::tray::refresh_labels(app, &next);
@@ -164,6 +176,16 @@ fn validate_sync_settings(prev: &AppSettings, next: &mut AppSettings) -> Result<
     if !ALLOWED_UNIVERSAL_CLIPBOARD_WINDOW_SECS.contains(&next.universal_clipboard_window_secs) {
         return Err(IpcError::InvalidArgument(
             "universalClipboardWindowSecs must be one of 15, 30, 60".to_owned(),
+        ));
+    }
+    if !ALLOWED_MAILBOX_RETENTION_DAYS.contains(&next.mailbox_retention_days) {
+        return Err(IpcError::InvalidArgument(
+            "mailboxRetentionDays must be one of 7, 30, 90".to_owned(),
+        ));
+    }
+    if !ALLOWED_MAILBOX_POLL_INTERVAL_SECS.contains(&next.mailbox_poll_interval_secs) {
+        return Err(IpcError::InvalidArgument(
+            "mailboxPollIntervalSecs must be one of 30, 60, 180, 300".to_owned(),
         ));
     }
     Ok(())

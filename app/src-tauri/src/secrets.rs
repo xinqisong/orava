@@ -1,12 +1,16 @@
-//! 系统钥匙串密钥管理：存放设备 Ed25519 私钥与 256-bit 设备组密钥，绝不明文落盘（AGENTS.md §3）。
+//! 系统钥匙串密钥管理：存放设备 Ed25519 私钥、256-bit 设备组密钥与离线信箱 S3 凭据，绝不明文落盘（AGENTS.md §3）。
 
+use orava_mailbox::MailboxCredentials;
 use orava_sync::{DeviceIdentity, GroupKey};
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
 
 const SERVICE_PROD: &str = "io.github.xinqisong.orava";
 const SERVICE_DEV: &str = "io.github.xinqisong.orava.dev";
 
 const ACCOUNT_IDENTITY: &str = "device_identity_secret_v1";
 const ACCOUNT_GROUP_KEY: &str = "device_group_key_v1";
+const ACCOUNT_MAILBOX_S3: &str = "mailbox_s3_credentials_v1";
 
 fn service_name(is_dev: bool) -> &'static str {
     if is_dev { SERVICE_DEV } else { SERVICE_PROD }
@@ -60,6 +64,82 @@ pub fn store_group_key(is_dev: bool, key: &GroupKey) {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredMailboxCredentials {
+    access_key_id: String,
+    secret_access_key: String,
+}
+
+impl Drop for StoredMailboxCredentials {
+    fn drop(&mut self) {
+        self.access_key_id.zeroize();
+        self.secret_access_key.zeroize();
+    }
+}
+
+pub(crate) fn encode_mailbox_credentials_json(
+    creds: &MailboxCredentials,
+) -> Result<Zeroizing<String>, String> {
+    creds
+        .validate()
+        .map_err(|_| "invalid mailbox credentials".to_owned())?;
+    let payload = StoredMailboxCredentials {
+        access_key_id: creds.access_key_id().to_owned(),
+        secret_access_key: creds.secret_access_key().to_owned(),
+    };
+    serde_json::to_string(&payload)
+        .map(Zeroizing::new)
+        .map_err(|_| "failed to encode mailbox credentials".to_owned())
+}
+
+pub(crate) fn decode_mailbox_credentials_json(raw: &str) -> Result<MailboxCredentials, String> {
+    let mut parsed: StoredMailboxCredentials = serde_json::from_str(raw)
+        .map_err(|_| "corrupted mailbox credentials in keyring".to_owned())?;
+    let creds = MailboxCredentials::new(
+        std::mem::take(&mut parsed.access_key_id),
+        std::mem::take(&mut parsed.secret_access_key),
+    );
+    creds
+        .validate()
+        .map_err(|_| "corrupted mailbox credentials in keyring".to_owned())?;
+    Ok(creds)
+}
+
+/// 从系统钥匙串原子读取离线信箱 S3 / R2 访问凭据（内存由 `Zeroizing` 保护，绝不落盘或传给前端）。
+pub fn load_mailbox_credentials(is_dev: bool) -> Result<Option<MailboxCredentials>, String> {
+    let entry = keyring::Entry::new(service_name(is_dev), ACCOUNT_MAILBOX_S3)
+        .map_err(|_| "keyring unavailable".to_owned())?;
+    match entry.get_password() {
+        Ok(raw) => {
+            let raw = Zeroizing::new(raw);
+            decode_mailbox_credentials_json(&raw).map(Some)
+        }
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(_) => Err("failed to read mailbox credentials from keyring".to_owned()),
+    }
+}
+
+/// 原子写入离线信箱 S3 / R2 凭据到系统钥匙串（`mailbox_s3_credentials_v1`）。
+pub fn save_mailbox_credentials(is_dev: bool, creds: &MailboxCredentials) -> Result<(), String> {
+    let encoded = encode_mailbox_credentials_json(creds)?;
+    let entry = keyring::Entry::new(service_name(is_dev), ACCOUNT_MAILBOX_S3)
+        .map_err(|_| "keyring unavailable".to_owned())?;
+    entry
+        .set_password(&encoded)
+        .map_err(|_| "failed to save mailbox credentials to keyring".to_owned())
+}
+
+/// 从系统钥匙串删除离线信箱 S3 / R2 凭据（不存在时视为成功）。
+pub fn clear_mailbox_credentials(is_dev: bool) -> Result<(), String> {
+    let entry = keyring::Entry::new(service_name(is_dev), ACCOUNT_MAILBOX_S3)
+        .map_err(|_| "keyring unavailable".to_owned())?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(_) => Err("failed to clear mailbox credentials from keyring".to_owned()),
+    }
+}
+
 fn read_key_32(service: &str, account: &str) -> Result<Option<[u8; 32]>, String> {
     let entry = keyring::Entry::new(service, account).map_err(|e| e.to_string())?;
     match entry.get_password() {
@@ -108,5 +188,31 @@ fn nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mailbox_credentials_json_roundtrip_and_redaction() {
+        let creds = MailboxCredentials::new("AKIAEXAMPLEKEY001", "super-secret-value-xyz");
+        let encoded = encode_mailbox_credentials_json(&creds).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(parsed["accessKeyId"], "AKIAEXAMPLEKEY001");
+        assert_eq!(parsed["secretAccessKey"], "super-secret-value-xyz");
+
+        let decoded = decode_mailbox_credentials_json(&encoded).unwrap();
+        assert_eq!(decoded, creds);
+
+        let err = decode_mailbox_credentials_json("{\"accessKeyId\":\"secret-leak\"}").unwrap_err();
+        assert!(!err.contains("secret-leak"));
+
+        let bad_creds = MailboxCredentials::new("bad key with space", "secret-val");
+        let bad_err = encode_mailbox_credentials_json(&bad_creds).unwrap_err();
+        assert!(!bad_err.contains("bad key"));
+        assert!(!bad_err.contains("secret-val"));
     }
 }

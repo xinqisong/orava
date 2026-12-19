@@ -60,6 +60,18 @@ const server = await createServer({
    onlineCount:1,
  })
  commands.syncPairWithToken=async token=>{throw {kind:'platform',message:token}}
+ commands.mailboxStatus=async()=>({
+   enabled:false,
+   configured:false,
+   state:'disabled',
+   pendingOpsCount:0,
+   lastSyncMs:null,
+   lastPushMs:null,
+   lastPullMs:null,
+   lastErrorCode:null,
+   nextRetryMs:null,
+   circuitBroken:false,
+ })
  await import('./main.tsx')
  const timer=setInterval(()=>{
  const tab=[...document.querySelectorAll('nav button')].find(b=>b.textContent.trim()===(language==='en'?'Sync':'同步'))

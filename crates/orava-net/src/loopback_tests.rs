@@ -302,3 +302,107 @@ async fn stale_reused_blob_connection_recovers_automatically() {
     client.close().await;
     server.close().await;
 }
+
+#[tokio::test]
+async fn config_envelope_delivers_for_trusted_peer_and_rejects_untrusted_and_oversized() {
+    let trusted_sender = node().await;
+    let untrusted_sender = node().await;
+    let trusted_id = trusted_sender.local_id();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(DeviceId, Vec<u8>)>();
+    let receiver = IrohTransport::bind_loopback_with_options_for_test(
+        DeviceIdentity::generate().secret_bytes(),
+        Arc::new(|_, _| Box::pin(async { None })),
+        TransportOptions {
+            cfg_authorizer: Some(Arc::new(move |peer| {
+                Box::pin(async move { peer == trusted_id })
+            })),
+            on_config_envelope: Some(Arc::new(move |peer, payload| {
+                let tx = tx.clone();
+                Box::pin(async move {
+                    let _ = tx.send((peer, payload));
+                })
+            })),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    trusted_sender.remember_peer_addr(receiver.endpoint_addr());
+    untrusted_sender.remember_peer_addr(receiver.endpoint_addr());
+
+    // 1. 超过 16 KiB 硬上限在发送侧即被拒绝
+    let oversized = vec![0x5Au8; MAX_CFG_FRAME_BYTES + 1];
+    assert!(matches!(
+        trusted_sender
+            .send_config_envelope(receiver.local_id(), &oversized)
+            .await,
+        Err(TransportError::Codec(_))
+    ));
+
+    // 2. 原始流发送超限帧时接收侧亦必须拒绝且不触发回调
+    let raw_conn = trusted_sender
+        .endpoint
+        .connect(receiver.endpoint_addr(), CFG_ALPN)
+        .await
+        .unwrap();
+    let (mut raw_send, _raw_recv) = raw_conn.open_bi().await.unwrap();
+    let too_big_len = u32::try_from(MAX_CFG_FRAME_BYTES + 1).unwrap();
+    raw_send
+        .write_all(&too_big_len.to_be_bytes())
+        .await
+        .unwrap();
+    let _ = raw_send.finish();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(rx.try_recv().is_err());
+
+    // 3. 未信任对端发来的配置信封被拒绝，不触发回调
+    let _ = untrusted_sender
+        .send_config_envelope(receiver.local_id(), b"untrusted-cfg")
+        .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(rx.try_recv().is_err());
+
+    // 4. 可信对端正常投递并触发宿主回调
+    let expected = b"encrypted-mailbox-config-envelope-v1".to_vec();
+    let outcome = trusted_sender
+        .send_config_envelope(receiver.local_id(), &expected)
+        .await
+        .unwrap();
+    assert_eq!(outcome, ConfigSendOutcome::Sent);
+
+    let (got_peer, got_payload) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got_peer, trusted_id);
+    assert_eq!(got_payload, expected);
+
+    trusted_sender.close().await;
+    untrusted_sender.close().await;
+    receiver.close().await;
+}
+
+#[tokio::test]
+async fn config_envelope_skips_legacy_peer_without_affecting_p2p_sync() {
+    let modern = node().await;
+    // legacy 节点不注册 orava-cfg/1，模拟 v0.1.2 对端
+    let legacy = node().await;
+    modern.remember_peer_addr(legacy.endpoint_addr());
+
+    let outcome = modern
+        .send_config_envelope(legacy.local_id(), b"cfg-payload")
+        .await
+        .unwrap();
+    assert_eq!(outcome, ConfigSendOutcome::Unsupported);
+
+    // 确认既有 orava-sync/1 完全不受影响
+    let mut sender = modern.connect(legacy.local_id()).await.unwrap();
+    sender.send(SyncMsg::Ping).await.unwrap();
+    let mut remote = legacy.accept().await.unwrap();
+    assert!(matches!(remote.recv().await, Ok(Some(SyncMsg::Ping))));
+
+    modern.close().await;
+    legacy.close().await;
+}

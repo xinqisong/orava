@@ -6,12 +6,13 @@ use std::time::Duration;
 
 use orava_core::{CaptureContext, ClipId, ClipboardSink, DeviceId, HlcClock, compute_primary_hash};
 use orava_net::{
-    BlobReaderFn, IrohTransport, OnPeerPathLearnedFn, ProbeAuthorizer, RelaySelection,
-    TransportOptions,
+    BlobReaderFn, IrohTransport, OnConfigEnvelopeFn, OnPeerPathLearnedFn, ProbeAuthorizer,
+    RelaySelection, TransportOptions,
 };
 use orava_store::{DeviceRecord, Store, SyncMode};
 use orava_sync::{
-    DeviceIdentity, GroupKey, MetaField, SyncConfig, SyncEngine, SyncEvent, SyncPermit, Transport,
+    DeviceIdentity, GroupKey, MetaField, PeerConnectionState, SyncConfig, SyncEngine, SyncEvent,
+    SyncPermit, Transport,
 };
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -176,11 +177,15 @@ impl SyncRuntime {
                     Ok(SyncEvent::DeviceListChanged) => {
                         let _ = ev_app.emit("sync_changed", ());
                     }
-                    Ok(
-                        SyncEvent::ExchangeChanged
-                        | SyncEvent::RegularPathChanged
-                        | SyncEvent::PeerStateChanged { .. },
-                    ) => {
+                    Ok(SyncEvent::PeerStateChanged { peer, state }) => {
+                        let _ = ev_app.emit("sync_changed", ());
+                        if state == PeerConnectionState::Live
+                            && let Some(app_state) = ev_app.try_state::<crate::state::AppState>()
+                        {
+                            app_state.mailbox.push_config_to_peer_if_enabled(peer);
+                        }
+                    }
+                    Ok(SyncEvent::ExchangeChanged | SyncEvent::RegularPathChanged) => {
                         let _ = ev_app.emit("sync_changed", ());
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
@@ -211,6 +216,32 @@ impl SyncRuntime {
                     .ok()
                     .flatten()
                     .is_some_and(|dev| dev.trusted && dev.sync_mode != orava_store::SyncMode::Off)
+            })
+        });
+        let cfg_auth_engine = engine.clone();
+        let cfg_authorizer: ProbeAuthorizer = Arc::new(move |peer| {
+            let engine = cfg_auth_engine.clone();
+            Box::pin(async move {
+                peer != engine.local_id()
+                    && engine
+                        .store()
+                        .get_device(peer)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|dev| dev.trusted)
+            })
+        });
+        let cfg_app = net_app.clone();
+        let on_config_envelope: OnConfigEnvelopeFn = Arc::new(move |peer, payload| {
+            let app = cfg_app.clone();
+            Box::pin(async move {
+                if let Some(state) = app.try_state::<crate::state::AppState>() {
+                    state
+                        .mailbox
+                        .handle_inbound_config_envelope(peer, payload)
+                        .await;
+                }
             })
         });
         let mut sync_switch = net_engine.subscribe_sync_switch();
@@ -260,6 +291,8 @@ impl SyncRuntime {
                                     network_engine.reconnect_all();
                                 }
                             })),
+                            cfg_authorizer: Some(Arc::clone(&cfg_authorizer)),
+                            on_config_envelope: Some(Arc::clone(&on_config_envelope)),
                         },
                     );
                     match permit.run(bind).await {

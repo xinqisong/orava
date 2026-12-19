@@ -1,10 +1,11 @@
-import { Delete02Icon } from '@hugeicons/core-free-icons'
+import { AlertCircleIcon, Delete02Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { GlassButton, GlassCard, GlassSwitch, GlassTabs } from '@/components/glass'
 import { LightSelect } from '@/features/search/LightKindSelect'
+import { MailboxSettings } from '@/features/settings/MailboxSettings'
 import { cn } from '@/lib/cn'
 import { onSyncChanged } from '@/lib/events'
 import {
@@ -272,6 +273,7 @@ export function SyncSettings({ saving, feedback, onApplySettings, onFeedback }: 
   )
 
   const [expandedDevices, setExpandedDevices] = useState<Record<string, boolean | undefined>>({})
+  const [confirmRemoveDeviceId, setConfirmRemoveDeviceId] = useState<string | null>(null)
   const [advancedOpen, setAdvancedOpen] = useState(false)
 
   const savedRelayMode: RelayModeSetting =
@@ -691,7 +693,10 @@ export function SyncSettings({ saving, feedback, onApplySettings, onFeedback }: 
     setManualResult(null)
     void commands
       .syncRemoveDevice(deviceId)
-      .then(() => refreshStatus())
+      .then(() => {
+        setConfirmRemoveDeviceId(null)
+        return refreshStatus()
+      })
       .catch((err: unknown) => {
         onFeedback({ kind: 'err', text: errorMessage(err) })
       })
@@ -1092,6 +1097,11 @@ export function SyncSettings({ saving, feedback, onApplySettings, onFeedback }: 
               const addrFeedback = manualAddrFeedback[dev.deviceId]
               const addrBusy = manualAddrSaving === dev.deviceId
 
+              const showMailboxFallback =
+                settings.mailboxEnabled === true &&
+                dev.syncMode !== 'off' &&
+                (dev.state === 'idle' || dev.state === 'backoff')
+
               return (
                 <div key={dev.deviceId} className="settings-device settings-device-compact">
                   <div className="settings-sync-device-row">
@@ -1107,6 +1117,14 @@ export function SyncSettings({ saving, feedback, onApplySettings, onFeedback }: 
                         >
                           {connectionLabel}
                         </span>
+                        {showMailboxFallback ? (
+                          <span
+                            className="settings-badge settings-active"
+                            data-sync-mailbox-fallback=""
+                          >
+                            {t('settings.sync.mailboxFallbackBadge')}
+                          </span>
+                        ) : null}
                         {routeRttLabel ? (
                           <span className="settings-badge" data-sync-route-rtt="">
                             {routeRttLabel}
@@ -1332,15 +1350,69 @@ export function SyncSettings({ saving, feedback, onApplySettings, onFeedback }: 
                         <GlassButton
                           variant="destructive"
                           size="sm"
+                          data-sync-remove-trigger=""
                           disabled={busy}
                           onClick={() => {
-                            handleRemoveDevice(dev.deviceId)
+                            setConfirmRemoveDeviceId((cur) =>
+                              cur === dev.deviceId ? null : dev.deviceId,
+                            )
                           }}
                         >
                           <HugeiconsIcon icon={Delete02Icon} strokeWidth={1.9} aria-hidden="true" />
                           {t('settings.sync.removeDevice')}
                         </GlassButton>
                       </div>
+
+                      {confirmRemoveDeviceId === dev.deviceId ? (
+                        <div className="settings-mailbox-confirm" data-sync-remove-confirm="">
+                          <p className="settings-mailbox-banner-title">
+                            {t('settings.sync.removeConfirmTitle', { name: dev.name })}
+                          </p>
+                          <p className="settings-note">{t('settings.sync.removeConfirmDesc')}</p>
+                          {settings.mailboxEverSyncedConfig ? (
+                            <div
+                              role="alert"
+                              data-sync-token-rotation-warning=""
+                              className="settings-mailbox-banner settings-mailbox-banner-danger"
+                            >
+                              <HugeiconsIcon
+                                icon={AlertCircleIcon}
+                                strokeWidth={1.9}
+                                className="settings-mailbox-banner-icon"
+                                aria-hidden="true"
+                              />
+                              <div className="settings-mailbox-banner-body">
+                                <p className="settings-note settings-error">
+                                  {t('settings.sync.removeTokenRotationWarning')}
+                                </p>
+                              </div>
+                            </div>
+                          ) : null}
+                          <div className="settings-actions">
+                            <GlassButton
+                              size="sm"
+                              variant="secondary"
+                              disabled={busy}
+                              onClick={() => {
+                                setConfirmRemoveDeviceId(null)
+                              }}
+                            >
+                              {t('settings.sync.removeCancel')}
+                            </GlassButton>
+                            <GlassButton
+                              size="sm"
+                              variant="destructive"
+                              data-sync-remove-confirm-btn=""
+                              disabled={busy}
+                              onClick={() => {
+                                handleRemoveDevice(dev.deviceId)
+                              }}
+                            >
+                              {t('settings.sync.removeConfirmAction')}
+                            </GlassButton>
+                          </div>
+                        </div>
+                      ) : null}
                     </div>
                   ) : null}
                 </div>
@@ -1654,6 +1726,9 @@ export function SyncSettings({ saving, feedback, onApplySettings, onFeedback }: 
           </div>
         </GlassCard>
       </section>
+
+      {/* 分组 5 · 离线加密信箱 */}
+      <MailboxSettings onFeedback={onFeedback} />
     </>
   )
 }

@@ -12,7 +12,7 @@ export const commands = {
     __TAURI_INVOKE<null>('edge_dock_action', { action }, options),
   edgeDockPaste: (id: string, plainText: boolean, copyOnly: boolean, options?: InvokeOptions) =>
     __TAURI_INVOKE<PasteResultDto>('edge_dock_paste', { id, plainText, copyOnly }, options),
-  /** 在原生层追踪鼠标左键二维自由拖动：无需 SetCapture、不激活窗口，拖动时实时跟随并预览贴边/自由态，松手按 48px 边缘磁吸或自由停靠持久化。 */
+  /** 在原生层追踪鼠标左键二维自由拖动：展开抽屉时整窗平移并保持展开，收起态时实时跟随松鼠，松手按 48px 边缘磁吸或自由停靠持久化。 */
   edgeDockDragStart: (options?: InvokeOptions) =>
     __TAURI_INVOKE<boolean>('edge_dock_drag_start', undefined, options),
   /** 返回当前应用名称、版本号、开发态标识、数据目录与热键冲突状态。 */
@@ -176,6 +176,22 @@ export const commands = {
   /** 测试自建中继 URL（仅允许合法 `https://`）的可达性与握手耗时。 */
   syncTestRelay: (url: string, options?: InvokeOptions) =>
     __TAURI_INVOKE<RelayTestDto_Serialize>('sync_test_relay', { url }, options),
+  /** 校验公网 HTTPS 与字段合法性，执行 `PUT → GET → 校验 → DELETE` 连接探针并返回耗时，不持久化配置。 */
+  mailboxTestConnection: (input: MailboxConfigInput_Deserialize, options?: InvokeOptions) =>
+    __TAURI_INVOKE<MailboxTestResultDto_Serialize>('mailbox_test_connection', { input }, options),
+  /**
+   * 保存并启用/关闭离线加密信箱，或清除系统钥匙串凭据。
+   *
+   * 严格执行路线 A 保护 1（先测通再同步）与保护 3（单机退出开关）。
+   */
+  mailboxSaveConfig: (input: MailboxSaveInput_Deserialize, options?: InvokeOptions) =>
+    __TAURI_INVOKE<MailboxStatusDto_Serialize>('mailbox_save_config', { input }, options),
+  /** 立即执行一次单飞离线信箱推拉同步（熔断态直接返回对应错误码提示修复配置）。 */
+  mailboxSyncNow: (options?: InvokeOptions) =>
+    __TAURI_INVOKE<MailboxSyncSummaryDto>('mailbox_sync_now', undefined, options),
+  /** 返回离线加密信箱实时状态机视图与待上传条数。 */
+  mailboxStatus: (options?: InvokeOptions) =>
+    __TAURI_INVOKE<MailboxStatusDto_Serialize>('mailbox_status', undefined, options),
 }
 
 /** Built-in Tauri events */
@@ -289,6 +305,19 @@ export type AppSettings_Deserialize = {
   universalClipboardWindowSecs?: number
   autoFetchImageMaxMb?: number
   showSensitivePreviews?: boolean
+  mailboxEnabled?: boolean
+  mailboxProvider?: MailboxProviderSetting
+  mailboxAccountId?: string | null
+  mailboxEndpoint?: string | null
+  mailboxRegion?: string
+  mailboxBucket?: string | null
+  mailboxPrefix?: string
+  mailboxPathStyle?: boolean
+  mailboxRetentionDays?: number
+  mailboxPollIntervalSecs?: number
+  mailboxSyncConfig?: boolean
+  mailboxConfigHlc?: string | null
+  mailboxEverSyncedConfig?: boolean
 }
 
 export type AppSettings_Serialize = {
@@ -325,6 +354,19 @@ export type AppSettings_Serialize = {
   universalClipboardWindowSecs: number
   autoFetchImageMaxMb: number
   showSensitivePreviews: boolean
+  mailboxEnabled: boolean
+  mailboxProvider: MailboxProviderSetting
+  mailboxAccountId: string | null
+  mailboxEndpoint: string | null
+  mailboxRegion: string
+  mailboxBucket: string | null
+  mailboxPrefix: string
+  mailboxPathStyle: boolean
+  mailboxRetentionDays: number
+  mailboxPollIntervalSecs: number
+  mailboxSyncConfig: boolean
+  mailboxConfigHlc: string | null
+  mailboxEverSyncedConfig: boolean
 }
 
 export type BackupExportDto = {
@@ -532,6 +574,140 @@ export type IpcError =
   | { kind: 'storage'; message: string }
   | { kind: 'platform'; message: string }
   | { kind: 'internal'; message: string }
+
+/**  `mailbox_test_connection` 入参：支持留空凭据以复用系统钥匙串已有凭据。 */
+export type MailboxConfigInput = MailboxConfigInput_Serialize | MailboxConfigInput_Deserialize
+
+/**  `mailbox_test_connection` 入参：支持留空凭据以复用系统钥匙串已有凭据。 */
+export type MailboxConfigInput_Deserialize = {
+  provider: MailboxProviderSetting
+  accountId?: string | null
+  endpoint?: string | null
+  region: string
+  bucket: string
+  prefix: string
+  pathStyle: boolean
+  retentionDays: number
+  accessKeyId?: string | null
+  secretAccessKey?: string | null
+}
+
+/**  `mailbox_test_connection` 入参：支持留空凭据以复用系统钥匙串已有凭据。 */
+export type MailboxConfigInput_Serialize = {
+  provider: MailboxProviderSetting
+  accountId: string | null
+  endpoint: string | null
+  region: string
+  bucket: string
+  prefix: string
+  pathStyle: boolean
+  retentionDays: number
+  accessKeyId: string | null
+  secretAccessKey: string | null
+}
+
+/**  离线加密信箱后端预设类型（对应规格 §7.1）。 */
+export type MailboxProviderSetting = 'r2' | 'custom_s3'
+
+/**  `mailbox_save_config` 入参（对应规格 §7.3）。 */
+export type MailboxSaveInput = MailboxSaveInput_Serialize | MailboxSaveInput_Deserialize
+
+/**  `mailbox_save_config` 入参（对应规格 §7.3）。 */
+export type MailboxSaveInput_Deserialize = {
+  enabled: boolean
+  provider: MailboxProviderSetting
+  accountId?: string | null
+  endpoint?: string | null
+  region: string
+  bucket?: string | null
+  prefix: string
+  pathStyle: boolean
+  retentionDays: number
+  pollIntervalSecs: number
+  syncConfig: boolean
+  accessKeyId?: string | null
+  secretAccessKey?: string | null
+  clearCredentials?: boolean
+}
+
+/**  `mailbox_save_config` 入参（对应规格 §7.3）。 */
+export type MailboxSaveInput_Serialize = {
+  enabled: boolean
+  provider: MailboxProviderSetting
+  accountId: string | null
+  endpoint: string | null
+  region: string
+  bucket: string | null
+  prefix: string
+  pathStyle: boolean
+  retentionDays: number
+  pollIntervalSecs: number
+  syncConfig: boolean
+  accessKeyId: string | null
+  secretAccessKey: string | null
+  clearCredentials: boolean
+}
+
+/**  面向前端观测的信箱运行状态（对应规格 §7.3）。 */
+export type MailboxStateDto = 'disabled' | 'idle' | 'syncing' | 'backoff' | 'circuit_broken'
+
+/**  信箱状态快照 DTO（对应规格 §7.3）。 */
+export type MailboxStatusDto = MailboxStatusDto_Serialize | MailboxStatusDto_Deserialize
+
+/**  信箱状态快照 DTO（对应规格 §7.3）。 */
+export type MailboxStatusDto_Deserialize = {
+  enabled: boolean
+  configured: boolean
+  state: MailboxStateDto
+  pendingOpsCount: number
+  lastSyncMs?: number | null
+  lastPushMs?: number | null
+  lastPullMs?: number | null
+  lastErrorCode?: string | null
+  nextRetryMs?: number | null
+  circuitBroken: boolean
+}
+
+/**  信箱状态快照 DTO（对应规格 §7.3）。 */
+export type MailboxStatusDto_Serialize = {
+  enabled: boolean
+  configured: boolean
+  state: MailboxStateDto
+  pendingOpsCount: number
+  lastSyncMs: number | null
+  lastPushMs: number | null
+  lastPullMs: number | null
+  lastErrorCode: string | null
+  nextRetryMs: number | null
+  circuitBroken: boolean
+}
+
+/**  单次手动同步摘要 DTO（对应规格 §7.3）。 */
+export type MailboxSyncSummaryDto = {
+  pushedOps: number
+  pulledOps: number
+  uploadedBlobs: number
+  downloadedBlobs: number
+  deferredBlobs: number
+  prunedBatches: number
+}
+
+/**  `mailbox_test_connection` 返回结果（对应规格 §7.3）。 */
+export type MailboxTestResultDto = MailboxTestResultDto_Serialize | MailboxTestResultDto_Deserialize
+
+/**  `mailbox_test_connection` 返回结果（对应规格 §7.3）。 */
+export type MailboxTestResultDto_Deserialize = {
+  ok: boolean
+  latencyMs?: number | null
+  errorCode?: string | null
+}
+
+/**  `mailbox_test_connection` 返回结果（对应规格 §7.3）。 */
+export type MailboxTestResultDto_Serialize = {
+  ok: boolean
+  latencyMs: number | null
+  errorCode: string | null
+}
 
 export type PageCursorDto = {
   sortHlc: string

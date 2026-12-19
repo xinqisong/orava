@@ -3833,6 +3833,7 @@ dependencies = [
  "anyhow",
  "keyring",
  "orava-core",
+ "orava-mailbox",
  "orava-net",
  "orava-platform",
  "orava-store",

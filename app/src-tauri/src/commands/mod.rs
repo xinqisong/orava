@@ -3,6 +3,7 @@
 pub mod app;
 pub mod backup;
 pub mod clips;
+pub mod mailbox;
 pub mod panel;
 pub mod settings;
 pub mod support;

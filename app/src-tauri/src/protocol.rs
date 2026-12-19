@@ -188,17 +188,15 @@ async fn clip_image(
             .await
             .is_ok_and(|missing| !missing.is_empty())
     {
-        // 附件尚未落盘时按需向在线对端补拉（带单飞去重），成功后再读盘返回
+        // 附件尚未落盘时优先向在线对端补拉，无在线对端或失败时自动回退至离线加密信箱补拉
         let timeout = if token.is_some() {
             Duration::from_secs(8)
         } else {
             Duration::from_secs(10)
         };
         if state
-            .sync
-            .fetch_clip_missing_blobs(id, timeout)
+            .fetch_clip_missing_blobs_with_fallback(id, timeout)
             .await
-            .unwrap_or(false)
             && preview == state.sensitive_previews.snapshot()
             && revision == state.image_previews.revision()
         {

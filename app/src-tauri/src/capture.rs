@@ -10,6 +10,7 @@ use orava_sync::{MetaField, SyncEngine};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc;
 
+use crate::mailbox_runtime::MailboxRuntime;
 use crate::state::{AppSettings, ClipsChangedEvent, current_unix_ms};
 
 /// 纯捕获管线核心：从通道接收 [`RawClip`]、过滤并入库，成功时触发回调。
@@ -116,6 +117,7 @@ pub fn spawn_capture_loop(
     capture_ctx: Arc<Mutex<CaptureContext>>,
     settings: Arc<RwLock<AppSettings>>,
     sync_engine: SyncEngine,
+    mailbox: MailboxRuntime,
     platform_rx: Receiver<RawClip>,
 ) {
     let (async_tx, async_rx) = mpsc::unbounded_channel();
@@ -139,6 +141,7 @@ pub fn spawn_capture_loop(
             Some(sync_engine),
             async_rx,
             move |inserted| {
+                mailbox.notify_local_change();
                 let payload = ClipsChangedEvent {
                     id: inserted.summary.id.to_string(),
                     deduped: inserted.deduped,

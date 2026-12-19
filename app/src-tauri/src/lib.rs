@@ -9,6 +9,7 @@ pub mod error;
 mod hotkey;
 mod image_preview;
 mod logging;
+pub mod mailbox_runtime;
 mod panel;
 mod paths;
 mod protocol;
@@ -26,6 +27,7 @@ use orava_store::Store;
 use tauri::{Manager, WindowEvent};
 use tauri_specta::{Builder, collect_commands};
 
+use crate::mailbox_runtime::MailboxRuntime;
 use crate::state::{AppSettings, AppState, SETTINGS_KEY};
 use crate::sync_runtime::SyncRuntime;
 
@@ -90,6 +92,10 @@ fn specta_builder() -> Builder<tauri::Wry> {
         commands::sync::sync_set_device_manual_addrs,
         commands::sync::sync_reconnect_device,
         commands::sync::sync_test_relay,
+        commands::mailbox::mailbox_test_connection,
+        commands::mailbox::mailbox_save_config,
+        commands::mailbox::mailbox_sync_now,
+        commands::mailbox::mailbox_status,
     ])
 }
 
@@ -193,7 +199,7 @@ pub fn run() -> Result<()> {
             let sync_runtime = SyncRuntime::start(
                 app.handle().clone(),
                 store.clone(),
-                shared_clock,
+                Arc::clone(&shared_clock),
                 Arc::clone(&capture_ctx),
                 Arc::clone(&clipboard_sink),
                 identity,
@@ -203,7 +209,17 @@ pub fn run() -> Result<()> {
                 is_dev,
             );
 
+            let mailbox_runtime = MailboxRuntime::start(
+                app.handle().clone(),
+                store.clone(),
+                shared_clock,
+                Arc::clone(&settings_lock),
+                sync_runtime.clone(),
+                is_dev,
+            );
+
             let sync_engine = sync_runtime.engine.clone();
+            let mailbox_for_capture = mailbox_runtime.clone();
             let app_state = AppState::new(
                 store.clone(),
                 clipboard_sink,
@@ -211,6 +227,7 @@ pub fn run() -> Result<()> {
                 Arc::clone(&capture_ctx),
                 Arc::clone(&settings_lock),
                 sync_runtime,
+                mailbox_runtime,
                 data_dir.clone(),
                 watch_handle,
             );
@@ -222,6 +239,7 @@ pub fn run() -> Result<()> {
                 capture_ctx,
                 settings_lock,
                 sync_engine,
+                mailbox_for_capture,
                 raw_rx,
             );
 
