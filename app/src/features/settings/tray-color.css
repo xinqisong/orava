@@ -33,10 +33,11 @@
   background: var(--tray-preview-dark);
 }
 
-/* 与原生托盘共用四档专稿，16 个逻辑像素，不缩放大尺寸应用图标。 */
+/* 默认使用透明底全彩红松鼠；自定义纯色与高对比度使用 16px 四档单色专稿。 */
 .tray-samples i {
   width: var(--tray-glyph-size);
   height: var(--tray-glyph-size);
+  flex: none;
   mask-image: image-set(
     url('../../../src-tauri/icons/tray/tray-light-16.png') 1x,
     url('../../../src-tauri/icons/tray/tray-light-20.png') 1.25x,
@@ -45,6 +46,11 @@
   );
   mask-size: contain;
   mask-repeat: no-repeat;
+}
+
+.tray-samples i[data-mascot] {
+  background: url('@/assets/mascot-squirrel.png') center/contain no-repeat;
+  mask-image: none;
 }
 
 .tray-options,
@@ -103,7 +109,17 @@
     background: ButtonFace;
   }
 
-  .tray-samples[data-contrast-safe] i {
+  .tray-samples[data-contrast-safe] i,
+  .tray-samples[data-contrast-safe] i[data-mascot] {
+    background-image: none;
     background-color: ButtonText !important;
+    mask-image: image-set(
+      url('../../../src-tauri/icons/tray/tray-light-16.png') 1x,
+      url('../../../src-tauri/icons/tray/tray-light-20.png') 1.25x,
+      url('../../../src-tauri/icons/tray/tray-light-24.png') 1.5x,
+      url('../../../src-tauri/icons/tray/tray-light-32.png') 2x
+    );
+    mask-size: contain;
+    mask-repeat: no-repeat;
   }
 }

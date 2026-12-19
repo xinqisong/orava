@@ -43,7 +43,7 @@
 
 ### 2.2 Logo 与应用图标
 
-正式应用图标（桌面 / 安装包 / 商店及设置标题栏、侧栏品牌标和「关于」页大主图 [app-icon-128.png](../app/src/assets/app-icon-128.png)）使用深梅炭底的栗红插画红松鼠（`app/src-tauri/icons/*`）。Windows 任务栏的 `icon.ico` 使用 16 / 20 / 24 / 32 / 40 / 48 / 64 / 128 / 256 px 九档全彩插画，`32x32.png` 与其中的 32 px 图像一致。系统托盘（`app/src-tauri/icons/tray/*`）及应用内 ≤ 24 px 小图标（如抽屉顶栏 `.dock-brand-icon`）保持极简侧面剪影专稿：浅底用 [logo.svg](../app/src/assets/logo.svg)（栗红），暗底用 [logo-dark.svg](../app/src/assets/logo-dark.svg)（暖橙）。界面可用同一路径作为遮罩，颜色取品牌变量。保持比例，不描边；桌面悬浮条的贴边态允许水平镜像面向屏幕内侧。
+正式应用图标（桌面 / 安装包 / 商店及设置标题栏、侧栏品牌标和「关于」页大主图 [app-icon-128.png](../app/src/assets/app-icon-128.png)）使用深梅炭底的栗红插画红松鼠（`app/src-tauri/icons/*`）。Windows 任务栏的 `icon.ico` 使用 16 / 20 / 24 / 32 / 40 / 48 / 64 / 128 / 256 px 九档全彩插画，`32x32.png` 与其中的 32 px 图像一致。Windows 默认系统托盘（`tray-mascot-{16,20,24,32}.png`，含设置页默认预览）与桌面悬浮抽屉顶栏（`.dock-brand-icon`）使用透明底全彩红松鼠；自定义纯色托盘与系统高对比度模式保留 16 / 20 / 24 / 32 px 镂空单色剪影专稿（`tray-{light,dark}-{16,20,24,32}.png`）。保持比例，不描边；桌面悬浮条的贴边态允许水平镜像面向屏幕内侧。
 
 ### 2.3 插画
 

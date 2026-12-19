@@ -109,9 +109,8 @@ export function TrayColorPicker({
           <span key={side} data-side={side}>
             <i
               aria-hidden="true"
-              style={{
-                backgroundColor: ink ?? (side === 'dark' ? colors.snow : colors.graphite),
-              }}
+              data-mascot={ink === null || undefined}
+              style={ink !== null ? { backgroundColor: ink } : undefined}
             />
             {t('settings.general.tray.' + side)}
           </span>

@@ -61,8 +61,9 @@ main[data-open='true'][data-mode='menu'][data-edge='left'] {
   display: block;
   width: var(--space-6);
   height: var(--space-6);
-  background: var(--lg-selected);
-  mask: url('@/assets/logo.svg') center/contain no-repeat;
+  flex: none;
+  background: url('@/assets/mascot-squirrel.png') center/contain no-repeat;
+  forced-color-adjust: none;
 }
 
 .handle {

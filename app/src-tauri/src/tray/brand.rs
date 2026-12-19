@@ -46,8 +46,12 @@ pub(super) fn install(
     let dark = panel.as_ref().and_then(|w| w.theme().ok()) != Some(Theme::Light);
     let platform = orava_platform::platform_name();
     let builder = match platform {
-        // 先用可见的系统色；不在 UI 线程读注册表。
-        "windows" => builder.icon(windows_icon(scale, dark)),
+        // 先用可见的默认图标；不在 UI 线程读注册表。
+        "windows" => builder.icon(if color.is_none() {
+            windows_mascot_icon(scale)
+        } else {
+            windows_icon(scale, dark)
+        }),
         "macos" => builder.icon_templated(if scale >= 2.0 {
             tauri::include_image!("icons/tray/OravaTemplate@2x.png")
         } else {
@@ -61,7 +65,7 @@ pub(super) fn install(
     let tray = builder.build(app).context("failed to build system tray")?;
 
     if platform == "windows" {
-        // 先以窗口主题显示专用剪影，不为获取系统任务栏主题阻塞启动。
+        // 先以默认全彩松鼠或窗口主题剪影显示，不为获取系统任务栏主题阻塞启动。
         app.manage(WindowsTray {
             color: tokio::sync::Mutex::new(color),
             generation: AtomicUsize::new(0),
@@ -156,6 +160,9 @@ fn taskbar_icon(
     dark: bool,
     high_contrast: Option<[u8; 3]>,
 ) -> Image<'static> {
+    if high_contrast.is_none() && saved.is_none() {
+        return windows_mascot_icon(scale);
+    }
     let ink = high_contrast.or_else(|| saved.map(|rgb| readable_ink(rgb, dark)));
     with_ink(windows_icon(scale, dark), ink)
 }
@@ -218,6 +225,17 @@ fn with_ink(source: Image<'static>, color: Option<[u8; 3]>) -> Image<'static> {
     Image::new_owned(pixels, source.width(), source.height())
 }
 
+fn windows_mascot_icon(scale: f64) -> Image<'static> {
+    // 默认未自定义纯色且非高对比度时，使用透明底全彩红松鼠四档像素稿。
+    let px = (16.0 * scale).round() as u32;
+    match px {
+        ..=17 => tauri::include_image!("icons/tray/tray-mascot-16.png"),
+        18..=21 => tauri::include_image!("icons/tray/tray-mascot-20.png"),
+        22..=27 => tauri::include_image!("icons/tray/tray-mascot-24.png"),
+        _ => tauri::include_image!("icons/tray/tray-mascot-32.png"),
+    }
+}
+
 fn windows_icon(scale: f64, dark: bool) -> Image<'static> {
     // 按 16 逻辑像素选择最接近的像素稿；两档等距时优先高分辨率。
     let px = (16.0 * scale).round() as u32;
@@ -235,10 +253,45 @@ fn windows_icon(scale: f64, dark: bool) -> Image<'static> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::{
         DARK_TASKBAR, LIGHT_TASKBAR, MIN_CONTRAST, contrast_ratio, luminance, readable_ink,
-        taskbar_icon, windows_icon, with_ink,
+        taskbar_icon, windows_icon, windows_mascot_icon, with_ink,
     };
+
+    #[test]
+    fn default_taskbar_icon_uses_full_color_mascot_at_every_native_size() {
+        for (scale, size) in [
+            (1.0, 16),
+            (1.25, 20),
+            (1.5, 24),
+            (1.75, 32),
+            (2.0, 32),
+            (2.5, 32),
+        ] {
+            let expected = windows_mascot_icon(scale);
+            assert_eq!((expected.width(), expected.height()), (size, size));
+            let (pixels, remainder) = expected.rgba().as_chunks::<4>();
+            assert!(remainder.is_empty());
+            assert!(pixels.iter().any(|rgba| rgba[3] == 0));
+            assert!(pixels.iter().any(|rgba| rgba[3] >= 250));
+            let colors: HashSet<[u8; 3]> = pixels
+                .iter()
+                .filter(|rgba| rgba[3] >= 250)
+                .map(|rgba| [rgba[0], rgba[1], rgba[2]])
+                .collect();
+            assert!(
+                colors.len() > 2,
+                "expected full-color mascot pixels at {size}px"
+            );
+            for dark in [false, true] {
+                let icon = taskbar_icon(scale, None, dark, None);
+                assert_eq!((icon.width(), icon.height()), (size, size));
+                assert_eq!(icon.rgba(), expected.rgba());
+            }
+        }
+    }
 
     #[test]
     fn graphite_is_visible_on_dark_taskbar_at_every_native_size_without_touching_alpha() {
