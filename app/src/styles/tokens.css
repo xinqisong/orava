@@ -550,18 +550,6 @@
   --choice-inset: inset 0 1px 3px rgb(28 18 13 / 0.17);
   --menu-entry: 0.96;
 
-  /* 仅用于 Windows 托盘实色图标及深浅底预览，与窗口主题和调色实验无关。 */
-  --tray-chestnut: #c45543;
-  --tray-snow: #f8f0e8;
-  --tray-graphite: #292129;
-  --tray-preview-light: #f3f3f3;
-  --tray-preview-dark: #222325;
-  --tray-reference-light: #dedee0;
-  --tray-reference-dark: #38383b;
-  --tray-min-contrast: 3;
-  --tray-glyph-size: 16px;
-  --tray-hex-width: calc(8ch + var(--space-5));
-
   --settings-sidebar-w: 186px;
   --settings-max-w: 650px;
   --settings-wide-main-w: 842px;

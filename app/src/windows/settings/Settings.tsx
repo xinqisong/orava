@@ -23,7 +23,6 @@ import { PanelLayoutPicker } from '@/features/settings/PanelLayoutPicker'
 import { saveShortcutError, screenshotShortcutError } from '@/features/settings/shortcut'
 import { ShortcutRecorder } from '@/features/settings/ShortcutRecorder'
 import { SyncSettings } from '@/features/settings/SyncSettings'
-import { TrayColorPicker } from '@/features/settings/TrayColorPicker'
 import { cn } from '@/lib/cn'
 import { onSettingsChanged } from '@/lib/events'
 import {
@@ -183,11 +182,9 @@ export function Settings() {
                 ? t('settings.sync.relaySaveError')
                 : patch.showSensitivePreviews !== undefined
                   ? t('settings.privacy.sensitivePreviewSaveError')
-                  : patch.trayColor !== undefined
-                    ? t('settings.general.tray.error')
-                    : syncSetting
-                      ? t('settings.sync.saveError')
-                      : msg,
+                  : syncSetting
+                    ? t('settings.sync.saveError')
+                    : msg,
         })
         return false
       } finally {
@@ -338,17 +335,6 @@ export function Settings() {
                     void applyPartial({ glassMaterial })
                   }}
                 />
-                {appInfo?.trayColorSupported ? (
-                  <TrayColorPicker
-                    value={settings.trayColor ?? null}
-                    contrastSafe={appInfo.trayContrastSupported}
-                    disabled={!loaded}
-                    saving={saving}
-                    onChange={(trayColor) => {
-                      void applyPartial({ trayColor })
-                    }}
-                  />
-                ) : null}
                 <SettingRow
                   title={t('settings.general.density')}
                   desc={t('settings.general.densityDesc')}

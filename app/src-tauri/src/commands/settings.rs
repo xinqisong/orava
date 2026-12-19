@@ -62,12 +62,6 @@ pub(crate) async fn update(
         ));
     }
 
-    let color_changed = prev.tray_color != next.tray_color;
-    if color_changed {
-        crate::tray::set_color(app, next.tray_color)
-            .await
-            .map_err(|_| IpcError::Platform("tray color unavailable".into()))?;
-    }
     if prev.show_sensitive_previews && !next.show_sensitive_previews {
         // Fail closed while a requested disable is being saved. A failed save
         // restores the previous opt-in in a fresh epoch, not the old permit.
@@ -77,9 +71,6 @@ pub(crate) async fn update(
         state
             .sensitive_previews
             .publish(prev.show_sensitive_previews);
-        if color_changed && crate::tray::set_color(app, prev.tray_color).await.is_err() {
-            tracing::warn!("failed to restore tray color after settings write failed");
-        }
         return Err(match error {
             IpcError::Storage(_) => IpcError::Storage("failed to save settings".into()),
             IpcError::Internal(_) => IpcError::Internal("failed to encode settings".into()),

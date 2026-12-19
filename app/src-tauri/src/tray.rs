@@ -2,8 +2,6 @@
 
 mod brand;
 
-pub(crate) use brand::{color_supported, set_color};
-
 const TRAY_ID: &str = "orava-tray";
 
 use anyhow::Result;
@@ -65,12 +63,12 @@ pub(crate) fn refresh_labels(app: &AppHandle, next: &AppSettings) {
 /// 初始化系统托盘图标与菜单。
 pub fn init_tray(app: &AppHandle) -> Result<()> {
     let state = app.state::<AppState>();
-    let (shortcut, paused, tray_color) = {
+    let (shortcut, paused) = {
         let s = state
             .settings
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (s.shortcut.clone(), s.paused, s.tray_color)
+        (s.shortcut.clone(), s.paused)
     };
 
     let open_label = open_label(app, &shortcut);
@@ -163,7 +161,7 @@ pub fn init_tray(app: &AppHandle) -> Result<()> {
             }
         });
 
-    brand::install(app, builder, tray_color)
+    brand::install(app, builder)
 }
 
 fn toggle_pause_from_tray(app: &AppHandle) {

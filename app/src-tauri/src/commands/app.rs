@@ -19,8 +19,6 @@ pub struct AppInfo {
     pub screenshot_shortcut_error: Option<String>,
     pub edge_dock_supported: bool,
     pub screenshot_supported: bool,
-    pub tray_color_supported: bool,
-    pub tray_contrast_supported: bool,
     pub about_support_available: bool,
 }
 
@@ -52,8 +50,6 @@ pub async fn app_info(app: AppHandle, state: State<'_, AppState>) -> Result<AppI
             .clone(),
         edge_dock_supported: orava_platform::dock::supported(),
         screenshot_supported: cfg!(windows),
-        tray_color_supported: crate::tray::color_supported(&app),
-        tray_contrast_supported: crate::tray::color_supported(&app),
         about_support_available: true,
     })
 }

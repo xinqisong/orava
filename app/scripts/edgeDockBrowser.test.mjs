@@ -3,7 +3,7 @@ import test from 'node:test'
 import { chromium } from 'playwright-core'
 import { createServer } from 'vite'
 
-const appInfoMock = `commands.appInfo=async()=>({isDev:false,version:'0.1.2',dataDir:'',shortcutError:null,screenshotShortcutError:null,edgeDockSupported:true,screenshotSupported:true,trayColorSupported:true,trayContrastSupported:true,glassMaterialSupported:true,liquidGlassEffectSupported:true})`
+const appInfoMock = `commands.appInfo=async()=>({isDev:false,version:'0.1.2',dataDir:'',shortcutError:null,screenshotShortcutError:null,edgeDockSupported:true,screenshotSupported:true,glassMaterialSupported:true,liquidGlassEffectSupported:true})`
 test('dock geometry, transparent hover, skeleton, context menu, paste, close and settings', async (t) => {
   const server = await createServer({
     cacheDir: '../node_modules/.vite-edge-dock',

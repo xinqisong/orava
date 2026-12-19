@@ -76,13 +76,6 @@ impl<'de> Deserialize<'de> for PanelLayout {
     }
 }
 
-// 只接受 3 个整数字节，不解析 CSS 或文件路径；坏值仅回退本项，不能丢掉其他设置。
-fn tray_color<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<[u8; 3]>, D::Error> {
-    Ok(serde_json::from_value(serde_json::Value::deserialize(deserializer)?).ok())
-}
-
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "lowercase")]
 pub enum EdgeDockEdge {
@@ -293,10 +286,6 @@ pub struct AppSettings {
     pub glass_material: GlassMaterial,
     #[serde(default)]
     pub liquid_glass_effect: bool,
-    /// 本机 Windows 托盘前景色；null 跟随任务栏亮暗。
-    #[serde(default, deserialize_with = "tray_color")]
-    #[specta(type = Option<[u8; 3]>)]
-    pub tray_color: Option<[u8; 3]>,
     /// `"system"` | `"zh-CN"` | `"en"`
     pub language: String,
     pub density: DensityMode,
@@ -543,7 +532,6 @@ impl Default for AppSettings {
             theme: ThemeMode::System,
             glass_material: GlassMaterial::Frosted,
             liquid_glass_effect: false,
-            tray_color: None,
             language: "system".to_owned(),
             density: DensityMode::Auto,
             panel_layout: PanelLayout::default(),
@@ -1280,63 +1268,42 @@ mod tests {
     }
 
     #[test]
-    fn invalid_or_missing_tray_color_retains_other_preferences() {
+    fn legacy_tray_color_field_is_ignored_without_losing_other_preferences() {
         let expected = AppSettings {
             theme: ThemeMode::Dark,
             shortcut: "Ctrl+Shift+K".into(),
             sync_enabled: false,
             ..AppSettings::default()
         };
-        let mut v = serde_json::to_value(&expected).unwrap();
-        v.as_object_mut().unwrap().remove("trayColor");
-        assert_eq!(
-            serde_json::from_value::<AppSettings>(v.clone()).unwrap(),
-            expected
-        );
-        for invalid in serde_json::json!([
-            null,
-            false,
-            "invalid",
-            [-1, 0, 1],
-            [0, 0, 256],
-            [1.2, 2, 3],
-            [1, 2],
-            [0, 1, 2, 3],
-            {}
-        ])
-        .as_array()
-        .unwrap()
-        {
-            v["trayColor"] = invalid.clone();
-            assert_eq!(
-                serde_json::from_value::<AppSettings>(v.clone()).unwrap(),
-                expected
-            );
-        }
+        let mut legacy = serde_json::to_value(&expected).unwrap();
+        legacy["trayColor"] = serde_json::json!([196, 85, 67]);
+        let loaded: AppSettings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(loaded, expected);
     }
 
     #[tokio::test]
-    async fn tray_color_is_local_and_survives_store_reopen() {
+    async fn legacy_tray_color_json_loads_from_store_and_drops_field_on_save() {
         let dir = tempfile::tempdir().unwrap();
-        for tray_color in [Some([0, 128, 255]), Some([0, 0, 0]), None] {
-            let expected = AppSettings {
-                tray_color,
-                sync_enabled: false,
-                ..AppSettings::default()
-            };
-            {
-                let db = Store::open(dir.path()).unwrap();
-                db.set_setting(SETTINGS_KEY, serde_json::to_string(&expected).unwrap())
-                    .await
-                    .unwrap();
-            }
+        let expected = AppSettings {
+            theme: ThemeMode::Dark,
+            shortcut: "Ctrl+Shift+K".into(),
+            sync_enabled: false,
+            ..AppSettings::default()
+        };
+        let mut legacy = serde_json::to_value(&expected).unwrap();
+        legacy["trayColor"] = serde_json::json!([196, 85, 67]);
+        {
             let db = Store::open(dir.path()).unwrap();
-            let raw = db.get_setting(SETTINGS_KEY).await.unwrap().unwrap();
-            let actual: AppSettings = serde_json::from_str(&raw).unwrap();
-            assert_eq!(actual, expected);
-            assert!(!actual.to_sync_config().enabled);
-            assert_eq!(db.count().await.unwrap(), 0);
+            db.set_setting(SETTINGS_KEY, legacy.to_string())
+                .await
+                .unwrap();
         }
+        let db = Store::open(dir.path()).unwrap();
+        let raw = db.get_setting(SETTINGS_KEY).await.unwrap().unwrap();
+        let loaded: AppSettings = serde_json::from_str(&raw).unwrap();
+        assert_eq!(loaded, expected);
+        let reencoded = serde_json::to_value(&loaded).unwrap();
+        assert!(reencoded.get("trayColor").is_none());
     }
 
     #[test]

@@ -249,8 +249,6 @@ export type AppInfo_Deserialize = {
   screenshotShortcutError?: string | null
   edgeDockSupported: boolean
   screenshotSupported: boolean
-  trayColorSupported: boolean
-  trayContrastSupported: boolean
   aboutSupportAvailable: boolean
 }
 
@@ -264,8 +262,6 @@ export type AppInfo_Serialize = {
   screenshotShortcutError: string | null
   edgeDockSupported: boolean
   screenshotSupported: boolean
-  trayColorSupported: boolean
-  trayContrastSupported: boolean
   aboutSupportAvailable: boolean
 }
 
@@ -284,8 +280,6 @@ export type AppSettings_Deserialize = {
   theme: ThemeMode
   glassMaterial?: GlassMaterial
   liquidGlassEffect?: boolean
-  /**  本机 Windows 托盘前景色；null 跟随任务栏亮暗。 */
-  trayColor?: [number, number, number] | null
   /**  `"system"` | `"zh-CN"` | `"en"` */
   language: string
   density: DensityMode
@@ -334,8 +328,6 @@ export type AppSettings_Serialize = {
   theme: ThemeMode
   glassMaterial: GlassMaterial
   liquidGlassEffect: boolean
-  /**  本机 Windows 托盘前景色；null 跟随任务栏亮暗。 */
-  trayColor: [number, number, number] | null
   /**  `"system"` | `"zh-CN"` | `"en"` */
   language: string
   density: DensityMode
