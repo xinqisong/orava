@@ -150,6 +150,19 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
         assert.deepEqual([width, height], edgeDockStyle === 'minimal' ? [12, 80] : [22, 52])
         assert.equal(x, edgeDockEdge === 'left' ? 0 : 480 - width)
         await waitCloseOpacity('0')
+        const iconStyle = await page.locator('.handle i').evaluate((el) => {
+          const css = globalThis.getComputedStyle(el)
+          return {
+            bgImage: css.backgroundImage,
+            maskImage: css.maskImage,
+          }
+        })
+        if (edgeDockStyle === 'minimal') {
+          assert.equal(iconStyle.bgImage, 'none')
+        } else {
+          assert.equal(iconStyle.maskImage, 'none')
+          assert.notEqual(iconStyle.bgImage, 'none')
+        }
         await handle.hover()
         await waitCloseOpacity('1')
         if (edgeDockStyle !== 'tab') {
@@ -414,6 +427,16 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
         [Math.round(iconBox.width), Math.round(iconBox.height)],
         [expectedIcon, expectedIcon],
       )
+      const floatIconStyle = await page.locator('.handle i').evaluate((el) => {
+        const css = globalThis.getComputedStyle(el)
+        return { bgImage: css.backgroundImage, maskImage: css.maskImage }
+      })
+      if (edgeDockStyle === 'minimal') {
+        assert.equal(floatIconStyle.bgImage, 'none')
+      } else {
+        assert.equal(floatIconStyle.maskImage, 'none')
+        assert.notEqual(floatIconStyle.bgImage, 'none')
+      }
       // 暂停态在自由悬浮下同样保持 0.45 弱化透明度（含 tab 样式与悬停态），且未悬停隐藏小 ×、悬停显示并居中
       await waitCloseOpacity('0')
       await page.evaluate(() => globalThis.change({ paused: true }))

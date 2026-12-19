@@ -57,7 +57,6 @@ main[data-open='true'][data-mode='menu'][data-edge='left'] {
   height: 100%;
 }
 
-.handle i,
 .dock-brand-icon {
   display: block;
   width: var(--space-6);
@@ -102,11 +101,18 @@ main[data-open='true'][data-mode='menu'][data-edge='left'] {
 }
 
 .handle i {
+  display: block;
   width: var(--dock-ear);
   height: var(--dock-ear);
   flex: none;
+  background: url('@/assets/mascot-squirrel.png') center/contain no-repeat;
+  mask: none;
   transform: scaleX(-1) translateX(calc(-1 * var(--space-1)));
   transition: transform var(--duration-base) var(--ease-standard);
+}
+
+.handle[data-style='squirrel'] i {
+  filter: var(--dock-float-shadow);
 }
 
 .handle:hover,
@@ -123,7 +129,6 @@ main[data-open='true'][data-mode='menu'][data-edge='left'] {
 }
 
 .handle[data-style='tab'] i {
-  background: var(--brand-ui-dark);
   transform: scaleX(-1);
   width: var(--dock-tab);
 }
@@ -132,6 +137,7 @@ main[data-open='true'][data-mode='menu'][data-edge='left'] {
   width: var(--space-1);
   height: 80%;
   margin: auto;
+  background: var(--lg-selected);
   mask: none;
   border-radius: var(--radius-pill);
   box-shadow: 0 0 var(--space-2) var(--lg-selected);
@@ -276,7 +282,6 @@ main[data-floating='true']:not([data-open='true']) .handle[data-style='squirrel'
 main[data-floating='true']:not([data-open='true']) .handle[data-style='tab'] i {
   width: var(--dock-float-tab-icon);
   height: var(--dock-float-tab-icon);
-  background: var(--brand-ui-dark);
   transform: none;
 }
 
@@ -284,9 +289,9 @@ main[data-floating='true']:not([data-open='true']) .handle[data-style='minimal']
   width: var(--dock-float-dot);
   height: var(--dock-float-dot);
   margin: auto;
+  background: var(--lg-selected);
   mask: none;
   border-radius: var(--radius-pill);
-  background: var(--lg-selected);
   box-shadow: var(--dock-float-minimal-shadow);
   transform: none;
 }
@@ -303,7 +308,7 @@ main[data-floating='true']:not([data-open='true']) .handle[data-style='minimal']
 main .handle[data-muted='true'],
 main[data-floating='true']:not([data-open='true']) .handle[data-muted='true'],
 main[data-floating='true']:not([data-open='true']) .handle[data-muted='true']:hover {
-  filter: grayscale(1) brightness(1.5);
+  filter: grayscale(1) brightness(1.1);
   opacity: 0.45;
 }
 

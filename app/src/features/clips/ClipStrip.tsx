@@ -4,8 +4,8 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import emptyHistoryUrl from '@/assets/empty-history.svg'
-import noResultsUrl from '@/assets/no-results.svg'
+import emptyHistoryUrl from '@/assets/empty-history.png'
+import noResultsUrl from '@/assets/no-results.png'
 import { GlassButton, GlassCard } from '@/components/glass'
 import { Skeleton } from '@/components/ui/Skeleton'
 import { ClipCard } from '@/features/clips/ClipCard'
@@ -193,7 +193,7 @@ export function ClipStrip({
         <img
           src={hasFilter ? noResultsUrl : emptyHistoryUrl}
           alt=""
-          className="size-12"
+          className="size-16 object-contain"
           draggable={false}
         />
         <p

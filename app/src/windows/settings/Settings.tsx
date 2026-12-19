@@ -10,6 +10,7 @@ import { HugeiconsIcon, type IconSvgElement } from '@hugeicons/react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import appIconUrl from '@/assets/app-icon-128.png'
 import logoDarkUrl from '@/assets/logo-dark.svg'
 import logoLightUrl from '@/assets/logo.svg'
 import { GlassButton, GlassCard, GlassSwitch, GlassTabs } from '@/components/glass'
@@ -637,8 +638,7 @@ export function Settings() {
           ) : null}
           {tab === 'about' ? (
             <GlassCard surface="group" className="settings-surface settings-block settings-about">
-              <img src={logoLightUrl} alt="" className="orava-logo-light" />
-              <img src={logoDarkUrl} alt="" className="orava-logo-dark" />
+              <img src={appIconUrl} alt="" />
               <h2>
                 {appInfo?.name ?? t('app.name')}
                 {appInfo?.isDev ? (

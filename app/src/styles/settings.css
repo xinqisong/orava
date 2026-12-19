@@ -909,6 +909,7 @@ textarea.settings-field {
 .settings-about img {
   width: calc(var(--space-8) * 2);
   height: calc(var(--space-8) * 2);
+  object-fit: contain;
 }
 
 .settings-about .settings-details {
