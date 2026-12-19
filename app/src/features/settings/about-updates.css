@@ -21,6 +21,11 @@
   border: var(--panel-stroke) solid var(--danger);
 }
 
+.update-error-icon {
+  flex: none;
+  color: var(--danger);
+}
+
 .update-error p {
   flex: 1 1 var(--settings-sidebar-w);
 }
@@ -28,6 +33,8 @@
 .update-notes {
   max-height: min(24vh, calc(4 * var(--space-8)));
   overflow: auto;
+  overscroll-behavior: contain;
+  border: var(--panel-stroke) solid var(--lg-line);
   white-space: pre-wrap;
   user-select: text;
 }
@@ -53,4 +60,21 @@
 
 .about-updates progress::-webkit-progress-value {
   background: var(--lg-selected);
+}
+
+@media (forced-colors: active) {
+  .update-error,
+  .update-notes {
+    border-color: CanvasText;
+  }
+
+  .update-notes:focus-visible {
+    outline-color: Highlight;
+  }
+
+  .about-updates progress {
+    appearance: auto;
+    border: var(--panel-stroke) solid ButtonText;
+    background: Canvas;
+  }
 }

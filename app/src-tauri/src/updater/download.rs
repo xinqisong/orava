@@ -44,11 +44,11 @@ pub(super) fn checksum(data: &[u8], name: &str) -> Result<String, UpdateError> {
 }
 
 #[derive(Default)]
-pub(super) struct Stream {
+pub(super) struct BoundedHasher {
     hash: Sha256,
     bytes: u32,
 }
-impl Stream {
+impl BoundedHasher {
     pub(super) fn push(&mut self, data: &[u8], expected: u32) -> Result<(), UpdateError> {
         if data.len() > (LIMIT - self.bytes) as usize {
             return Err(InvalidMetadata);
@@ -75,15 +75,21 @@ impl Stream {
 }
 
 pub(super) fn verify_disk(path: &Path, size: u32, hash: &str) -> Result<(), UpdateError> {
-    let mut file = std::fs::File::open(path).map_err(|_| InstallFailed)?;
-    let mut stream = Stream::default();
+    let mut file = std::fs::File::open(path).map_err(|error| {
+        tracing::warn!(kind = ?error.kind(), "could not reopen downloaded installer");
+        InstallFailed
+    })?;
+    let mut hasher = BoundedHasher::default();
     let mut buf = [0; 64 * 1024];
     loop {
-        let count = file.read(&mut buf).map_err(|_| InstallFailed)?;
+        let count = file.read(&mut buf).map_err(|error| {
+            tracing::warn!(kind = ?error.kind(), "could not read downloaded installer");
+            InstallFailed
+        })?;
         if count == 0 {
-            return stream.verify(size, hash);
+            return hasher.verify(size, hash);
         }
-        stream.push(&buf[..count], size)?;
+        hasher.push(&buf[..count], size)?;
     }
 }
 
@@ -120,31 +126,59 @@ pub async fn install(
             .tempfile_in(dir)
     })
     .await
-    .map_err(|_| InstallFailed)?
-    .map_err(|_| InstallFailed)?
+    .map_err(|error| {
+        tracing::warn!(%error, "temporary installer task failed");
+        InstallFailed
+    })?
+    .map_err(|error| {
+        tracing::warn!(kind = ?error.kind(), "could not create temporary installer file");
+        InstallFailed
+    })?
     .into_parts();
     let mut output = tokio::fs::File::from_std(file);
-    let mut stream = Stream::default();
+    let mut hasher = BoundedHasher::default();
     let mut last = Instant::now();
     while let Some(chunk) = response.chunk().await.map_err(http::network)? {
-        stream.push(&chunk, size)?;
-        output.write_all(&chunk).await.map_err(|_| InstallFailed)?;
+        hasher.push(&chunk, size)?;
+        output.write_all(&chunk).await.map_err(|error| {
+            tracing::warn!(kind = ?error.kind(), "could not write installer chunk");
+            InstallFailed
+        })?;
         if last.elapsed() >= Duration::from_millis(100) {
-            report(UpdatePhase::Downloading, stream.bytes);
+            report(UpdatePhase::Downloading, hasher.bytes);
             last = Instant::now();
         }
     }
-    output.flush().await.map_err(|_| InstallFailed)?;
+    output.flush().await.map_err(|error| {
+        tracing::warn!(kind = ?error.kind(), "could not flush downloaded installer");
+        InstallFailed
+    })?;
     drop(output);
-    report(UpdatePhase::Verifying, stream.bytes);
-    stream.verify(size, &hash)?;
+    report(UpdatePhase::Verifying, hasher.bytes);
+    hasher.verify(size, &hash)?;
     let disk_path = path.to_path_buf();
     let disk_hash = hash.clone();
     tokio::task::spawn_blocking(move || verify_disk(&disk_path, size, &disk_hash))
         .await
-        .map_err(|_| InstallFailed)??;
+        .map_err(|error| {
+            tracing::warn!(%error, "disk verification task failed");
+            InstallFailed
+        })??;
     report(UpdatePhase::Installing, size);
-    orava_platform::updater::launch(&path, &hash).map_err(|_| InstallFailed)?;
+    let launch_path = path.to_path_buf();
+    let launch_hash = hash.clone();
+    tokio::task::spawn_blocking(move || {
+        orava_platform::updater::launch(&launch_path, &launch_hash)
+    })
+    .await
+    .map_err(|error| {
+        tracing::warn!(%error, "installer launch task failed");
+        InstallFailed
+    })?
+    .map_err(|error| {
+        tracing::warn!(kind = ?error.kind(), "could not launch detached updater");
+        InstallFailed
+    })?;
     // 成功交给辅助进程后才转移清理责任，之前任意错误均由 TempPath 立即清理。
     path.disable_cleanup(true);
     Ok(())

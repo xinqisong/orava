@@ -200,8 +200,13 @@ impl Release {
     }
 }
 
+pub fn can_auto_install_runtime() -> bool {
+    // 开发构建与正式版必须隔离，禁止 Orava Dev 静默覆盖正式版安装目录。
+    orava_platform::updater::supported() && !crate::is_dev_build()
+}
+
 pub async fn check() -> Result<Checked, UpdateError> {
     let bytes = http::metadata().await?;
     let release: Release = serde_json::from_slice(&bytes).map_err(|_| InvalidMetadata)?;
-    release.check(CURRENT, orava_platform::updater::supported())
+    release.check(CURRENT, can_auto_install_runtime())
 }

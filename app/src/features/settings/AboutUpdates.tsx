@@ -1,4 +1,4 @@
-import { Download04Icon, LinkSquare02Icon } from '@hugeicons/core-free-icons'
+import { AlertCircleIcon, Download04Icon, LinkSquare02Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
 import { GlassButton, GlassCard, GlassSwitch } from '@/components/glass'
@@ -45,6 +45,12 @@ export function AboutUpdates({ updates, version, auto, disabled, onAuto }: Props
       </div>
       {error && (
         <div className="settings-actions update-error" role="alert">
+          <HugeiconsIcon
+            icon={AlertCircleIcon}
+            strokeWidth={1.9}
+            className="update-error-icon"
+            aria-hidden="true"
+          />
           <p className="settings-error">{t('settings.updates.' + error)}</p>
           <GlassButton
             size="sm"

@@ -44,9 +44,13 @@ impl Updates {
     }
 }
 
+pub fn allows_ipc(window_label: &str, command: &str) -> bool {
+    !command.starts_with("update_") || window_label == "settings"
+}
+
 fn notify(app: &AppHandle) {
     if let Err(error) = app.emit_to("settings", "update_changed", ()) {
-        tracing::warn!(%error,"could not notify settings");
+        tracing::warn!(%error, "could not notify settings");
     }
 }
 
@@ -80,7 +84,9 @@ pub fn schedule(app: AppHandle) {
             .auto_check_updates
         {
             let dto = run_check(&app).await;
-            if dto.status == UpdateStatus::Available {
+            // 若发现新版或设置窗已打开（可能因并发收到 update_busy），通知刷新快照。
+            if dto.status == UpdateStatus::Available || app.get_webview_window("settings").is_some()
+            {
                 notify(&app);
             }
         }
@@ -122,6 +128,10 @@ pub async fn update_download_and_install(
     state: State<'_, Updates>,
     expected_version: String,
 ) -> Result<(), UpdateError> {
+    if !updater::can_auto_install_runtime() {
+        tracing::warn!("auto-install rejected on unsupported or dev build");
+        return Err(UpdateError::InstallFailed);
+    }
     let _active = state.begin()?;
     let checked = state
         .cache()
@@ -133,7 +143,7 @@ pub async fn update_download_and_install(
     let result = updater::install(&checked, &expected_version, dir, |progress| {
         state.cache().progress = Some(progress);
         if let Err(error) = app.emit_to("settings", "update_progress", progress) {
-            tracing::warn!(%error,"could not report update progress");
+            tracing::warn!(%error, "could not report update progress");
         }
     })
     .await;
@@ -154,15 +164,42 @@ pub async fn update_open_release_page(url: String) -> Result<(), UpdateError> {
     let tag = updater::release_tag(&url)?.to_owned();
     tokio::task::spawn_blocking(move || orava_platform::updater::open_release(&tag))
         .await
-        .map_err(|_| UpdateError::InstallFailed)?
-        .map_err(|_| UpdateError::InstallFailed)
+        .map_err(|error| {
+            tracing::warn!(%error, "release page opener task failed");
+            UpdateError::InstallFailed
+        })?
+        .map_err(|error| {
+            tracing::warn!(kind = ?error.kind(), "could not open release page");
+            UpdateError::InstallFailed
+        })
 }
 
-#[test]
-fn single_flight_releases_after_completion() {
-    let updates = Updates::default();
-    let guard = updates.begin().unwrap();
-    assert!(matches!(updates.begin(), Err(UpdateError::Busy)));
-    drop(guard);
-    assert!(updates.begin().is_ok());
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_flight_releases_after_completion() {
+        let updates = Updates::default();
+        let guard = updates.begin().unwrap();
+        assert!(matches!(updates.begin(), Err(UpdateError::Busy)));
+        drop(guard);
+        assert!(updates.begin().is_ok());
+    }
+
+    #[test]
+    fn updater_ipc_is_restricted_to_settings_window() {
+        for command in [
+            "update_snapshot",
+            "update_check",
+            "update_download_and_install",
+            "update_open_release_page",
+        ] {
+            assert!(allows_ipc("settings", command));
+            for label in ["", "panel", "edge-dock", "Settings", "screenshot_editor"] {
+                assert!(!allows_ipc(label, command), "{label}:{command}");
+            }
+        }
+        assert!(allows_ipc("panel", "clips_page"));
+    }
 }

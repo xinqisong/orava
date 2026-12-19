@@ -143,7 +143,7 @@ pub fn run() -> Result<()> {
         .register_asynchronous_uri_scheme_protocol("orava", protocol::handle_request)
         .invoke_handler(move |invoke| {
             let label = invoke.message.webview();
-            if (invoke.message.command().starts_with("update_") && label.label() != "settings")
+            if !commands::updater::allows_ipc(label.label(), invoke.message.command())
                 || !edge_dock::allows(label.label(), invoke.message.command())
                 || !screenshot::allows_app_ipc(label.label(), invoke.message.command())
             {

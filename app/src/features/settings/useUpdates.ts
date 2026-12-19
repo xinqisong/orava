@@ -9,12 +9,30 @@ import {
   type UpdateProgress as Progress,
 } from '@/lib/ipc'
 
+const KNOWN_UPDATE_ERRORS: ReadonlySet<string> = new Set<UpdateError>([
+  'update_not_found_or_private',
+  'update_rate_limited',
+  'update_network_error',
+  'update_timeout',
+  'update_invalid_metadata',
+  'update_asset_missing',
+  'update_checksum_mismatch',
+  'update_busy',
+  'update_install_failed',
+])
+
+function isUpdateError(code: unknown): code is UpdateError {
+  return typeof code === 'string' && KNOWN_UPDATE_ERRORS.has(code)
+}
+
 export function useUpdates(select: (tab: 'about') => void) {
   const [release, setRelease] = useState<UpdateCheckDto_Serialize | null>(null)
   const [checking, setChecking] = useState(false)
   const [progress, setProgress] = useState<Progress | null>(null)
   const [error, setError] = useState<UpdateError | 'browserError' | null>(null)
   const busy = useRef(false)
+  // 仅当存在进行中的安装或恢复的下载快照时接收进度事件，避免失败后的晚到事件锁死界面。
+  const progressActive = useRef(false)
 
   const check = useCallback(async () => {
     if (busy.current) return
@@ -25,7 +43,9 @@ export function useUpdates(select: (tab: 'about') => void) {
     try {
       const result = await commands.updateCheck()
       setRelease(result)
-      if (result.status === 'error') setError(result.errorCode ?? 'update_invalid_metadata')
+      if (result.status === 'error') {
+        setError(isUpdateError(result.errorCode) ? result.errorCode : 'update_invalid_metadata')
+      }
     } catch {
       setError('update_network_error')
     } finally {
@@ -46,10 +66,21 @@ export function useUpdates(select: (tab: 'about') => void) {
       if (busy.current) return
       if (snapshot.requested && !snapshot.progress) {
         void check()
-      } else if (snapshot.available) {
-        setRelease(snapshot.available)
+      } else if (snapshot.available || snapshot.progress || snapshot.error) {
+        if (snapshot.available) setRelease(snapshot.available)
+        progressActive.current = snapshot.progress !== null
         setProgress(snapshot.progress)
-        setError(snapshot.error)
+        setError(
+          snapshot.error == null
+            ? null
+            : isUpdateError(snapshot.error)
+              ? snapshot.error
+              : 'update_install_failed',
+        )
+      } else {
+        progressActive.current = false
+        setProgress(null)
+        setError((prev) => (prev === 'update_busy' ? null : prev))
       }
     }
     function failed() {
@@ -58,7 +89,7 @@ export function useUpdates(select: (tab: 'about') => void) {
     const listeners = [
       listen('update_changed', () => void refresh().catch(failed)),
       listen<Progress>('update_progress', ({ payload }) => {
-        if (!disposed()) setProgress(payload)
+        if (!disposed() && progressActive.current) setProgress(payload)
       }),
     ]
     void Promise.all(listeners).then(refresh).catch(failed)
@@ -76,6 +107,7 @@ export function useUpdates(select: (tab: 'about') => void) {
   async function install() {
     if (busy.current || !release?.canAutoInstall || !release.latestVersion) return
     busy.current = true
+    progressActive.current = true
     setError(null)
     setProgress({
       phase: 'downloading',
@@ -85,11 +117,8 @@ export function useUpdates(select: (tab: 'about') => void) {
     try {
       await commands.updateDownloadAndInstall(release.latestVersion)
     } catch (code) {
-      setError(
-        typeof code === 'string' && code.startsWith('update_')
-          ? (code as UpdateError)
-          : 'update_install_failed',
-      )
+      progressActive.current = false
+      setError(isUpdateError(code) ? code : 'update_install_failed')
       setProgress(null)
       busy.current = false
     }

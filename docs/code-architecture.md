@@ -207,7 +207,9 @@ app/src-tauri/src/
 │   ├── panel.rs       # panel_hide / 布局定位等
 │   ├── settings.rs    # settings_get / settings_set / 存储统计等
 │   ├── support.rs     # 日志目录与支持信息
-│   └── sync.rs        # 同步状态、配对邀请、加入设备、手动直连地址、路径探测、移除设备等
+│   ├── sync.rs        # 同步状态、配对邀请、加入设备、手动直连地址、路径探测、移除设备等
+│   └── updater.rs     # update_snapshot / update_check / update_download_and_install / update_open_release_page
+├── updater/           # 稳定版比较、GitHub HTTPS 白名单与重定向校验、流式 SHA-256 下载与磁盘复核
 ├── error.rs           # 带类型的 IPC 错误枚举（specta 导出），不返回 String
 ├── panel.rs           # 面板窗口：启动时创建并隐藏、定位到鼠标所在显示器的工作区、失焦关闭
 ├── tray.rs            # 托盘菜单（含 tray/brand.rs 图标配色适配）

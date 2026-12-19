@@ -30,12 +30,22 @@ impl Resolve for Resolver {
             // 仅直连目标过滤内网，系统代理本身可以是本机地址。
             let host = name.as_str().trim_end_matches('.').to_ascii_lowercase();
             let direct = host == "api.github.com" || HOSTS.contains(&host.as_str());
-            let addresses =
-                tokio::task::spawn_blocking(move || (name.as_str(), 0).to_socket_addrs()).await??;
-            Ok(Box::new(
-                addresses
-                    .filter(move |a| !direct || orava_mailbox::s3::is_allowed_resolved_ip(a.ip())),
-            ) as Addrs)
+            let addresses: Vec<_> =
+                tokio::task::spawn_blocking(move || (name.as_str(), 0).to_socket_addrs())
+                    .await??
+                    .collect();
+            let raw_non_empty = !addresses.is_empty();
+            let allowed: Vec<_> = addresses
+                .into_iter()
+                .filter(|a| !direct || orava_mailbox::s3::is_allowed_resolved_ip(a.ip()))
+                .collect();
+            if direct && raw_non_empty && allowed.is_empty() {
+                tracing::warn!(
+                    host = %host,
+                    "updater endpoint resolved only to blocked non-public addresses"
+                );
+            }
+            Ok(Box::new(allowed.into_iter()) as Addrs)
         })
     }
 }
@@ -71,6 +81,12 @@ pub(super) fn client(assets: bool) -> Result<Client, UpdateError> {
 }
 
 pub(super) fn network(error: reqwest::Error) -> UpdateError {
+    tracing::warn!(
+        timeout = error.is_timeout(),
+        connect = error.is_connect(),
+        status = ?error.status().map(|s| s.as_u16()),
+        "updater HTTP request failed"
+    );
     transport_error(error.is_timeout())
 }
 pub(super) fn transport_error(timeout: bool) -> UpdateError {

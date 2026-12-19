@@ -59,6 +59,11 @@ test('About updates: opt-in, check, release, install progress, errors, retry and
     .getByRole('alert')
     .getByText(/校验失败/)
     .waitFor()
+  assert.equal(await card.locator('.update-error svg').count(), 1)
+  // 晚到的进度事件不能把失败后的卡片重新锁回进度条。
+  await page.evaluate(() => globalThis.updates.progress('downloading'))
+  assert.equal(await card.getByRole('progressbar').count(), 0)
+  assert.equal(await button('下载并升级').isEnabled(), true)
   await page.goto(url + '?lang=en&theme=dark&tray&state=available&manual')
   await button('View in browser').waitFor()
   assert.equal(await button('Download and upgrade').count(), 0)

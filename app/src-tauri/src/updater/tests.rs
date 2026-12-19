@@ -1,4 +1,4 @@
-use super::download::{Stream, checksum, verify_disk};
+use super::download::{BoundedHasher, checksum, verify_disk};
 use super::*;
 
 const SHA: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -126,21 +126,24 @@ fn checksum_requires_unique_exact_filename_and_hex() {
         format!("{}  {NAME}", "g".repeat(64)),
         format!("{}  {NAME}", "0".repeat(63)),
         format!("{SHA}  {NAME}.bak"),
+        format!("{SHA}  ./{NAME}"),
+        format!("{SHA}  ../{NAME}"),
+        format!("{SHA}  subdir/{NAME}"),
         format!("{SHA}  {NAME}\n{SHA} *{NAME}"),
     ] {
-        assert!(checksum(line.as_bytes(), NAME).is_err());
+        assert!(checksum(line.as_bytes(), NAME).is_err(), "{line}");
     }
 }
 
 #[test]
 fn streamed_and_disk_hash_both_required() {
     for (tail, result) in [(b"bc", Ok(())), (b"bd", Err(ChecksumMismatch))] {
-        let mut s = Stream::default();
+        let mut s = BoundedHasher::default();
         s.push(b"a", 3).unwrap();
         s.push(tail, 3).unwrap();
         assert_eq!(s.verify(3, SHA), result);
     }
-    let mut s = Stream::default();
+    let mut s = BoundedHasher::default();
     for _ in 0..128 {
         s.push(&vec![0; 1024 * 1024], LIMIT).unwrap();
     }
@@ -150,6 +153,28 @@ fn streamed_and_disk_hash_both_required() {
     verify_disk(file.path(), 3, SHA).unwrap();
     std::fs::write(file.path(), b"abd").unwrap();
     assert_eq!(verify_disk(file.path(), 3, SHA), Err(ChecksumMismatch));
+}
+
+#[tokio::test]
+async fn install_rejects_mismatched_version_and_unsupported_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let checked = release().check("1.9.99", true).unwrap();
+    assert_eq!(
+        install(&checked, "1.11.0", dir.path().to_path_buf(), |_| {}).await,
+        Err(InvalidMetadata)
+    );
+    assert_eq!(
+        install(&checked, CURRENT, dir.path().to_path_buf(), |_| {}).await,
+        Err(InvalidMetadata)
+    );
+    let manual = release().check("1.9.99", false).unwrap();
+    assert!(!manual.dto.can_auto_install);
+    assert_eq!(
+        install(&manual, "1.10.0", dir.path().to_path_buf(), |_| {}).await,
+        Err(InstallFailed)
+    );
+    // 测试编译属于 debug_assertions，运行时必须拒绝自动安装以保护正式版。
+    assert!(!can_auto_install_runtime());
 }
 
 #[test]
