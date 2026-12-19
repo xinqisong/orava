@@ -46,12 +46,11 @@ body,
 .capture-suggestion {
   position: absolute;
   box-shadow: 0 0 0 150vmax var(--capture-dim);
-  outline: var(--capture-stroke) solid var(--capture-outline);
+  outline: var(--capture-frame-stroke) solid var(--capture-outline);
+  outline-offset: calc(-1 * var(--capture-frame-stroke));
 }
 
 .capture-suggestion {
-  outline-style: dashed;
-  outline-offset: calc(-1 * var(--capture-stroke));
   pointer-events: none;
 }
 

@@ -520,6 +520,7 @@
   --capture-radius: 12px;
   --capture-inset: 4px;
   --capture-stroke: 1px;
+  --capture-frame-stroke: 3px;
   --capture-button-r: calc(var(--capture-radius) - var(--capture-inset) - var(--capture-stroke));
   --capture-step: 2px;
   --capture-button: 32px;
