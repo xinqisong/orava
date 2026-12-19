@@ -222,11 +222,11 @@ fn valid_scale(scale: f64) -> f64 {
 }
 
 fn collapsed_logical_size(minimal: bool) -> (f64, f64) {
-    if minimal { (32.0, 80.0) } else { (42.0, 64.0) }
+    if minimal { (32.0, 80.0) } else { (56.0, 80.0) }
 }
 
 fn floating_collapsed_logical_size(minimal: bool) -> (f64, f64) {
-    if minimal { (50.0, 50.0) } else { (58.0, 58.0) }
+    if minimal { (50.0, 50.0) } else { (76.0, 76.0) }
 }
 
 fn expanded_logical_size(mode: DockMode) -> Option<(f64, f64)> {
@@ -713,7 +713,7 @@ mod tests {
                 let expected_width = match mode {
                     DockMode::Drawer => 576,
                     DockMode::Menu => 378,
-                    DockMode::Collapsed => 63,
+                    DockMode::Collapsed => 84,
                 };
                 assert_eq!(placement.width, expected_width);
                 assert_eq!(placement.y + (placement.anchor * a.scale).round() as i32, y);
@@ -773,14 +773,14 @@ mod tests {
             None
         );
 
-        // 屏幕中间区域：实时预览自由悬浮态（58x58，含松鼠旁悬停关闭角标热区）
+        // 屏幕中间区域：实时预览自由悬浮态（76x76，含松鼠旁悬停关闭角标热区）
         let mid_preview =
             drag_preview(&screens, &drag_start(), (1200, 300), false).expect("should enter drag");
         assert!(mid_preview.floating);
-        assert_eq!(mid_preview.placement.width, 58);
-        assert_eq!(mid_preview.placement.height, 58);
-        assert_eq!(mid_preview.placement.x, 1200 - 29);
-        assert_eq!(mid_preview.placement.y, 300 - 29);
+        assert_eq!(mid_preview.placement.width, 76);
+        assert_eq!(mid_preview.placement.height, 76);
+        assert_eq!(mid_preview.placement.x, 1200 - 38);
+        assert_eq!(mid_preview.placement.y, 300 - 38);
 
         // 落点在屏幕中间（距边缘 > 48px）：保持自由悬浮并换算千分比
         let dropped_mid = drag_drop(&screens, (1200, 300), 50, false).expect("free drop");
@@ -791,8 +791,8 @@ mod tests {
                 y_permille: 300
             }
         );
-        assert_eq!(dropped_mid.placement.width, 58);
-        assert_eq!(dropped_mid.placement.height, 58);
+        assert_eq!(dropped_mid.placement.width, 76);
+        assert_eq!(dropped_mid.placement.height, 76);
 
         // 距左缘刚好 48px：进入左侧磁吸预览并吸附左缘，且垂直比例钳制到 15..=85
         let near_left = drag_preview(&screens, &drag_start(), (48, 20), true)
@@ -800,8 +800,8 @@ mod tests {
         assert!(!near_left.floating);
         assert!(near_left.handle_left);
         assert_eq!(near_left.vertical_pct, 15);
-        assert_eq!(near_left.placement.width, 42);
-        assert_eq!(near_left.placement.height, 64);
+        assert_eq!(near_left.placement.width, 56);
+        assert_eq!(near_left.placement.height, 80);
 
         let dropped_left = drag_drop(&screens, (48, 20), 50, false).expect("snap left");
         assert_eq!(
@@ -812,7 +812,7 @@ mod tests {
             }
         );
         assert_eq!(dropped_left.placement.x, 0);
-        assert_eq!(dropped_left.placement.y, 150 - 32);
+        assert_eq!(dropped_left.placement.y, 150 - 40);
 
         // 距左缘 49px：超出 48px 磁吸区，保持自由悬浮
         let just_outside_left = drag_drop(&screens, (49, 500), 50, false).expect("float near left");
@@ -830,8 +830,8 @@ mod tests {
                 vertical_pct: 85
             }
         );
-        assert_eq!(dropped_right.placement.x, 1920 - 42);
-        assert_eq!(dropped_right.placement.y, 850 - 32);
+        assert_eq!(dropped_right.placement.x, 1920 - 56);
+        assert_eq!(dropped_right.placement.y, 850 - 40);
     }
 
     #[test]
@@ -861,7 +861,7 @@ mod tests {
         assert!(matches!(seam_left.anchor, DockAnchor::Floating { .. }));
         assert!(seam_left.placement.x >= left_screen.work.left);
         assert!(seam_left.placement.x + seam_left.placement.width <= left_screen.work.right);
-        assert_eq!(seam_left.placement.width, 87); // 58 * 1.5
+        assert_eq!(seam_left.placement.width, 114); // 76 * 1.5
 
         // 最左屏左缘 72px 内（-1600 + 72 = -1528）：磁吸最左缘
         let outer_left = drag_drop(&screens, (-1528, 400), 50, false).expect("outer left snap");
@@ -873,7 +873,7 @@ mod tests {
             }
         );
         assert_eq!(outer_left.placement.x, -1600);
-        assert_eq!(outer_left.placement.width, 63);
+        assert_eq!(outer_left.placement.width, 84);
 
         // 最左屏左缘 73px（-1527）：超出 48*1.5 磁吸区，自由悬浮
         let outer_left_float =
@@ -915,8 +915,8 @@ mod tests {
         assert!(menu_left.handle_left);
         assert_eq!(menu_left.placement.x, collapsed_left.placement.x);
         assert_eq!(
-            collapsed_left.placement.width, 58,
-            "squirrel floating collapsed is 58x58"
+            collapsed_left.placement.width, 76,
+            "squirrel floating collapsed is 76x76"
         );
         assert_eq!(drawer_left.placement.width, 384);
         assert_eq!(drawer_left.placement.x, 480 - 384 / 2);

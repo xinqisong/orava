@@ -44,12 +44,12 @@ main[data-open='true'][data-mode] {
 main[data-open='true'][data-mode='menu'] {
   width: min(100vw, var(--dock-menu-w));
   height: min(100vh, var(--dock-menu-h));
-  padding-right: var(--dock-ear);
+  padding-right: var(--dock-menu-ear);
   padding-left: var(--dock-shadow-space);
 }
 
 main[data-open='true'][data-mode='menu'][data-edge='left'] {
-  padding-left: var(--dock-ear);
+  padding-left: var(--dock-menu-ear);
   padding-right: var(--dock-shadow-space);
 }
 
@@ -145,12 +145,14 @@ main[data-open='true'][data-mode='menu'][data-edge='left'] {
 }
 
 [data-open='true'] .handle {
-  width: var(--dock-ear);
+  width: var(--dock-menu-ear);
   height: var(--dock-tab-h);
   opacity: 1;
 }
 
 [data-open='true'] .handle i {
+  width: var(--dock-menu-ear);
+  height: var(--dock-menu-ear);
   transform: scaleX(-1);
 }
 
@@ -678,8 +680,8 @@ main[data-dragging='true'] .dock-header {
 }
 
 .dock-clip-image img {
-  width: var(--dock-ear);
-  height: var(--dock-ear);
+  width: var(--dock-menu-ear);
+  height: var(--dock-menu-ear);
   flex: none;
   object-fit: cover;
   border-radius: var(--radius-control);

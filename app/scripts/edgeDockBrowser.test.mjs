@@ -144,10 +144,10 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
         const mainBox = await page.locator('main').boundingBox()
         assert.deepEqual(
           [mainBox.width, mainBox.height],
-          edgeDockStyle === 'minimal' ? [32, 80] : [42, 64],
+          edgeDockStyle === 'minimal' ? [32, 80] : [56, 80],
         )
         const { width, height, x } = await handle.boundingBox()
-        assert.deepEqual([width, height], edgeDockStyle === 'minimal' ? [12, 80] : [22, 52])
+        assert.deepEqual([width, height], edgeDockStyle === 'minimal' ? [12, 80] : [32, 68])
         assert.equal(x, edgeDockEdge === 'left' ? 0 : 480 - width)
         await waitCloseOpacity('0')
         const iconStyle = await page.locator('.handle i').evaluate((el) => {
@@ -417,12 +417,12 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
       const mainBox = await page.locator('main').boundingBox()
       assert.deepEqual(
         [mainBox.width, mainBox.height],
-        edgeDockStyle === 'minimal' ? [50, 50] : [58, 58],
+        edgeDockStyle === 'minimal' ? [50, 50] : [76, 76],
       )
       const box = await handle.boundingBox()
-      assert.deepEqual([box.width, box.height], edgeDockStyle === 'minimal' ? [36, 36] : [44, 44])
+      assert.deepEqual([box.width, box.height], edgeDockStyle === 'minimal' ? [36, 36] : [60, 60])
       const iconBox = await page.locator('.handle i').boundingBox()
-      const expectedIcon = edgeDockStyle === 'squirrel' ? 34 : edgeDockStyle === 'tab' ? 28 : 16
+      const expectedIcon = edgeDockStyle === 'squirrel' ? 54 : edgeDockStyle === 'tab' ? 44 : 16
       assert.deepEqual(
         [Math.round(iconBox.width), Math.round(iconBox.height)],
         [expectedIcon, expectedIcon],

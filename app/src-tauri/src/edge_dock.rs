@@ -234,7 +234,7 @@ fn create(app: &AppHandle) -> anyhow::Result<tauri::WebviewWindow> {
     .shadow(false)
     .always_on_top(true)
     .transparent(true)
-    .inner_size(42.0, 64.0);
+    .inner_size(56.0, 80.0);
     let win = configure_window_builder(builder).build()?;
 
     let handle = app.clone();
