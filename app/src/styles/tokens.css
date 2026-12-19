@@ -257,8 +257,10 @@
   --duration-fast: 120ms;
   --duration-base: 180ms;
   --duration-slow: 240ms;
+  --duration-panel-width: 220ms;
   --ease-standard: cubic-bezier(0.2, 0, 0, 1);
   --ease-exit: cubic-bezier(0.3, 0, 1, 1);
+  --ease-panel-width: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* 暗色主题：跟随系统且未被 data-theme="light" 覆盖 */

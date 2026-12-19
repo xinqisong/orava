@@ -1,7 +1,14 @@
 import { AlertCircleIcon, CropIcon, PauseIcon, Settings01Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { AnimatePresence, motion } from 'motion/react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  type CSSProperties,
+  type PointerEvent,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { GlassButton } from '@/components/glass'
@@ -51,13 +58,15 @@ export function Panel() {
     card,
     list,
     rowGap,
+    panelWidth,
+    animateWidth,
     settingsReady,
     compact,
     collapsed,
     slim,
     frameRef,
     reducedMotion: prefersReducedMotion,
-  } = usePanelLayout()
+  } = usePanelLayout(idsLength + Number(paused))
   const toast = useSelectionStore((s) => s.toast)
   const refreshClips = useCallback(async (keepSelection = true) => {
     const { searchText: q, filter: f } = useQueryStore.getState()
@@ -270,6 +279,15 @@ export function Panel() {
     void commands.panelHide().catch(() => {})
   }, [closeSensitive])
 
+  const handleBackdropPointerDown = useCallback(
+    (event: PointerEvent<HTMLDivElement>) => {
+      if (!list && event.button === 0 && event.target === event.currentTarget) {
+        handleHidePanel()
+      }
+    },
+    [handleHidePanel, list],
+  )
+
   const handleResumeRecording = useCallback(() => {
     const current = useSettingsStore.getState().settings
     void useSettingsStore
@@ -292,11 +310,18 @@ export function Panel() {
   // 首屏等到本机偏好确定，避免居中窗口先闪出一行横卡。
   if (!settingsReady) return null
 
+  const panelStyle =
+    !list && panelWidth !== null
+      ? ({ '--panel-target-w': `${String(panelWidth)}px` } as CSSProperties)
+      : undefined
+
   return (
-    <div className="orava-panel-window" ref={frameRef}>
+    <div className="orava-panel-window" ref={frameRef} onPointerDown={handleBackdropPointerDown}>
       <main
         className="orava-panel"
+        style={panelStyle}
         data-view={list ? 'list' : 'cards'}
+        data-animate-width={animateWidth ? 'true' : 'false'}
         data-compact={compact}
         data-slim={slim}
         data-collapsed={collapsed}

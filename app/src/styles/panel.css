@@ -2,6 +2,7 @@
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
+  align-items: center;
   width: 100vw;
   transform-origin: center bottom;
   height: 100vh;
@@ -13,6 +14,15 @@
   flex-shrink: 0;
   min-width: 0;
   transform-origin: center bottom;
+}
+
+.orava-panel[data-view='cards'] {
+  width: min(100%, var(--panel-target-w, 100%));
+  max-width: 100%;
+}
+
+.orava-panel[data-view='cards'][data-animate-width='true'] {
+  transition: width var(--duration-panel-width) var(--ease-panel-width);
 }
 
 /* 外壳仅用一层稳定的材质，避免窗口显示后再叠一层画布。 */
@@ -511,6 +521,7 @@
 .orava-panel[data-view='list'] {
   --list-row: var(--list-row-standard);
 
+  width: 100%;
   height: 100%;
   min-height: 0;
 }
@@ -693,6 +704,11 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .orava-panel[data-view='cards'],
+  .orava-panel[data-view='cards'][data-animate-width='true'] {
+    transition: none;
+  }
+
   .clip-position:hover .clip-glass {
     transform: none;
   }
