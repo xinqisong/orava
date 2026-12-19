@@ -17,6 +17,19 @@ function place(track: HTMLDivElement, item: HTMLButtonElement) {
 export function useLightLens(value?: string | null, orientation?: 'horizontal' | 'vertical') {
   const lightweight = useLightweight()
   const track = useRef<HTMLDivElement>(null)
+
+  // 仅在卸载或退出 lightweight 模式时移除 data-light-lens，切标签时保持滑块持续挂载不闪灭。
+  useLayoutEffect(() => {
+    const node = track.current
+    if (!lightweight) {
+      node?.removeAttribute('data-light-lens')
+      return
+    }
+    return () => {
+      node?.removeAttribute('data-light-lens')
+    }
+  }, [lightweight])
+
   useLayoutEffect(() => {
     if (!lightweight) return
     const node = track.current
@@ -34,7 +47,6 @@ export function useLightLens(value?: string | null, orientation?: 'horizontal' |
     for (const button of node.querySelectorAll('button')) size.observe(button)
     return () => {
       size.disconnect()
-      node.removeAttribute('data-light-lens')
     }
   }, [value, orientation, lightweight])
 

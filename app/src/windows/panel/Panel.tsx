@@ -57,7 +57,7 @@ export function Panel() {
     slim,
     frameRef,
     reducedMotion: prefersReducedMotion,
-  } = usePanelLayout(idsLength + Number(paused))
+  } = usePanelLayout()
   const toast = useSelectionStore((s) => s.toast)
   const refreshClips = useCallback(async (keepSelection = true) => {
     const { searchText: q, filter: f } = useQueryStore.getState()

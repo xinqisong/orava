@@ -17,6 +17,7 @@ interface ClipsState {
   byId: Record<string, Summary | undefined>
   imageRevisionById: Record<string, number>
   nextCursor: PageCursorDto | null
+  initialized: boolean
   loading: boolean
   loadingMore: boolean
   error: string | null
@@ -70,6 +71,7 @@ export const useClipsStore = create<ClipsState>((set, get) => ({
   byId: {},
   imageRevisionById: {},
   nextCursor: null,
+  initialized: false,
   loading: true,
   loadingMore: false,
   error: null,
@@ -77,8 +79,8 @@ export const useClipsStore = create<ClipsState>((set, get) => ({
   refresh: async ({ query, kind, pinnedOnly, keepSelection }) => {
     const seq = ++activeRequestSeq
     const requestedPreview = allowPreviews()
-    const hasExisting = get().ids.length > 0
-    set({ loading: !hasExisting, loadingMore: false, nextCursor: null, error: null })
+    const isInitialLoad = !get().initialized
+    set({ loading: isInitialLoad, loadingMore: false, nextCursor: null, error: null })
     try {
       const trimmed = query.trim()
       const { items, nextCursor } = trimmed
@@ -96,14 +98,14 @@ export const useClipsStore = create<ClipsState>((set, get) => ({
         byId[item.id] = clean
         ids.push(item.id)
       }
-      set({ ids, byId, nextCursor, loading: false, error: null })
+      set({ ids, byId, nextCursor, initialized: true, loading: false, error: null })
       if (previouslyActive) {
         const index = ids.indexOf(previouslyActive)
         if (index !== -1) selection.setActiveIndex(index)
       }
     } catch (err) {
       if (seq === activeRequestSeq) {
-        set({ loading: false, error: errorToMessage(err) })
+        set({ initialized: true, loading: false, error: errorToMessage(err) })
       }
     }
   },
@@ -217,6 +219,7 @@ export const useClipsStore = create<ClipsState>((set, get) => ({
       byId: {},
       imageRevisionById: {},
       nextCursor: null,
+      initialized: true,
       loading: false,
       loadingMore: false,
     })

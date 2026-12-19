@@ -2,8 +2,7 @@
 
 #[cfg(target_os = "windows")]
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::Ordering;
 
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow,
@@ -14,15 +13,11 @@ use crate::state::{AppState, PanelLayout, current_unix_ms};
 
 const PANEL_MARGIN_X: f64 = 12.0;
 const PANEL_MARGIN_BOTTOM: f64 = 12.0;
-// 当前面板无论记录多少，都不影响下一次卡片模式的记忆宽度。
-const PANEL_INITIAL_WIDTH: u32 = 706;
 const LIST_WIDTH: f64 = 640.0;
 const LIST_HEIGHT: f64 = 570.0;
 const PANEL_STANDARD_HEIGHT: f64 = 356.0;
 const PANEL_COMPACT_HEIGHT: f64 = 314.0;
 const BLUR_GRACE_MS: u64 = 220;
-const WIDTH_DURATION: Duration = Duration::from_millis(220);
-const WIDTH_FRAME: Duration = Duration::from_millis(16);
 
 #[cfg(target_os = "windows")]
 #[derive(Clone, Copy)]
@@ -31,28 +26,10 @@ struct BeforeParking {
     size: PhysicalSize<u32>,
 }
 
+#[derive(Default)]
 pub struct PanelWidth {
     #[cfg(target_os = "windows")]
     before_parking: Mutex<Option<BeforeParking>>,
-    preferred: AtomicU32,
-    epoch: AtomicU64,
-}
-
-impl PanelWidth {
-    fn cancel(&self) -> u64 {
-        self.epoch.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
-    }
-}
-
-impl Default for PanelWidth {
-    fn default() -> Self {
-        Self {
-            #[cfg(target_os = "windows")]
-            before_parking: Mutex::new(None),
-            preferred: AtomicU32::new(PANEL_INITIAL_WIDTH),
-            epoch: AtomicU64::new(0),
-        }
-    }
 }
 
 // 在物理像素下以工作区为锚点；不同 DPI 的副屏原点可以为负，不能用旧窗口的比例换算。
@@ -60,7 +37,6 @@ fn panel_bounds(
     origin: PhysicalPosition<i32>,
     area: PhysicalSize<u32>,
     scale: f64,
-    preferred: u32,
     layout: PanelLayout,
 ) -> (PhysicalPosition<i32>, PhysicalSize<u32>) {
     let margin_x = (PANEL_MARGIN_X * scale).round() as u32;
@@ -79,7 +55,8 @@ fn panel_bounds(
             PhysicalSize::new(width, height),
         );
     }
-    let width = ((f64::from(preferred) * scale).round() as u32).clamp(1, available);
+    // 底部卡片面板固定贴合当前工作区可用宽度，不再随筛选结果条数缩窄，避免切标签时窗口跳动。
+    let width = available;
     let logical_height = if f64::from(area.height) / scale < 800.0 {
         PANEL_COMPACT_HEIGHT
     } else {
@@ -160,120 +137,13 @@ fn place_panel(window: &WebviewWindow, monitor: tauri::Monitor) {
         work.position,
         work.size,
         monitor.scale_factor(),
-        window
-            .state::<PanelWidth>()
-            .preferred
-            .load(Ordering::SeqCst),
         current_layout(window),
     );
     apply_bounds(window, position, size);
 }
 
-fn interpolate_width(from: u32, to: u32, elapsed: Duration) -> u32 {
-    let t = (elapsed.as_secs_f64() / WIDTH_DURATION.as_secs_f64()).clamp(0.0, 1.0);
-    // 平滑起止：大跨度第一帧也只先走一小步，而非突然到达近五分之一。
-    let mix = t * t * (3.0 - 2.0 * t);
-    (f64::from(from) + (f64::from(to) - f64::from(from)) * mix).round() as u32
-}
-
-fn animated_bounds(
-    work: PhysicalPosition<i32>,
-    work_width: u32,
-    y: i32,
-    height: u32,
-    width: u32,
-) -> (PhysicalPosition<i32>, PhysicalSize<u32>) {
-    let x = work.x + (work_width.saturating_sub(width) / 2) as i32;
-    (
-        PhysicalPosition::new(x, y),
-        PhysicalSize::new(width, height),
-    )
-}
-
-#[derive(Clone, Copy)]
-struct WidthTransition {
-    epoch: u64,
-    origin: PhysicalPosition<i32>,
-    area: PhysicalSize<u32>,
-    scale: f64,
-    from: u32,
-    target_position: PhysicalPosition<i32>,
-    target_size: PhysicalSize<u32>,
-}
-
-impl WidthTransition {
-    fn run(self, window: WebviewWindow) {
-        tauri::async_runtime::spawn(async move {
-            let began = tokio::time::Instant::now();
-            let deadline = began + WIDTH_DURATION;
-            let mut previous = self.from;
-            loop {
-                tokio::time::sleep_until((tokio::time::Instant::now() + WIDTH_FRAME).min(deadline))
-                    .await;
-                let (reply, done) = tokio::sync::oneshot::channel();
-                let panel = window.clone();
-                if window
-                    .run_on_main_thread(move || {
-                        // 主线程慢时宁可跳过中间帧，也不堆积多个过期的原生窗口请求。
-                        let elapsed = began.elapsed();
-                        let width = self.frame(&panel, previous, elapsed);
-                        let _ = reply.send(width);
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-                match done.await {
-                    Ok(Some(width)) => previous = width,
-                    _ => break,
-                }
-            }
-        });
-    }
-
-    fn frame(self, window: &WebviewWindow, previous: u32, elapsed: Duration) -> Option<u32> {
-        if window.state::<PanelWidth>().epoch.load(Ordering::SeqCst) != self.epoch
-            || !window.is_visible().unwrap_or(false)
-        {
-            return None;
-        }
-        let monitor = window.current_monitor().ok().flatten()?;
-        let work = monitor.work_area();
-        if work.position != self.origin
-            || work.size != self.area
-            || (monitor.scale_factor() - self.scale).abs() > f64::EPSILON
-            || current_layout(window) != PanelLayout::BottomCards
-        {
-            place_panel(window, monitor);
-            return None;
-        }
-        let width = interpolate_width(self.from, self.target_size.width, elapsed);
-        if width != previous {
-            let (position, size) = animated_bounds(
-                self.origin,
-                self.area.width,
-                self.target_position.y,
-                self.target_size.height,
-                width,
-            );
-            if cfg!(target_os = "windows") {
-                if !use_borderless_bounds(window, position, size) {
-                    // Atomic update failed; go straight to the target rather than queueing
-                    // visible two-operation fallback geometry on every frame.
-                    apply_bounds(window, self.target_position, self.target_size);
-                    return None;
-                }
-            } else {
-                apply_bounds(window, position, size);
-            }
-        }
-        (elapsed < WIDTH_DURATION).then_some(width)
-    }
-}
-
-/// 每次呼出时使用鼠标所在显示器的工作区，保留上次筛选后的目标宽度。
+/// 每次呼出时使用鼠标所在显示器的工作区定位面板。
 pub fn position_panel_at_cursor(window: &WebviewWindow) -> bool {
-    window.state::<PanelWidth>().cancel();
     if let Some(monitor) = find_monitor_at_cursor(window)
         .or_else(|| window.current_monitor().ok().flatten())
         .or_else(|| window.primary_monitor().ok().flatten())
@@ -310,54 +180,17 @@ pub fn position_panel_at_cursor(window: &WebviewWindow) -> bool {
     true
 }
 
-/// 只接收目标宽度。每次变更都从当前实际尺寸开始，淘汰上一个过渡，不追随鼠标跨屏。
-pub fn fit_panel(window: WebviewWindow, width: u32, animate: bool) -> tauri::Result<()> {
+/// 按当前布局模式直接定位面板（保留参数以兼容既有 IPC 签名），不启动逐帧缩窗动画。
+pub fn fit_panel(window: WebviewWindow, _width: u32, _animate: bool) -> tauri::Result<()> {
     let panel = window.clone();
     window.run_on_main_thread(move || {
-        let state = panel.state::<PanelWidth>();
-        state.preferred.store(width, Ordering::SeqCst);
-        let epoch = state.cancel();
         if !panel.is_visible().unwrap_or(false) {
             return;
         }
         let Some(monitor) = panel.current_monitor().ok().flatten() else {
             return;
         };
-        let work = monitor.work_area();
-        let scale = monitor.scale_factor();
-        let layout = current_layout(&panel);
-        let (target_position, target_size) =
-            panel_bounds(work.position, work.size, scale, width, layout);
-        let current = panel.inner_size().ok().zip(panel.outer_position().ok());
-        if let Some((from, pos)) = current
-            && animate
-            && layout == PanelLayout::BottomCards
-            && from.height == target_size.height
-            && from.width != target_size.width
-            && from.width <= work.size.width
-            && pos
-                == animated_bounds(
-                    work.position,
-                    work.size.width,
-                    target_position.y,
-                    target_size.height,
-                    from.width,
-                )
-                .0
-        {
-            WidthTransition {
-                epoch,
-                origin: work.position,
-                area: work.size,
-                scale,
-                from: from.width,
-                target_position,
-                target_size,
-            }
-            .run(panel.clone());
-        } else {
-            apply_bounds(&panel, target_position, target_size);
-        }
+        place_panel(&panel, monitor);
     })
 }
 
@@ -429,7 +262,6 @@ fn show_panel_on_main(app: &AppHandle) {
 }
 
 fn invalidate_panel_on_hide(app: &AppHandle) {
-    app.state::<PanelWidth>().cancel();
     if let Some(state) = app.try_state::<AppState>() {
         state.image_previews.invalidate();
     }
@@ -579,10 +411,7 @@ mod tests {
         ] {
             let origin = PhysicalPosition::new(x, y);
             let area = PhysicalSize::new(width, height);
-            let bounds =
-                |preferred| panel_bounds(origin, area, scale, preferred, PanelLayout::CenteredList);
-            let (pos, size) = bounds(574);
-            assert_eq!(bounds(65535), (pos, size));
+            let (pos, size) = panel_bounds(origin, area, scale, PanelLayout::CenteredList);
             let margin = (12.0 * scale).round() as u32;
             assert_eq!(
                 size.width,
@@ -600,82 +429,37 @@ mod tests {
     }
 
     #[test]
-    fn panel_grows_symmetrically_then_caps_at_work_area() {
-        let origin = PhysicalPosition::new(-2560, 60);
-        let area = PhysicalSize::new(2560, 1380);
-        let mut previous = 0;
-        for preferred in [356, 485, 706, 927, 1148, 1369, 1590, 1811, 10_000] {
-            let (pos, size) = panel_bounds(origin, area, 1.5, preferred, PanelLayout::BottomCards);
+    fn bottom_cards_always_fills_work_area_width() {
+        let cases: [(i32, i32, u32, u32, f64); 4] = [
+            (0, 0, 1920, 1040, 1.0),
+            (-2560, 60, 2560, 1380, 1.5),
+            (100, -1000, 1537, 961, 1.25),
+            (0, 0, 3840, 2100, 2.0),
+        ];
+        for (x, y, width, height, scale) in cases {
+            let origin = PhysicalPosition::new(x, y);
+            let area = PhysicalSize::new(width, height);
+            let margin_x = (PANEL_MARGIN_X * scale).round() as u32;
+            let margin_y = (PANEL_MARGIN_BOTTOM * scale).round() as u32;
+            let expected_width = area.width.saturating_sub(margin_x * 2).max(1);
+            let (pos, size) = panel_bounds(origin, area, scale, PanelLayout::BottomCards);
+            assert_eq!(size.width, expected_width);
             let left = pos.x - origin.x;
             let right = area.width as i32 - size.width as i32 - left;
             assert!((left - right).abs() <= 1);
-            assert!(left >= 18 && right >= 18);
-            assert_eq!(pos.y + size.height as i32, 1422);
-            assert!(size.width >= previous);
-            previous = size.width;
-        }
-        assert_eq!(previous, 2524);
-    }
-
-    #[test]
-    fn animated_width_frames_keep_pixel_center_and_bottom() {
-        for (x, y, width, height, scale, floor) in [
-            (0, 0, 1920, 1040, 1.0, 706),
-            (-1920, 40, 1799, 1120, 1.25, 574),
-            (260, -950, 2461, 1440, 1.5, 706),
-            (330, 120, 613, 544, 1.75, 574),
-        ] {
-            let origin = PhysicalPosition::new(x, y);
-            let work = PhysicalSize::new(width, height);
-            let layout = PanelLayout::BottomCards;
-            let (_, from) = panel_bounds(origin, work, scale, floor, layout);
-            let (target_pos, to) = panel_bounds(origin, work, scale, 65_535, layout);
-            let mut previous = from.width;
-            let mut distinct = std::collections::BTreeSet::new();
-            for time in (0..220).step_by(16).chain([220, 235]) {
-                let w = interpolate_width(from.width, to.width, Duration::from_millis(time));
-                let (pos, size) = animated_bounds(origin, width, target_pos.y, to.height, w);
-
-                assert!(w >= previous && w <= to.width);
-                if time == 0 {
-                    assert_eq!(w, from.width);
-                }
-                if time >= 220 {
-                    assert_eq!(w, to.width);
-                }
-                assert!((2 * (pos.x - origin.x) + w as i32 - width as i32).abs() <= 1);
-                assert_eq!(pos.y, target_pos.y);
-                assert_eq!(size.height, from.height);
-                assert_eq!(pos.y + size.height as i32, target_pos.y + to.height as i32);
-                assert!(pos.x >= origin.x && pos.x + w as i32 <= origin.x + width as i32);
-                distinct.insert(w);
-                previous = w;
+            assert_eq!(left, margin_x as i32);
+            assert_eq!(
+                pos.y + size.height as i32,
+                origin.y + area.height as i32 - margin_y as i32
+            );
+            // 无论记录为 0 条、2 条还是 40 条，底部卡片宽度均保持稳定工作区满宽。
+            for _count in [0usize, 2, 40] {
+                assert_eq!(
+                    panel_bounds(origin, area, scale, PanelLayout::BottomCards),
+                    (pos, size)
+                );
             }
-            if from.width < to.width {
-                assert!(distinct.len() >= 10);
-                let first_step = interpolate_width(from.width, to.width, WIDTH_FRAME) - from.width;
-                assert!((first_step as f64) < (to.width - from.width) as f64 * 0.03);
-            }
-            let current = interpolate_width(from.width, to.width, Duration::from_millis(112));
-            let reversed = |ms| interpolate_width(current, from.width, Duration::from_millis(ms));
-            assert_eq!(reversed(0), current);
-            assert_eq!(reversed(220), from.width);
-            assert!(reversed(16) <= current && reversed(219) >= from.width);
         }
-    }
-
-    #[test]
-    fn interrupted_width_requests_do_not_discard_desired_geometry() {
-        let state = PanelWidth::default();
-        state.preferred.store(1590, Ordering::SeqCst);
-        let first = state.cancel();
-        state.preferred.store(706, Ordering::SeqCst);
-        let second = state.cancel();
-        assert_ne!(first, second);
-        assert_eq!(state.epoch.load(Ordering::SeqCst), second);
-        // 隐藏只取消动画，重新打开仍按最近一次请求定位。
-        state.cancel();
-        assert_eq!(state.preferred.load(Ordering::SeqCst), 706);
     }
 
     #[test]
@@ -684,7 +468,6 @@ mod tests {
             PhysicalPosition::new(75, 40),
             PhysicalSize::new(900, 850),
             1.25,
-            928,
             PanelLayout::BottomCards,
         );
         assert_eq!(size, PhysicalSize::new(870, 393));
@@ -693,7 +476,6 @@ mod tests {
             PhysicalPosition::new(0, 0),
             PhysicalSize::new(320, 240),
             1.0,
-            356,
             PanelLayout::BottomCards,
         );
         assert_eq!(size, PhysicalSize::new(296, 228));
