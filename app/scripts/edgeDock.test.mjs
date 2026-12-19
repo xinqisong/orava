@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { isDockFloating } from '../src/lib/edgeDock.ts'
+import {
+  DOCK_SIZE_DEFAULT,
+  DOCK_SIZE_MAX,
+  DOCK_SIZE_MIN,
+  DOCK_SIZE_STEP,
+  collapsedLogicalSize,
+  dockSizeVariables,
+  isDockFloating,
+  normalizeDockSize,
+} from '../src/lib/edgeDock.ts'
 import {
   menuLeaveTimer,
   outcome,
@@ -108,4 +117,36 @@ test('floating state, adaptive expand edge, and context menu label', () => {
   assert.equal(resolveDockSwitchLabelKey(false, 'right'), 'dock.switch')
   assert.equal(resolveDockSwitchLabelKey(true, 'left'), 'dock.snapLeft')
   assert.equal(resolveDockSwitchLabelKey(true, 'right'), 'dock.snapRight')
+})
+
+test('dock size normalization and geometry stay clamped and synchronized', () => {
+  assert.equal(normalizeDockSize(Number.NaN), DOCK_SIZE_DEFAULT)
+  assert.equal(normalizeDockSize(Number.POSITIVE_INFINITY), DOCK_SIZE_DEFAULT)
+  assert.equal(normalizeDockSize(10), DOCK_SIZE_MIN)
+  assert.equal(normalizeDockSize(140), DOCK_SIZE_MAX)
+
+  // 超界与非有限值不会导致外框和内部图标变量失配
+  assert.deepEqual(dockSizeVariables(10), dockSizeVariables(DOCK_SIZE_MIN))
+  assert.deepEqual(dockSizeVariables(140), dockSizeVariables(DOCK_SIZE_MAX))
+  assert.deepEqual(dockSizeVariables(Number.NaN), dockSizeVariables(DOCK_SIZE_DEFAULT))
+
+  for (let size = DOCK_SIZE_MIN; size <= DOCK_SIZE_MAX; size += DOCK_SIZE_STEP) {
+    const vars = dockSizeVariables(size)
+    const floating = collapsedLogicalSize(false, true, size)
+    const minimalFloat = collapsedLogicalSize(true, true, size)
+    const docked = collapsedLogicalSize(false, false, size)
+    const minimalDock = collapsedLogicalSize(true, false, size)
+    assert.equal(vars['--dock-float-size'], `${floating.width}px`)
+    assert.equal(vars['--dock-float-body'], `${size}px`)
+    assert.equal(vars['--dock-float-min'], `${minimalFloat.width}px`)
+    assert.equal(vars['--dock-collapsed-w'], `${docked.width}px`)
+    assert.equal(vars['--dock-collapsed-h'], `${docked.height}px`)
+    assert.equal(vars['--dock-min-w'], `${minimalDock.width}px`)
+    assert.equal(vars['--dock-min-h'], `${minimalDock.height}px`)
+    assert.equal(floating.width, size + 16)
+    assert.equal(floating.height, size + 16)
+    assert.ok(docked.width >= 42 && docked.height >= 64)
+    assert.ok(minimalDock.width >= 26 && minimalDock.height >= 56)
+    assert.ok(minimalFloat.width >= 40 && minimalFloat.height >= 40)
+  }
 })

@@ -138,8 +138,9 @@ fn default_edge_dock_size() -> u16 {
 }
 
 pub(crate) fn is_valid_dock_size(size: u16) -> bool {
-    use orava_platform::dock::{DOCK_SIZE_MAX, DOCK_SIZE_MIN};
+    use orava_platform::dock::{DOCK_SIZE_MAX, DOCK_SIZE_MIN, DOCK_SIZE_STEP};
     (DOCK_SIZE_MIN..=DOCK_SIZE_MAX).contains(&size)
+        && (size - DOCK_SIZE_MIN).is_multiple_of(DOCK_SIZE_STEP)
 }
 
 fn dock_delay() -> u32 {
@@ -1023,7 +1024,7 @@ mod tests {
                 .edge_dock_size,
             60
         );
-        for invalid in serde_json::json!([null, "60", -1, 39, 97, 65536, 50.5])
+        for invalid in serde_json::json!([null, "60", -1, 39, 41, 61, 95, 97, 65536, 50.5])
             .as_array()
             .unwrap()
         {
@@ -1032,7 +1033,7 @@ mod tests {
             assert!(recovered.paused);
             assert_eq!(recovered.edge_dock_size, 60);
         }
-        for size in [40, 60, 96] {
+        for size in [40, 42, 60, 94, 96] {
             value["edgeDockSize"] = serde_json::json!(size);
             assert_eq!(
                 AppSettings::from_disk(&value.to_string())

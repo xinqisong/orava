@@ -132,7 +132,7 @@ pub(super) fn validate_custom_relay_url(url: &str) -> Result<(), IpcError> {
 fn validate_dock_settings(next: &AppSettings) -> Result<(), IpcError> {
     if !is_valid_dock_size(next.edge_dock_size) {
         return Err(IpcError::InvalidArgument(
-            "edgeDockSize must be within 40..=96".to_owned(),
+            "edgeDockSize must be an even value within 40..=96".to_owned(),
         ));
     }
     if !is_valid_dock_float_pos(next.edge_dock_float_x, next.edge_dock_float_y) {
@@ -355,16 +355,19 @@ mod tests {
 
     #[test]
     fn validates_edge_dock_size_bounds() {
-        for size in [0, 39, 40, 60, 96, 97, u16::MAX] {
+        for size in [0, 39, 40, 41, 42, 60, 61, 95, 96, 97, u16::MAX] {
             let settings = AppSettings {
                 edge_dock_size: size,
                 ..Default::default()
             };
             let result = validate_dock_settings(&settings);
-            if (40..=96).contains(&size) {
-                assert!(result.is_ok());
+            if (40..=96).contains(&size) && size % 2 == 0 {
+                assert!(result.is_ok(), "expected valid size {size}");
             } else {
-                assert!(matches!(result, Err(IpcError::InvalidArgument(_))));
+                assert!(
+                    matches!(result, Err(IpcError::InvalidArgument(_))),
+                    "expected InvalidArgument for size {size}"
+                );
             }
         }
     }

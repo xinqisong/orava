@@ -456,6 +456,7 @@
 
 .settings-dock-size input:disabled {
   cursor: default;
+  opacity: var(--lg-disabled);
 }
 
 .settings-dock-size input:focus-visible {

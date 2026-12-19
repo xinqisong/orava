@@ -387,12 +387,7 @@ export function Settings() {
                 </SettingRow>
               </GlassCard>
               {appInfo?.edgeDockSupported && (
-                <EdgeDockSettings
-                  settings={settings}
-                  disabled={!loaded}
-                  saving={saving}
-                  save={applyPartial}
-                />
+                <EdgeDockSettings settings={settings} disabled={!loaded} save={applyPartial} />
               )}
             </>
           ) : null}

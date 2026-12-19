@@ -130,6 +130,7 @@ pub struct Layout {
 
 pub const DOCK_SIZE_MIN: u16 = 40;
 pub const DOCK_SIZE_MAX: u16 = 96;
+pub const DOCK_SIZE_STEP: u16 = 2;
 pub const DOCK_SIZE_DEFAULT: u16 = 60;
 pub const EDGE_SNAP_DISTANCE_LOGICAL_PX: f64 = 48.0;
 pub const FLOAT_PERMILLE_MAX: u16 = 1000;
@@ -755,6 +756,119 @@ mod tests {
                     .unwrap()
                     .placement;
                 assert_eq!((p.width, p.height), dims);
+            }
+        }
+    }
+
+    #[test]
+    fn all_dock_sizes_and_dpi_scales_preserve_invariants() {
+        for scale in [1.0_f64, 1.25, 1.5, 2.0] {
+            let screen = Screen {
+                left: 0,
+                right: (1920.0 * scale).round() as i32,
+                work: Rect::new(
+                    0,
+                    0,
+                    (1920.0 * scale).round() as i32,
+                    (1040.0 * scale).round() as i32,
+                ),
+                scale,
+            };
+            let cx = screen.work.width() / 2;
+            let cy = screen.work.height() / 2;
+            for size in (DOCK_SIZE_MIN..=DOCK_SIZE_MAX).step_by(usize::from(DOCK_SIZE_STEP)) {
+                for minimal in [false, true] {
+                    let (float_lw, float_lh) = collapsed_logical_size(minimal, true, size);
+                    let (dock_lw, dock_lh) = collapsed_logical_size(minimal, false, size);
+                    let start = DragStart {
+                        position: (cx, cy),
+                        vertical_pct: 50,
+                        minimal,
+                        size,
+                        threshold_px: 4.0 * scale,
+                    };
+                    // 自由悬浮：preview / drop / place_floating 三者尺寸一致且在工作区内
+                    let float_preview = drag_preview(&[screen], &start, (cx, cy), true).unwrap();
+                    let float_drop = drag_drop(&[screen], (cx, cy), 50, minimal, size).unwrap();
+                    let float_placed =
+                        place_floating(&[screen], 500, 500, minimal, size, DockMode::Collapsed)
+                            .unwrap()
+                            .placement;
+                    let expected_fw = (float_lw * scale).round() as i32;
+                    let expected_fh = (float_lh * scale).round() as i32;
+                    assert_eq!(
+                        (
+                            float_preview.placement.width,
+                            float_preview.placement.height
+                        ),
+                        (expected_fw, expected_fh)
+                    );
+                    assert_eq!(
+                        (float_drop.placement.width, float_drop.placement.height),
+                        (expected_fw, expected_fh)
+                    );
+                    assert_eq!(
+                        (float_placed.width, float_placed.height),
+                        (expected_fw, expected_fh)
+                    );
+                    assert_eq!(float_preview.placement, float_drop.placement);
+                    assert!(
+                        float_placed.x >= screen.work.left
+                            && float_placed.x + float_placed.width <= screen.work.right
+                    );
+                    assert!(
+                        float_placed.y >= screen.work.top
+                            && float_placed.y + float_placed.height <= screen.work.bottom
+                    );
+
+                    // 左右贴边：preview / drop / place 一致且贴紧边缘
+                    for (left, edge_x) in [(true, screen.work.left), (false, screen.work.right)] {
+                        let dock_preview =
+                            drag_preview(&[screen], &start, (edge_x, cy), true).unwrap();
+                        let dock_drop =
+                            drag_drop(&[screen], (edge_x, cy), 50, minimal, size).unwrap();
+                        let dock_placed =
+                            place(screen, left, 50, minimal, size, DockMode::Collapsed);
+                        let expected_dw = (dock_lw * scale).round() as i32;
+                        let expected_dh = (dock_lh * scale).round() as i32;
+                        assert_eq!(
+                            (dock_placed.width, dock_placed.height),
+                            (expected_dw, expected_dh)
+                        );
+                        assert_eq!(
+                            (
+                                dock_preview.placement.x,
+                                dock_preview.placement.y,
+                                dock_preview.placement.width,
+                                dock_preview.placement.height,
+                            ),
+                            (
+                                dock_placed.x,
+                                dock_placed.y,
+                                dock_placed.width,
+                                dock_placed.height,
+                            )
+                        );
+                        assert_eq!(dock_drop.placement, dock_placed);
+                        if left {
+                            assert_eq!(dock_placed.x, screen.work.left);
+                        } else {
+                            assert_eq!(dock_placed.x + dock_placed.width, screen.work.right);
+                        }
+                    }
+
+                    // 抽屉与右键菜单尺寸不随图标尺寸变化，仅按 DPI 缩放
+                    for (mode, lw, lh) in [
+                        (DockMode::Drawer, 384.0, 510.0),
+                        (DockMode::Menu, 252.0, 188.0),
+                    ] {
+                        let p = place_floating(&[screen], 500, 500, minimal, size, mode)
+                            .unwrap()
+                            .placement;
+                        assert_eq!(p.width, (lw * scale).round() as i32);
+                        assert_eq!(p.height, (lh * scale).round() as i32);
+                    }
+                }
             }
         }
     }

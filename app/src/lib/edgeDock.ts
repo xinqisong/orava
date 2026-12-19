@@ -1,10 +1,16 @@
 export const DOCK_SIZE_MIN = 40
 export const DOCK_SIZE_MAX = 96
+export const DOCK_SIZE_STEP = 2
 export const DOCK_SIZE_DEFAULT = 60
+
+export function normalizeDockSize(size: number) {
+  if (!Number.isFinite(size)) return DOCK_SIZE_DEFAULT
+  return Math.max(DOCK_SIZE_MIN, Math.min(Math.round(size), DOCK_SIZE_MAX))
+}
 
 // 与 orava_platform::dock::collapsed_logical_size 同步，DPI 由宿主处理。
 export function collapsedLogicalSize(minimal: boolean, floating: boolean, size: number) {
-  const body = Math.max(DOCK_SIZE_MIN, Math.min(size, DOCK_SIZE_MAX))
+  const body = normalizeDockSize(size)
   const ratio = body / DOCK_SIZE_DEFAULT
   const scaled = (base: number, min: number) => Math.max(Math.round(base * ratio), min)
   if (floating) {
@@ -17,16 +23,17 @@ export function collapsedLogicalSize(minimal: boolean, floating: boolean, size: 
 }
 
 export function dockSizeVariables(size = DOCK_SIZE_DEFAULT) {
-  const floating = collapsedLogicalSize(false, true, size)
-  const minimal = collapsedLogicalSize(true, true, size)
-  const docked = collapsedLogicalSize(false, false, size)
-  const line = collapsedLogicalSize(true, false, size)
-  const ratio = size / DOCK_SIZE_DEFAULT
+  const body = normalizeDockSize(size)
+  const floating = collapsedLogicalSize(false, true, body)
+  const minimal = collapsedLogicalSize(true, true, body)
+  const docked = collapsedLogicalSize(false, false, body)
+  const line = collapsedLogicalSize(true, false, body)
+  const ratio = body / DOCK_SIZE_DEFAULT
   const px = (n: number) => String(n) + 'px'
   const scale = (n: number) => px(Math.round(n * ratio))
   return {
     '--dock-float-size': px(floating.width),
-    '--dock-float-body': px(size),
+    '--dock-float-body': px(body),
     '--dock-float-icon': scale(54),
     '--dock-float-tab-icon': scale(44),
     '--dock-collapsed-w': px(docked.width),

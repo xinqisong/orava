@@ -507,24 +507,29 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
     }
   }
 
-  // 自由态：右键菜单自适应展开方向与贴回文案；点击松鼠展开对称抽屉，Esc 收起
-  await page.evaluate(() =>
-    globalThis.change({
-      theme: 'light',
-      edgeDockStyle: 'squirrel',
-      edgeDockEdge: 'right',
-      edgeDockFloatX: 300,
-      edgeDockFloatY: 500,
-    }),
-  )
-  await handle.click({ button: 'right' })
-  await page.getByRole('menu').waitFor()
-  assert.equal(await page.locator('main').getAttribute('data-edge'), 'left')
-  await checkMenuGutters(252, 188)
-  assert.equal((await handle.boundingBox()).width, 40)
-  assert.equal(await page.getByRole('menuitem', { name: 'Snap to right edge' }).count(), 1)
-  await handle.click()
-  await page.getByRole('menu').waitFor({ state: 'hidden' })
+  // 自由态：在 40px 与 96px 极端尺寸下验证右键菜单自适应展开方向与紧凑保护；点击松鼠展开对称抽屉，Esc 收起
+  for (const edgeDockSize of [40, 96]) {
+    await page.evaluate(
+      (size) =>
+        globalThis.change({
+          theme: 'light',
+          edgeDockStyle: 'squirrel',
+          edgeDockSize: size,
+          edgeDockEdge: 'right',
+          edgeDockFloatX: 300,
+          edgeDockFloatY: 500,
+        }),
+      edgeDockSize,
+    )
+    await handle.click({ button: 'right' })
+    await page.getByRole('menu').waitFor()
+    assert.equal(await page.locator('main').getAttribute('data-edge'), 'left')
+    await checkMenuGutters(252, 188)
+    assert.equal((await handle.boundingBox()).width, 40)
+    assert.equal(await page.getByRole('menuitem', { name: 'Snap to right edge' }).count(), 1)
+    await handle.click()
+    await page.getByRole('menu').waitFor({ state: 'hidden' })
+  }
 
   await page.evaluate(() => globalThis.change({ edgeDockFloatX: 750, edgeDockFloatY: 500 }))
   await handle.click()
@@ -589,10 +594,26 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
   assert.equal(await slide([62, 64, 66, 68, 70]), '70 px')
   await page.waitForFunction(() => globalThis.sizeWrites.length === 1)
   assert.ok(await slider.isEnabled())
+  // 慢写入期间连续触发 change 和 blur 时，单飞合并跳过过时中间值 96，直接提交最终值 40。
   assert.equal(await slide([72, 80, 96], 'change'), '96 px')
   assert.equal(await slide([68, 40], 'blur'), '40 px')
-  await page.waitForFunction(() => globalThis.sizeWrites.length >= 3)
-  assert.deepEqual(await page.evaluate(() => globalThis.sizeWrites), [70, 96, 40])
+  await page.waitForFunction(() => globalThis.sizeWrites.length === 2)
+  assert.deepEqual(await page.evaluate(() => globalThis.sizeWrites), [70, 40])
+  // 空闲态下原生 change 与 blur 均立即提交，且拖动写入期间并发切换外观不互相覆盖。
+  await page.waitForTimeout(120)
+  assert.equal(await slide([88], 'change'), '88 px')
+  await dockCard.getByRole('radio', { name: 'Tab' }).click()
+  await page.waitForFunction(() => globalThis.sizeWrites.length === 3)
+  await page.waitForTimeout(120)
+  assert.equal(await slider.inputValue(), '88')
+  assert.equal(
+    await dockCard.getByRole('radio', { name: 'Tab' }).getAttribute('aria-checked'),
+    'true',
+  )
+  await dockCard.getByRole('radio', { name: 'Squirrel' }).click()
+  assert.equal(await slide([40], 'blur'), '40 px')
+  await page.waitForFunction(() => globalThis.sizeWrites.length === 4)
+  assert.deepEqual(await page.evaluate(() => globalThis.sizeWrites), [70, 40, 88, 40])
   assert.equal(await slider.inputValue(), '40')
   await slider.press('ArrowRight')
   assert.equal(await slider.inputValue(), '42')
