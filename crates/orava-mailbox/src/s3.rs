@@ -243,26 +243,61 @@ pub fn sign_v4(
     })
 }
 
+fn is_tun_fake_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    // Clash / Mihomo / Sing-box / Surge 标准 TUN Fake-IP 段 198.18.0.0/15
+    a == 198 && (b == 18 || b == 19)
+}
+
+fn is_tun_fake_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    let segs = ip.segments();
+    // 常见 TUN IPv6 Fake-IP 段 fc00::/18（segs[0] == 0xfc00）与 fdfe:dcba:9876::/48
+    segs[0] == 0xfc00 || (segs[0] == 0xfdfe && segs[1] == 0xdcba && segs[2] == 0x9876)
+}
+
+/// 仅用于 `EndpointResolver` 过滤已校验公网域名的 DNS 解析结果。
+/// 连接层仍强制 `https_only(true)` 与公网 TLS 证书校验，因此放行 TUN Fake-IP 段安全可控；
+/// 手填字面量 URL 仍由 `config::validate_public_https_url` 严格拒绝非公网 IP。
+fn is_allowed_resolved_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4) || is_tun_fake_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                is_public_ipv4(v4) || is_tun_fake_ipv4(v4)
+            } else {
+                is_public_ipv6(v6) || is_tun_fake_ipv6(v6)
+            }
+        }
+    }
+}
+
 // 在实际建连时筛选目标地址，避免预检与使用之间的二次解析。系统代理本身可位于内网。
 struct EndpointResolver(String);
 
 impl Resolve for EndpointResolver {
     fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
         let direct = self
             .0
             .trim_end_matches('.')
-            .eq_ignore_ascii_case(name.as_str().trim_end_matches('.'));
+            .eq_ignore_ascii_case(host.trim_end_matches('.'));
         Box::pin(async move {
-            let addresses =
-                tokio::task::spawn_blocking(move || (name.as_str(), 0).to_socket_addrs()).await??;
-            let public = addresses.filter(move |addr| {
-                !direct
-                    || match addr.ip() {
-                        IpAddr::V4(v4) => is_public_ipv4(v4),
-                        IpAddr::V6(v6) => is_public_ipv6(v6),
-                    }
-            });
-            Ok(Box::new(public) as Addrs)
+            let addresses: Vec<_> =
+                tokio::task::spawn_blocking(move || (name.as_str(), 0).to_socket_addrs())
+                    .await??
+                    .collect();
+            let raw_non_empty = !addresses.is_empty();
+            let allowed: Vec<_> = addresses
+                .into_iter()
+                .filter(|addr| !direct || is_allowed_resolved_ip(addr.ip()))
+                .collect();
+            if direct && raw_non_empty && allowed.is_empty() {
+                tracing::warn!(
+                    host = %host,
+                    "S3 endpoint resolved only to blocked non-public addresses"
+                );
+            }
+            Ok(Box::new(allowed.into_iter()) as Addrs)
         })
     }
 }
@@ -847,6 +882,11 @@ fn map_s3_http_error(status: StatusCode) -> MailboxError {
 }
 
 fn map_reqwest_error(err: reqwest::Error) -> MailboxError {
+    tracing::warn!(
+        is_timeout = err.is_timeout(),
+        is_connect = err.is_connect(),
+        "S3 HTTP transport error"
+    );
     if err.is_timeout() {
         MailboxError::Timeout
     } else if err.is_connect() {
@@ -966,6 +1006,52 @@ mod tests {
                 .unwrap();
             assert_eq!(addresses.count(), expected);
         }
+    }
+
+    #[test]
+    fn resolved_ip_allows_public_and_tun_fake_ip_while_blocking_private() {
+        for allowed in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "198.18.2.20",
+            "198.19.1.1",
+            "::ffff:1.1.1.1",
+            "::ffff:198.18.2.20",
+            "2606:4700:4700::1111",
+            "fc00::1",
+            "fdfe:dcba:9876::1",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(
+                is_allowed_resolved_ip(ip),
+                "expected allowed resolved IP: {allowed}"
+            );
+        }
+
+        for blocked in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "224.0.0.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fd00::1",
+            "::ffff:127.0.0.1",
+            "::ffff:192.168.1.1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(
+                !is_allowed_resolved_ip(ip),
+                "expected blocked resolved IP: {blocked}"
+            );
+        }
+
+        // 字面量 Fake-IP URL 仍必须被 config::validate_public_https_url 拒绝
+        assert!(crate::config::validate_public_https_url("https://198.18.2.20").is_err());
     }
 
     #[test]
