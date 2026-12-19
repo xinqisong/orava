@@ -704,6 +704,36 @@ impl Store {
         .await
     }
 
+    /// 面向离线信箱的单源增量查询：仅返回 `origin` 在 `after_seq` 之后的本机原创 Op。
+    pub async fn ops_since_origin(
+        &self,
+        origin: DeviceId,
+        after_seq: u64,
+        max_count: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<StoredOp>, StoreError> {
+        let pool = Arc::clone(&self.inner.read_pool);
+        spawn_read(move || {
+            pool.with_conn(|conn| {
+                sync::query_ops_since_origin(conn, origin, after_seq, max_count, max_bytes)
+            })
+        })
+        .await
+    }
+
+    /// 统计单个来源设备在 `after_seq` 之后待投放的 Op 条数。
+    pub async fn count_ops_since_origin(
+        &self,
+        origin: DeviceId,
+        after_seq: u64,
+    ) -> Result<u64, StoreError> {
+        let pool = Arc::clone(&self.inner.read_pool);
+        spawn_read(move || {
+            pool.with_conn(|conn| sync::query_count_ops_since_origin(conn, origin, after_seq))
+        })
+        .await
+    }
+
     /// 新增或更新设备记录。
     pub async fn upsert_device(&self, device: DeviceRecord) -> Result<(), StoreError> {
         self.send_write(|reply| WriteCmd::UpsertDevice { device, reply })

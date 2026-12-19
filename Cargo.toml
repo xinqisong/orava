@@ -6,6 +6,7 @@ members = [
     "crates/orava-platform",
     "crates/orava-sync",
     "crates/orava-net",
+    "crates/orava-mailbox",
     "app/src-tauri",
 ]
 
@@ -17,6 +18,7 @@ rust-version = "1.100"
 
 [workspace.dependencies]
 orava-core = { path = "crates/orava-core" }
+orava-mailbox = { path = "crates/orava-mailbox" }
 orava-net = { path = "crates/orava-net" }
 orava-platform = { path = "crates/orava-platform" }
 orava-store = { path = "crates/orava-store" }

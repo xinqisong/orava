@@ -797,6 +797,72 @@ pub(crate) fn query_ops_since(
     Ok(out)
 }
 
+/// 仅查询单个来源设备在 `after_seq` 之后的操作日志，走 `(origin_device, seq)` 主键索引。
+pub(crate) fn query_ops_since_origin(
+    conn: &Connection,
+    origin: DeviceId,
+    after_seq: u64,
+    max_count: usize,
+    max_bytes: usize,
+) -> Result<Vec<StoredOp>, StoreError> {
+    if max_count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT seq, hlc, op
+         FROM oplog
+         WHERE origin_device = ?1 AND seq > ?2
+         ORDER BY seq ASC",
+    )?;
+    let after_i64 = i64::try_from(after_seq).unwrap_or(i64::MAX);
+    let rows = stmt.query_map(params![origin.as_bytes().as_slice(), after_i64], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, Vec<u8>>(2)?,
+        ))
+    })?;
+
+    let mut out = Vec::new();
+    let mut total_bytes = 0usize;
+    for entry in rows {
+        let (seq_raw, hlc_raw, payload) = entry?;
+        let seq = u64::try_from(seq_raw).unwrap_or(0);
+        let hlc = Hlc::from_i64(hlc_raw)
+            .map_err(|e| StoreError::Corrupted(format!("invalid oplog hlc: {e}")))?;
+        let next_bytes = total_bytes.saturating_add(payload.len());
+        if !out.is_empty() && (out.len() >= max_count || next_bytes > max_bytes) {
+            return Ok(out);
+        }
+        total_bytes = next_bytes;
+        out.push(StoredOp {
+            origin,
+            seq,
+            hlc,
+            payload,
+        });
+        if out.len() >= max_count {
+            return Ok(out);
+        }
+    }
+    Ok(out)
+}
+
+/// 统计单个来源设备在 `after_seq` 之后尚未投放的操作日志条数，走 `(origin_device, seq)` 主键索引。
+pub(crate) fn query_count_ops_since_origin(
+    conn: &Connection,
+    origin: DeviceId,
+    after_seq: u64,
+) -> Result<u64, StoreError> {
+    let after_i64 = i64::try_from(after_seq).unwrap_or(i64::MAX);
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM oplog WHERE origin_device = ?1 AND seq > ?2",
+        params![origin.as_bytes().as_slice(), after_i64],
+        |row| row.get(0),
+    )?;
+    Ok(u64::try_from(count).unwrap_or(0))
+}
+
 pub(crate) fn query_list_devices(conn: &Connection) -> Result<Vec<DeviceRecord>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT device_id, name, platform, trusted, sync_mode, added_by, added_hlc, last_seen,

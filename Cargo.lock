@@ -3869,6 +3869,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "orava-mailbox"
+version = "0.1.2"
+dependencies = [
+ "blake3",
+ "chrono",
+ "hmac",
+ "orava-core",
+ "orava-store",
+ "orava-sync",
+ "postcard",
+ "quick-xml",
+ "reqwest",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "orava-net"
 version = "0.1.2"
 dependencies = [

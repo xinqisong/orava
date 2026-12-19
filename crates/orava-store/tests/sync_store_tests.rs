@@ -1018,3 +1018,57 @@ async fn missing_blobs_after_paginates_newest_first_with_ties_without_loops_or_s
     }
     assert_eq!(visited, expected);
 }
+
+#[tokio::test]
+async fn ops_since_origin_and_count_filter_single_origin_and_respect_limits() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let local_id = DeviceId::from_bytes([1; 32]);
+    let peer_id = DeviceId::from_bytes([2; 32]);
+
+    for seq in 1..=5_u64 {
+        let hlc = Hlc::new(10_000 + seq, 0).unwrap();
+        let payload = vec![u8::try_from(seq).unwrap(); 100];
+        let assigned = store.append_local_op(local_id, hlc, payload).await.unwrap();
+        assert_eq!(assigned, seq);
+    }
+    // 另一台设备也有 oplog，单源查询必须严格隔离
+    for seq in 1..=3_u64 {
+        let hlc = Hlc::new(20_000 + seq, 0).unwrap();
+        store
+            .append_local_op(peer_id, hlc, vec![9u8; 50])
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(store.count_ops_since_origin(local_id, 0).await.unwrap(), 5);
+    assert_eq!(store.count_ops_since_origin(local_id, 2).await.unwrap(), 3);
+    assert_eq!(store.count_ops_since_origin(local_id, 5).await.unwrap(), 0);
+    assert_eq!(store.count_ops_since_origin(peer_id, 1).await.unwrap(), 2);
+
+    // 按字节上限分批（每条 100B，max_bytes=250 应返回前 2 条）
+    let batch1 = store.ops_since_origin(local_id, 0, 64, 250).await.unwrap();
+    assert_eq!(batch1.len(), 2);
+    assert_eq!(batch1[0].seq, 1);
+    assert_eq!(batch1[1].seq, 2);
+    assert!(batch1.iter().all(|op| op.origin == local_id));
+
+    // 单条超字节上限时仍至少返回 1 条，避免大载荷死锁
+    let single = store.ops_since_origin(local_id, 2, 64, 10).await.unwrap();
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].seq, 3);
+
+    // 按条数上限返回剩余全部
+    let batch2 = store.ops_since_origin(local_id, 3, 2, 1024).await.unwrap();
+    assert_eq!(batch2.len(), 2);
+    assert_eq!(batch2[0].seq, 4);
+    assert_eq!(batch2[1].seq, 5);
+
+    assert!(
+        store
+            .ops_since_origin(local_id, 5, 64, 1024)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
