@@ -205,7 +205,7 @@
   --dock-close-fg: #fff;
   --dock-close-hover-bg: var(--danger);
   --dock-close-hover-fg: #fff;
-  --dock-close-rim: rgb(255 255 255 / 0.85);
+  --dock-close-rim: rgb(255 255 255 / 0.35);
   --dock-close-shadow: 0 2px 6px rgb(30 22 18 / 0.28);
 
   /* 5.4 面板与卡片尺寸（标准密度） */

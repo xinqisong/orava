@@ -89,8 +89,46 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
   const handle = page.locator('.handle')
   await handle.waitFor()
 
-  // 亮/暗主题 × 3 样式 × 左/右边缘：检查松鼠本体尺寸、贴边、悬停小 × 位置不裁切，且悬停不再自动展开抽屉
+  // 亮/暗主题 × 3 样式 × 左/右边缘：检查松鼠本体尺寸、贴边、悬停小 × 显隐与居中不裁切，且悬停不再自动展开抽屉
   const closeBadge = page.locator('.handle-close')
+  async function waitCloseOpacity(expected) {
+    await page.waitForFunction((target) => {
+      const el = globalThis.document.querySelector('.handle-close')
+      if (!el) return false
+      const css = globalThis.getComputedStyle(el)
+      if (css.opacity !== target) return false
+      if (target === '1') {
+        return css.transform === 'none' || css.transform === 'matrix(1, 0, 0, 1, 0, 0)'
+      }
+      return true
+    }, expected)
+  }
+  async function assertCloseIconCentered() {
+    const delta = await page.evaluate(() => {
+      const dot = globalThis.document.querySelector('.handle-close-dot')
+      const svg = dot?.querySelector('svg')
+      if (!dot || !svg) return null
+      const d = dot.getBoundingClientRect()
+      const s = svg.getBoundingClientRect()
+      return {
+        dx: Math.abs(d.left + d.width / 2 - (s.left + s.width / 2)),
+        dy: Math.abs(d.top + d.height / 2 - (s.top + s.height / 2)),
+      }
+    })
+    assert.ok(delta !== null, 'close dot or svg missing')
+    assert.ok(delta.dx < 0.5 && delta.dy < 0.5, `close svg off-center: ${JSON.stringify(delta)}`)
+  }
+
+  // 初始未悬停、仅聚焦 handle（模拟 WS_EX_NOACTIVATE 焦点粘滞）时，小 × 必须保持隐藏
+  await waitCloseOpacity('0')
+  assert.equal(
+    await closeBadge.evaluate((el) => globalThis.getComputedStyle(el).pointerEvents),
+    'none',
+  )
+  await handle.focus()
+  await page.waitForTimeout(160)
+  await waitCloseOpacity('0')
+
   for (const theme of ['light', 'dark']) {
     for (const edgeDockStyle of ['squirrel', 'tab', 'minimal']) {
       for (const edgeDockEdge of ['left', 'right']) {
@@ -111,7 +149,9 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
         const { width, height, x } = await handle.boundingBox()
         assert.deepEqual([width, height], edgeDockStyle === 'minimal' ? [12, 80] : [22, 52])
         assert.equal(x, edgeDockEdge === 'left' ? 0 : 480 - width)
+        await waitCloseOpacity('0')
         await handle.hover()
+        await waitCloseOpacity('1')
         if (edgeDockStyle !== 'tab') {
           const bg = await handle.evaluate((el) => globalThis.getComputedStyle(el).backgroundColor)
           assert.equal(bg, 'rgba(0, 0, 0, 0)')
@@ -124,7 +164,9 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
         assert.ok(
           badgeBox.y >= mainBox.y && badgeBox.y + badgeBox.height <= mainBox.y + mainBox.height,
         )
+        await assertCloseIconCentered()
         await page.mouse.move(240, 240)
+        await waitCloseOpacity('0')
       }
     }
   }
@@ -295,10 +337,11 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
     ['0', true, false],
   ])
 
-  // 点顶栏右上角 × 仅收起退回松鼠，不关闭桌面悬浮条，且收起态停止 WebGL 绘制
+  // 点顶栏右上角 × 仅收起退回松鼠，不关闭桌面悬浮条，且收起态停止 WebGL 绘制并隐藏小 ×
   await page.getByRole('button', { name: 'Collapse to floating icon' }).click()
   await shell.waitFor({ state: 'detached' })
   await handle.waitFor()
+  await waitCloseOpacity('0')
   assert.equal(await page.locator('[data-glass-host]').count(), 0)
   const draws = await page.evaluate(() => globalThis.draws)
   await page.waitForTimeout(250)
@@ -314,9 +357,11 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
   await shell.waitFor({ state: 'detached' })
   assert.equal(await page.evaluate(() => globalThis.settingsOpened), 1)
   await handle.waitFor()
+  await waitCloseOpacity('0')
 
   // 收起态悬停松鼠浮现小 ×（高对比 + 减少动态下实底无阴影且关闭缩放）→ 点击彻底关闭悬浮条并弹出找回提示 → 恢复显示
   await handle.hover()
+  await waitCloseOpacity('1')
   const closeDot = page.locator('.handle-close-dot')
   const idleCloseStyle = await closeDot.evaluate((el) => {
     const css = globalThis.getComputedStyle(el)
@@ -324,6 +369,7 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
   })
   assert.equal(idleCloseStyle.boxShadow, 'none')
   assert.ok(!idleCloseStyle.backgroundColor.startsWith('rgba('))
+  await assertCloseIconCentered()
   await closeBadge.hover()
   assert.equal(await closeDot.evaluate((el) => globalThis.getComputedStyle(el).transform), 'none')
   await closeBadge.click()
@@ -368,18 +414,22 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
         [Math.round(iconBox.width), Math.round(iconBox.height)],
         [expectedIcon, expectedIcon],
       )
-      // 暂停态在自由悬浮下同样保持 0.45 弱化透明度（含 tab 样式与悬停态）
+      // 暂停态在自由悬浮下同样保持 0.45 弱化透明度（含 tab 样式与悬停态），且未悬停隐藏小 ×、悬停显示并居中
+      await waitCloseOpacity('0')
       await page.evaluate(() => globalThis.change({ paused: true }))
       await page.waitForFunction(
         () => globalThis.document.querySelector('.handle')?.dataset.muted === 'true',
       )
       assert.equal(await handle.evaluate((el) => globalThis.getComputedStyle(el).opacity), '0.45')
       await handle.hover()
+      await waitCloseOpacity('1')
       assert.equal(await handle.evaluate((el) => globalThis.getComputedStyle(el).opacity), '0.45')
       const floatBadge = await closeBadge.boundingBox()
       assert.ok(floatBadge.x + floatBadge.width <= mainBox.x + mainBox.width + 1)
       assert.ok(floatBadge.y >= mainBox.y - 1)
+      await assertCloseIconCentered()
       await page.mouse.move(240, 240)
+      await waitCloseOpacity('0')
       await page.evaluate(() => globalThis.change({ paused: false }))
     }
   }

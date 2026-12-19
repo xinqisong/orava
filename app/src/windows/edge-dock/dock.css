@@ -171,6 +171,7 @@ main[data-dragging='true'] .handle {
   cursor: pointer;
   opacity: 0;
   pointer-events: none;
+  transform: scale(0.86);
   transition:
     opacity var(--duration-fast) var(--ease-standard),
     transform var(--duration-fast) var(--ease-standard);
@@ -181,29 +182,49 @@ main[data-dragging='true'] .handle {
   outline-offset: calc(-1 * var(--panel-focus));
 }
 
-main[data-edge='left'] .handle-close,
-main[data-floating='true'] .handle-close {
+main[data-edge='left'] .handle-close {
   left: auto;
   right: 0;
 }
 
-main:not([data-open='true'], [data-dragging='true']):is(:hover, :focus-within) .handle-close {
+main[data-floating='true'] .handle-close {
+  top: var(--panel-focus);
+  left: auto;
+  right: var(--panel-focus);
+}
+
+main[data-hovered='true']:not([data-open='true'], [data-dragging='true']) .handle-close,
+main:not([data-open='true'], [data-dragging='true']) .handle-close:focus-visible {
   opacity: 1;
   pointer-events: auto;
+  transform: scale(1);
 }
 
 .handle-close-dot {
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  box-sizing: border-box;
+  display: grid;
+  place-items: center;
   width: var(--dock-close-visual);
   height: var(--dock-close-visual);
   border-radius: var(--radius-pill);
   background: var(--dock-close-bg);
   color: var(--dock-close-fg);
-  border: var(--panel-stroke) solid var(--dock-close-rim);
-  box-shadow: var(--dock-close-shadow);
+  box-shadow:
+    inset 0 0 0 var(--panel-stroke) var(--dock-close-rim),
+    var(--dock-close-shadow);
   transition: transform var(--duration-instant) var(--ease-standard);
+}
+
+.handle-close-dot svg {
+  display: block;
+  flex: none;
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  .handle-close-dot {
+    border: var(--panel-stroke) solid var(--dock-close-rim);
+    box-shadow: none;
+  }
 }
 
 .handle-close:hover .handle-close-dot {
@@ -729,6 +750,9 @@ footer {
     transition: none;
   }
 
+  .handle-close,
+  main[data-hovered='true']:not([data-open='true'], [data-dragging='true']) .handle-close,
+  main:not([data-open='true'], [data-dragging='true']) .handle-close:focus-visible,
   .handle-close:hover .handle-close-dot,
   .handle-close:active .handle-close-dot,
   main[data-floating='true']:not([data-open='true']) .handle[data-style='squirrel']:hover i,

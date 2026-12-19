@@ -51,6 +51,13 @@ import './dock.css'
 
 const SKELETON_ROWS = [0, 1, 2, 3] as const
 
+function blurActiveElement() {
+  const active = document.activeElement
+  if (active instanceof HTMLElement && document.contains(active)) {
+    active.blur()
+  }
+}
+
 export function Dock() {
   const { t } = useTranslation()
   const edgeDockEnabled = useSettingsStore((state) => state.settings.edgeDockEnabled ?? true)
@@ -71,6 +78,7 @@ export function Dock() {
     null,
   )
   const [surfaceMode, setSurfaceMode] = useState<DockSurfaceMode>('collapsed')
+  const [hovered, setHovered] = useState(false)
   const [restoreHint, setRestoreHint] = useState(false)
   const [statusKey, setStatusKey] = useState('')
   const [busy, setBusy] = useState(false)
@@ -128,9 +136,12 @@ export function Dock() {
     setLayoutMeta({ floating: payload.floating, edge: payload.edge })
     if (payload.anchor === null) {
       setSurfaceMode('collapsed')
+      setHovered(false)
+      pointerInsideRef.current = false
       setItems(null)
       setStatusKey('')
       timersRef.current?.cancel()
+      blurActiveElement()
     } else if (nextMode) {
       setSurfaceMode(nextMode)
     }
@@ -189,6 +200,13 @@ export function Dock() {
         console.warn('Unable to authorize edge dock glass tuning')
       })
 
+    const resetHover = () => {
+      pointerInsideRef.current = false
+      setHovered(false)
+    }
+    window.addEventListener('blur', resetHover)
+    window.addEventListener('pointercancel', resetHover)
+
     const unlisteners = [
       onSettingsChanged((next) => {
         store.applyExternal(next)
@@ -198,6 +216,8 @@ export function Dock() {
         applyLayout(payload)
       }),
       onDockDrag((payload) => {
+        setHovered(false)
+        pointerInsideRef.current = false
         setDragState(payload.dragging ? payload : null)
       }),
       onDockHint(() => {
@@ -205,6 +225,8 @@ export function Dock() {
       }),
     ]
     return () => {
+      window.removeEventListener('blur', resetHover)
+      window.removeEventListener('pointercancel', resetHover)
       timersRef.current?.cancel()
       fadeControlRef.current?.stop()
       fadeControlRef.current = null
@@ -269,6 +291,8 @@ export function Dock() {
 
   // 主动收起不经过移出缓冲，等外壳淡出后再把原生窗口缩回热区；若中途被新展开打断则中止。
   async function closeSurface() {
+    setHovered(false)
+    pointerInsideRef.current = false
     timersRef.current?.cancel()
     const seq = ++surfaceSeqRef.current
     fadeControlRef.current?.stop()
@@ -325,6 +349,8 @@ export function Dock() {
     if (draggingRef.current) return
     const modeAtStart = surfaceMode
     draggingRef.current = true
+    setHovered(false)
+    pointerInsideRef.current = false
     timersRef.current?.cancel()
     try {
       const moved = isTauriEnvironment() ? await commands.edgeDockDragStart() : false
@@ -339,6 +365,8 @@ export function Dock() {
       showError()
     } finally {
       draggingRef.current = false
+      setHovered(false)
+      pointerInsideRef.current = false
       setDragState(null)
     }
   }
@@ -364,16 +392,20 @@ export function Dock() {
         if (event.key === 'Escape' && open) void closeSurface()
       }}
       data-mode={surfaceMode}
+      data-hovered={hovered ? 'true' : undefined}
       data-dragging={dragState?.dragging ? 'true' : undefined}
       onContextMenu={(event) => {
         event.preventDefault()
       }}
       onPointerEnter={() => {
         pointerInsideRef.current = true
+        setHovered(true)
         timersRef.current?.cancel()
       }}
       onPointerLeave={() => {
         pointerInsideRef.current = false
+        setHovered(false)
+        blurActiveElement()
         if (surfaceMode === 'menu' && open) {
           timersRef.current?.leave(busy || !!statusKey || draggingRef.current)
         }
@@ -425,7 +457,7 @@ export function Dock() {
           }}
         >
           <span className="handle-close-dot" aria-hidden="true">
-            <HugeiconsIcon icon={Cancel01Icon} size={10} strokeWidth={1.9} />
+            <HugeiconsIcon icon={Cancel01Icon} size={8} strokeWidth={1.9} />
           </span>
         </button>
       )}
