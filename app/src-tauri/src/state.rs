@@ -473,10 +473,33 @@ impl AppSettings {
                 };
                 if !valid {
                     obj.remove(key);
+                    // 旧版缺省仍走默认值。已存在但损坏的字段不得导致自动外发。
+                    obj.insert("mailboxSyncConfig".into(), false.into());
+                    if !matches!(key, "mailboxRetentionDays" | "mailboxPollIntervalSecs") {
+                        obj.insert("mailboxEnabled".into(), false.into());
+                    }
+                    if key == "mailboxEverSyncedConfig" {
+                        obj.insert(key.into(), true.into());
+                    }
                 }
             }
         }
-        serde_json::from_value(value).ok()
+        let mut settings: Self = serde_json::from_value(value).ok()?;
+        if settings.mailbox_enabled || settings.mailbox_config_hlc.is_some() {
+            let valid = settings.mailbox_config_hlc.is_some()
+                && settings
+                    .to_mailbox_config()
+                    .is_some_and(|c| c.validate().is_ok());
+            if !valid {
+                settings.mailbox_enabled = false;
+                settings.mailbox_sync_config = false;
+                settings.mailbox_config_hlc = None;
+                settings.mailbox_endpoint = None;
+                settings.mailbox_account_id = None;
+                settings.mailbox_bucket = None;
+            }
+        }
+        Some(settings)
     }
 
     pub fn edge_dock_float_pos(&self) -> Option<(u16, u16)> {
@@ -587,6 +610,23 @@ impl AppSettings {
             universal_clipboard_window_ms: u64::from(window_secs) * 1_000,
             auto_fetch_blob_max_bytes: u64::from(auto_fetch_mb) * 1024 * 1024,
         }
+    }
+
+    pub(crate) fn copy_mailbox_from(&mut self, source: &Self) {
+        self.mailbox_enabled = source.mailbox_enabled;
+        self.mailbox_provider = source.mailbox_provider;
+        self.mailbox_account_id
+            .clone_from(&source.mailbox_account_id);
+        self.mailbox_endpoint.clone_from(&source.mailbox_endpoint);
+        self.mailbox_region.clone_from(&source.mailbox_region);
+        self.mailbox_bucket.clone_from(&source.mailbox_bucket);
+        self.mailbox_prefix.clone_from(&source.mailbox_prefix);
+        self.mailbox_path_style = source.mailbox_path_style;
+        self.mailbox_retention_days = source.mailbox_retention_days;
+        self.mailbox_poll_interval_secs = source.mailbox_poll_interval_secs;
+        self.mailbox_sync_config = source.mailbox_sync_config;
+        self.mailbox_config_hlc = source.mailbox_config_hlc;
+        self.mailbox_ever_synced_config = source.mailbox_ever_synced_config;
     }
 
     /// 构造非敏感的 `MailboxConfig`（若未配置 Bucket 则返回 `None`）。
@@ -934,13 +974,14 @@ impl AppState {
         clip_id: ClipId,
         p2p_timeout: Duration,
     ) -> bool {
-        if self
+        match self
             .sync
             .fetch_clip_missing_blobs(clip_id, p2p_timeout)
             .await
-            .unwrap_or(false)
         {
-            return true;
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(_) => tracing::warn!("P2P attachment fetch failed, trying mailbox"),
         }
         self.mailbox.fetch_clip_missing_blobs(clip_id).await
     }
@@ -1478,6 +1519,14 @@ mod tests {
                 .unwrap()
                 .mailbox_config_hlc,
             Some(hlc_63bit)
+        );
+
+        let mut damaged = serde_json::to_value(&with_hlc).unwrap();
+        damaged["mailboxSyncConfig"] = serde_json::json!("false");
+        assert!(
+            !AppSettings::from_disk(&damaged.to_string())
+                .unwrap()
+                .mailbox_sync_config
         );
 
         // 非法保留天数或轮询间隔：IPC 拒绝，from_disk 容错恢复且不丢失其他设置

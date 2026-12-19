@@ -2,7 +2,9 @@
 //!
 //! 预留清晰端口 trait，首版实现标准 S3 / Cloudflare R2，后续扩展 WebDAV 仅需新增 trait 实现。
 
+use std::collections::HashSet;
 use std::future::Future;
+use std::net::{IpAddr, ToSocketAddrs};
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -10,14 +12,16 @@ use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use quick_xml::Reader;
 use quick_xml::events::Event;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{
     AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue,
 };
 use reqwest::{Client, Method, StatusCode};
 use sha2::{Digest, Sha256};
 use url::Url;
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::config::{MailboxConfig, MailboxCredentials};
+use crate::config::{MailboxConfig, MailboxCredentials, is_public_ipv4, is_public_ipv6};
 use crate::crypto::encode_hex;
 use crate::error::MailboxError;
 
@@ -31,6 +35,9 @@ pub const SMALL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const BLOB_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// 防止异常 S3 服务端无限分页的安全上限。
 const MAX_LIST_PAGES: usize = 1_000;
+const MAX_SMALL_RESPONSE: usize = 8 * 1024 * 1024;
+// 与 P2P 64 MiB Blob 上限一致，并为 ORMB 帧留出空间。
+const MAX_BLOB_RESPONSE: usize = 64 * 1024 * 1024 + 5 + 12 + 16;
 
 /// 异步对象存储返回值类型别名，与 `orava-sync::BoxFuture` 保持一致风格。
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -57,6 +64,13 @@ impl RequestClass {
         match self {
             Self::Small => SMALL_REQUEST_TIMEOUT,
             Self::Blob => BLOB_REQUEST_TIMEOUT,
+        }
+    }
+
+    const fn max_object_bytes(self) -> usize {
+        match self {
+            Self::Small => MAX_SMALL_RESPONSE,
+            Self::Blob => MAX_BLOB_RESPONSE,
         }
     }
 }
@@ -104,7 +118,7 @@ pub struct ListObjectsPage {
 }
 
 /// AWS SigV4 签名结果（供 HTTP 请求注入与测试向量验证）。
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct SigV4Output {
     pub amz_date: String,
     pub payload_hash: String,
@@ -113,6 +127,33 @@ pub struct SigV4Output {
     pub signature: String,
     pub authorization: String,
     pub signed_headers: String,
+}
+
+impl std::fmt::Debug for SigV4Output {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SigV4Output(<redacted>)")
+    }
+}
+
+impl Drop for SigV4Output {
+    fn drop(&mut self) {
+        self.authorization.zeroize();
+        self.signature.zeroize();
+        self.canonical_request.zeroize();
+    }
+}
+
+fn canonical_query_string(query: &[(&str, &str)]) -> String {
+    let mut pairs: Vec<_> = query
+        .iter()
+        .map(|(k, v)| (aws_uri_encode(k, true), aws_uri_encode(v, true)))
+        .collect();
+    pairs.sort();
+    pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 /// 计算纯 Rust AWS SigV4 签名（默认 `service = "s3"`）。
@@ -134,16 +175,7 @@ pub fn sign_v4(
     let payload_hash = sha256_hex(payload);
 
     // 规范化查询串：按编码后的键名与键值字典序排列
-    let mut encoded_query: Vec<(String, String)> = query_params
-        .iter()
-        .map(|(k, v)| (aws_uri_encode(k, true), aws_uri_encode(v, true)))
-        .collect();
-    encoded_query.sort();
-    let canonical_query = encoded_query
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("&");
+    let canonical_query = canonical_query_string(query_params);
 
     // 合并参与签名的请求头（强制含 host、x-amz-content-sha256、x-amz-date）
     let mut headers: Vec<(String, String)> = Vec::with_capacity(extra_headers.len() + 3);
@@ -183,15 +215,17 @@ pub fn sign_v4(
     let string_to_sign =
         format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{canonical_request_hash}");
 
-    let mut k_secret = Vec::with_capacity(4 + credentials.secret_access_key().len());
+    let mut k_secret = Zeroizing::new(Vec::with_capacity(
+        4 + credentials.secret_access_key().len(),
+    ));
     k_secret.extend_from_slice(b"AWS4");
     k_secret.extend_from_slice(credentials.secret_access_key().as_bytes());
     let k_date = hmac_sha256(&k_secret, date_stamp.as_bytes())?;
-    let k_region = hmac_sha256(&k_date, region.as_bytes())?;
-    let k_service = hmac_sha256(&k_region, service.as_bytes())?;
-    let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
-    let sig_bytes = hmac_sha256(&k_signing, string_to_sign.as_bytes())?;
-    let signature = encode_hex(&sig_bytes);
+    let k_region = hmac_sha256(&*k_date, region.as_bytes())?;
+    let k_service = hmac_sha256(&*k_region, service.as_bytes())?;
+    let k_signing = hmac_sha256(&*k_service, b"aws4_request")?;
+    let sig_bytes = hmac_sha256(&*k_signing, string_to_sign.as_bytes())?;
+    let signature = encode_hex(&*sig_bytes);
 
     let authorization = format!(
         "AWS4-HMAC-SHA256 Credential={}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}",
@@ -207,6 +241,30 @@ pub fn sign_v4(
         authorization,
         signed_headers,
     })
+}
+
+// 在实际建连时筛选目标地址，避免预检与使用之间的二次解析。系统代理本身可位于内网。
+struct EndpointResolver(String);
+
+impl Resolve for EndpointResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let direct = self
+            .0
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(name.as_str().trim_end_matches('.'));
+        Box::pin(async move {
+            let addresses =
+                tokio::task::spawn_blocking(move || (name.as_str(), 0).to_socket_addrs()).await??;
+            let public = addresses.filter(move |addr| {
+                !direct
+                    || match addr.ip() {
+                        IpAddr::V4(v4) => is_public_ipv4(v4),
+                        IpAddr::V6(v6) => is_public_ipv6(v6),
+                    }
+            });
+            Ok(Box::new(public) as Addrs)
+        })
+    }
 }
 
 /// 标准 S3 / Cloudflare R2 对象存储实现（纯 Rust SigV4 + `reqwest` TLS + 代理支持）。
@@ -239,15 +297,34 @@ impl S3ObjectStore {
     ) -> Result<Self, MailboxError> {
         config.validate()?;
         credentials.validate()?;
-        let endpoint = config.resolved_endpoint()?;
+        let mut endpoint = config.resolved_endpoint()?;
+        if !config.path_style {
+            let domain = endpoint.domain().ok_or_else(|| {
+                MailboxError::InvalidConfig("virtual hosting requires a domain".into())
+            })?;
+            let host = format!("{}.{domain}", config.bucket);
+            endpoint
+                .set_host(Some(&host))
+                .map_err(|_| MailboxError::InvalidConfig("invalid virtual-host bucket".into()))?;
+        }
+        let hostname = endpoint
+            .host_str()
+            .ok_or_else(|| MailboxError::InvalidConfig("missing S3 endpoint host".into()))?;
         let region = config.effective_region()?;
 
         // 复用 workspace 已有的 ring 密码提供者（避免引入 aws-lc-sys / cmake 构建依赖）。
         #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        if rustls::crypto::CryptoProvider::get_default().is_none()
+            && rustls::crypto::ring::default_provider()
+                .install_default()
+                .is_err()
+        {
+            tracing::debug!("using the TLS provider installed concurrently");
+        }
 
         // 禁用 HTTP 重定向，防止服务端重定向到非公网地址或把 SigV4 Authorization 转发给第三方。
         let client = Client::builder()
+            .dns_resolver(EndpointResolver(hostname.to_owned()))
             .connect_timeout(CONNECT_TIMEOUT)
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
@@ -259,7 +336,7 @@ impl S3ObjectStore {
         Ok(Self {
             client,
             endpoint,
-            bucket: config.bucket.trim().to_owned(),
+            bucket: config.bucket.clone(),
             region,
             path_style: config.path_style,
             credentials,
@@ -273,51 +350,29 @@ impl S3ObjectStore {
         query: &[(&str, &str)],
     ) -> Result<(Url, String, String), MailboxError> {
         let mut url = self.endpoint.clone();
-        if !self.path_style {
-            let base_host = url
-                .host_str()
-                .ok_or_else(|| MailboxError::InvalidConfig("endpoint missing host".into()))?;
-            let virtual_host = format!("{}.{base_host}", self.bucket);
-            url.set_host(Some(&virtual_host))
-                .map_err(|_| MailboxError::InvalidConfig("invalid virtual-host bucket".into()))?;
-        }
-
-        let base_path = self.endpoint.path().trim_end_matches('/');
-        let mut canonical_uri = String::new();
-        if !base_path.is_empty() && base_path != "/" {
-            for seg in base_path.trim_start_matches('/').split('/') {
-                canonical_uri.push('/');
-                canonical_uri.push_str(&aws_uri_encode(seg, true));
-            }
-        }
+        let mut canonical_uri = encode_endpoint_path(self.endpoint.path().trim_end_matches('/'))?;
         if self.path_style {
             canonical_uri.push('/');
             canonical_uri.push_str(&aws_uri_encode(&self.bucket, true));
         }
         if let Some(k) = key {
-            let clean = k.trim_start_matches('/');
-            if !clean.is_empty() {
-                canonical_uri.push('/');
-                canonical_uri.push_str(&aws_uri_encode(clean, false));
+            // 空对象名会把 DeleteObject 的 URL 变为桶根路径。
+            if k.is_empty() || k.starts_with('/') || k.len() > 1024 {
+                return Err(MailboxError::InvalidConfig("invalid S3 object key".into()));
             }
+            canonical_uri.push('/');
+            canonical_uri.push_str(&aws_uri_encode(k, false));
         }
         if canonical_uri.is_empty() {
             canonical_uri.push('/');
         }
         url.set_path(&canonical_uri);
+        if url.path() != canonical_uri {
+            return Err(MailboxError::InvalidConfig("invalid S3 object path".into()));
+        }
 
         if !query.is_empty() {
-            let mut encoded_query: Vec<(String, String)> = query
-                .iter()
-                .map(|(k, v)| (aws_uri_encode(k, true), aws_uri_encode(v, true)))
-                .collect();
-            encoded_query.sort();
-            let q = encoded_query
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join("&");
-            url.set_query(Some(&q));
+            url.set_query(Some(&canonical_query_string(query)));
         } else {
             url.set_query(None);
         }
@@ -377,11 +432,10 @@ impl S3ObjectStore {
             HeaderValue::from_str(&signed.payload_hash)
                 .map_err(|_| MailboxError::Codec("invalid x-amz-content-sha256 header".into()))?,
         );
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&signed.authorization)
-                .map_err(|_| MailboxError::Codec("invalid authorization header".into()))?,
-        );
+        let mut authorization = HeaderValue::from_str(&signed.authorization)
+            .map_err(|_| MailboxError::Codec("invalid authorization header".into()))?;
+        authorization.set_sensitive(true);
+        headers.insert(AUTHORIZATION, authorization);
         if let Some(ct) = content_type {
             headers.insert(
                 CONTENT_TYPE,
@@ -411,6 +465,9 @@ impl MailboxObjectStore for S3ObjectStore {
         class: RequestClass,
     ) -> BoxFuture<'a, Result<(), MailboxError>> {
         Box::pin(async move {
+            if bytes.len() > class.max_object_bytes() {
+                return Err(MailboxError::Codec("object too large".into()));
+            }
             let resp = self
                 .send_signed(
                     Method::PUT,
@@ -425,8 +482,7 @@ impl MailboxObjectStore for S3ObjectStore {
             if status.is_success() {
                 return Ok(());
             }
-            let body = resp.bytes().await.unwrap_or_default();
-            Err(map_s3_http_error(status, &body, true))
+            Err(map_s3_http_error(status))
         })
     }
 
@@ -441,17 +497,12 @@ impl MailboxObjectStore for S3ObjectStore {
                 .await?;
             let status = resp.status();
             if status.is_success() {
-                let bytes = resp.bytes().await.map_err(map_reqwest_error)?;
-                return Ok(Some(bytes.to_vec()));
+                return read_limited(resp, class.max_object_bytes()).await.map(Some);
             }
-            let body = resp.bytes().await.unwrap_or_default();
-            if status == StatusCode::NOT_FOUND {
-                if is_no_such_bucket(&body) {
-                    return Err(MailboxError::BucketNotFound);
-                }
+            if status == StatusCode::NOT_FOUND && missing_key(resp).await? {
                 return Ok(None);
             }
-            Err(map_s3_http_error(status, &body, false))
+            Err(map_s3_http_error(status))
         })
     }
 
@@ -484,10 +535,16 @@ impl MailboxObjectStore for S3ObjectStore {
                     last_modified_ms,
                 }));
             }
-            if status == StatusCode::NOT_FOUND {
+            // HeadObject 通常没有错误体。未指定错误码时按缺失 Blob 处理，后续 PUT 能区分桶不存在。
+            if status == StatusCode::NOT_FOUND
+                && !resp
+                    .headers()
+                    .get("x-amz-error-code")
+                    .is_some_and(|code| code == "NoSuchBucket")
+            {
                 return Ok(None);
             }
-            Err(map_s3_http_error(status, &[], false))
+            Err(map_s3_http_error(status))
         })
     }
 
@@ -507,14 +564,10 @@ impl MailboxObjectStore for S3ObjectStore {
             if status.is_success() {
                 return Ok(());
             }
-            let body = resp.bytes().await.unwrap_or_default();
-            if status == StatusCode::NOT_FOUND {
-                if is_no_such_bucket(&body) {
-                    return Err(MailboxError::BucketNotFound);
-                }
+            if status == StatusCode::NOT_FOUND && missing_key(resp).await? {
                 return Ok(());
             }
-            Err(map_s3_http_error(status, &body, false))
+            Err(map_s3_http_error(status))
         })
     }
 
@@ -523,7 +576,7 @@ impl MailboxObjectStore for S3ObjectStore {
         prefix: &'a str,
     ) -> BoxFuture<'a, Result<Vec<ObjectMeta>, MailboxError>> {
         Box::pin(async move {
-            let mut all = Vec::new();
+            let mut listing = Listing::default();
             let mut continuation: Option<String> = None;
 
             for _ in 0..MAX_LIST_PAGES {
@@ -543,37 +596,77 @@ impl MailboxObjectStore for S3ObjectStore {
                     )
                     .await?;
                 let status = resp.status();
-                let body = resp.bytes().await.map_err(map_reqwest_error)?;
                 if !status.is_success() {
-                    return Err(map_s3_http_error(status, &body, true));
+                    return Err(map_s3_http_error(status));
                 }
-                let page = parse_list_objects_v2_xml(&body)?;
-                all.extend(page.objects);
-                if page.is_truncated {
-                    let Some(next) = page.next_continuation_token else {
-                        break;
-                    };
-                    continuation = Some(next);
-                } else {
-                    break;
+                let body = read_limited(resp, MAX_SMALL_RESPONSE).await?;
+                continuation = listing.append(parse_list_objects_v2_xml(&body)?)?;
+                if continuation.is_none() {
+                    return Ok(listing.objects);
                 }
             }
 
-            Ok(all)
+            Err(MailboxError::Xml("too many list pages".into()))
         })
     }
 }
 
+async fn read_limited(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, MailboxError> {
+    let size = resp.content_length().unwrap_or(0);
+    if size > limit as u64 {
+        return Err(MailboxError::Codec("response too large".into()));
+    }
+    let mut body = Vec::with_capacity(size as usize);
+    while let Some(chunk) = resp.chunk().await.map_err(map_reqwest_error)? {
+        if chunk.len() > limit - body.len() {
+            return Err(MailboxError::Codec("response too large".into()));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+#[derive(Default)]
+struct Listing {
+    objects: Vec<ObjectMeta>,
+    tokens: HashSet<String>,
+    bytes: usize,
+}
+
+impl Listing {
+    fn append(&mut self, page: ListObjectsPage) -> Result<Option<String>, MailboxError> {
+        for object in page.objects {
+            self.bytes += object.key.len() + size_of::<ObjectMeta>();
+            if self.bytes > 64 * 1024 * 1024 {
+                return Err(MailboxError::Xml("object listing too large".into()));
+            }
+            self.objects.push(object);
+        }
+        if !page.is_truncated {
+            return Ok(None);
+        }
+        let next = page.next_continuation_token.ok_or_else(invalid_list)?;
+        if !self.tokens.insert(next.clone()) {
+            return Err(MailboxError::Xml("repeated continuation token".into()));
+        }
+        Ok(Some(next))
+    }
+}
+
+fn invalid_list() -> MailboxError {
+    MailboxError::Xml("invalid ListObjectsV2 response".into())
+}
+
 /// 解析 S3 `ListObjectsV2` XML 响应体（支持 `<Contents>`、`<IsTruncated>`、`<NextContinuationToken>`）。
 pub fn parse_list_objects_v2_xml(xml: &[u8]) -> Result<ListObjectsPage, MailboxError> {
-    let xml_str = std::str::from_utf8(xml)
-        .map_err(|err| MailboxError::Xml(format!("invalid UTF-8 in XML: {err}")))?;
+    let xml_str = std::str::from_utf8(xml).map_err(|_| invalid_list())?;
     let mut reader = Reader::from_str(xml_str);
     reader.config_mut().trim_text(false);
 
     let mut path: Vec<String> = Vec::new();
     let mut objects = Vec::new();
-    let mut is_truncated = false;
+    let mut is_truncated = None;
+    let mut found_root = false;
     let mut next_continuation_token: Option<String> = None;
 
     let mut cur_key = String::new();
@@ -585,6 +678,15 @@ pub fn parse_list_objects_v2_xml(xml: &[u8]) -> Result<ListObjectsPage, MailboxE
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 let name = e.local_name().as_ref().to_owned();
+                if path.is_empty() {
+                    if found_root || name != "ListBucketResult" {
+                        return Err(invalid_list());
+                    }
+                    found_root = true;
+                }
+                if path.len() >= 32 || (name == "Contents" && path.len() != 1) {
+                    return Err(invalid_list());
+                }
                 if name == "Contents" {
                     cur_key.clear();
                     cur_size = 0;
@@ -594,6 +696,9 @@ pub fn parse_list_objects_v2_xml(xml: &[u8]) -> Result<ListObjectsPage, MailboxE
                 text_acc.clear();
             }
             Ok(Event::Text(e)) => {
+                if path.is_empty() && !e.as_ref().trim().is_empty() {
+                    return Err(invalid_list());
+                }
                 text_acc.push_str(e.as_ref());
             }
             Ok(Event::GeneralRef(e)) => {
@@ -601,6 +706,8 @@ pub fn parse_list_objects_v2_xml(xml: &[u8]) -> Result<ListObjectsPage, MailboxE
                     text_acc.push_str(resolved);
                 } else if let Ok(Some(ch)) = e.resolve_char_ref() {
                     text_acc.push(ch);
+                } else {
+                    return Err(invalid_list());
                 }
             }
             Ok(Event::CData(e)) => {
@@ -619,7 +726,7 @@ pub fn parse_list_objects_v2_xml(xml: &[u8]) -> Result<ListObjectsPage, MailboxE
                         cur_key = text_acc.clone();
                     }
                     (Some("Contents"), "Size") => {
-                        cur_size = text_acc.trim().parse::<u64>().unwrap_or(0);
+                        cur_size = text_acc.trim().parse::<u64>().map_err(|_| invalid_list())?;
                     }
                     (Some("Contents"), "LastModified") => {
                         cur_last_modified = DateTime::parse_from_rfc3339(text_acc.trim())
@@ -627,22 +734,36 @@ pub fn parse_list_objects_v2_xml(xml: &[u8]) -> Result<ListObjectsPage, MailboxE
                             .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok());
                     }
                     (_, "Contents") => {
-                        if !cur_key.is_empty() {
-                            objects.push(ObjectMeta {
-                                key: std::mem::take(&mut cur_key),
-                                size: cur_size,
-                                last_modified_ms: cur_last_modified.take(),
-                            });
+                        if cur_key.is_empty() || cur_key.len() > 1024 || objects.len() >= 1000 {
+                            return Err(invalid_list());
                         }
+                        objects.push(ObjectMeta {
+                            key: std::mem::take(&mut cur_key),
+                            size: cur_size,
+                            last_modified_ms: cur_last_modified.take(),
+                        });
                     }
                     (Some("ListBucketResult"), "IsTruncated") => {
-                        is_truncated = text_acc.trim().eq_ignore_ascii_case("true");
+                        if is_truncated.is_some() || path.len() != 2 {
+                            return Err(invalid_list());
+                        }
+                        is_truncated = Some(
+                            text_acc
+                                .trim()
+                                .parse::<bool>()
+                                .map_err(|_| invalid_list())?,
+                        );
                     }
                     (Some("ListBucketResult"), "NextContinuationToken") => {
                         let tok = text_acc.trim();
-                        if !tok.is_empty() {
-                            next_continuation_token = Some(tok.to_owned());
+                        if tok.is_empty()
+                            || tok.len() > 8192
+                            || next_continuation_token.is_some()
+                            || path.len() != 2
+                        {
+                            return Err(invalid_list());
                         }
+                        next_continuation_token = Some(tok.to_owned());
                     }
                     _ => {}
                 }
@@ -650,11 +771,19 @@ pub fn parse_list_objects_v2_xml(xml: &[u8]) -> Result<ListObjectsPage, MailboxE
                 text_acc.clear();
             }
             Ok(Event::Eof) => break,
+            Ok(Event::DocType(_)) => return Err(invalid_list()),
+            Ok(Event::Empty(e)) if path.is_empty() || e.local_name().as_ref() == "Contents" => {
+                return Err(invalid_list());
+            }
             Ok(_) => {}
-            Err(err) => return Err(MailboxError::Xml(err.to_string())),
+            Err(_) => return Err(invalid_list()),
         }
     }
 
+    let is_truncated = is_truncated.ok_or_else(invalid_list)?;
+    if !path.is_empty() || (is_truncated && next_continuation_token.is_none()) {
+        return Err(invalid_list());
+    }
     Ok(ListObjectsPage {
         objects,
         is_truncated,
@@ -690,20 +819,27 @@ pub fn parse_s3_error_code(xml: &[u8]) -> Option<String> {
     }
 }
 
-fn is_no_such_bucket(body: &[u8]) -> bool {
-    parse_s3_error_code(body).is_some_and(|code| code == "NoSuchBucket")
+async fn missing_key(resp: reqwest::Response) -> Result<bool, MailboxError> {
+    if let Some(code) = resp.headers().get("x-amz-error-code") {
+        return Ok(code == "NoSuchKey" || code == "NotFound");
+    }
+    let body = read_limited(resp, 64 * 1024).await.map_err(|err| {
+        tracing::warn!(
+            code = err.error_code(),
+            "could not classify S3 404 response"
+        );
+        MailboxError::BucketNotFound
+    })?;
+    Ok(matches!(
+        parse_s3_error_code(&body).as_deref(),
+        Some("NoSuchKey" | "NotFound")
+    ))
 }
 
-fn map_s3_http_error(status: StatusCode, body: &[u8], not_found_is_bucket: bool) -> MailboxError {
+fn map_s3_http_error(status: StatusCode) -> MailboxError {
     match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => MailboxError::AuthFailed,
-        StatusCode::NOT_FOUND => {
-            if not_found_is_bucket || is_no_such_bucket(body) {
-                MailboxError::BucketNotFound
-            } else {
-                MailboxError::NetworkTransient("unexpected 404 from object store".into())
-            }
-        }
+        StatusCode::NOT_FOUND => MailboxError::BucketNotFound,
         StatusCode::TOO_MANY_REQUESTS => MailboxError::RateLimited,
         s if s.is_server_error() => MailboxError::ServerError(s.as_u16()),
         s => MailboxError::NetworkTransient(format!("object store HTTP {}", s.as_u16())),
@@ -726,12 +862,15 @@ fn sha256_hex(bytes: &[u8]) -> String {
     encode_hex(&digest)
 }
 
-fn hmac_sha256(key: &[u8], msg: &[u8]) -> Result<[u8; 32], MailboxError> {
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> Result<Zeroizing<[u8; 32]>, MailboxError> {
     let mut mac =
         <HmacSha256 as KeyInit>::new_from_slice(key).map_err(|_| MailboxError::CryptoMismatch)?;
     mac.update(msg);
-    let bytes = mac.finalize().into_bytes();
-    <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| MailboxError::CryptoMismatch)
+    let mut bytes = mac.finalize().into_bytes();
+    let mut result = Zeroizing::new([0; 32]);
+    result.copy_from_slice(bytes.as_slice());
+    bytes.as_mut_slice().zeroize();
+    Ok(result)
 }
 
 fn normalize_header_value(raw: &str) -> String {
@@ -752,11 +891,38 @@ fn normalize_header_value(raw: &str) -> String {
     out
 }
 
+// Url::path 已经转义。对端点逐段还原再编码，保留 %2F 与路径分隔符的区别；
+// 对象名和查询参数始终按原始文本编码。
+fn encode_endpoint_path(path: &str) -> Result<String, MailboxError> {
+    let mut out = String::new();
+    for segment in path.split('/').skip(1) {
+        out.push('/');
+        let mut bytes = Vec::with_capacity(segment.len());
+        let mut rest = segment;
+        while let Some((prefix, encoded)) = rest.split_once('%') {
+            bytes.extend_from_slice(prefix.as_bytes());
+            let value = encoded
+                .get(..2)
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                .ok_or_else(|| MailboxError::InvalidConfig("invalid endpoint path".into()))?;
+            bytes.push(value);
+            rest = &encoded[2..];
+        }
+        bytes.extend_from_slice(rest.as_bytes());
+        out.push_str(&encode_bytes(&bytes, true));
+    }
+    Ok(out)
+}
+
 /// 按 AWS SigV4（RFC 3986 非保留集）编码路径或查询组件。
 pub(crate) fn aws_uri_encode(input: &str, encode_slash: bool) -> String {
+    encode_bytes(input.as_bytes(), encode_slash)
+}
+
+fn encode_bytes(input: &[u8], encode_slash: bool) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(input.len());
-    for &b in input.as_bytes() {
+    for &b in input {
         let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
         if unreserved || (!encode_slash && b == b'/') {
             out.push(b as char);
@@ -767,4 +933,93 @@ pub(crate) fn aws_uri_encode(input: &str, encode_slash: bool) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn request_status_and_timeout_contract() {
+        assert_eq!(CONNECT_TIMEOUT.as_secs(), 10);
+        assert_eq!(RequestClass::Small.timeout().as_secs(), 30);
+        assert_eq!(RequestClass::Blob.timeout().as_secs(), 60);
+        for code in [401, 403, 404] {
+            assert!(
+                map_s3_http_error(StatusCode::from_u16(code).unwrap()).is_fatal_circuit_breaker()
+            );
+        }
+        for code in [429, 500, 503] {
+            assert!(map_s3_http_error(StatusCode::from_u16(code).unwrap()).is_retryable());
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_dns_results_are_filtered_without_rejecting_a_local_proxy() {
+        let local = "127.0.0.1";
+        for (target, expected) in [(local, 0), ("s3.example.com", 1)] {
+            let addresses = EndpointResolver(target.to_owned())
+                .resolve(local.parse().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(addresses.count(), expected);
+        }
+    }
+
+    #[test]
+    fn list_combines_pages_and_stops_on_a_continuation_cycle() {
+        let first = parse_list_objects_v2_xml(
+            b"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>first</NextContinuationToken><Contents><Key>a</Key></Contents></ListBucketResult>"
+        ).unwrap();
+        let last = parse_list_objects_v2_xml(
+            b"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>b</Key></Contents></ListBucketResult>"
+        ).unwrap();
+        let mut listing = Listing::default();
+        assert_eq!(
+            listing.append(first.clone()).unwrap().as_deref(),
+            Some("first")
+        );
+        assert_eq!(listing.append(last).unwrap(), None);
+        assert_eq!(listing.objects.len(), 2);
+        assert_eq!(listing.objects[0].key, "a");
+        assert_eq!(listing.objects[1].key, "b");
+        let mut cycling = Listing::default();
+        cycling.append(first.clone()).unwrap();
+        assert!(matches!(cycling.append(first), Err(MailboxError::Xml(_))));
+    }
+
+    #[test]
+    fn canonical_path_and_host_match_the_request_in_both_addressing_modes() {
+        let mut config = MailboxConfig::custom_s3(
+            "https://s3.example.com:8443/tenant%20A/子/",
+            "auto",
+            "bucket",
+        );
+        for (path_style, host, path) in [
+            (true, "s3.example.com:8443", "/tenant%20A/%E5%AD%90/bucket"),
+            (false, "bucket.s3.example.com:8443", "/tenant%20A/%E5%AD%90"),
+        ] {
+            config.path_style = path_style;
+            let store =
+                S3ObjectStore::new(&config, MailboxCredentials::new("id", "secret")).unwrap();
+            let (url, header, canonical) = store.build_target(Some("a%20b/+x"), &[]).unwrap();
+            assert_eq!(header, host);
+            assert_eq!(canonical, format!("{path}/a%2520b/%2Bx"));
+            assert_eq!(url.path(), canonical);
+            let (url, _, canonical) = store
+                .build_target(None, &[("prefix", "a/b"), ("continuation-token", "x/+&=")])
+                .unwrap();
+            assert_eq!(canonical, path);
+            assert_eq!(
+                url.query(),
+                Some("continuation-token=x%2F%2B%26%3D&prefix=a%2Fb")
+            );
+            assert!(store.build_target(Some("a/../b"), &[]).is_err());
+            for invalid in ["", "/", "/key", ".", ".."] {
+                assert!(store.build_target(Some(invalid), &[]).is_err(), "{invalid}");
+            }
+        }
+    }
 }

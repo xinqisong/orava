@@ -17,7 +17,7 @@ English | [简体中文](./README.zh-CN.md)
 - Sandboxed rich-text previews, image thumbnails and encrypted local backups
 - Sensitive content (such as passwords from password managers) is excluded from history and sync
 - Local-first P2P cross-device sync (powered by `iroh`, end-to-end encrypted, no account required) with LAN discovery, configurable relay modes (Auto / Custom Relay / Direct Only), on-demand/auto image sync and optional Universal Clipboard
-- Optional offline encrypted mailbox sync (Cloudflare R2 preset & custom public HTTPS S3-compatible storage) with OS keyring credentials, P2P-first image fallback, least-privilege token guidance and encrypted `orava-cfg/1` peer config sync
+- Optional offline encrypted mailbox sync (Cloudflare R2 preset & custom public HTTPS S3-compatible storage) with OS keyring credentials, P2P-first fallback for uploaded images, least-privilege token guidance and `orava-cfg/1` peer config sync compatible with `v0.1.2` P2P nodes
 - Built-in Windows screenshot capture, annotation editor and always-on-top pin windows
 - Lightweight pure CSS styling by default, with an optional Liquid Glass WebGL2 toggle in Labs
 - No telemetry

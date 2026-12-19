@@ -119,7 +119,7 @@ trait Paster          { fn remember_target(&self); fn paste_into_target(&self) -
 └─ logs/              -- tracing 日志，按天滚动，保留 7 天
 ```
 
-设备私钥和设备组密钥存放在系统钥匙串，不落盘。
+设备私钥、设备组密钥与离线加密信箱 S3 / R2 凭据（`mailbox_s3_credentials_v1`）均存放在系统钥匙串，不落盘。
 
 ## 7. 平台适配一览
 
@@ -161,7 +161,7 @@ orava/
 │  ├─ orava-platform/         # windows/ macos/ x11/ wayland/
 │  ├─ orava-sync/             # 同步引擎（网络只通过 Transport）
 │  ├─ orava-net/              # iroh 传输
-│  ├─ orava-mailbox/          # 离线信箱：WebDAV / S3 传输（P3）
+│  ├─ orava-mailbox/          # 离线加密信箱：Cloudflare R2 / S3（已落地）+ MailboxObjectStore trait（预留 WebDAV）
 │  └─ orava-cli/              # 命令行工具（后续）
 ├─ app/
 │  ├─ src-tauri/              # 组装、命令、窗口、托盘、热键、orava:// 协议
@@ -183,4 +183,4 @@ orava/
 | M0 骨架 | 已落地 | workspace、端口定义、Windows / macOS / Linux X11 的监听、SQLite 入库、热键呼出、卡片列表 |
 | M1 MVP | 已落地 | FTS5 + nucleo 搜索、富文本预览、缩略图、回贴、置顶、敏感内容过滤、加密备份、Windows 截图与钉图 |
 | M2 P2P 同步 | 已落地 | `orava-sync` + `orava-net`（`iroh` 1.7）：局域网发现、跨网打洞与可控中继、`orava-blob/1` 大对象拉取、通用剪贴板与防回环 |
-| M3 生态 | 后续规划 | 离线加密信箱（WebDAV / S3）、CLI、MCP 服务（让 AI 工具读取剪贴板历史）、移动端、自动更新与三平台完善 |
+| M3 生态 | 进行中 | S3 / R2 离线加密信箱（`orava-mailbox` + `orava-cfg/1` 配置同步）已落地；后续规划包含 WebDAV 后端、CLI、MCP 服务（让 AI 工具读取剪贴板历史）、移动端、自动更新与三平台完善 |

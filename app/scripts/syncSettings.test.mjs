@@ -87,7 +87,7 @@ await server.listen()
 const url = new URL('/windows/settings/index.html', server.resolvedUrls.local[0])
 if (process.env.SYNC_PREVIEW) console.log(url.href)
 else
-  test('Sync 4-section layout, collapsibles, limits and pairing errors fit cleanly', async (t) => {
+  test('Sync 5-section layout, collapsibles, limits and pairing errors fit cleanly', async (t) => {
     t.after(() => server.close())
     const browser = await chromium.launch({
       channel: process.env.BROWSER_CHANNEL ?? (process.platform === 'win32' ? 'msedge' : 'chrome'),
@@ -107,13 +107,13 @@ else
 
         await page.goto(url.href + '?lang=' + lang + '&theme=' + theme)
 
-        // 1. 顶部标题栏状态徽章 + 4 个清晰分区
+        // 1. 顶部标题栏状态徽章 + 5 个清晰分区
         const statusBadge = page.locator('[data-sync-status-badge]')
         await statusBadge.waitFor()
         const badgeText = await statusBadge.innerText()
         assert.equal(badgeText, lang === 'en' ? 'Online · 1 device' : '已在线 · 1 台设备')
 
-        for (const section of ['general', 'devices', 'content', 'network']) {
+        for (const section of ['general', 'devices', 'content', 'network', 'mailbox']) {
           assert.equal(await page.locator(`[data-sync-section="${section}"]`).count(), 1)
         }
 

@@ -11,6 +11,7 @@ import { onSyncChanged } from '@/lib/events'
 import {
   type AppSettings,
   commands,
+  type MailboxStatusDto_Serialize,
   type RelayModeSetting,
   type RelayTestDto_Serialize,
   type SyncDeviceDto_Serialize,
@@ -261,6 +262,7 @@ export function SyncSettings({ saving, feedback, onApplySettings, onFeedback }: 
 
   const [statusError, setStatusError] = useState(false)
   const [status, setStatus] = useState<SyncStatusDto_Serialize | null>(null)
+  const [mailboxStatus, setMailboxStatus] = useState<MailboxStatusDto_Serialize | null>(null)
   const [manualResult, setManualResult] = useState<SyncNowDto | null>(null)
 
   const [pairOpen, setPairOpen] = useState(false)
@@ -1099,6 +1101,10 @@ export function SyncSettings({ saving, feedback, onApplySettings, onFeedback }: 
 
               const showMailboxFallback =
                 settings.mailboxEnabled === true &&
+                mailboxStatus?.enabled &&
+                mailboxStatus.configured &&
+                !mailboxStatus.circuitBroken &&
+                dev.trusted &&
                 dev.syncMode !== 'off' &&
                 (dev.state === 'idle' || dev.state === 'backoff')
 
@@ -1728,7 +1734,11 @@ export function SyncSettings({ saving, feedback, onApplySettings, onFeedback }: 
       </section>
 
       {/* 分组 5 · 离线加密信箱 */}
-      <MailboxSettings onFeedback={onFeedback} />
+      <MailboxSettings
+        onFeedback={onFeedback}
+        status={mailboxStatus}
+        setStatus={setMailboxStatus}
+      />
     </>
   )
 }

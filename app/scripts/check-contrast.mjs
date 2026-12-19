@@ -133,6 +133,10 @@ const CHECKS = [
   { fg: '--accent-fg', bg: '--accent-hover', min: 4.5 },
   { fg: '--danger', bg: '--bg-app-solid', min: 4.5 },
   { fg: '--danger', bg: '--surface-card', min: 4.5 },
+  // 同步页的退避徽章、错误横幅和成功提示均为小号正文。
+  { fg: '--warning', bg: '--lg-paper', min: 4.5 },
+  { fg: '--danger', bg: '--lg-paper', min: 4.5 },
+  { fg: '--success', bg: '--lg-card', min: 4.5 },
   // 强调色、焦点环、语义图标与内容类型图标（WCAG AA 非文本 / 大字 3.0:1）
   { fg: '--brand-ui-dark', bg: '--dock-coffee', min: 3.0 },
   { fg: '--dock-close-fg', bg: '--dock-close-bg', base: '--bg-app-solid', min: 3.0 },

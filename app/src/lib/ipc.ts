@@ -628,6 +628,8 @@ export type MailboxSaveInput_Deserialize = {
   accessKeyId?: string | null
   secretAccessKey?: string | null
   clearCredentials?: boolean
+  syncConfigOnly?: boolean
+  expectedConfigHlc?: string | null
 }
 
 /**  `mailbox_save_config` 入参（对应规格 §7.3）。 */
@@ -646,6 +648,8 @@ export type MailboxSaveInput_Serialize = {
   accessKeyId: string | null
   secretAccessKey: string | null
   clearCredentials: boolean
+  syncConfigOnly: boolean
+  expectedConfigHlc: string | null
 }
 
 /**  面向前端观测的信箱运行状态（对应规格 §7.3）。 */

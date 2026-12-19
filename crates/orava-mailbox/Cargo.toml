@@ -14,7 +14,7 @@ orava-store = { workspace = true }
 orava-sync = { workspace = true }
 postcard = { workspace = true }
 quick-xml = "0.42"
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "system-proxy"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = { workspace = true }

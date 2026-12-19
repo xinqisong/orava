@@ -75,15 +75,18 @@ impl MailboxError {
 }
 
 impl From<orava_store::StoreError> for MailboxError {
-    fn from(err: orava_store::StoreError) -> Self {
+    fn from(_: orava_store::StoreError) -> Self {
         // 不向上透传可能包含表内细节的原始错误文本，仅保留类型摘要。
-        tracing::warn!(error = %err, "mailbox store operation failed");
+        tracing::warn!("mailbox store operation failed");
         Self::Storage("store operation failed".to_owned())
     }
 }
 
 impl From<orava_sync::SyncError> for MailboxError {
     fn from(err: orava_sync::SyncError) -> Self {
-        Self::Codec(err.to_string())
+        match err {
+            orava_sync::SyncError::Store(source) => source.into(),
+            _ => Self::Codec("invalid sync payload".into()),
+        }
     }
 }

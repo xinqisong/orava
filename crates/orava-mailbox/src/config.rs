@@ -60,6 +60,11 @@ impl MailboxCredentials {
     /// 校验凭据格式合法性，绝不在错误消息中回显凭据文本。
     pub fn validate(&self) -> Result<(), MailboxError> {
         validate_secret_field("access_key_id", self.access_key_id.as_str())?;
+        if !self.access_key_id.is_ascii() || self.access_key_id.contains(['/', ',', '=']) {
+            return Err(MailboxError::InvalidConfig(
+                "invalid S3 access key ID".into(),
+            ));
+        }
         validate_secret_field("secret_access_key", self.secret_access_key.as_str())?;
         Ok(())
     }
@@ -181,7 +186,6 @@ impl MailboxConfig {
                 let raw_id = self
                     .account_id
                     .as_deref()
-                    .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
                         MailboxError::InvalidConfig("Cloudflare R2 account_id is required".into())
@@ -194,7 +198,6 @@ impl MailboxConfig {
                 let raw_url = self
                     .endpoint
                     .as_deref()
-                    .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
                         MailboxError::InvalidConfig("custom S3 endpoint is required".into())
@@ -206,47 +209,47 @@ impl MailboxConfig {
 
     /// 规范化对象前缀：空串保持空，非空以单个 `/` 结尾，禁止 `..` 与反斜杠。
     pub fn normalized_prefix(&self) -> Result<String, MailboxError> {
-        let trimmed = self.prefix.trim();
-        if trimmed.is_empty() {
+        let prefix = self.prefix.as_str();
+        if prefix.is_empty() {
             return Ok(String::new());
         }
-        if trimmed.len() > MAX_PREFIX_LEN {
+        if prefix.chars().count() + usize::from(!prefix.ends_with('/')) > MAX_PREFIX_LEN {
             return Err(MailboxError::InvalidConfig(
                 "prefix exceeds maximum length".into(),
             ));
         }
-        if trimmed.starts_with('/')
-            || trimmed.contains('\\')
-            || trimmed.contains("..")
-            || trimmed.contains("//")
-            || trimmed
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace() || "?#".contains(c))
+        if prefix.starts_with('/')
+            || prefix.contains('\\')
+            || prefix.contains("..")
+            || prefix.split('/').any(|component| component == ".")
+            || prefix.contains("//")
+            || prefix.trim() != prefix
+            || prefix.chars().any(char::is_control)
         {
             return Err(MailboxError::InvalidConfig(
                 "prefix contains forbidden path characters".into(),
             ));
         }
-        if trimmed.ends_with('/') {
-            Ok(trimmed.to_owned())
+        if prefix.ends_with('/') {
+            Ok(prefix.to_owned())
         } else {
-            Ok(format!("{trimmed}/"))
+            Ok(format!("{prefix}/"))
         }
     }
 
     /// 返回规范化后的签名区域（R2 下若为空自动回退 `"auto"`）。
     pub fn effective_region(&self) -> Result<String, MailboxError> {
-        let trimmed = self.region.trim();
-        let region = if trimmed.is_empty() && self.provider == MailboxProvider::R2 {
+        let raw = self.region.as_str();
+        let region = if raw.is_empty() && self.provider == MailboxProvider::R2 {
             "auto"
         } else {
-            trimmed
+            raw
         };
         if region.is_empty()
             || region.len() > 64
             || !region
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         {
             return Err(MailboxError::InvalidConfig("invalid S3 region".into()));
         }
@@ -255,10 +258,22 @@ impl MailboxConfig {
 
     /// 完整校验信箱配置项。
     pub fn validate(&self) -> Result<(), MailboxError> {
-        let _ = self.resolved_endpoint()?;
-        let _ = self.effective_region()?;
+        if (self.provider == MailboxProvider::R2 && self.endpoint.is_some())
+            || (self.provider == MailboxProvider::CustomS3 && self.account_id.is_some())
+        {
+            return Err(MailboxError::InvalidConfig(
+                "unexpected provider fields".into(),
+            ));
+        }
+        let endpoint = self.resolved_endpoint()?;
+        if !self.path_style && endpoint.domain().is_none() {
+            return Err(MailboxError::InvalidConfig(
+                "virtual hosting requires a domain".into(),
+            ));
+        }
+        self.effective_region()?;
         validate_bucket_name(&self.bucket)?;
-        let _ = self.normalized_prefix()?;
+        self.normalized_prefix()?;
         if !ALLOWED_RETENTION_DAYS.contains(&self.retention_days) {
             return Err(MailboxError::InvalidConfig(
                 "retention_days must be one of 7, 30, or 90".into(),
@@ -279,7 +294,7 @@ impl MailboxConfig {
         hasher.update(b"orava:mailbox:target-fp:v1:");
         hasher.update(endpoint.as_str().as_bytes());
         hasher.update(b"\0");
-        hasher.update(self.bucket.trim().as_bytes());
+        hasher.update(self.bucket.as_bytes());
         hasher.update(b"\0");
         hasher.update(prefix.as_bytes());
         hasher.update(b"\0");
@@ -308,8 +323,7 @@ fn validate_r2_account_id(raw: &str) -> Result<(), MailboxError> {
     Ok(())
 }
 
-fn validate_bucket_name(raw: &str) -> Result<(), MailboxError> {
-    let name = raw.trim();
+fn validate_bucket_name(name: &str) -> Result<(), MailboxError> {
     if !(3..=63).contains(&name.len()) {
         return Err(MailboxError::InvalidConfig(
             "bucket name must be 3..=63 characters".into(),
@@ -325,7 +339,7 @@ fn validate_bucket_name(raw: &str) -> Result<(), MailboxError> {
         && bytes
             .last()
             .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
-    if !valid_chars || !valid_edges || name.contains("..") {
+    if !valid_chars || !valid_edges || name.contains("..") || name.parse::<Ipv4Addr>().is_ok() {
         return Err(MailboxError::InvalidConfig("invalid S3 bucket name".into()));
     }
     Ok(())
@@ -333,7 +347,7 @@ fn validate_bucket_name(raw: &str) -> Result<(), MailboxError> {
 
 /// 强制校验公网 HTTPS URL：拒绝明文 `http://`、`localhost`、回环、链路本地及 RFC1918/ULA 私网 IP。
 pub fn validate_public_https_url(raw: &str) -> Result<Url, MailboxError> {
-    if raw.is_empty() || raw.len() > MAX_ENDPOINT_LEN {
+    if raw.is_empty() || raw.chars().count() > MAX_ENDPOINT_LEN {
         return Err(MailboxError::InvalidConfig(
             "endpoint URL must be 1..=256 characters".into(),
         ));
@@ -343,9 +357,27 @@ pub fn validate_public_https_url(raw: &str) -> Result<Url, MailboxError> {
             "endpoint URL must not contain whitespace or control characters".into(),
         ));
     }
+    // URL 解析器会容忍缺失的斜杠、反斜杠并丢弃空用户信息，先检查原始 authority。
+    let authority = raw
+        .split_once("://")
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+        .and_then(|(_, rest)| rest.split('/').next());
+    if raw.contains('\\') || authority.is_none_or(|s| s.is_empty() || s.contains('@')) {
+        return Err(MailboxError::InvalidConfig(
+            "invalid endpoint authority".into(),
+        ));
+    }
     let url = Url::parse(raw)
         .map_err(|_| MailboxError::InvalidConfig("malformed endpoint URL".into()))?;
-    if url.scheme() != "https" {
+    if url.path().split('%').skip(1).any(|suffix| {
+        suffix
+            .as_bytes()
+            .get(..2)
+            .is_none_or(|pair| !pair.iter().all(u8::is_ascii_hexdigit))
+    }) {
+        return Err(MailboxError::InvalidConfig("invalid endpoint path".into()));
+    }
+    if url.scheme() != "https" || url.port() == Some(0) {
         return Err(MailboxError::InvalidConfig(
             "endpoint must use https://".into(),
         ));
@@ -390,13 +422,26 @@ pub fn validate_public_https_url(raw: &str) -> Result<Url, MailboxError> {
 }
 
 fn validate_public_domain(domain: &str) -> Result<(), MailboxError> {
-    let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-    if lower.is_empty() || !lower.contains('.') {
+    let lower = domain
+        .strip_suffix('.')
+        .unwrap_or(domain)
+        .to_ascii_lowercase();
+    if !lower.contains('.')
+        || lower.len() > 253
+        || lower.split('.').any(|label| {
+            label.is_empty()
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
         return Err(MailboxError::InvalidConfig(
             "endpoint host must be a public domain".into(),
         ));
     }
-    if lower == "localhost"
+    if lower == "home.arpa"
         || lower.ends_with(".localhost")
         || lower.ends_with(".local")
         || lower.ends_with(".internal")
@@ -428,6 +473,7 @@ pub(crate) fn is_public_ipv4(ip: Ipv4Addr) -> bool {
     let is_private_172 = a == 172 && (16..=31).contains(&b);
     let is_ietf_protocol = a == 192 && b == 0 && c == 0;
     let is_doc_1 = a == 192 && b == 0 && c == 2;
+    let is_deprecated_relay = a == 192 && b == 88 && c == 99;
     let is_private_192 = a == 192 && b == 168;
     let is_benchmark = a == 198 && (b == 18 || b == 19);
     let is_doc_2 = a == 198 && b == 51 && c == 100;
@@ -442,6 +488,7 @@ pub(crate) fn is_public_ipv4(ip: Ipv4Addr) -> bool {
         || is_private_172
         || is_ietf_protocol
         || is_doc_1
+        || is_deprecated_relay
         || is_private_192
         || is_benchmark
         || is_doc_2
@@ -454,21 +501,12 @@ pub(crate) fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_public_ipv4(v4);
     }
-    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
-        return false;
-    }
     let segs = ip.segments();
     let seg0 = segs[0];
     let seg1 = segs[1];
-    // 仅放行 2000::/3 全局单播段，排除 2001:db8::/32 文档地址与 2001:10::/28 ORCHID
-    if (seg0 & 0xe000) != 0x2000 {
-        return false;
-    }
-    if seg0 == 0x2001 && seg1 == 0x0db8 {
-        return false;
-    }
-    if seg0 == 0x2001 && (seg1 & 0xfff0) == 0x0010 {
-        return false;
-    }
-    true
+    // 仅放行 2000::/3，保守排除 IETF 协议/基准段、6to4 和两个文档段。
+    (seg0 & 0xe000) == 0x2000
+        && !(seg0 == 0x2001 && (seg1 < 0x0200 || seg1 == 0x0db8))
+        && seg0 != 0x2002
+        && !(seg0 == 0x3fff && seg1 < 0x1000)
 }

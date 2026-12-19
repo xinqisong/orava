@@ -1,6 +1,6 @@
 # Orava · 代码架构与模块设计
 
-> v0.2 · 2026-12-17 ｜ 反映当前 M0–M2 已落地代码结构 ｜ 上位文档：[architecture.md](./architecture.md)（分层与路线）、[sync-design.md](./sync-design.md)（同步）、[ui-design.md](./ui-design.md)（界面）、[screenshot-design.md](./screenshot-design.md)（Windows 截图）
+> v0.3 · 2026-12-19 ｜ 反映当前 M0–M2 与 P3 S3/R2 离线加密信箱已落地代码结构 ｜ 上位文档：[architecture.md](./architecture.md)（分层与路线）、[sync-design.md](./sync-design.md)（同步）、[ui-design.md](./ui-design.md)（界面）、[screenshot-design.md](./screenshot-design.md)（Windows 截图）
 >
 > 本文回答"代码具体怎么组织"：每个模块对外暴露什么、内部藏什么、模块之间怎么传数据、怎么测试。
 
@@ -183,16 +183,18 @@ app/src-tauri/src/
 ├── state.rs           # AppState、AppSettings 与跨 IPC DTO 定义
 ├── capture.rs         # 捕获循环：RawClip → core::prepare → store.insert → 发事件 & 写 oplog
 ├── sync_runtime.rs    # 同步运行时：桥接 orava-sync、orava-net、系统钥匙串与前端事件
+├── mailbox_runtime.rs # 离线加密信箱运行时（含 mailbox_runtime/{config.rs, peers.rs}）：引擎生命周期、防抖推送、轮询退避、配置原子提交与 orava-cfg/1 收发
 ├── screenshot.rs      # Windows 截图会话、透明无闪编辑窗与提交输出
 ├── screenshot/pin.rs  # 独立钉图置顶窗管理
 ├── backup_crypto.rs   # 加密备份口令派生与加解密
 ├── backup_format.rs   # 加密备份导出 / 预览 / 追加恢复格式处理
 ├── image_preview.rs   # 图片缩略图生成与预览缓存
-├── secrets.rs         # 系统钥匙串读写（设备私钥、设备组密钥）
+├── secrets.rs         # 系统钥匙串读写（设备私钥、设备组密钥、离线信箱 S3/R2 凭据）
 ├── commands/
 │   ├── app.rs         # app_info 等应用级命令
 │   ├── backup.rs      # 加密备份导出、预览与恢复命令
 │   ├── clips.rs       # clips_page / clips_search / clips_get / clips_copy / clips_delete 等
+│   ├── mailbox.rs     # mailbox_test_connection / mailbox_save_config / mailbox_sync_now / mailbox_status
 │   ├── panel.rs       # panel_hide / 布局定位等
 │   ├── settings.rs    # settings_get / settings_set / 存储统计等
 │   ├── support.rs     # 日志目录与支持信息
@@ -266,7 +268,7 @@ app/src/
 │   ├── clips/           ClipStrip（虚拟列表）、ClipCard、ClipTimeline、useClipKeyboard、敏感内容确认等
 │   ├── screenshot/      Screenshot、CaptureEditor、CaptureChrome、ScreenshotPin、captureReady 等
 │   ├── search/          SearchBox（处理输入法组合状态）、KindFilter、LightKindSelect
-│   └── settings/        SyncSettings、GlassLabSettings、BackupSettings、ScreenshotSettings、ShortcutRecorder 等
+│   └── settings/        SyncSettings、MailboxSettings、EdgeDockSettings、GlassLabSettings、BackupSettings、ScreenshotSettings、ShortcutRecorder 等
 ├── stores/              clips.ts、query.ts、selection.ts、settings.ts（zustand，每个领域一个）
 ├── components/
 │   ├── glass/           轻量纯 CSS 控件与可选 WebGL2 液态玻璃适配层（默认纯 CSS，实验室开启 WebGL2）
@@ -294,8 +296,9 @@ app/src/
 | `orava-store` | 迁移、插入去重、分页游标、FTS5 + nucleo 搜索、删除与 blob 引用计数、淘汰 | 临时目录里的真实 SQLite |
 | `orava-platform` | 敏感标记识别、主格式选择、窗口几何边界等纯函数 | 单元测试 |
 | `orava-sync` | 同步收敛、乱序缓冲、防回环、成员变更 LWW 与重配对保护、退避与大对象拉取策略 | 内存 `Transport` + 单元测试 / proptest |
-| `orava-net` | 分帧限额、配对挑战应答与失败次数限制、`orava-blob/1` 复用与断连恢复 | 本地回环 QUIC 集成测试 |
-| `app` | 捕获循环（FakeClipboard → Store）、IPC 参数校验、加密备份、热键与截图状态机 | 单元测试 + 集成测试 |
+| `orava-net` | 分帧限额、配对挑战应答与失败次数限制、`orava-blob/1` 复用与断连恢复、`orava-cfg/1` 授权与确认 | 本地回环 QUIC 集成测试 |
+| `orava-mailbox` | HKDF 域隔离与 AES-256-GCM 封装、AWS SigV4 测试向量与 ListObjectsV2 分页、公网 HTTPS/DNS 校验、双设备离线互通、3 步原子性、大图解耦、断点续拉、熔断/退避与过期清理 | 单元测试 + 内存 `FakeObjectStore` 故障注入集成测试 |
+| `app` | 捕获循环（FakeClipboard → Store）、IPC 参数校验、信箱运行时配置锁/LWW/网络恢复/密钥轮换与旧引擎退役、加密备份、热键与截图状态机 | 单元测试 + 集成测试 |
 | 前端 | 核心纯逻辑（如状态归约、同步配置映射、截图首帧就绪编排、时间轴尺度）；纯 UI 样式、布局、文案不写单测（AGENTS.md 第四节） | `node --test` |
 
 ## 11. M0 实施顺序

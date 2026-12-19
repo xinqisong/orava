@@ -277,8 +277,16 @@ pub fn run() -> Result<()> {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .context("error while running Orava Tauri application")
+        .build(tauri::generate_context!())
+        .context("error while building Orava Tauri application")?
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Resumed)
+                && let Some(state) = app.try_state::<AppState>()
+            {
+                state.mailbox.network_restored();
+            }
+        });
+    Ok(())
 }
 
 #[cfg(test)]

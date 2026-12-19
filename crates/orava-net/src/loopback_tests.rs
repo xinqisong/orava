@@ -358,9 +358,10 @@ async fn config_envelope_delivers_for_trusted_peer_and_rejects_untrusted_and_ove
     assert!(rx.try_recv().is_err());
 
     // 3. 未信任对端发来的配置信封被拒绝，不触发回调
-    let _ = untrusted_sender
+    let rejected = untrusted_sender
         .send_config_envelope(receiver.local_id(), b"untrusted-cfg")
         .await;
+    assert_ne!(rejected.ok(), Some(ConfigSendOutcome::Sent));
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert!(rx.try_recv().is_err());
 

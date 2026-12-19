@@ -1149,7 +1149,14 @@ impl IrohTransport {
             write_raw_frame(&mut send, &payload, MAX_CFG_FRAME_BYTES).await?;
             finish_and_flush(&mut send).await;
             let mut ack = [0u8; 1];
-            let _ = tokio::time::timeout(Duration::from_secs(2), recv.read_exact(&mut ack)).await;
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(2), recv.read_exact(&mut ack)).await,
+                Ok(Ok(_))
+            ) || ack != [0x01]
+            {
+                tracing::warn!(peer = %peer, "mailbox config frame not acknowledged");
+                return Ok(ConfigSendOutcome::Unreachable);
+            }
             conn.close(0_u32.into(), b"cfg_done");
             Ok(ConfigSendOutcome::Sent)
         });
@@ -1460,12 +1467,16 @@ async fn run_accept_router(
                     handle_inbound_blob(conn, peer_id, blob_reader).await;
                 } else if alpn == CFG_ALPN {
                     if let Some(on_cfg) = handlers.on_config_envelope {
-                        let authorize = handlers.cfg_authorizer.or(handlers.probe_authorizer);
-                        let _ = tokio::time::timeout(
+                        let authorize = handlers.cfg_authorizer;
+                        if tokio::time::timeout(
                             CFG_INBOUND_TIMEOUT,
                             handle_inbound_cfg(conn, peer_id, authorize, on_cfg),
                         )
-                        .await;
+                        .await
+                        .is_err()
+                        {
+                            tracing::warn!(peer = %peer_id, "config frame timed out");
+                        }
                     }
                 } else if alpn == PATH_PROBE_ALPN {
                     if let Some(authorize) = handlers.probe_authorizer {
@@ -1516,8 +1527,8 @@ async fn handle_inbound_cfg(
     let payload = match read_raw_frame(&mut recv, MAX_CFG_FRAME_BYTES).await {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return,
-        Err(err) => {
-            tracing::warn!(peer = %peer_id, error = %err, "rejected oversized or malformed orava-cfg/1 frame");
+        Err(_) => {
+            tracing::warn!(peer = %peer_id, "rejected oversized or malformed orava-cfg/1 frame");
             return;
         }
     };
@@ -1525,7 +1536,8 @@ async fn handle_inbound_cfg(
         conn.close(0_u32.into(), b"untrusted");
         return;
     }
-    on_config_envelope(peer_id, payload).await;
+    // ACK 仅表示授权帧已交给宿主。网络超时或连接撤销不能取消已开始的钥匙串事务。
+    tokio::spawn(on_config_envelope(peer_id, payload));
     if send.write_all(&[0x01]).await.is_ok() {
         finish_and_flush(&mut send).await;
     }

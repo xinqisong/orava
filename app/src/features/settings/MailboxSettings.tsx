@@ -15,6 +15,7 @@ import { onMailboxStatusChanged } from '@/lib/events'
 import {
   commands,
   type MailboxProviderSetting,
+  type MailboxSaveInput_Deserialize,
   type MailboxStatusDto_Serialize,
   type MailboxTestResultDto_Serialize,
 } from '@/lib/ipc'
@@ -23,7 +24,11 @@ import { useSettingsStore } from '@/stores/settings'
 
 interface MailboxSettingsProps {
   onFeedback: (feedback: { kind: 'ok' | 'err'; text: string } | null) => void
+  status: MailboxStatusDto_Serialize | null
+  setStatus: (status: MailboxStatusDto_Serialize | null) => void
 }
+
+type ConfigAction = 'save' | 'disable' | 'clear' | 'toggle'
 
 const PROVIDERS: readonly { value: MailboxProviderSetting; labelKey: string }[] = [
   { value: 'r2', labelKey: 'settings.mailbox.providerR2' },
@@ -54,7 +59,6 @@ const KNOWN_ERROR_CODES = new Set([
   'mailbox_network_error',
   'mailbox_storage_error',
   'mailbox_protocol_error',
-  'mailbox_disabled',
 ])
 
 function extractErrorCode(err: unknown): string {
@@ -64,9 +68,9 @@ function extractErrorCode(err: unknown): string {
     'message' in err &&
     typeof err.message === 'string'
   ) {
-    return err.message
+    return KNOWN_ERROR_CODES.has(err.message) ? err.message : 'unknown'
   }
-  return err instanceof Error ? err.message : String(err)
+  return typeof err === 'string' && KNOWN_ERROR_CODES.has(err) ? err : 'unknown'
 }
 
 function errorKeyForCode(code: string | null | undefined): string {
@@ -76,24 +80,46 @@ function errorKeyForCode(code: string | null | undefined): string {
   return 'settings.mailbox.errors.unknown'
 }
 
-export function MailboxSettings({ onFeedback }: MailboxSettingsProps) {
+function MailboxErrorBanner({ code, danger = false }: { code: string; danger?: boolean }) {
+  const { t } = useTranslation()
+  return (
+    <div
+      role="alert"
+      data-mailbox-error=""
+      className={cn(
+        'settings-mailbox-banner',
+        danger ? 'settings-mailbox-banner-danger' : 'settings-mailbox-banner-warn',
+      )}
+    >
+      <HugeiconsIcon
+        icon={AlertCircleIcon}
+        strokeWidth={1.9}
+        className="settings-mailbox-banner-icon"
+        aria-hidden="true"
+      />
+      <div className="settings-mailbox-banner-body">
+        <p className="settings-note settings-error">{t(errorKeyForCode(code))}</p>
+      </div>
+    </div>
+  )
+}
+
+export function MailboxSettings({ onFeedback, status, setStatus }: MailboxSettingsProps) {
   const { t, i18n } = useTranslation()
-  const settings = useSettingsStore((s) => s.settings)
   const loaded = useSettingsStore((s) => s.loaded)
 
-  const savedProvider: MailboxProviderSetting = settings.mailboxProvider ?? 'r2'
-  const savedAccountId = settings.mailboxAccountId ?? ''
-  const savedEndpoint = settings.mailboxEndpoint ?? ''
-  const savedRegion = settings.mailboxRegion ?? 'auto'
-  const savedBucket = settings.mailboxBucket ?? ''
-  const savedPrefix = settings.mailboxPrefix ?? 'orava/'
-  const savedPathStyle = settings.mailboxPathStyle ?? true
-  const savedRetentionDays = settings.mailboxRetentionDays ?? 30
-  const savedPollIntervalSecs = settings.mailboxPollIntervalSecs ?? 60
-  const savedSyncConfig = settings.mailboxSyncConfig ?? true
-  const savedEnabled = settings.mailboxEnabled ?? false
-
-  const [status, setStatus] = useState<MailboxStatusDto_Serialize | null>(null)
+  const savedProvider = useSettingsStore((s) => s.settings.mailboxProvider ?? 'r2')
+  const savedAccountId = useSettingsStore((s) => s.settings.mailboxAccountId ?? '')
+  const savedEndpoint = useSettingsStore((s) => s.settings.mailboxEndpoint ?? '')
+  const savedRegion = useSettingsStore((s) => s.settings.mailboxRegion ?? 'auto')
+  const savedBucket = useSettingsStore((s) => s.settings.mailboxBucket ?? '')
+  const savedPrefix = useSettingsStore((s) => s.settings.mailboxPrefix ?? 'orava/')
+  const savedPathStyle = useSettingsStore((s) => s.settings.mailboxPathStyle ?? true)
+  const savedRetentionDays = useSettingsStore((s) => s.settings.mailboxRetentionDays ?? 30)
+  const savedPollIntervalSecs = useSettingsStore((s) => s.settings.mailboxPollIntervalSecs ?? 60)
+  const savedSyncConfig = useSettingsStore((s) => s.settings.mailboxSyncConfig ?? true)
+  const savedEnabled = useSettingsStore((s) => s.settings.mailboxEnabled ?? false)
+  const savedHlc = useSettingsStore((s) => s.settings.mailboxConfigHlc ?? null)
   const [provider, setProvider] = useState<MailboxProviderSetting>(savedProvider)
   const [accountId, setAccountId] = useState(savedAccountId)
   const [endpoint, setEndpoint] = useState(savedEndpoint)
@@ -103,24 +129,29 @@ export function MailboxSettings({ onFeedback }: MailboxSettingsProps) {
   const [pathStyle, setPathStyle] = useState(savedPathStyle)
   const [retentionDays, setRetentionDays] = useState(savedRetentionDays)
   const [pollIntervalSecs, setPollIntervalSecs] = useState(savedPollIntervalSecs)
-  const [syncConfig, setSyncConfig] = useState(savedSyncConfig)
 
   // 凭据输入框始终默认空白；Rust 绝不回传钥匙串明文。
   const [accessKeyId, setAccessKeyId] = useState('')
   const [secretAccessKey, setSecretAccessKey] = useState('')
   const [showAk, setShowAk] = useState(false)
   const [showSk, setShowSk] = useState(false)
+  const resetCredentials = () => {
+    setAccessKeyId('')
+    setSecretAccessKey('')
+    setShowAk(false)
+    setShowSk(false)
+  }
 
-  const [operation, setOperation] = useState<'test' | 'save' | 'disable' | 'clear' | 'sync' | null>(
-    null,
-  )
+  const [operation, setOperation] = useState<'test' | ConfigAction | 'sync' | null>(null)
   const [testResult, setTestResult] = useState<MailboxTestResultDto_Serialize | null>(null)
   const [actionErrorCode, setActionErrorCode] = useState<string | null>(null)
+  const [statusError, setStatusError] = useState(false)
+  const [listenError, setListenError] = useState(false)
   const [syncMessage, setSyncMessage] = useState<string | null>(null)
   const [confirmClear, setConfirmClear] = useState(false)
   const [nowMs, setNowMs] = useState(() => Date.now())
 
-  // 当远端 orava-cfg/1 同步来新配置或 settings 刷新时同步草稿字段
+  // 凭据轮换时可能只改了版本。单独切换本机收发开关则保留草稿。
   const settingsFingerprint = JSON.stringify([
     savedProvider,
     savedAccountId,
@@ -131,7 +162,7 @@ export function MailboxSettings({ onFeedback }: MailboxSettingsProps) {
     savedPathStyle,
     savedRetentionDays,
     savedPollIntervalSecs,
-    savedSyncConfig,
+    savedHlc,
     savedEnabled,
   ])
   const [prevFingerprint, setPrevFingerprint] = useState(settingsFingerprint)
@@ -146,7 +177,9 @@ export function MailboxSettings({ onFeedback }: MailboxSettingsProps) {
     setPathStyle(savedPathStyle)
     setRetentionDays(savedRetentionDays)
     setPollIntervalSecs(savedPollIntervalSecs)
-    setSyncConfig(savedSyncConfig)
+    resetCredentials()
+    setConfirmClear(false)
+    setSyncMessage(null)
     setTestResult(null)
     setActionErrorCode(null)
   }
@@ -158,12 +191,16 @@ export function MailboxSettings({ onFeedback }: MailboxSettingsProps) {
       const next = await commands.mailboxStatus()
       if (seq === requestSeq.current) {
         setStatus(next)
+        setStatusError(false)
         setNowMs(Date.now())
       }
     } catch {
-      // 保留上次快照，避免短暂 IPC 抖动清空界面
+      if (seq === requestSeq.current) {
+        setStatus(null)
+        setStatusError(true)
+      }
     }
-  }, [])
+  }, [setStatus])
 
   useEffect(() => {
     let active = true
@@ -171,25 +208,38 @@ export function MailboxSettings({ onFeedback }: MailboxSettingsProps) {
     const fetchStatus = () => {
       if (active) void refreshStatus()
     }
-    fetchStatus()
+    const maskSecrets = () => {
+      setShowAk(false)
+      setShowSk(false)
+    }
     window.addEventListener('focus', fetchStatus)
+    window.addEventListener('blur', maskSecrets)
     void onMailboxStatusChanged(() => {
       fetchStatus()
-    }).then((fn) => {
-      if (active) {
-        unlisten = fn
-        fetchStatus()
-      } else {
-        fn()
-      }
     })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn
+          setListenError(false)
+          fetchStatus()
+        } else {
+          fn()
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setListenError(true)
+          fetchStatus()
+        }
+      })
     return () => {
       active = false
       requestSeq.current += 1
       window.removeEventListener('focus', fetchStatus)
+      window.removeEventListener('blur', maskSecrets)
       unlisten?.()
     }
-  }, [refreshStatus])
+  }, [refreshStatus, savedHlc])
 
   const hasActiveBackoff =
     status?.enabled === true &&
@@ -208,9 +258,16 @@ export function MailboxSettings({ onFeedback }: MailboxSettingsProps) {
 
   const busy = operation !== null
   const hasSavedCreds = status?.configured === true
-  const credPlaceholder = hasSavedCreds
-    ? t('settings.mailbox.credentialsPlaceholderSaved')
-    : t('settings.mailbox.credentialsPlaceholderNew')
+  const sameTarget =
+    savedHlc !== null &&
+    savedProvider === provider &&
+    savedBucket === bucket.trim() &&
+    savedPathStyle === (provider === 'r2' || pathStyle) &&
+    (provider === 'r2' ? savedAccountId === accountId.trim() : savedEndpoint === endpoint.trim())
+  const credPlaceholder =
+    hasSavedCreds && sameTarget
+      ? t('settings.mailbox.credentialsPlaceholderSaved')
+      : t('settings.mailbox.credentialsPlaceholderNew')
 
   const formatTime = (value: number) =>
     new Intl.DateTimeFormat(i18n.language, {
@@ -224,26 +281,27 @@ export function MailboxSettings({ onFeedback }: MailboxSettingsProps) {
       ? Math.max(0, Math.ceil((status.nextRetryMs - nowMs) / 1000))
       : null
 
-  const statusBadgeLabel =
-    currentState === 'disabled'
-      ? t('settings.mailbox.statusDisabled')
-      : currentState === 'syncing'
-        ? t('settings.mailbox.statusSyncing')
-        : currentState === 'circuit_broken'
-          ? t('settings.mailbox.statusCircuitBroken')
-          : currentState === 'backoff'
-            ? retrySeconds != null && retrySeconds > 0
-              ? t('settings.mailbox.statusBackoffCountdown', { seconds: retrySeconds })
-              : t('settings.mailbox.statusBackoff')
-            : t('settings.mailbox.statusIdle')
-
-  const activeErrorCode = actionErrorCode ?? status?.lastErrorCode ?? null
+  const statusBadgeLabel = statusError
+    ? t('settings.mailbox.statusUnknown')
+    : !status
+      ? t('app.loading')
+      : currentState === 'disabled'
+        ? t('settings.mailbox.statusDisabled')
+        : currentState === 'syncing'
+          ? t('settings.mailbox.statusSyncing')
+          : currentState === 'circuit_broken'
+            ? t('settings.mailbox.statusCircuitBroken')
+            : currentState === 'backoff'
+              ? retrySeconds != null && retrySeconds > 0
+                ? t('settings.mailbox.statusBackoffCountdown', { seconds: retrySeconds })
+                : t('settings.mailbox.statusBackoff')
+              : t('settings.mailbox.statusIdle')
 
   const buildConfigInput = () => ({
     provider,
     accountId: provider === 'r2' ? accountId.trim() || null : null,
     endpoint: provider === 'custom_s3' ? endpoint.trim() || null : null,
-    region: provider === 'r2' ? 'auto' : region.trim() || 'us-east-1',
+    region: provider === 'r2' ? 'auto' : region.trim(),
     bucket: bucket.trim(),
     prefix: prefix.trim(),
     pathStyle: provider === 'r2' ? true : pathStyle,
@@ -252,132 +310,79 @@ export function MailboxSettings({ onFeedback }: MailboxSettingsProps) {
     secretAccessKey: secretAccessKey.trim() || null,
   })
 
+  const sameVersion = () =>
+    (useSettingsStore.getState().settings.mailboxConfigHlc ?? null) === savedHlc
+
   const handleTestConnection = () => {
     if (!loaded || busy) return
     setOperation('test')
     setTestResult(null)
     setActionErrorCode(null)
     setSyncMessage(null)
+    onFeedback(null)
     void commands
       .mailboxTestConnection(buildConfigInput())
       .then((res) => {
+        if (!sameVersion()) return
         setTestResult(res)
-        if (!res.ok && res.errorCode) {
-          setActionErrorCode(res.errorCode)
+        if (!res.ok) setActionErrorCode(res.errorCode ?? 'unknown')
+        else void refreshStatus()
+      })
+      .catch((err: unknown) => {
+        if (sameVersion()) setActionErrorCode(extractErrorCode(err))
+      })
+      .finally(() => {
+        setOperation(null)
+      })
+  }
+
+  const saveConfig = (action: ConfigAction, syncConfig = savedSyncConfig) => {
+    if (!loaded || busy) return
+    setOperation(action)
+    setTestResult(null)
+    setActionErrorCode(null)
+    setSyncMessage(null)
+    onFeedback(null)
+
+    // 关闭、清除和单机开关只能作用于已保存的版本，不能发送未经探针验证的草稿。
+    const input: MailboxSaveInput_Deserialize = {
+      enabled: action === 'toggle' ? savedEnabled : action === 'save',
+      provider: savedProvider,
+      accountId: savedAccountId || null,
+      endpoint: savedEndpoint || null,
+      region: savedRegion,
+      bucket: savedBucket || null,
+      prefix: savedPrefix,
+      pathStyle: savedPathStyle,
+      retentionDays: savedRetentionDays,
+      pollIntervalSecs: savedPollIntervalSecs,
+      syncConfig: action === 'clear' ? false : syncConfig,
+      accessKeyId: null,
+      secretAccessKey: null,
+      clearCredentials: action === 'clear',
+      syncConfigOnly: action === 'toggle',
+      expectedConfigHlc: savedHlc,
+      ...(action === 'save' && { ...buildConfigInput(), pollIntervalSecs }),
+    }
+    void commands
+      .mailboxSaveConfig(input)
+      .then(async (nextStatus) => {
+        requestSeq.current += 1
+        setStatus(nextStatus)
+        setStatusError(false)
+        if (action !== 'toggle') {
+          resetCredentials()
+          setConfirmClear(false)
         }
-      })
-      .catch((err: unknown) => {
-        setActionErrorCode(extractErrorCode(err))
-      })
-      .finally(() => {
-        setOperation(null)
-      })
-  }
-
-  const handleSaveAndEnable = () => {
-    if (!loaded || busy) return
-    setOperation('save')
-    setTestResult(null)
-    setActionErrorCode(null)
-    setSyncMessage(null)
-    onFeedback(null)
-    void commands
-      .mailboxSaveConfig({
-        ...buildConfigInput(),
-        enabled: true,
-        bucket: bucket.trim() || null,
-        pollIntervalSecs,
-        syncConfig,
-        clearCredentials: false,
-      })
-      .then((nextStatus) => {
-        setStatus(nextStatus)
-        setAccessKeyId('')
-        setSecretAccessKey('')
-        setShowAk(false)
-        setShowSk(false)
-        setConfirmClear(false)
-        onFeedback({ kind: 'ok', text: t('settings.mailbox.savedEnabled') })
-        return useSettingsStore.getState().load()
-      })
-      .catch((err: unknown) => {
-        const code = extractErrorCode(err)
-        setActionErrorCode(code)
-        onFeedback({ kind: 'err', text: t(errorKeyForCode(code)) })
-      })
-      .finally(() => {
-        setOperation(null)
-      })
-  }
-
-  const handleDisable = () => {
-    if (!loaded || busy) return
-    setOperation('disable')
-    setActionErrorCode(null)
-    setSyncMessage(null)
-    onFeedback(null)
-    void commands
-      .mailboxSaveConfig({
-        ...buildConfigInput(),
-        enabled: false,
-        bucket: bucket.trim() || null,
-        pollIntervalSecs,
-        syncConfig,
-        accessKeyId: null,
-        secretAccessKey: null,
-        clearCredentials: false,
-      })
-      .then((nextStatus) => {
-        setStatus(nextStatus)
-        onFeedback({ kind: 'ok', text: t('settings.mailbox.disabledSuccess') })
-        return useSettingsStore.getState().load()
-      })
-      .catch((err: unknown) => {
-        const code = extractErrorCode(err)
-        setActionErrorCode(code)
-        onFeedback({ kind: 'err', text: t(errorKeyForCode(code)) })
-      })
-      .finally(() => {
-        setOperation(null)
-      })
-  }
-
-  const handleClearCredentials = () => {
-    if (!loaded || busy) return
-    setOperation('clear')
-    setActionErrorCode(null)
-    setTestResult(null)
-    setSyncMessage(null)
-    onFeedback(null)
-    void commands
-      .mailboxSaveConfig({
-        enabled: false,
-        provider,
-        accountId: null,
-        endpoint: null,
-        region: 'auto',
-        bucket: null,
-        prefix: 'orava/',
-        pathStyle: true,
-        retentionDays,
-        pollIntervalSecs,
-        syncConfig,
-        accessKeyId: null,
-        secretAccessKey: null,
-        clearCredentials: true,
-      })
-      .then((nextStatus) => {
-        setStatus(nextStatus)
-        setAccountId('')
-        setEndpoint('')
-        setBucket('')
-        setAccessKeyId('')
-        setSecretAccessKey('')
-        setShowAk(false)
-        setShowSk(false)
-        setConfirmClear(false)
-        onFeedback({ kind: 'ok', text: t('settings.mailbox.clearedSuccess') })
-        return useSettingsStore.getState().load()
+        await useSettingsStore.getState().load()
+        const message = {
+          save: 'settings.mailbox.savedEnabled',
+          disable: 'settings.mailbox.disabledSuccess',
+          clear: 'settings.mailbox.clearedSuccess',
+          toggle: 'toast.saved',
+        }[action]
+        onFeedback({ kind: 'ok', text: t(message) })
+        void refreshStatus()
       })
       .catch((err: unknown) => {
         const code = extractErrorCode(err)
@@ -398,6 +403,7 @@ export function MailboxSettings({ onFeedback }: MailboxSettingsProps) {
     void commands
       .mailboxSyncNow()
       .then((summary) => {
+        if (!sameVersion()) return
         setSyncMessage(
           summary.pushedOps > 0 || summary.pulledOps > 0
             ? t('settings.mailbox.syncNowDone', {
@@ -409,6 +415,7 @@ export function MailboxSettings({ onFeedback }: MailboxSettingsProps) {
         return refreshStatus()
       })
       .catch((err: unknown) => {
+        if (!sameVersion()) return
         const code = extractErrorCode(err)
         setActionErrorCode(code)
         onFeedback({ kind: 'err', text: t(errorKeyForCode(code)) })
@@ -440,7 +447,9 @@ export function MailboxSettings({ onFeedback }: MailboxSettingsProps) {
                   data-mailbox-state-badge=""
                   className={cn(
                     'settings-badge',
-                    (currentState === 'idle' || currentState === 'syncing') && 'settings-active',
+                    status &&
+                      (currentState === 'idle' || currentState === 'syncing') &&
+                      'settings-active',
                     currentState === 'backoff' && 'settings-warning',
                     currentState === 'circuit_broken' && 'settings-error',
                   )}
@@ -466,7 +475,13 @@ export function MailboxSettings({ onFeedback }: MailboxSettingsProps) {
               size="sm"
               variant="secondary"
               data-mailbox-sync-now=""
-              disabled={!loaded || busy || !status?.enabled || status.circuitBroken}
+              disabled={
+                !loaded ||
+                busy ||
+                !status?.enabled ||
+                status.circuitBroken ||
+                status.state === 'syncing'
+              }
               onClick={handleSyncNow}
             >
               {operation === 'sync'
@@ -475,35 +490,19 @@ export function MailboxSettings({ onFeedback }: MailboxSettingsProps) {
             </GlassButton>
           </div>
 
+          {listenError || statusError ? (
+            <p role="alert" className="settings-note settings-error">
+              {t('settings.mailbox.statusUnavailable')}
+            </p>
+          ) : null}
           {syncMessage ? (
             <p role="status" className="settings-note settings-sync-success">
               {syncMessage}
             </p>
           ) : null}
 
-          {activeErrorCode ? (
-            <div
-              role="alert"
-              data-mailbox-error=""
-              className={cn(
-                'settings-mailbox-banner',
-                status?.circuitBroken
-                  ? 'settings-mailbox-banner-danger'
-                  : 'settings-mailbox-banner-warn',
-              )}
-            >
-              <HugeiconsIcon
-                icon={AlertCircleIcon}
-                strokeWidth={1.9}
-                className="settings-mailbox-banner-icon"
-                aria-hidden="true"
-              />
-              <div className="settings-mailbox-banner-body">
-                <p className="settings-note settings-error">
-                  {t(errorKeyForCode(activeErrorCode))}
-                </p>
-              </div>
-            </div>
+          {status?.lastErrorCode ? (
+            <MailboxErrorBanner code={status.lastErrorCode} danger={status.circuitBroken} />
           ) : null}
         </div>
 
@@ -523,8 +522,9 @@ export function MailboxSettings({ onFeedback }: MailboxSettingsProps) {
                 value={provider}
                 disabled={!loaded || busy}
                 onChange={(val) => {
-                  if (val === 'r2' || val === 'custom_s3') {
+                  if (provider !== val && (val === 'r2' || val === 'custom_s3')) {
                     setProvider(val)
+                    resetCredentials()
                     setTestResult(null)
                     setActionErrorCode(null)
                     if (val === 'r2' && !region.trim()) {
@@ -572,6 +572,7 @@ export function MailboxSettings({ onFeedback }: MailboxSettingsProps) {
                     disabled={!loaded || busy}
                     onChange={(e) => {
                       setAccountId(e.target.value)
+                      resetCredentials()
                       setActionErrorCode(null)
                       setTestResult(null)
                     }}
@@ -595,6 +596,7 @@ export function MailboxSettings({ onFeedback }: MailboxSettingsProps) {
                       disabled={!loaded || busy}
                       onChange={(e) => {
                         setEndpoint(e.target.value)
+                        resetCredentials()
                         setActionErrorCode(null)
                         setTestResult(null)
                       }}
@@ -638,6 +640,7 @@ export function MailboxSettings({ onFeedback }: MailboxSettingsProps) {
                   disabled={!loaded || busy}
                   onChange={(e) => {
                     setBucket(e.target.value)
+                    resetCredentials()
                     setActionErrorCode(null)
                     setTestResult(null)
                   }}
@@ -711,7 +714,7 @@ export function MailboxSettings({ onFeedback }: MailboxSettingsProps) {
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' && !isImeComposing(e.nativeEvent)) {
                         e.preventDefault()
-                        handleSaveAndEnable()
+                        saveConfig('save')
                       }
                     }}
                   />
@@ -757,6 +760,16 @@ export function MailboxSettings({ onFeedback }: MailboxSettingsProps) {
               </label>
             </div>
 
+            {hasSavedCreds ? (
+              <p className="settings-note" data-mailbox-credential-hint="">
+                {t(
+                  sameTarget
+                    ? 'settings.mailbox.credentialsKeep'
+                    : 'settings.mailbox.credentialsReplace',
+                )}
+              </p>
+            ) : null}
+
             {provider === 'custom_s3' ? (
               <div className="settings-sync-subrow" data-mailbox-path-style="">
                 <div className="settings-label">
@@ -769,6 +782,8 @@ export function MailboxSettings({ onFeedback }: MailboxSettingsProps) {
                   disabled={!loaded || busy}
                   onChange={(next) => {
                     setPathStyle(next)
+                    resetCredentials()
+                    setActionErrorCode(null)
                     setTestResult(null)
                   }}
                 />
@@ -832,15 +847,18 @@ export function MailboxSettings({ onFeedback }: MailboxSettingsProps) {
           </div>
           <GlassSwitch
             label={t('settings.mailbox.syncConfig')}
-            checked={syncConfig}
+            checked={savedSyncConfig}
             disabled={!loaded || busy}
-            onChange={setSyncConfig}
+            onChange={(checked) => {
+              saveConfig('toggle', checked)
+            }}
           />
         </div>
 
         {/* 操作按钮区 */}
         <div className="settings-row">
           <div className="settings-sync-stack">
+            {actionErrorCode ? <MailboxErrorBanner code={actionErrorCode} /> : null}
             {testResult?.ok ? (
               <p
                 role="status"
@@ -868,7 +886,9 @@ export function MailboxSettings({ onFeedback }: MailboxSettingsProps) {
                   size="sm"
                   data-mailbox-save=""
                   disabled={!loaded || busy}
-                  onClick={handleSaveAndEnable}
+                  onClick={() => {
+                    saveConfig('save')
+                  }}
                 >
                   {operation === 'save'
                     ? t('settings.mailbox.saving')
@@ -880,7 +900,9 @@ export function MailboxSettings({ onFeedback }: MailboxSettingsProps) {
                     variant="secondary"
                     data-mailbox-disable=""
                     disabled={!loaded || busy}
-                    onClick={handleDisable}
+                    onClick={() => {
+                      saveConfig('disable')
+                    }}
                   >
                     {t('settings.mailbox.disable')}
                   </GlassButton>
@@ -925,7 +947,9 @@ export function MailboxSettings({ onFeedback }: MailboxSettingsProps) {
                     variant="destructive"
                     data-mailbox-clear-confirm-btn=""
                     disabled={busy}
-                    onClick={handleClearCredentials}
+                    onClick={() => {
+                      saveConfig('clear')
+                    }}
                   >
                     {t('settings.mailbox.clearConfirmAction')}
                   </GlassButton>

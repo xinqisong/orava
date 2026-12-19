@@ -321,7 +321,11 @@ pub async fn sync_create_invite(state: State<'_, AppState>) -> Result<PairingInv
         .map_err(paused_ipc_error)?;
 
     let local_info = engine.local_device_info();
+    let _guard = state.mailbox.lock_config().await;
     let group_key = state.sync.current_group_key();
+    let expected = group_key.clone();
+    let mailbox = state.mailbox.clone();
+    let sync = state.sync.clone();
     let now_ms = current_unix_ms();
     let callback_permit = permit.clone();
     let invite = permit
@@ -333,7 +337,14 @@ pub async fn sync_create_invite(state: State<'_, AppState>) -> Result<PairingInv
                 Arc::new(move |joiner| {
                     let eng = engine.clone();
                     let permit = callback_permit.clone();
+                    let expected = expected.clone();
+                    let mailbox = mailbox.clone();
+                    let sync = sync.clone();
                     Box::pin(async move {
+                        let _guard = mailbox.lock_config().await;
+                        if expected != sync.current_group_key() {
+                            return Err(SyncError::Paused);
+                        }
                         permit
                             .run(eng.record_device_added(joiner, current_unix_ms()))
                             .await??;
@@ -376,9 +387,10 @@ pub async fn sync_pair_with_token(
 
     let transport = state.sync.current_transport().ok_or_else(starting_error)?;
     let local_info = state.sync.engine.local_device_info();
-    let inviter = permit
+    let expected = state.sync.current_group_key();
+    let paired = permit
         .run(async {
-            let paired = transport
+            transport
                 .pair_with_invite(&invite, local_info)
                 .await
                 .map_err(|err| {
@@ -392,26 +404,37 @@ pub async fn sync_pair_with_token(
                         _ => "pairFailed",
                     };
                     IpcError::Platform(code.into())
-                })?;
-
-            // 保存邀请方下发的组密钥，但不让旧启用周期在关闭后写入。
-            permit
-                .if_current(|| state.sync.replace_group_key(paired.group_key))
-                .ok_or_else(|| paused_ipc_error(SyncError::Paused))?;
-
-            let inviter = paired.inviter;
-            state
-                .sync
-                .engine
-                .record_device_added(inviter.clone(), current_unix_ms())
-                .await
-                .map_err(sync_storage_error)?;
-            state.sync.engine.notify_peer_discovered();
-            Ok::<_, IpcError>(inviter)
+                })
         })
         .await
         .map_err(paused_ipc_error)??;
+    let _guard = state.mailbox.lock_config().await;
+    if expected != state.sync.current_group_key() {
+        return Err(IpcError::Platform("pairInvalidated".into()));
+    }
+    let sync = state.sync.clone();
+    let check = permit.clone();
+    tokio::task::spawn_blocking(move || {
+        check
+            .if_current(|| sync.replace_group_key(paired.group_key))
+            .ok_or_else(|| paused_ipc_error(SyncError::Paused))?
+    })
+    .await
+    .map_err(|_| IpcError::Storage("mailbox_storage_error".into()))??;
+    // 一旦组密钥切换，后续配对被暂停或写入失败也不能继续使用旧引擎。
     state.mailbox.rebuild_engine().await;
+    let inviter = paired.inviter;
+    permit
+        .run(
+            state
+                .sync
+                .engine
+                .record_device_added(inviter.clone(), current_unix_ms()),
+        )
+        .await
+        .map_err(paused_ipc_error)?
+        .map_err(sync_storage_error)?;
+    state.sync.engine.notify_peer_discovered();
     let _ = app.emit("sync_changed", ());
 
     Ok(SyncDeviceDto {
@@ -444,6 +467,7 @@ pub async fn sync_set_device_mode(
 ) -> Result<(), IpcError> {
     let peer = DeviceId::from_hex(&device_id)
         .ok_or_else(|| IpcError::InvalidArgument("invalid deviceId".to_owned()))?;
+    let _guard = state.mailbox.lock_config().await;
     let mut updates = state.sync.address_updates.lock().await;
     let mut device = paired_device(&state.sync.engine, peer).await?;
     device.sync_mode = mode.into();
@@ -476,21 +500,31 @@ pub async fn sync_remove_device(
 ) -> Result<(), IpcError> {
     let peer = DeviceId::from_hex(&device_id)
         .ok_or_else(|| IpcError::InvalidArgument("invalid deviceId".to_owned()))?;
+    let _guard = state.mailbox.lock_config().await;
     let mut updates = state.sync.address_updates.lock().await;
     let mut device = paired_device(&state.sync.engine, peer).await?;
-    state
+    // 轮换失败时不宣称已移除。退役旧引擎后才发布成员变更。
+    let sync = state.sync.clone();
+    tokio::task::spawn_blocking(move || sync.replace_group_key(GroupKey::generate()))
+        .await
+        .map_err(|_| IpcError::Storage("mailbox_storage_error".into()))??;
+    state.mailbox.retire_engine();
+    if let Err(err) = state
         .sync
         .engine
         .record_device_removed(peer, current_unix_ms())
         .await
-        .map_err(sync_storage_error)?;
+    {
+        drop(updates);
+        state.mailbox.rebuild_engine().await;
+        return Err(sync_storage_error(err));
+    }
     device.trusted = false;
     if let Some(pending) = updates.get_mut(&peer) {
         *pending = Default::default();
     }
     state.sync.refresh_peer_addrs(&device);
     drop(updates);
-    state.sync.replace_group_key(GroupKey::generate());
     state.mailbox.rebuild_engine().await;
     let _ = app.emit("sync_changed", ());
     Ok(())

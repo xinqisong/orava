@@ -25,13 +25,13 @@ pub fn load_or_create_identity(is_dev: bool) -> DeviceIdentity {
         Ok(Some(secret)) => DeviceIdentity::from_secret_bytes(secret),
         Ok(None) => {
             let generated = DeviceIdentity::generate();
-            if let Err(err) = write_key_32(service, ACCOUNT_IDENTITY, &generated.secret_bytes()) {
-                tracing::warn!(error = %err, "failed to store device identity in OS keyring");
+            if write_key_32(service, ACCOUNT_IDENTITY, &generated.secret_bytes()).is_err() {
+                tracing::warn!("failed to store device identity in OS keyring");
             }
             generated
         }
-        Err(err) => {
-            tracing::warn!(error = %err, "OS keyring unavailable for device identity; using ephemeral key");
+        Err(_) => {
+            tracing::warn!("OS keyring unavailable for device identity; using ephemeral key");
             DeviceIdentity::generate()
         }
     }
@@ -44,24 +44,24 @@ pub fn load_or_create_group_key(is_dev: bool) -> GroupKey {
         Ok(Some(bytes)) => GroupKey::from_bytes(bytes),
         Ok(None) => {
             let generated = GroupKey::generate();
-            if let Err(err) = write_key_32(service, ACCOUNT_GROUP_KEY, generated.as_bytes()) {
-                tracing::warn!(error = %err, "failed to store group key in OS keyring");
+            if write_key_32(service, ACCOUNT_GROUP_KEY, generated.as_bytes()).is_err() {
+                tracing::warn!("failed to store group key in OS keyring");
             }
             generated
         }
-        Err(err) => {
-            tracing::warn!(error = %err, "OS keyring unavailable for group key; using ephemeral key");
+        Err(_) => {
+            tracing::warn!("OS keyring unavailable for group key; using ephemeral key");
             GroupKey::generate()
         }
     }
 }
 
 /// 更新系统钥匙串中的设备组密钥（配对加入或移除设备轮换密钥时调用）。
-pub fn store_group_key(is_dev: bool, key: &GroupKey) {
+pub fn store_group_key(is_dev: bool, key: &GroupKey) -> Result<(), ()> {
     let service = service_name(is_dev);
-    if let Err(err) = write_key_32(service, ACCOUNT_GROUP_KEY, key.as_bytes()) {
-        tracing::warn!(error = %err, "failed to update group key in OS keyring");
-    }
+    write_key_32(service, ACCOUNT_GROUP_KEY, key.as_bytes()).map_err(|_| {
+        tracing::warn!("failed to update group key in OS keyring");
+    })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -143,7 +143,7 @@ pub fn clear_mailbox_credentials(is_dev: bool) -> Result<(), String> {
 fn read_key_32(service: &str, account: &str) -> Result<Option<[u8; 32]>, String> {
     let entry = keyring::Entry::new(service, account).map_err(|e| e.to_string())?;
     match entry.get_password() {
-        Ok(hex) => decode_hex_32(&hex)
+        Ok(hex) => decode_hex_32(&Zeroizing::new(hex))
             .map(Some)
             .ok_or_else(|| "corrupted 32-byte key in keyring".to_owned()),
         Err(keyring::Error::NoEntry) => Ok(None),
@@ -154,7 +154,7 @@ fn read_key_32(service: &str, account: &str) -> Result<Option<[u8; 32]>, String>
 fn write_key_32(service: &str, account: &str, bytes: &[u8; 32]) -> Result<(), String> {
     let entry = keyring::Entry::new(service, account).map_err(|e| e.to_string())?;
     entry
-        .set_password(&encode_hex(bytes))
+        .set_password(&Zeroizing::new(encode_hex(bytes)))
         .map_err(|e| e.to_string())
 }
 

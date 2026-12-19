@@ -61,12 +61,12 @@ impl MailboxCrypto {
         let prk = salt.extract(group_key.as_bytes());
 
         let group_id_bytes = expand_32(&prk, INFO_GROUP_ID)?;
-        let ops_key = Zeroizing::new(expand_32(&prk, INFO_OPS_KEY)?);
-        let blobs_key = Zeroizing::new(expand_32(&prk, INFO_BLOBS_KEY)?);
-        let cfg_key = Zeroizing::new(expand_32(&prk, INFO_CFG_KEY)?);
+        let ops_key = expand_32(&prk, INFO_OPS_KEY)?;
+        let blobs_key = expand_32(&prk, INFO_BLOBS_KEY)?;
+        let cfg_key = expand_32(&prk, INFO_CFG_KEY)?;
 
         Ok(Self {
-            group_id: encode_hex(&group_id_bytes),
+            group_id: encode_hex(&*group_id_bytes),
             ops_key,
             blobs_key,
             cfg_key,
@@ -151,19 +151,25 @@ impl MailboxCrypto {
     ) -> Result<MailboxConfigEnvelope, MailboxError> {
         payload.config.validate()?;
         payload.credentials.validate()?;
+        if payload.config_hlc > Hlc::MAX {
+            return Err(MailboxError::InvalidConfig(
+                "invalid configuration HLC".into(),
+            ));
+        }
         let wire = WireConfigPayload {
             enabled: payload.enabled,
             config: payload.config.clone(),
-            access_key_id: payload.credentials.access_key_id().to_owned(),
-            secret_access_key: payload.credentials.secret_access_key().to_owned(),
+            access_key_id: payload.credentials.access_key_id(),
+            secret_access_key: payload.credentials.secret_access_key(),
             config_hlc: payload.config_hlc,
             sender: payload.sender,
         };
-        let encoded = Zeroizing::new(
-            postcard::to_allocvec(&wire).map_err(|e| MailboxError::Codec(e.to_string()))?,
-        );
+        // 字段在序列化前均已限长。固定缓冲区避免 Vec 扩容留下未擦除的凭据副本。
+        let mut scratch = Zeroizing::new([0u8; 4096]);
+        let encoded = postcard::to_slice(&wire, &mut *scratch)
+            .map_err(|_| MailboxError::Codec("config encoding failed".into()))?;
         let aad = self.cfg_aad(payload.config_hlc);
-        let ciphertext = self.seal_with_key(&self.cfg_key, &encoded, aad.as_bytes())?;
+        let ciphertext = self.seal_with_key(&self.cfg_key, encoded, aad.as_bytes())?;
         Ok(MailboxConfigEnvelope {
             version: CONFIG_ENVELOPE_VERSION,
             config_hlc: payload.config_hlc,
@@ -177,7 +183,7 @@ impl MailboxCrypto {
         &self,
         envelope: &MailboxConfigEnvelope,
     ) -> Result<MailboxConfigPayload, MailboxError> {
-        if envelope.version != CONFIG_ENVELOPE_VERSION {
+        if envelope.version != CONFIG_ENVELOPE_VERSION || envelope.config_hlc > Hlc::MAX {
             return Err(MailboxError::CryptoMismatch);
         }
         let aad = self.cfg_aad(envelope.config_hlc);
@@ -186,20 +192,20 @@ impl MailboxCrypto {
             &envelope.ciphertext,
             aad.as_bytes(),
         )?);
-        let mut wire: WireConfigPayload =
-            postcard::from_bytes(&plaintext).map_err(|_| MailboxError::CryptoMismatch)?;
-        if wire.config_hlc != envelope.config_hlc || wire.sender != envelope.sender {
+        let (wire, rest) = postcard::take_from_bytes::<WireConfigPayload>(&plaintext)
+            .map_err(|_| MailboxError::CryptoMismatch)?;
+        if !rest.is_empty()
+            || wire.config_hlc != envelope.config_hlc
+            || wire.sender != envelope.sender
+        {
             return Err(MailboxError::CryptoMismatch);
         }
-        let credentials = MailboxCredentials::new(
-            std::mem::take(&mut wire.access_key_id),
-            std::mem::take(&mut wire.secret_access_key),
-        );
+        let credentials = MailboxCredentials::new(wire.access_key_id, wire.secret_access_key);
         wire.config.validate()?;
         credentials.validate()?;
         Ok(MailboxConfigPayload {
             enabled: wire.enabled,
-            config: wire.config.clone(),
+            config: wire.config,
             credentials,
             config_hlc: wire.config_hlc,
             sender: wire.sender,
@@ -222,16 +228,18 @@ impl MailboxCrypto {
             .map_err(|_| MailboxError::CryptoMismatch)?;
         let nonce = Nonce::assume_unique_for_key(nonce_bytes);
 
-        let mut in_out = Vec::with_capacity(plaintext.len() + AES_256_GCM.tag_len());
-        in_out.extend_from_slice(plaintext);
-        key.seal_in_place_append_tag(nonce, Aad::from(aad), &mut in_out)
-            .map_err(|_| MailboxError::CryptoMismatch)?;
-
-        let mut frame = Vec::with_capacity(CIPHER_HEADER_V1.len() + NONCE_LEN + in_out.len());
+        let offset = CIPHER_HEADER_V1.len() + NONCE_LEN;
+        let mut frame = Zeroizing::new(Vec::with_capacity(
+            offset + plaintext.len() + AES_256_GCM.tag_len(),
+        ));
         frame.extend_from_slice(&CIPHER_HEADER_V1);
         frame.extend_from_slice(&nonce_bytes);
-        frame.extend_from_slice(&in_out);
-        Ok(frame)
+        frame.extend_from_slice(plaintext);
+        let tag = key
+            .seal_in_place_separate_tag(nonce, Aad::from(aad), &mut frame[offset..])
+            .map_err(|_| MailboxError::CryptoMismatch)?;
+        frame.extend_from_slice(tag.as_ref());
+        Ok(std::mem::take(&mut *frame))
     }
 
     fn open_with_key(
@@ -255,13 +263,13 @@ impl MailboxCrypto {
             UnboundKey::new(&AES_256_GCM, raw_key).map_err(|_| MailboxError::CryptoMismatch)?;
         let key = LessSafeKey::new(unbound);
 
-        let mut buf = frame[nonce_end..].to_vec();
+        let mut buf = Zeroizing::new(frame[nonce_end..].to_vec());
         let plain = key
             .open_in_place(nonce, Aad::from(aad), &mut buf)
             .map_err(|_| MailboxError::CryptoMismatch)?;
         let plain_len = plain.len();
         buf.truncate(plain_len);
-        Ok(buf)
+        Ok(std::mem::take(&mut *buf))
     }
 }
 
@@ -290,36 +298,33 @@ impl MailboxConfigEnvelope {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, MailboxError> {
-        postcard::from_bytes(bytes).map_err(|e| MailboxError::Codec(e.to_string()))
+        let (envelope, rest) = postcard::take_from_bytes::<Self>(bytes)
+            .map_err(|_| MailboxError::Codec("invalid configuration envelope".into()))?;
+        if !rest.is_empty() || envelope.config_hlc > Hlc::MAX {
+            return Err(MailboxError::Codec("invalid configuration envelope".into()));
+        }
+        Ok(envelope)
     }
 }
 
 /// 仅用于信封内部序列化后立即加密的临时结构，绝不对外暴露或落盘。
 #[derive(Serialize, Deserialize)]
-struct WireConfigPayload {
+struct WireConfigPayload<'a> {
     enabled: bool,
     config: MailboxConfig,
-    access_key_id: String,
-    secret_access_key: String,
+    access_key_id: &'a str,
+    secret_access_key: &'a str,
     config_hlc: Hlc,
     sender: DeviceId,
 }
 
-impl Drop for WireConfigPayload {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        self.access_key_id.zeroize();
-        self.secret_access_key.zeroize();
-    }
-}
-
-fn expand_32(prk: &hkdf::Prk, info: &[u8]) -> Result<[u8; 32], MailboxError> {
+fn expand_32(prk: &hkdf::Prk, info: &[u8]) -> Result<Zeroizing<[u8; 32]>, MailboxError> {
     let info_slices = [info];
     let okm = prk
         .expand(&info_slices, KeyLen32)
         .map_err(|_| MailboxError::CryptoMismatch)?;
-    let mut out = [0u8; 32];
-    okm.fill(&mut out)
+    let mut out = Zeroizing::new([0u8; 32]);
+    okm.fill(&mut *out)
         .map_err(|_| MailboxError::CryptoMismatch)?;
     Ok(out)
 }

@@ -847,6 +847,7 @@ textarea.settings-field {
   align-items: center;
   gap: var(--space-1);
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .settings-sync-device-title .settings-badge {
@@ -921,6 +922,7 @@ textarea.settings-field {
 
 .settings-mailbox-status-line .settings-badge {
   margin-inline-start: 0;
+  white-space: nowrap;
 }
 
 .settings-mailbox-title {
@@ -975,19 +977,17 @@ textarea.settings-field {
   line-height: var(--leading-sm);
   font-weight: var(--weight-md);
   color: var(--lg-ink);
+  overflow-wrap: anywhere;
 }
 
 .settings-mailbox-form-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(
+    auto-fit,
+    minmax(min(100%, max(var(--settings-sidebar-w), (100% - var(--space-3)) / 2)), 1fr)
+  );
   gap: var(--space-3);
   width: 100%;
-}
-
-@media (width < 560px) {
-  .settings-mailbox-form-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 
 .settings-mailbox-field {
@@ -1055,6 +1055,10 @@ textarea.settings-field {
   background: var(--lg-hover);
 }
 
+.settings-mailbox-secret-toggle:active:not(:disabled) {
+  background: var(--lg-pressed);
+}
+
 .settings-mailbox-confirm {
   display: flex;
   flex-direction: column;
@@ -1102,6 +1106,13 @@ textarea.settings-field {
 }
 
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  .settings-mailbox-banner,
+  .settings-mailbox-confirm,
+  .settings-mailbox-secret-toggle {
+    background: var(--lg-paper);
+    box-shadow: none;
+  }
+
   .settings-material .settings-note:not(.settings-reduced) {
     display: none;
   }
@@ -1112,6 +1123,20 @@ textarea.settings-field {
 }
 
 @media (forced-colors: active) {
+  .settings-mailbox-secret-toggle {
+    border-color: ButtonText;
+  }
+
+  .settings-mailbox-secret-toggle:focus-visible {
+    outline-color: Highlight;
+  }
+
+  .settings-mailbox-banner,
+  .settings-mailbox-confirm,
+  .settings-mailbox-status-line .settings-badge {
+    border: var(--panel-stroke) solid currentcolor;
+  }
+
   .settings-sidebar .settings-nav [aria-checked='true'] {
     outline: var(--panel-stroke) solid currentcolor;
     outline-offset: calc(-1 * var(--panel-focus));

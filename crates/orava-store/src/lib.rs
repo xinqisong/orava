@@ -153,6 +153,10 @@ enum WriteCmd {
         value: String,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
+    SetSettingsPair {
+        entries: [(String, String); 2],
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
     AppendLocalOp {
         origin: DeviceId,
         hlc: Hlc,
@@ -162,6 +166,10 @@ enum WriteCmd {
     ApplyRemoteOp {
         apply: sync::RemoteOpApply,
         reply: oneshot::Sender<Result<AppliedRemoteOp, StoreError>>,
+    },
+    ApplyTrustedRemoteOp {
+        apply: sync::RemoteOpApply,
+        reply: oneshot::Sender<Result<Option<AppliedRemoteOp>, StoreError>>,
     },
     TombstoneDelete {
         id: ClipId,
@@ -532,6 +540,44 @@ impl Store {
             .await
     }
 
+    /// 在同一读快照中取两个关联设置，防止读到不同版本的指纹和进度。
+    pub async fn get_settings_pair(
+        &self,
+        key1: &str,
+        key2: &str,
+    ) -> Result<(Option<String>, Option<String>), StoreError> {
+        let pool = Arc::clone(&self.inner.read_pool);
+        let keys = [key1.to_owned(), key2.to_owned()];
+        spawn_read(move || {
+            pool.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT (SELECT value FROM settings WHERE key = ?1),
+                            (SELECT value FROM settings WHERE key = ?2)",
+                    keys,
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(StoreError::Sqlite)
+            })
+        })
+        .await
+    }
+
+    /// 原子更新两个关联设置，任一失败均回滚。
+    pub async fn set_settings_pair(
+        &self,
+        key1: &str,
+        value1: &str,
+        key2: &str,
+        value2: &str,
+    ) -> Result<(), StoreError> {
+        let entries = [
+            (key1.to_owned(), value1.to_owned()),
+            (key2.to_owned(), value2.to_owned()),
+        ];
+        self.send_write(|reply| WriteCmd::SetSettingsPair { entries, reply })
+            .await
+    }
+
     /// 返回已落盘 Blob 的文件路径，供 `orava://blob/{hash}` 协议流式读取。
     pub fn blob_path(&self, hash: &ContentHash) -> Option<PathBuf> {
         let path = blobs::blob_file_path(&self.inner.blobs_dir, hash);
@@ -646,6 +692,28 @@ impl Store {
             local_sort_cap,
         };
         self.send_write(|reply| WriteCmd::ApplyRemoteOp { apply, reply })
+            .await
+    }
+
+    /// 仅允许直接来源（不经转发）使用。在同一写线程复查来源权限，撤销或关闭接收返回 None。
+    pub async fn apply_trusted_remote_op_capped(
+        &self,
+        origin: DeviceId,
+        seq: u64,
+        hlc: Hlc,
+        raw_op: Vec<u8>,
+        mutation: RemoteOpMutation,
+        local_sort_cap: Hlc,
+    ) -> Result<Option<AppliedRemoteOp>, StoreError> {
+        let apply = sync::RemoteOpApply {
+            origin,
+            seq,
+            hlc,
+            raw_op,
+            mutation,
+            local_sort_cap,
+        };
+        self.send_write(|reply| WriteCmd::ApplyTrustedRemoteOp { apply, reply })
             .await
     }
 
@@ -890,6 +958,16 @@ fn run_writer_loop(mut conn: Connection, blobs_dir: PathBuf, rx: mpsc::Receiver<
             WriteCmd::SetSetting { key, value, reply } => {
                 let _ = reply.send(exec_set_setting(&conn, &key, &value));
             }
+            WriteCmd::SetSettingsPair { entries, reply } => {
+                let _ = reply.send((|| {
+                    let tx = conn.transaction()?;
+                    for (key, value) in &entries {
+                        exec_set_setting(&tx, key, value)?;
+                    }
+                    tx.commit()?;
+                    Ok(())
+                })());
+            }
             WriteCmd::AppendLocalOp {
                 origin,
                 hlc,
@@ -900,6 +978,15 @@ fn run_writer_loop(mut conn: Connection, blobs_dir: PathBuf, rx: mpsc::Receiver<
             }
             WriteCmd::ApplyRemoteOp { apply, reply } => {
                 let _ = reply.send(sync::exec_apply_remote_op(&mut conn, &blobs_dir, apply));
+            }
+            WriteCmd::ApplyTrustedRemoteOp { apply, reply } => {
+                let allowed = sync::query_get_device(&conn, apply.origin);
+                let _ = reply.send(allowed.and_then(|peer| {
+                    if !peer.is_some_and(|d| d.trusted && d.sync_mode.allows_recv()) {
+                        return Ok(None);
+                    }
+                    sync::exec_apply_remote_op(&mut conn, &blobs_dir, apply).map(Some)
+                }));
             }
             WriteCmd::TombstoneDelete {
                 id,

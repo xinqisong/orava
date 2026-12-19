@@ -11,6 +11,32 @@ use rusqlite::{Connection, params};
 use tempfile::tempdir;
 
 #[tokio::test]
+async fn paired_settings_roll_back_if_second_write_fails() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store
+        .set_settings_pair("fp", "old", "seq", "99")
+        .await
+        .unwrap();
+    let conn = Connection::open(dir.path().join("orava.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_second BEFORE UPDATE ON settings
+                        WHEN NEW.key = 'seq' BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+    )
+    .unwrap();
+    assert!(
+        store
+            .set_settings_pair("fp", "new", "seq", "1")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store.get_settings_pair("fp", "seq").await.unwrap(),
+        (Some("old".into()), Some("99".into()))
+    );
+}
+
+#[tokio::test]
 async fn store_sync_oplog_version_vector_and_idempotent_remote_apply() {
     let dir = tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();

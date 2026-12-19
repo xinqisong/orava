@@ -1,17 +1,21 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { chromium } from 'playwright-core'
 import { createServer } from 'vite'
 
 // 使用独立 Vite 依赖缓存目录，避免并行运行 scripts/*.test.mjs 时与其它测试争用 node_modules/.vite。
-const viteCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orava-vite-mailbox-'))
+const viteCacheDir = path.resolve(import.meta.dirname, '../node_modules/.vite-mailbox')
 
 const server = await createServer({
   cacheDir: viteCacheDir,
-  server: { port: process.env.MAILBOX_PREVIEW ? 15362 : 0, strictPort: false, open: false },
+  server: {
+    port: process.env.MAILBOX_PREVIEW ? 15362 : 0,
+    strictPort: false,
+    open: false,
+    hmr: Boolean(process.env.MAILBOX_PREVIEW),
+  },
   plugins: [
     {
       name: 'mailbox-settings-test',
@@ -32,7 +36,7 @@ const server = await createServer({
    syncEnabled:true,
    mailboxEnabled:preset !== 'disabled',
    mailboxProvider:params.get('provider') === 'custom_s3' ? 'custom_s3' : 'r2',
-   mailboxAccountId:preset === 'disabled' ? null : '0123456789abcdef0123456789abcdef',
+   mailboxAccountId:preset === 'disabled' || params.get('provider') === 'custom_s3' ? null : '0123456789abcdef0123456789abcdef',
    mailboxEndpoint:params.get('provider') === 'custom_s3' ? 'https://s3.example.com' : null,
    mailboxRegion:params.get('provider') === 'custom_s3' ? 'us-east-1' : 'auto',
    mailboxBucket:preset === 'disabled' ? null : 'orava-mailbox',
@@ -41,6 +45,7 @@ const server = await createServer({
    mailboxRetentionDays:30,
    mailboxPollIntervalSecs:60,
    mailboxSyncConfig:true,
+   mailboxConfigHlc:preset === 'disabled' ? null : '9223372036854775806',
    mailboxEverSyncedConfig:everSynced,
  }
  let currentMailboxStatus={
@@ -56,7 +61,23 @@ const server = await createServer({
    circuitBroken:preset === 'broken',
  }
  commands.settingsGet=async()=>({...currentSettings})
- commands.settingsSet=async next=>{currentSettings={...next}; return {...currentSettings}}
+ commands.settingsSet=async next=>{
+   const general=Object.fromEntries(Object.entries(next).filter(([key])=>!key.startsWith('mailbox')))
+   currentSettings={...currentSettings,...general}
+   return {...currentSettings}
+ }
+ globalThis.saveDuringRemoteUpdate=async()=>{
+   const save=commands.settingsSet
+   commands.settingsSet=async next=>{
+     globalThis.receiveConfig()
+     return save(next)
+   }
+   const store=useSettingsStore
+   await store.getState().save({...store.getState().settings,autoFetchImageMaxMb:5})
+   commands.settingsSet=save
+   await store.getState().save({...store.getState().settings,syncPort:12345})
+   return {limit:currentSettings.autoFetchImageMaxMb,version:store.getState().settings.mailboxConfigHlc}
+ }
  commands.appInfo=async()=>({isDev:false})
  commands.syncStatus=async()=>({
    enabled:true,
@@ -93,7 +114,13 @@ const server = await createServer({
  })
  commands.syncRemoveDevice=async()=>null
  commands.mailboxStatus=async()=>({...currentMailboxStatus})
+ globalThis.receiveConfig=()=>{
+   currentSettings={...currentSettings,mailboxConfigHlc:'9223372036854775807'}
+   useSettingsStore.getState().applyExternal({...currentSettings})
+ }
  commands.mailboxTestConnection=async input=>{
+   if (input.bucket === 'untrusted-error') throw {message:'sensitive-error'}
+   if (input.bucket === 'delayed') await new Promise(resolve=>{globalThis.finishProbe=resolve})
    if (input.bucket === 'bad-auth') {
      return { ok: false, latencyMs: null, errorCode: 'mailbox_auth_failed' }
    }
@@ -103,8 +130,20 @@ const server = await createServer({
    return { ok: true, latencyMs: 128, errorCode: null }
  }
  commands.mailboxSaveConfig=async input=>{
+   globalThis.lastSave={
+     enabled:input.enabled,
+     sync:input.syncConfig,
+     syncOnly:input.syncConfigOnly??false,
+     bucket:input.bucket??null,
+     hasSecrets:Boolean(input.accessKeyId||input.secretAccessKey),
+     version:input.expectedConfigHlc,
+   }
+   if(input.syncConfigOnly){
+     currentSettings={...currentSettings,mailboxSyncConfig:input.syncConfig}
+     return {...currentMailboxStatus}
+   }
    if (input.clearCredentials) {
-     currentSettings={...currentSettings, mailboxEnabled:false, mailboxAccountId:null, mailboxEndpoint:null, mailboxBucket:null}
+     currentSettings={...currentSettings, mailboxEnabled:false, mailboxSyncConfig:false,mailboxConfigHlc:null,mailboxAccountId:null, mailboxEndpoint:null, mailboxBucket:null}
      currentMailboxStatus={...currentMailboxStatus, enabled:false, configured:false, state:'disabled', circuitBroken:false, lastErrorCode:null, pendingOpsCount:0}
      return {...currentMailboxStatus}
    }
@@ -121,6 +160,7 @@ const server = await createServer({
      mailboxRetentionDays:input.retentionDays,
      mailboxPollIntervalSecs:input.pollIntervalSecs,
      mailboxSyncConfig:input.syncConfig,
+     mailboxConfigHlc:'9223372036854775806',
      mailboxEverSyncedConfig:currentSettings.mailboxEverSyncedConfig || (input.enabled && input.syncConfig),
    }
    currentMailboxStatus={
@@ -159,15 +199,142 @@ const url = new URL('/windows/settings/index.html', server.resolvedUrls.local[0]
 if (process.env.MAILBOX_PREVIEW) {
   console.log(url.href)
 } else {
+  test('Mailbox error codes and locale paths stay aligned', () => {
+    const paths = (obj, prefix = '') =>
+      Object.entries(obj).flatMap(([k, v]) =>
+        typeof v === 'string' ? [prefix + k] : paths(v, prefix + k + '.'),
+      )
+    const locale = (lang) =>
+      JSON.parse(
+        fs.readFileSync(path.resolve(import.meta.dirname, '../src/i18n/', lang + '.json'), 'utf8'),
+      )
+    const en = locale('en')
+    assert.deepEqual(paths(en).sort(), paths(locale('zh-CN')).sort())
+    assert.deepEqual(
+      Object.keys(en.settings.mailbox.errors)
+        .filter((key) => key.startsWith('mailbox_'))
+        .sort(),
+      [
+        'mailbox_auth_failed',
+        'mailbox_bucket_not_found',
+        'mailbox_group_key_mismatch',
+        'mailbox_invalid_config',
+        'mailbox_network_error',
+        'mailbox_protocol_error',
+        'mailbox_rate_limited',
+        'mailbox_server_error',
+        'mailbox_storage_error',
+        'mailbox_timeout',
+      ],
+    )
+  })
+
   test('Mailbox settings UI, provider switch, states, and device removal token warning', async (t) => {
     t.after(async () => {
       await server.close()
-      fs.rmSync(viteCacheDir, { recursive: true, force: true })
     })
     const browser = await chromium.launch({
       channel: process.env.BROWSER_CHANNEL ?? (process.platform === 'win32' ? 'msedge' : 'chrome'),
     })
     t.after(() => browser.close())
+
+    // 尚未配置时也能独立退出，开关不带草稿或明文凭据。
+    const small = await browser.newPage({ viewport: { width: 720, height: 480 } })
+    small.setDefaultTimeout(15000)
+    const errors = []
+    small.on('pageerror', (error) => errors.push(error.message))
+    small.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(msg.text())
+    })
+    await small.goto(`${url.href}?lang=en&state=disabled`)
+    const toggle = small.locator('[data-mailbox-sync-config] [role=switch]')
+    const secret = small.locator('[data-mailbox-field="secretAccessKey"]')
+    const bucket = small.locator('[data-mailbox-field="bucket"]')
+    await bucket.fill('in-progress')
+    await secret.fill('dummy')
+    await toggle.click()
+    await small.waitForFunction(() => globalThis.lastSave !== undefined)
+    assert.deepEqual(await small.evaluate(() => globalThis.lastSave), {
+      enabled: false,
+      sync: false,
+      syncOnly: true,
+      bucket: null,
+      hasSecrets: false,
+      version: null,
+    })
+    assert.equal(await bucket.inputValue(), 'in-progress')
+    assert.equal(await toggle.getAttribute('aria-checked'), 'false')
+
+    // 修改目标后不可将已输入的临时凭据误发给新端点。异常消息只能展示固定文案。
+    await small.locator('[data-mailbox-provider] [role=radio]').nth(1).click()
+    const endpoint = small.locator('[data-mailbox-field="endpoint"]')
+    await endpoint.fill('https://s3.example.com')
+    const access = small.locator('[data-mailbox-field="accessKeyId"]')
+    await access.fill('dummy-access')
+    await secret.fill('dummy-secret')
+    await endpoint.fill('https://another.example.com')
+    assert.equal(await access.inputValue(), '')
+    assert.equal(await secret.inputValue(), '')
+    await bucket.fill('untrusted-error')
+    await small.locator('[data-mailbox-test]').click()
+    const failure = small.locator('[data-mailbox-error]')
+    await failure.waitFor()
+    assert.ok(!(await failure.innerText()).includes('sensitive-error'))
+    assert.ok(await failure.evaluate((e) => e.getBoundingClientRect().top < globalThis.innerHeight))
+
+    // 只轮换了凭据的远端更新也应销毁旧草稿。旧请求的结果不得冒充新版本已测通。
+    await small.goto(`${url.href}?lang=en&state=idle`)
+    await bucket.fill('delayed')
+    await secret.fill('dummy')
+    await secret.locator('..').locator('button').click()
+    await small.locator('[data-mailbox-clear]').click()
+    await small.locator('[data-mailbox-test]').click()
+    await small.waitForFunction(() => Boolean(globalThis.finishProbe))
+    await small.evaluate(() => {
+      globalThis.receiveConfig()
+      globalThis.finishProbe()
+    })
+    await small.waitForFunction(
+      () => !globalThis.document.querySelector('[data-mailbox-test]').disabled,
+    )
+    assert.equal(await secret.inputValue(), '')
+    assert.equal(await secret.getAttribute('type'), 'password')
+    assert.equal(await bucket.inputValue(), 'orava-mailbox')
+    assert.equal(await small.locator('[data-mailbox-clear-confirm]').count(), 0)
+    assert.equal(await small.locator('[data-mailbox-test-ok]').count(), 0)
+
+    await bucket.fill('unsaved')
+    await secret.fill('dummy')
+    await small.locator('[data-mailbox-disable]').click()
+    await small.locator('[data-mailbox-disable]').waitFor({ state: 'detached' })
+    assert.deepEqual(await small.evaluate(() => globalThis.lastSave), {
+      enabled: false,
+      sync: true,
+      syncOnly: false,
+      bucket: 'orava-mailbox',
+      hasSecrets: false,
+      version: '9223372036854775807',
+    })
+    assert.equal(await secret.inputValue(), '')
+    await small.emulateMedia({ forcedColors: 'active' })
+    await small.locator('[data-mailbox-clear]').click()
+    await small.locator('[data-mailbox-clear-confirm-btn]').click()
+    await small.locator('[data-mailbox-clear-confirm]').waitFor({ state: 'detached' })
+    assert.equal(await toggle.getAttribute('aria-checked'), 'false')
+    assert.equal(await small.evaluate(() => globalThis.lastSave.sync), false)
+    assert.ok(
+      await small
+        .locator('[data-sync-section="mailbox"]')
+        .evaluate((e) => e.scrollWidth <= e.clientWidth),
+    )
+    assert.deepEqual(errors, [])
+    await small.goto(`${url.href}?lang=en&state=idle&provider=custom_s3`)
+    await endpoint.waitFor()
+    assert.deepEqual(await small.evaluate(() => globalThis.saveDuringRemoteUpdate()), {
+      limit: 5,
+      version: '9223372036854775807',
+    })
+    await small.close()
 
     for (const lang of ['zh-CN', 'en']) {
       for (const theme of ['light', 'dark']) {
@@ -255,6 +422,7 @@ if (process.env.MAILBOX_PREVIEW) {
       const badge = await page.locator('[data-mailbox-state-badge]').innerText()
       const pending = await page.locator('[data-mailbox-pending-badge]').innerText()
       if (preset === 'broken') {
+        assert.equal(await page.locator('[data-sync-mailbox-fallback]').count(), 0)
         assert.equal(badge, '已暂停')
         assert.equal(pending, '待上传 7 条')
         assert.equal(await page.locator('[data-mailbox-sync-now]').isDisabled(), true)

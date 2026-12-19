@@ -567,6 +567,7 @@ async fn circuit_breaker_stops_auto_retry_and_transient_errors_follow_backoff_sc
 
     // 1. 临时错误严格遵循 15s → 45s → 120s → 300s → 900s 退避阶梯
     let mut now = 100_000u64;
+    assert_eq!(BACKOFF_SCHEDULE_SECS, &[15, 45, 120, 300, 900]);
     for (idx, &expected_secs) in BACKOFF_SCHEDULE_SECS.iter().enumerate() {
         let err_fn: fn() -> MailboxError = match idx % 3 {
             0 => || MailboxError::ServerError(500),
@@ -574,28 +575,34 @@ async fn circuit_breaker_stops_auto_retry_and_transient_errors_follow_backoff_sc
             _ => || MailboxError::RateLimited,
         };
         cloud.inject_once(FaultOp::Get, "/heads/", err_fn);
+        let started = std::time::Instant::now();
         let res = mb_a.sync_auto(now).await;
+        let elapsed = started.elapsed().as_millis() as u64;
         assert!(res.is_err());
 
         let status = mb_a.status(now).await.unwrap();
         assert_eq!(status.state, MailboxRunState::Backoff);
         assert!(!status.circuit_broken);
-        assert_eq!(status.next_retry_ms, Some(now + expected_secs * 1_000));
+        let deadline = status.next_retry_ms.unwrap();
+        let earliest = now + expected_secs * 1_000;
+        assert!((earliest..=earliest + elapsed).contains(&deadline));
 
         // 退避窗口内调用 sync_auto 绝不发起网络请求
         let calls_before = cloud.calls();
         assert_eq!(mb_a.sync_auto(now + 1_000).await.unwrap(), None);
         assert_eq!(cloud.calls(), calls_before);
 
-        now += expected_secs * 1_000;
+        now = deadline;
     }
 
     // 超出阶梯上限后封顶在 900s（15 分钟）
     cloud.inject_once(FaultOp::Get, "/heads/", || MailboxError::ServerError(502));
+    let started = std::time::Instant::now();
     assert!(mb_a.sync_auto(now).await.is_err());
-    assert_eq!(
-        mb_a.backoff_snapshot().next_retry_ms,
-        Some(now + 900 * 1_000)
+    let elapsed = started.elapsed().as_millis() as u64;
+    let earliest = now + 900 * 1_000;
+    assert!(
+        (earliest..=earliest + elapsed).contains(&mb_a.backoff_snapshot().next_retry_ms.unwrap())
     );
 
     // 手动重置退避后立即允许同步
@@ -788,4 +795,397 @@ async fn changing_target_bucket_resets_pushed_cursor_automatically() {
     assert_eq!(mb2.status(12_000).await.unwrap().pending_ops_count, 1);
     assert_eq!(mb2.push_pending(12_000).await.unwrap().pushed_ops, 1);
     assert!(!cloud2.keys().is_empty());
+}
+fn mailbox_pair() -> (
+    TestNode,
+    TestNode,
+    Arc<FakeObjectStore>,
+    MailboxEngine,
+    MailboxEngine,
+) {
+    let a = TestNode::new("a");
+    let b = TestNode::new("b");
+    let cloud = Arc::new(FakeObjectStore::default());
+    let group = GroupKey::generate();
+    let ma = a.mailbox(default_test_config(), &group, Arc::clone(&cloud));
+    let mb = b.mailbox(default_test_config(), &group, Arc::clone(&cloud));
+    (a, b, cloud, ma, mb)
+}
+
+fn rewrite_head(
+    cloud: &FakeObjectStore,
+    engine: &MailboxEngine,
+    device: DeviceId,
+    edit: impl FnOnce(&mut orava_mailbox::DeviceHead),
+) -> orava_mailbox::DeviceHead {
+    let mut state = cloud.state.lock().unwrap();
+    let (_, bytes) = state
+        .objects
+        .iter_mut()
+        .find(|(key, _)| key.ends_with(&format!("/heads/{}.json.enc", device.to_hex())))
+        .unwrap();
+    let aad = engine.crypto().head_aad(device);
+    let mut head = serde_json::from_slice(&engine.crypto().open_ops(bytes, &aad).unwrap()).unwrap();
+    edit(&mut head);
+    *bytes = engine
+        .crypto()
+        .seal_ops(&serde_json::to_vec(&head).unwrap(), &aad)
+        .unwrap();
+    head
+}
+
+#[tokio::test]
+async fn prune_preserves_latest_even_when_all_expired_and_peers_resume_at_new_floor() {
+    let (a, b, cloud, ma, mb) = mailbox_pair();
+    b.trust_peer(&a, SyncMode::Both).await;
+    for t in [1000, 2000, 3000] {
+        a.record_text(&format!("item-{t}"), t).await;
+        ma.push_pending(t).await.unwrap();
+    }
+    const LATE: u64 = 91 * 86_400_000;
+    assert_eq!(ma.prune_expired(LATE).await.unwrap(), 2);
+    assert_eq!(ma.prune_expired(LATE).await.unwrap(), 0);
+    let head = rewrite_head(&cloud, &ma, a.device_id(), |_| {});
+    assert_eq!((head.min_retained_seq, head.latest_seq), (3, 3));
+    assert_eq!(head.batches.len(), 1);
+    assert_eq!(mb.pull_remote(LATE).await.unwrap().pulled_ops, 1);
+    assert_eq!(b.store.version_vector().await.unwrap()[&a.device_id()], 3);
+}
+
+#[tokio::test]
+async fn missing_batch_never_skips_a_gap_and_resumes_after_repair() {
+    let (a, b, cloud, ma, mb) = mailbox_pair();
+    b.trust_peer(&a, SyncMode::Both).await;
+    for t in [1000, 2000, 3000] {
+        a.record_text(&format!("item-{t}"), t).await;
+        ma.push_pending(t).await.unwrap();
+    }
+    let key = cloud
+        .keys()
+        .into_iter()
+        .find(|k| k.ends_with("000000000002-000000000002.bin"))
+        .unwrap();
+    let batch = cloud.state.lock().unwrap().objects.remove(&key).unwrap();
+    let interrupted = mb.pull_remote(4000).await;
+    assert_eq!(b.store.version_vector().await.unwrap()[&a.device_id()], 1);
+    assert!(matches!(
+        interrupted,
+        Err(MailboxError::NetworkTransient(_))
+    ));
+    cloud.state.lock().unwrap().objects.insert(key, batch);
+    assert_eq!(mb.pull_remote(5000).await.unwrap().pulled_ops, 2);
+    assert_eq!(b.store.count().await.unwrap(), 3);
+}
+
+#[tokio::test]
+async fn incomplete_head_recovers_missing_middle_but_never_pulls_uncommitted_tail() {
+    let (a, b, cloud, ma, mb) = mailbox_pair();
+    b.trust_peer(&a, SyncMode::Both).await;
+    for t in [1000, 2000, 3000] {
+        a.record_text(&format!("item-{t}"), t).await;
+        ma.push_pending(t).await.unwrap();
+    }
+    a.record_text("orphan", 4000).await;
+    cloud.inject_once(FaultOp::Put, "/heads/", || MailboxError::Timeout);
+    assert!(ma.push_pending(4000).await.is_err());
+    let original = rewrite_head(&cloud, &ma, a.device_id(), |_| {});
+    rewrite_head(&cloud, &ma, a.device_id(), |head| head.batches.clear());
+    assert_eq!(mb.pull_remote(5000).await.unwrap().pulled_ops, 3);
+    rewrite_head(&cloud, &ma, a.device_id(), |head| *head = original);
+    ma.push_pending(6000).await.unwrap();
+    for t in [6100, 6200] {
+        a.record_text(&format!("item-{t}"), t).await;
+        ma.push_pending(t).await.unwrap();
+    }
+    rewrite_head(&cloud, &ma, a.device_id(), |head| {
+        head.batches.remove(4);
+    });
+    assert_eq!(mb.pull_remote(6500).await.unwrap().pulled_ops, 3);
+}
+
+#[tokio::test]
+async fn malformed_batch_is_rejected_before_any_mutation() {
+    let (a, b, cloud, ma, mb) = mailbox_pair();
+    b.trust_peer(&a, SyncMode::Both).await;
+    a.record_text("one", 1000).await;
+    a.record_text("two", 2000).await;
+    ma.push_pending(3000).await.unwrap();
+    {
+        let mut state = cloud.state.lock().unwrap();
+        let (_, bytes) = state
+            .objects
+            .iter_mut()
+            .find(|(key, _)| key.contains("/ops/"))
+            .unwrap();
+        let aad = ma.crypto().ops_aad(a.device_id(), 1, 2);
+        let mut ops: Vec<orava_sync::OpEnvelope> =
+            postcard::from_bytes(&ma.crypto().open_ops(bytes, &aad).unwrap()).unwrap();
+        ops.reverse();
+        *bytes = ma
+            .crypto()
+            .seal_ops(&postcard::to_allocvec(&ops).unwrap(), &aad)
+            .unwrap();
+    }
+    assert!(mb.pull_remote(4000).await.is_err());
+    assert_eq!(b.store.count().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn self_removal_blocks_remaining_operations_in_same_batch() {
+    let (a, b, _, ma, mb) = mailbox_pair();
+    b.trust_peer(&a, SyncMode::Both).await;
+    let hlc = Hlc::new(2000, 0).unwrap();
+    let remove = orava_sync::OpEnvelope {
+        seq: 1,
+        hlc,
+        origin: a.device_id(),
+        op: orava_sync::Op::DeviceRemoved {
+            device_id: b.device_id(),
+            signer: a.device_id(),
+            signature: a.identity.sign_device_removed(b.device_id(), hlc),
+        },
+    };
+    a.store
+        .append_local_op(a.device_id(), hlc, remove.encode().unwrap())
+        .await
+        .unwrap();
+    a.record_text("must not arrive", 3000).await;
+    ma.push_pending(4000).await.unwrap();
+    assert_eq!(mb.pull_remote(5000).await.unwrap().pulled_ops, 1);
+    assert!(
+        !b.store
+            .get_device(a.device_id())
+            .await
+            .unwrap()
+            .unwrap()
+            .trusted
+    );
+    assert_eq!(b.store.count().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn manual_and_secondary_operations_respect_the_same_circuit() {
+    let (a, _, cloud, ma, _) = mailbox_pair();
+    let hash = ContentHash::compute(b"missing");
+    cloud.inject_once(FaultOp::Get, "/blobs/", || MailboxError::AuthFailed);
+    assert!(matches!(
+        ma.fetch_blob_by_hash(hash).await,
+        Err(MailboxError::AuthFailed)
+    ));
+    assert!(ma.backoff_snapshot().circuit_broken);
+    let calls = cloud.calls();
+    assert!(matches!(
+        ma.sync_now(1000).await,
+        Err(MailboxError::AuthFailed)
+    ));
+    assert!(ma.prune_expired(1000).await.is_err());
+    assert_eq!(cloud.calls(), calls);
+    ma.test_connection().await.unwrap();
+    a.record_text("first", 1000).await;
+    ma.push_pending(2000).await.unwrap();
+    cloud.inject_once(FaultOp::Get, "/heads/", || MailboxError::BucketNotFound);
+    assert!(ma.prune_expired(3000).await.is_err());
+    assert!(ma.backoff_snapshot().circuit_broken);
+}
+
+#[tokio::test]
+async fn successful_local_push_does_not_reset_an_unresolved_pull_backoff() {
+    let (a, _, cloud, ma, _) = mailbox_pair();
+    cloud.inject_once(FaultOp::List, "/heads/", || MailboxError::RateLimited);
+    assert!(ma.sync_auto(1000).await.is_err());
+    a.record_text("push", 17000).await;
+    ma.push_pending(18000).await.unwrap();
+    cloud.inject_once(FaultOp::List, "/heads/", || MailboxError::RateLimited);
+    assert!(ma.sync_auto(19000).await.is_err());
+    assert_eq!(ma.backoff_snapshot().consecutive_failures, 2);
+}
+
+#[tokio::test]
+async fn oversized_multiformat_op_fits_wire_budget_and_round_trips() {
+    let (a, b, cloud, ma, mb) = mailbox_pair();
+    b.trust_peer(&a, SyncMode::Both).await;
+    let formats = vec![
+        Format::new("text/plain", vec![b'x'; 60 * 1024]),
+        Format::new("text/html", vec![b'y'; 60 * 1024]),
+        Format::new("text/rtf", vec![b'z'; 60 * 1024]),
+    ];
+    let clip = PreparedClip {
+        id: ClipId::new_v7(1000),
+        created_hlc: Hlc::new(1000, 0).unwrap(),
+        origin_device: a.device_id(),
+        content_hash: ContentHash::compute(&formats[0].bytes),
+        kind: Kind::Text,
+        preview_text: "rich".into(),
+        source_app: None,
+        total_size: 180 * 1024,
+        formats: formats.clone(),
+    };
+    a.store.insert(clip.clone()).await.unwrap();
+    a.sync.record_local_clip(&clip).await.unwrap();
+    a.record_text("later", 2000).await;
+    assert_eq!(ma.push_pending(3000).await.unwrap().pushed_ops, 2);
+    for (key, bytes) in &cloud.state.lock().unwrap().objects {
+        if key.contains("/ops/") {
+            assert!(bytes.len() <= orava_sync::MAX_OPS_BATCH_BYTES + 5 + 12 + 16);
+        }
+    }
+    assert_eq!(mb.pull_remote(4000).await.unwrap().pulled_ops, 2);
+    let restored = b.store.get(clip.id).await.unwrap();
+    for fmt in &formats {
+        assert!(
+            restored
+                .formats
+                .iter()
+                .any(|f| f.mime == fmt.mime && f.bytes == fmt.bytes)
+        );
+    }
+}
+
+#[tokio::test]
+async fn periodic_prune_is_part_of_one_retry_schedule() {
+    let (a, _, cloud, ma, _) = mailbox_pair();
+    for t in [1000, 2000] {
+        a.record_text(&format!("item-{t}"), t).await;
+        ma.push_pending(t).await.unwrap();
+    }
+    let mut now = 31 * 86_400_000;
+    for attempt in [1, 2] {
+        cloud.inject_once(FaultOp::Delete, "/ops/", || MailboxError::RateLimited);
+        assert!(matches!(
+            ma.sync_auto(now).await,
+            Err(MailboxError::RateLimited)
+        ));
+        let state = ma.backoff_snapshot();
+        assert_eq!(state.consecutive_failures, attempt);
+        now = state.next_retry_ms.unwrap();
+        assert!(ma.push_auto(now - 1).await.unwrap().is_none());
+    }
+    let recovered = ma.sync_auto(now).await.unwrap().unwrap();
+    assert_eq!(recovered.pruned_batches, 1);
+    assert_eq!(ma.backoff_snapshot().next_retry_ms, None);
+    // 一轮仅一次清理。下一次轮询不额外拉取本机 Head。
+    cloud.inject_once(FaultOp::Get, "/heads/", || MailboxError::Timeout);
+    ma.sync_auto(now + 60_000).await.unwrap().unwrap();
+    assert!(matches!(
+        ma.sync_auto(now + 6 * 3_600_000 + 1000).await,
+        Err(MailboxError::Timeout)
+    ));
+    let retry = ma.backoff_snapshot().next_retry_ms.unwrap();
+    cloud.inject_once(FaultOp::Get, "/heads/", || {
+        MailboxError::Codec("invalid head".into())
+    });
+    assert!(matches!(
+        ma.sync_auto(retry).await,
+        Err(MailboxError::Codec(_))
+    ));
+    assert_eq!(ma.backoff_snapshot().next_retry_ms, None);
+}
+
+#[tokio::test]
+async fn timed_out_small_image_retries_after_text_delivery_and_respects_live_limit() {
+    let (a, b, cloud, ma, mb) = mailbox_pair();
+    b.trust_peer(&a, SyncMode::Both).await;
+    let (_, hash) = a.record_image(vec![0xCC; 80 * 1024], 1000).await;
+    cloud.inject_once(FaultOp::Put, "/blobs/", || MailboxError::Timeout);
+    let sent = ma.sync_auto(2000).await.unwrap().unwrap();
+    assert_eq!(
+        (sent.pushed_ops, sent.deferred_blobs, sent.uploaded_blobs),
+        (1, 1, 0)
+    );
+    ma.set_auto_fetch_blob_max_bytes(0);
+    a.record_text("new", 3000).await;
+    let sent = ma.sync_auto(4000).await.unwrap().unwrap();
+    assert_eq!((sent.pushed_ops, sent.uploaded_blobs), (1, 0));
+    ma.set_auto_fetch_blob_max_bytes(128 * 1024);
+    assert_eq!(ma.sync_auto(5000).await.unwrap().unwrap().uploaded_blobs, 1);
+    assert_eq!(mb.pull_remote(6000).await.unwrap().downloaded_blobs, 1);
+    assert!(b.store.read_blob(hash).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn fresh_head_after_local_commit_loss_avoids_overlap_and_missing_head_replays_history() {
+    let (a, b, cloud, ma, mb) = mailbox_pair();
+    b.trust_peer(&a, SyncMode::Both).await;
+    a.record_text("first", 1000).await;
+    ma.push_pending(2000).await.unwrap();
+    a.store.set_setting(SETTING_PUSHED_SEQ, "0").await.unwrap();
+    a.record_text("second", 3000).await;
+    ma.push_pending(4000).await.unwrap();
+    let head = rewrite_head(&cloud, &ma, a.device_id(), |_| {});
+    let ranges: Vec<_> = head
+        .batches
+        .iter()
+        .map(|b| (b.seq_from, b.seq_to))
+        .collect();
+    assert_eq!(ranges, vec![(1, 1), (2, 2)]);
+    let key = cloud
+        .keys()
+        .into_iter()
+        .find(|k| k.contains("/heads/"))
+        .unwrap();
+    cloud.state.lock().unwrap().objects.remove(&key);
+    a.record_text("third", 5000).await;
+    assert_eq!(ma.push_pending(6000).await.unwrap().pushed_ops, 3);
+    assert_eq!(mb.pull_remote(7000).await.unwrap().pulled_ops, 3);
+}
+
+#[tokio::test]
+async fn auto_fetch_eventually_reaches_older_images_behind_a_full_oversized_page() {
+    let (a, b, _, ma, mb) = mailbox_pair();
+    b.trust_peer(&a, SyncMode::Both).await;
+    ma.set_auto_fetch_blob_max_bytes(70 * 1024);
+    mb.set_auto_fetch_blob_max_bytes(70 * 1024);
+    let (_, old) = a.record_image(vec![0xFF; 66 * 1024], 1000).await;
+    for seq in 1..=64u8 {
+        a.record_image(vec![seq; 72 * 1024], 1000 + u64::from(seq))
+            .await;
+    }
+    let sent = ma.push_pending(2000).await.unwrap();
+    assert_eq!((sent.deferred_blobs, sent.uploaded_blobs), (64, 1));
+    assert_eq!(mb.pull_remote(3000).await.unwrap().deferred_blobs, 64);
+    assert_eq!(mb.pull_remote(4000).await.unwrap().downloaded_blobs, 1);
+    assert!(b.store.read_blob(old).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_failed_upload_has_bounded_retries_and_never_holds_back_ops() {
+    let (a, _, cloud, ma, _) = mailbox_pair();
+    a.record_image(vec![0xAB; 68 * 1024], 1000).await;
+    for t in [2000, 3000, 4000, 5000] {
+        cloud.inject_once(FaultOp::Put, "/blobs/", || MailboxError::Timeout);
+        a.record_text(&format!("item-{t}"), t).await;
+        let sent = ma.sync_auto(t).await.unwrap().unwrap();
+        assert!(sent.pushed_ops > 0);
+        assert_eq!(sent.deferred_blobs, 1);
+    }
+    let sent = ma.sync_auto(6000).await.unwrap().unwrap();
+    assert_eq!((sent.deferred_blobs, sent.uploaded_blobs), (0, 0));
+}
+
+#[tokio::test]
+async fn group_rotation_and_prefix_changes_reset_progress_without_overwriting_other_targets() {
+    let a = TestNode::new("a");
+    let cloud = Arc::new(FakeObjectStore::default());
+    let group = GroupKey::generate();
+    let ma = a.mailbox(default_test_config(), &group, Arc::clone(&cloud));
+    a.record_text("local", 1000).await;
+    ma.push_pending(2000).await.unwrap();
+    let mut cfg = default_test_config();
+    cfg.prefix = "other/".into();
+    let mb = a.mailbox(cfg.clone(), &group, Arc::clone(&cloud));
+    assert_eq!(mb.status(3000).await.unwrap().pending_ops_count, 1);
+    assert_eq!(mb.push_pending(3000).await.unwrap().pushed_ops, 1);
+    let mc = a.mailbox(cfg, &GroupKey::generate(), Arc::clone(&cloud));
+    assert_eq!(mc.status(4000).await.unwrap().pending_ops_count, 1);
+    mc.push_pending(4000).await.unwrap();
+    assert_eq!(ma.status(5000).await.unwrap().pending_ops_count, 1);
+    assert_eq!(mc.status(5000).await.unwrap().pending_ops_count, 0);
+    assert_eq!(
+        cloud
+            .keys()
+            .iter()
+            .filter(|key| key.contains("/heads/"))
+            .count(),
+        3
+    );
 }

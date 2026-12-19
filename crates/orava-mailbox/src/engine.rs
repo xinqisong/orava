@@ -5,13 +5,16 @@
 //! - 远端多设备拉取与 `Store::apply_remote_op_capped` 原子收敛（与 P2P 共享版本向量和去重）
 //! - 单飞互斥、指数退避（`15s → 45s → 2m → 5m → 15m`）、硬错误熔断与本机云端过期清理
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use orava_core::{ContentHash, DeviceId, Hlc, HlcClock};
-use orava_store::{DeviceRecord, RemoteFormat, RemoteOpMutation, Store, SyncMode};
+use orava_store::{
+    AppliedRemoteOp, DeviceRecord, MissingBlobCursor, RemoteFormat, RemoteOpMutation, Store,
+    SyncMode,
+};
 use orava_sync::{
     FormatManifest, GroupKey, MAX_OPS_BATCH_BYTES, MAX_OPS_BATCH_COUNT, Op, OpEnvelope,
     verify_device_added, verify_device_removed,
@@ -33,6 +36,16 @@ pub const BACKOFF_SCHEDULE_SECS: &[u64] = &[15, 45, 120, 300, 900];
 const HEAD_VERSION: u8 = 1;
 /// 单轮自动拉取缺失 Blob 的最大数量，防止单次轮询长时间占满网络。
 const AUTO_PULL_MISSING_BLOB_LIMIT: usize = 64;
+const PRUNE_INTERVAL_MS: u64 = 6 * 60 * 60 * 1_000;
+const MAX_DEFERRED_UPLOADS: usize = 64;
+const MAX_UPLOAD_RETRIES: u8 = 3;
+
+#[derive(Clone, Copy)]
+struct DeferredUpload {
+    hash: ContentHash,
+    size: u64,
+    retries: u8,
+}
 
 /// 云端 `heads/{device_id}.json.enc` 解密后的索引结构。
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -109,6 +122,8 @@ impl BackoffState {
             let delay_ms = BACKOFF_SCHEDULE_SECS[idx].saturating_mul(1_000);
             self.consecutive_failures = self.consecutive_failures.saturating_add(1);
             self.next_retry_ms = Some(now_ms.saturating_add(delay_ms));
+        } else {
+            self.reset_backoff();
         }
     }
 
@@ -192,8 +207,19 @@ struct EngineInner {
     prefix: String,
     target_fingerprint: String,
     single_flight: tokio::sync::Mutex<()>,
+    auto_fetch_blob_max_bytes: AtomicU64,
+    missing_cursor: Mutex<Option<MissingBlobCursor>>,
+    last_prune_ms: AtomicU64,
+    deferred_uploads: Mutex<VecDeque<DeferredUpload>>,
     backoff: RwLock<BackoffState>,
     syncing: AtomicBool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncScope {
+    Push,
+    Pull,
+    Both,
 }
 
 struct SyncingGuard<'a> {
@@ -226,6 +252,10 @@ impl MailboxEngine {
                 local_id,
                 store,
                 clock,
+                auto_fetch_blob_max_bytes: AtomicU64::new(config.auto_fetch_blob_max_bytes),
+                missing_cursor: Mutex::new(None),
+                last_prune_ms: AtomicU64::new(0),
+                deferred_uploads: Mutex::new(VecDeque::new()),
                 config,
                 crypto,
                 object_store,
@@ -242,8 +272,18 @@ impl MailboxEngine {
         &self.inner.crypto
     }
 
-    pub fn config(&self) -> &MailboxConfig {
-        &self.inner.config
+    pub fn config(&self) -> MailboxConfig {
+        MailboxConfig {
+            auto_fetch_blob_max_bytes: self.inner.auto_fetch_blob_max_bytes.load(Ordering::Acquire),
+            ..self.inner.config.clone()
+        }
+    }
+
+    /// 本地自动附件上限热更新，不影响正在执行的任务、游标和熔断状态。
+    pub fn set_auto_fetch_blob_max_bytes(&self, limit: u64) {
+        self.inner
+            .auto_fetch_blob_max_bytes
+            .store(limit, Ordering::Release);
     }
 
     pub fn backoff_snapshot(&self) -> BackoffState {
@@ -340,7 +380,10 @@ impl MailboxEngine {
         let delete_result = self.inner.object_store.delete_object(&key).await;
         if let Err(err) = verify_result {
             if let Err(del_err) = delete_result {
-                tracing::warn!(error = %del_err, "failed to clean up mailbox test probe");
+                tracing::warn!(
+                    error_code = del_err.error_code(),
+                    "failed to clean up mailbox test probe"
+                );
             }
             return Err(err);
         }
@@ -353,116 +396,151 @@ impl MailboxEngine {
 
     /// 后台自动同步入口：遵守硬错误熔断、指数退避与单飞互斥；若处于退避/熔断/运行中则返回 `Ok(None)`。
     pub async fn sync_auto(&self, now_ms: u64) -> Result<Option<MailboxSyncSummary>, MailboxError> {
-        if !self.backoff_snapshot().should_auto_run(now_ms) {
-            return Ok(None);
-        }
         let Ok(_flight) = self.inner.single_flight.try_lock() else {
             return Ok(None);
         };
-        let _guard = self.enter_syncing();
-        match self.run_push_and_pull(now_ms).await {
-            Ok(summary) => {
-                self.inner
-                    .backoff
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .record_success(now_ms, summary.pushed_ops > 0, summary.pulled_ops > 0);
-                Ok(Some(summary))
-            }
-            Err(err) => {
-                self.inner
-                    .backoff
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .record_error(&err, now_ms);
-                Err(err)
-            }
+        if !self.backoff_snapshot().should_auto_run(now_ms) {
+            return Ok(None);
         }
+        self.run_sync(now_ms, SyncScope::Both).await.map(Some)
     }
 
-    /// 手动「立即同步」入口：清零临时退避并等待单飞锁，执行一次完整推送与拉取。
+    /// 防抖推送遵循与整轮同步相同的准入判断，不能排队绕过刚发生的退避。
+    pub async fn push_auto(&self, now_ms: u64) -> Result<Option<MailboxSyncSummary>, MailboxError> {
+        let Ok(_flight) = self.inner.single_flight.try_lock() else {
+            return Ok(None);
+        };
+        if !self.backoff_snapshot().should_auto_run(now_ms) {
+            return Ok(None);
+        }
+        self.run_sync(now_ms, SyncScope::Push).await.map(Some)
+    }
+
+    /// 手动触发只清零临时退避，等待中的请求也必须尊重前一轮刚触发的熔断。
     pub async fn sync_now(&self, now_ms: u64) -> Result<MailboxSyncSummary, MailboxError> {
-        self.reset_backoff();
+        let started = Instant::now();
         let _flight = self.inner.single_flight.lock().await;
-        let _guard = self.enter_syncing();
-        match self.run_push_and_pull(now_ms).await {
-            Ok(summary) => {
-                self.inner
-                    .backoff
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .record_success(now_ms, summary.pushed_ops > 0, summary.pulled_ops > 0);
-                Ok(summary)
-            }
-            Err(err) => {
-                self.inner
-                    .backoff
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .record_error(&err, now_ms);
-                Err(err)
-            }
-        }
+        self.reset_backoff();
+        self.run_sync(elapsed_ms(now_ms, started), SyncScope::Both)
+            .await
     }
 
-    /// 仅推送本机新增 `oplog`：严格执行 ① 缺失小图 Blobs → ② 加密 Ops 批次 → ③ 加密 Head → 推进游标。
+    /// 严格按缺失小图、加密 Ops、加密 Head、游标推进的顺序推送。
     pub async fn push_pending(&self, now_ms: u64) -> Result<MailboxSyncSummary, MailboxError> {
         let _flight = self.inner.single_flight.lock().await;
-        let _guard = self.enter_syncing();
-        match self.push_pending_unlocked(now_ms).await {
-            Ok(summary) => {
-                self.inner
-                    .backoff
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .record_success(now_ms, summary.pushed_ops > 0, false);
-                Ok(summary)
-            }
-            Err(err) => {
-                self.inner
-                    .backoff
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .record_error(&err, now_ms);
-                Err(err)
-            }
-        }
+        self.run_sync(now_ms, SyncScope::Push).await
     }
 
-    /// 仅拉取远端受信任对端的加密 `ops` 与缺失小图 Blobs。
+    /// 仅拉取远端受信任对端的加密 Ops 与缺失小图。
     pub async fn pull_remote(&self, now_ms: u64) -> Result<MailboxSyncSummary, MailboxError> {
         let _flight = self.inner.single_flight.lock().await;
+        self.run_sync(now_ms, SyncScope::Pull).await
+    }
+
+    fn check_circuit(&self) -> Result<(), MailboxError> {
+        let state = self.backoff_snapshot();
+        if !state.circuit_broken {
+            return Ok(());
+        }
+        Err(match state.last_error_code {
+            Some("mailbox_bucket_not_found") => MailboxError::BucketNotFound,
+            Some("mailbox_group_key_mismatch") => MailboxError::CryptoMismatch,
+            _ => MailboxError::AuthFailed,
+        })
+    }
+
+    async fn run_sync(
+        &self,
+        now_ms: u64,
+        scope: SyncScope,
+    ) -> Result<MailboxSyncSummary, MailboxError> {
+        self.check_circuit()?;
         let _guard = self.enter_syncing();
-        match self.pull_remote_unlocked(now_ms).await {
+        let started = Instant::now();
+        let retry = self.next_deferred_upload();
+        let result = async {
+            let mut summary = MailboxSyncSummary::default();
+            if scope != SyncScope::Pull {
+                summary = self.push_pending_unlocked(now_ms).await?;
+            }
+            if scope != SyncScope::Push {
+                summary.merge(
+                    &self
+                        .pull_remote_unlocked(elapsed_ms(now_ms, started))
+                        .await?,
+                );
+            }
+            if scope == SyncScope::Both {
+                let at = elapsed_ms(now_ms, started);
+                let last = self.inner.last_prune_ms.load(Ordering::Acquire);
+                if last == 0 || at.saturating_sub(last) >= PRUNE_INTERVAL_MS {
+                    summary.pruned_batches = self.prune_expired_unlocked(at).await?;
+                    self.inner.last_prune_ms.store(at.max(1), Ordering::Release);
+                }
+                // 只在本轮文字收发均已完成后补传上一轮失败的一张附件。
+                if let Some(upload) = retry {
+                    self.retry_deferred_upload(upload, &mut summary).await?;
+                }
+            }
+            Ok(summary)
+        }
+        .await;
+        let finished = elapsed_ms(now_ms, started);
+        let mut state = self
+            .inner
+            .backoff
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &result {
+            Ok(summary) if scope == SyncScope::Both => {
+                state.record_success(finished, summary.pushed_ops > 0, summary.pulled_ops > 0);
+            }
             Ok(summary) => {
-                self.inner
-                    .backoff
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .record_success(now_ms, false, summary.pulled_ops > 0);
-                Ok(summary)
+                // 单独推送成功不代表先前失败的拉取已恢复，反之亦然。
+                if summary.pushed_ops > 0 {
+                    state.last_push_ms = Some(finished);
+                }
+                if summary.pulled_ops > 0 {
+                    state.last_pull_ms = Some(finished);
+                }
             }
-            Err(err) => {
-                self.inner
-                    .backoff
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .record_error(&err, now_ms);
-                Err(err)
-            }
+            Err(err) => state.record_error(err, finished),
+        }
+        result
+    }
+
+    fn record_auxiliary_error(&self, err: &MailboxError) {
+        if err.is_fatal_circuit_breaker() {
+            self.inner
+                .backoff
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record_error(err, 0);
         }
     }
 
     /// 按需将本地单个已落盘 Blob 加密上传到云端（已存在则跳过），供大图延迟补传使用。
     pub async fn upload_blob_by_hash(&self, hash: ContentHash) -> Result<bool, MailboxError> {
-        self.upload_blob_if_missing(hash).await
+        let _flight = self.inner.single_flight.lock().await;
+        self.check_circuit()?;
+        self.upload_blob_if_missing(hash)
+            .await
+            .inspect_err(|err| self.record_auxiliary_error(err))
     }
 
     /// 按需从云端信箱补拉单张缺失图片（P2P 不可达时由宿主回退调用）。
     ///
     /// 返回 `Ok(true)` 表示已成功落盘或本地已有，`Ok(false)` 表示云端尚无此 Blob。
     pub async fn fetch_blob_by_hash(&self, hash: ContentHash) -> Result<bool, MailboxError> {
-        if self.inner.store.read_blob(hash).await?.is_some() {
+        let _flight = self.inner.single_flight.lock().await;
+        self.check_circuit()?;
+        self.fetch_blob_unlocked(hash)
+            .await
+            .inspect_err(|err| self.record_auxiliary_error(err))
+    }
+
+    async fn fetch_blob_unlocked(&self, hash: ContentHash) -> Result<bool, MailboxError> {
+        if self.inner.store.blob_path(&hash).is_some() {
             return Ok(true);
         }
         let blob_key = self.inner.crypto.blob_key(hash);
@@ -490,30 +568,24 @@ impl MailboxEngine {
     /// 绝不删除其他设备的云端文件，也绝不删除本机 SQLite 历史。
     pub async fn prune_expired(&self, now_ms: u64) -> Result<u64, MailboxError> {
         let _flight = self.inner.single_flight.lock().await;
-        self.prune_expired_unlocked(now_ms).await
-    }
-
-    async fn run_push_and_pull(&self, now_ms: u64) -> Result<MailboxSyncSummary, MailboxError> {
-        let mut total = self.push_pending_unlocked(now_ms).await?;
-        let pulled = self.pull_remote_unlocked(now_ms).await?;
-        total.merge(&pulled);
-        Ok(total)
+        self.check_circuit()?;
+        let started = Instant::now();
+        self.prune_expired_unlocked(now_ms)
+            .await
+            .inspect_err(|err| {
+                self.inner
+                    .backoff
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .record_error(err, elapsed_ms(now_ms, started));
+            })
     }
 
     async fn push_pending_unlocked(&self, now_ms: u64) -> Result<MailboxSyncSummary, MailboxError> {
         let mut summary = MailboxSyncSummary::default();
         let mut pushed_seq = self.load_pushed_seq().await?;
 
-        let first_batch = self
-            .inner
-            .store
-            .ops_since_origin(
-                self.inner.local_id,
-                pushed_seq,
-                MAX_OPS_BATCH_COUNT,
-                MAX_OPS_BATCH_BYTES,
-            )
-            .await?;
+        let first_batch = self.pending_batch(pushed_seq).await?;
         if first_batch.is_empty() {
             return Ok(summary);
         }
@@ -531,14 +603,46 @@ impl MailboxEngine {
                 batches: Vec::new(),
             });
 
-        let mut next_batch = first_batch;
+        // Head 回退或被误删时不能把新批直接接在旧游标之后，否则会发布不可恢复的空洞。
+        let mut next_batch = if head.latest_seq < pushed_seq {
+            pushed_seq = head.latest_seq;
+            self.pending_batch(pushed_seq).await?
+        } else {
+            first_batch
+        };
         while !next_batch.is_empty() {
+            // 上次 Head 已落云、客户端却没收到成功响应时，重试保持原批次边界。
+            if let Some(boundary) = head
+                .batches
+                .iter()
+                .filter(|batch| batch.seq_to > pushed_seq)
+                .map(|batch| {
+                    if batch.seq_from > pushed_seq + 1 {
+                        batch.seq_from - 1
+                    } else {
+                        batch.seq_to
+                    }
+                })
+                .min()
+            {
+                next_batch.retain(|op| op.seq <= boundary);
+            }
             let mut envelopes = Vec::with_capacity(next_batch.len());
             let mut referenced_blobs: Vec<(ContentHash, u64)> = Vec::new();
             let mut seen_blobs = BTreeSet::new();
 
-            for stored in &next_batch {
-                let env = OpEnvelope::decode(&stored.payload)?;
+            for (index, stored) in next_batch.iter().enumerate() {
+                let mut env = OpEnvelope::decode(&stored.payload)?;
+                if env.origin != self.inner.local_id
+                    || env.seq != stored.seq
+                    || env.hlc != stored.hlc
+                    || env.seq != pushed_seq + index as u64 + 1
+                {
+                    return Err(MailboxError::Codec("inconsistent local operation".into()));
+                }
+                if stored.payload.len() >= MAX_OPS_BATCH_BYTES {
+                    self.externalize_inline_formats(&mut env).await?;
+                }
                 if let Op::ClipAdded { formats, .. } = &env.op {
                     for fmt in formats {
                         if let FormatManifest::Blob { hash, size, .. } = fmt
@@ -551,13 +655,19 @@ impl MailboxEngine {
                 envelopes.push(env);
             }
 
+            let plain_batch = postcard::to_allocvec(&envelopes)
+                .map_err(|_| MailboxError::Codec("failed to encode operation batch".into()))?;
+            if plain_batch.len() > MAX_OPS_BATCH_BYTES {
+                return Err(MailboxError::Codec("operation exceeds batch budget".into()));
+            }
             let seq_from = next_batch[0].seq;
             let seq_to = next_batch[next_batch.len() - 1].seq;
 
             // ① 上传本批引用且体积 ≤ auto_fetch_blob_max_bytes 的缺失 Blobs（大图失败/超限解耦不阻断 ops）
             for (hash, size) in referenced_blobs {
-                let limit = self.inner.config.auto_fetch_blob_max_bytes;
+                let limit = self.inner.auto_fetch_blob_max_bytes.load(Ordering::Acquire);
                 if limit == 0 || size > limit {
+                    tracing::warn!(size, limit, "mailbox blob exceeds automatic upload limit");
                     summary.deferred_blobs = summary.deferred_blobs.saturating_add(1);
                     continue;
                 }
@@ -569,18 +679,22 @@ impl MailboxEngine {
                     Err(err) if err.is_fatal_circuit_breaker() => return Err(err),
                     Err(err) => {
                         tracing::warn!(
-                            blob_hash = %hash,
                             error_code = err.error_code(),
                             "deferring mailbox blob upload so text ops are not blocked"
                         );
+                        if err.is_retryable() {
+                            self.defer_upload(DeferredUpload {
+                                hash,
+                                size,
+                                retries: 0,
+                            });
+                        }
                         summary.deferred_blobs = summary.deferred_blobs.saturating_add(1);
                     }
                 }
             }
 
             // ② 上传加密 ops 批次
-            let plain_batch = postcard::to_allocvec(&envelopes)
-                .map_err(|e| MailboxError::Codec(e.to_string()))?;
             let ops_key = self.ops_object_key(self.inner.local_id, seq_from, seq_to);
             let ops_aad = self
                 .inner
@@ -597,7 +711,7 @@ impl MailboxEngine {
             let mut next_head = head.clone();
             next_head.latest_seq = next_head.latest_seq.max(seq_to);
             next_head.updated_at_ms = now_ms;
-            if next_head.min_retained_seq == 0 {
+            if next_head.min_retained_seq == 0 || seq_from < next_head.min_retained_seq {
                 next_head.min_retained_seq = seq_from;
             }
             next_head
@@ -621,19 +735,50 @@ impl MailboxEngine {
                 .pushed_ops
                 .saturating_add(u64::try_from(next_batch.len()).unwrap_or(0));
 
-            next_batch = self
-                .inner
-                .store
-                .ops_since_origin(
-                    self.inner.local_id,
-                    pushed_seq,
-                    MAX_OPS_BATCH_COUNT,
-                    MAX_OPS_BATCH_BYTES,
-                )
-                .await?;
+            next_batch = self.pending_batch(pushed_seq).await?;
         }
 
         Ok(summary)
+    }
+
+    async fn pending_batch(
+        &self,
+        pushed_seq: u64,
+    ) -> Result<Vec<orava_store::StoredOp>, MailboxError> {
+        // postcard 编码至多 64 条的 Vec 时还需 1 字节长度前缀。
+        Ok(self
+            .inner
+            .store
+            .ops_since_origin(
+                self.inner.local_id,
+                pushed_seq,
+                MAX_OPS_BATCH_COUNT,
+                MAX_OPS_BATCH_BYTES - 1,
+            )
+            .await?)
+    }
+
+    /// 多种内联格式合计可能超过单批上限。只在信箱副本中提升为标准 Blob，
+    /// 本机原始 oplog 保持不变，同时让在线设备仍能按哈希向本机补拉。
+    async fn externalize_inline_formats(&self, env: &mut OpEnvelope) -> Result<(), MailboxError> {
+        if let Op::ClipAdded { formats, .. } = &mut env.op {
+            for fmt in formats {
+                if let FormatManifest::Inline { mime, bytes } = fmt {
+                    let size = bytes.len() as u64;
+                    let hash = ContentHash::compute(bytes);
+                    self.inner
+                        .store
+                        .put_blob(hash, std::mem::take(bytes))
+                        .await?;
+                    *fmt = FormatManifest::Blob {
+                        mime: std::mem::take(mime),
+                        hash,
+                        size,
+                    };
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn pull_remote_unlocked(&self, now_ms: u64) -> Result<MailboxSyncSummary, MailboxError> {
@@ -652,7 +797,7 @@ impl MailboxEngine {
 
         let mut vv = self.inner.store.version_vector().await?;
 
-        for obj in head_objects {
+        'peers: for obj in head_objects {
             let Some(peer_id) = parse_head_device_id(&obj.key, &heads_prefix) else {
                 continue;
             };
@@ -669,11 +814,12 @@ impl MailboxEngine {
             let Some(head) = self.fetch_device_head(peer_id).await? else {
                 continue;
             };
-            if head.device_id != peer_id.to_hex() {
-                return Err(MailboxError::CryptoMismatch);
-            }
-
-            let mut local_seq = vv.get(&peer_id).copied().unwrap_or(0);
+            // 仅允许已认证 Head 声明的保留下界越过已清理区间。
+            let mut local_seq = vv
+                .get(&peer_id)
+                .copied()
+                .unwrap_or(0)
+                .max(head.min_retained_seq.saturating_sub(1));
             if head.latest_seq <= local_seq {
                 continue;
             }
@@ -683,6 +829,11 @@ impl MailboxEngine {
                 if seq_to <= local_seq {
                     continue;
                 }
+                if seq_from > local_seq + 1 {
+                    return Err(MailboxError::NetworkTransient(
+                        "incomplete mailbox batch index".into(),
+                    ));
+                }
                 let ops_key = self.ops_object_key(peer_id, seq_from, seq_to);
                 let ops_aad = self.inner.crypto.ops_aad(peer_id, seq_from, seq_to);
                 let Some(cipher) = self
@@ -691,69 +842,112 @@ impl MailboxEngine {
                     .get_object(&ops_key, RequestClass::Small)
                     .await?
                 else {
-                    // 批次可能已被对端过期清理或尚未可见，跳过后由下轮对齐
-                    tracing::warn!(seq_from, seq_to, "remote mailbox ops batch missing");
-                    continue;
+                    // 批次可能在过期清理中，等待下一次已认证 Head，绝不跨过空洞。
+                    return Err(MailboxError::NetworkTransient(
+                        "remote mailbox ops batch missing".into(),
+                    ));
                 };
                 let plain = self.inner.crypto.open_ops(&cipher, &ops_aad)?;
-                let envelopes: Vec<OpEnvelope> =
-                    postcard::from_bytes(&plain).map_err(|e| MailboxError::Codec(e.to_string()))?;
-
+                let envelopes = decode_batch(&plain, peer_id, seq_from, seq_to)?;
                 let mut applied_in_batch = 0u64;
                 for env in envelopes {
-                    if env.origin != peer_id || env.seq < seq_from || env.seq > seq_to {
-                        return Err(MailboxError::CryptoMismatch);
-                    }
                     if env.seq <= local_seq {
                         continue;
                     }
-                    self.apply_remote_envelope(peer_id, &env, now_ms).await?;
+                    let Some(applied) = self.apply_remote_envelope(peer_id, &env, now_ms).await?
+                    else {
+                        continue 'peers;
+                    };
                     local_seq = env.seq;
                     vv.insert(peer_id, local_seq);
-                    applied_in_batch = applied_in_batch.saturating_add(1);
+                    if !matches!(applied, AppliedRemoteOp::AlreadyApplied) {
+                        applied_in_batch += 1;
+                        summary.pulled_ops = summary.pulled_ops.saturating_add(1);
+                    }
                 }
 
-                if applied_in_batch > 0 {
-                    summary.pulled_ops = summary.pulled_ops.saturating_add(applied_in_batch);
-                    let _ = self.inner.store.touch_device_seen(peer_id, now_ms).await;
+                if applied_in_batch > 0
+                    && self
+                        .inner
+                        .store
+                        .touch_device_seen(peer_id, now_ms)
+                        .await
+                        .is_err()
+                {
+                    tracing::warn!("failed to update mailbox peer last seen");
                 }
+            }
+            if local_seq < head.latest_seq {
+                return Err(MailboxError::NetworkTransient(
+                    "incomplete mailbox batch index".into(),
+                ));
             }
         }
 
-        // 自动补拉体积 ≤ auto_fetch_blob_max_bytes 的缺失图片
-        let limit = self.inner.config.auto_fetch_blob_max_bytes;
-        if limit > 0 {
-            let missing = self
+        self.pull_missing_blobs(&mut summary).await?;
+        Ok(summary)
+    }
+
+    async fn pull_missing_blobs(
+        &self,
+        summary: &mut MailboxSyncSummary,
+    ) -> Result<(), MailboxError> {
+        if self.inner.auto_fetch_blob_max_bytes.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        // 一轮只检查一页，跨轮次推进，避免最前面 64 个超限或缺失对象饿死旧记录。
+        let cursor = *self
+            .inner
+            .missing_cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut missing = self
+            .inner
+            .store
+            .missing_blobs_after(cursor, AUTO_PULL_MISSING_BLOB_LIMIT)
+            .await?;
+        if cursor.is_some() && missing.is_empty() {
+            missing = self
                 .inner
                 .store
-                .missing_blobs(AUTO_PULL_MISSING_BLOB_LIMIT)
+                .missing_blobs_after(None, AUTO_PULL_MISSING_BLOB_LIMIT)
                 .await?;
-            for (hash, size) in missing {
-                if size > limit {
-                    summary.deferred_blobs = summary.deferred_blobs.saturating_add(1);
-                    continue;
+        }
+        let next_cursor = missing
+            .last()
+            .filter(|_| missing.len() == AUTO_PULL_MISSING_BLOB_LIMIT)
+            .map(|entry| MissingBlobCursor {
+                sort_hlc: entry.sort_hlc,
+                hash: entry.hash,
+            });
+        for entry in missing {
+            let limit = self.inner.auto_fetch_blob_max_bytes.load(Ordering::Acquire);
+            if limit == 0 || entry.size > limit {
+                summary.deferred_blobs += 1;
+                continue;
+            }
+            match self.fetch_blob_unlocked(entry.hash).await {
+                Ok(true) => summary.downloaded_blobs += 1,
+                Ok(false) => {
+                    tracing::warn!("mailbox blob not yet available");
+                    summary.deferred_blobs += 1;
                 }
-                match self.fetch_blob_by_hash(hash).await {
-                    Ok(true) => {
-                        summary.downloaded_blobs = summary.downloaded_blobs.saturating_add(1);
-                    }
-                    Ok(false) => {
-                        summary.deferred_blobs = summary.deferred_blobs.saturating_add(1);
-                    }
-                    Err(err) if err.is_fatal_circuit_breaker() => return Err(err),
-                    Err(err) => {
-                        tracing::warn!(
-                            blob_hash = %hash,
-                            error_code = err.error_code(),
-                            "failed to auto-fetch missing blob from mailbox; will retry later"
-                        );
-                        summary.deferred_blobs = summary.deferred_blobs.saturating_add(1);
-                    }
+                Err(err) if err.is_fatal_circuit_breaker() => return Err(err),
+                Err(err) => {
+                    tracing::warn!(
+                        error_code = err.error_code(),
+                        "deferring mailbox blob download"
+                    );
+                    summary.deferred_blobs += 1;
                 }
             }
         }
-
-        Ok(summary)
+        *self
+            .inner
+            .missing_cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next_cursor;
+        Ok(())
     }
 
     async fn prune_expired_unlocked(&self, now_ms: u64) -> Result<u64, MailboxError> {
@@ -762,41 +956,105 @@ impl MailboxEngine {
         };
         let retention_ms = u64::from(self.inner.config.retention_days).saturating_mul(86_400_000);
 
-        let mut expired = Vec::new();
-        let mut retained = Vec::new();
-        for batch in head.batches {
-            if now_ms.saturating_sub(batch.created_at_ms) > retention_ms {
-                expired.push(batch);
-            } else {
-                retained.push(batch);
-            }
-        }
-        if expired.is_empty() {
+        head.batches.sort_by_key(|b| (b.seq_from, b.seq_to));
+        if head
+            .batches
+            .last()
+            .is_none_or(|batch| batch.seq_to != head.latest_seq)
+        {
             return Ok(0);
         }
-
-        let mut deleted_count = 0u64;
-        for batch in expired {
+        // 时钟回拨可能让时间戳乱序。只清理连续前缀，既不能在中间打洞也不能删除最新批次。
+        let expired_count = head
+            .batches
+            .iter()
+            .take_while(|batch| {
+                batch.seq_to < head.latest_seq
+                    && now_ms.saturating_sub(batch.created_at_ms) > retention_ms
+            })
+            .count();
+        if expired_count == 0 {
+            return Ok(0);
+        }
+        for batch in &head.batches[..expired_count] {
             let key = self.ops_object_key(self.inner.local_id, batch.seq_from, batch.seq_to);
             self.inner.object_store.delete_object(&key).await?;
-            deleted_count = deleted_count.saturating_add(1);
         }
-
-        retained.sort_by_key(|b| (b.seq_from, b.seq_to));
-        head.min_retained_seq = retained
-            .first()
-            .map(|b| b.seq_from)
-            .unwrap_or_else(|| head.latest_seq.saturating_add(1));
-        head.batches = retained;
+        head.batches.drain(..expired_count);
+        head.min_retained_seq = head.batches[0].seq_from;
         head.updated_at_ms = now_ms;
         self.put_device_head(&head).await?;
 
-        Ok(deleted_count)
+        Ok(expired_count as u64)
+    }
+
+    fn defer_upload(&self, upload: DeferredUpload) {
+        let mut queue = self
+            .inner
+            .deferred_uploads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if queue.iter().any(|entry| entry.hash == upload.hash) {
+            return;
+        }
+        if queue.len() >= MAX_DEFERRED_UPLOADS {
+            queue.pop_front();
+            tracing::warn!("mailbox attachment retry queue full");
+        }
+        queue.push_back(upload);
+    }
+
+    fn next_deferred_upload(&self) -> Option<DeferredUpload> {
+        let limit = self.inner.auto_fetch_blob_max_bytes.load(Ordering::Acquire);
+        self.inner
+            .deferred_uploads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|upload| limit > 0 && upload.size <= limit)
+            .copied()
+    }
+
+    async fn retry_deferred_upload(
+        &self,
+        mut upload: DeferredUpload,
+        summary: &mut MailboxSyncSummary,
+    ) -> Result<(), MailboxError> {
+        let limit = self.inner.auto_fetch_blob_max_bytes.load(Ordering::Acquire);
+        if limit == 0 || upload.size > limit {
+            return Ok(());
+        }
+        let result = self.upload_blob_if_missing(upload.hash).await;
+        self.inner
+            .deferred_uploads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|entry| entry.hash != upload.hash);
+        match result {
+            Ok(true) => summary.uploaded_blobs += 1,
+            Ok(false) => {}
+            Err(err) if err.is_fatal_circuit_breaker() => return Err(err),
+            Err(err) => {
+                upload.retries += 1;
+                summary.deferred_blobs += 1;
+                tracing::warn!(
+                    error_code = err.error_code(),
+                    retries = upload.retries,
+                    "mailbox attachment retry failed"
+                );
+                if err.is_retryable() && upload.retries < MAX_UPLOAD_RETRIES {
+                    self.defer_upload(upload);
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn upload_blob_if_missing(&self, hash: ContentHash) -> Result<bool, MailboxError> {
         let Some(plain) = self.inner.store.read_blob(hash).await? else {
-            return Ok(false);
+            return Err(MailboxError::Storage(
+                "local mailbox blob unavailable".into(),
+            ));
         };
         let blob_key = self.inner.crypto.blob_key(hash);
         let obj_key = self.blob_object_key(&blob_key);
@@ -824,31 +1082,40 @@ impl MailboxEngine {
         head: &DeviceHead,
         local_seq: u64,
     ) -> Result<Vec<(u64, u64)>, MailboxError> {
-        let head_max = head.batches.iter().map(|b| b.seq_to).max().unwrap_or(0);
-        if !head.batches.is_empty() && head_max >= head.latest_seq {
-            let mut list: Vec<(u64, u64)> = head
-                .batches
-                .iter()
-                .filter(|b| b.seq_to > local_seq)
-                .map(|b| (b.seq_from, b.seq_to))
-                .collect();
-            list.sort();
-            return Ok(list);
+        let mut ranges: Vec<_> = head
+            .batches
+            .iter()
+            .filter(|batch| batch.seq_to > local_seq)
+            .map(|batch| (batch.seq_from, batch.seq_to))
+            .collect();
+        ranges.sort_unstable();
+        let mut cursor = local_seq;
+        for &(from, to) in &ranges {
+            if from > cursor + 1 {
+                break;
+            }
+            cursor = cursor.max(to);
+        }
+        if cursor == head.latest_seq {
+            return Ok(ranges);
         }
 
-        // 若 head.batches 不完整，回退列举该设备的 ops 目录并解析文件名序号区间
+        // 目录中可能包含 Head 写入失败留下的孤立批次，仅使用已发布且尚未清理的范围。
         let ops_prefix = self.ops_device_prefix(peer_id);
-        let objs = self.inner.object_store.list_prefix(&ops_prefix).await?;
-        let mut list = Vec::new();
-        for obj in objs {
+        for obj in self.inner.object_store.list_prefix(&ops_prefix).await? {
             if let Some((from, to)) = parse_ops_seq_range(&obj.key, &ops_prefix)
+                && from >= head.min_retained_seq
                 && to > local_seq
+                && to <= head.latest_seq
+                && to - from < MAX_OPS_BATCH_COUNT as u64
+                && obj.key == self.ops_object_key(peer_id, from, to)
             {
-                list.push((from, to));
+                ranges.push((from, to));
             }
         }
-        list.sort();
-        Ok(list)
+        ranges.sort_unstable();
+        ranges.dedup();
+        Ok(ranges)
     }
 
     async fn apply_remote_envelope(
@@ -856,7 +1123,7 @@ impl MailboxEngine {
         peer_id: DeviceId,
         env: &OpEnvelope,
         now_ms: u64,
-    ) -> Result<(), MailboxError> {
+    ) -> Result<Option<AppliedRemoteOp>, MailboxError> {
         let raw_bytes = env.encode()?;
         let mutation = match &env.op {
             Op::ClipAdded {
@@ -956,10 +1223,10 @@ impl MailboxEngine {
         )
         .unwrap_or(Hlc::MAX);
 
-        let _applied = self
+        let applied = self
             .inner
             .store
-            .apply_remote_op_capped(
+            .apply_trusted_remote_op_capped(
                 env.origin,
                 env.seq,
                 env.hlc,
@@ -969,14 +1236,17 @@ impl MailboxEngine {
             )
             .await?;
 
-        let mut clock = self
-            .inner
-            .clock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = clock.observe(env.hlc, now_ms);
-
-        Ok(())
+        if applied.is_some() && !matches!(applied, Some(AppliedRemoteOp::AlreadyApplied)) {
+            let mut clock = self
+                .inner
+                .clock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if clock.observe(env.hlc, now_ms).is_err() {
+                tracing::warn!("remote mailbox clock outside local drift bounds");
+            }
+        }
+        Ok(applied)
     }
 
     async fn fetch_device_head(
@@ -994,8 +1264,23 @@ impl MailboxEngine {
             return Ok(None);
         };
         let plain = self.inner.crypto.open_ops(&cipher, &aad)?;
-        let head: DeviceHead =
-            serde_json::from_slice(&plain).map_err(|e| MailboxError::Codec(e.to_string()))?;
+        let head: DeviceHead = serde_json::from_slice(&plain)
+            .map_err(|_| MailboxError::Codec("invalid mailbox head".into()))?;
+        if head.device_id != device_id.to_hex() {
+            return Err(MailboxError::CryptoMismatch);
+        }
+        if head.latest_seq > i64::MAX as u64
+            || head.min_retained_seq == 0
+            || head.min_retained_seq > head.latest_seq + 1
+            || head.batches.iter().any(|b| {
+                b.seq_from < head.min_retained_seq
+                    || b.seq_from > b.seq_to
+                    || b.seq_to > head.latest_seq
+                    || b.seq_to - b.seq_from >= MAX_OPS_BATCH_COUNT as u64
+            })
+        {
+            return Err(MailboxError::Codec("invalid mailbox batch range".into()));
+        }
         if head.version != HEAD_VERSION {
             return Err(MailboxError::Codec(format!(
                 "unsupported mailbox head version {}",
@@ -1017,29 +1302,35 @@ impl MailboxEngine {
     }
 
     async fn load_pushed_seq(&self) -> Result<u64, MailboxError> {
-        let saved_fp = self
+        let (saved_fp, raw) = self
             .inner
             .store
-            .get_setting(SETTING_TARGET_FINGERPRINT)
+            .get_settings_pair(SETTING_TARGET_FINGERPRINT, SETTING_PUSHED_SEQ)
             .await?;
         if saved_fp.as_deref() != Some(self.inner.target_fingerprint.as_str()) {
             return Ok(0);
         }
-        let raw = self.inner.store.get_setting(SETTING_PUSHED_SEQ).await?;
-        Ok(raw.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0))
+        match raw
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|seq| *seq <= i64::MAX as u64)
+        {
+            Some(seq) => Ok(seq),
+            None => {
+                tracing::warn!("mailbox cursor missing or corrupt, replaying local log");
+                Ok(0)
+            }
+        }
     }
 
     async fn save_pushed_seq(&self, seq: u64) -> Result<(), MailboxError> {
         self.inner
             .store
-            .set_setting(
+            .set_settings_pair(
                 SETTING_TARGET_FINGERPRINT,
-                self.inner.target_fingerprint.clone(),
+                &self.inner.target_fingerprint,
+                SETTING_PUSHED_SEQ,
+                &seq.to_string(),
             )
-            .await?;
-        self.inner
-            .store
-            .set_setting(SETTING_PUSHED_SEQ, seq.to_string())
             .await?;
         Ok(())
     }
@@ -1101,6 +1392,35 @@ impl MailboxEngine {
             self.inner.crypto.group_id()
         )
     }
+}
+
+fn decode_batch(
+    plain: &[u8],
+    peer: DeviceId,
+    from: u64,
+    to: u64,
+) -> Result<Vec<OpEnvelope>, MailboxError> {
+    let count = to - from + 1;
+    if plain.len() > MAX_OPS_BATCH_BYTES || plain.first().copied().map(u64::from) != Some(count) {
+        return Err(MailboxError::Codec("invalid mailbox batch size".into()));
+    }
+    let envelopes: Vec<OpEnvelope> = postcard::from_bytes(plain)
+        .map_err(|_| MailboxError::Codec("invalid mailbox batch".into()))?;
+    for (index, env) in envelopes.iter().enumerate() {
+        if env.origin != peer
+            || env.seq != from + index as u64
+            || env.hlc > Hlc::MAX
+            || matches!(&env.op, Op::ClipAdded {origin_device, created_hlc, ..}
+                if *origin_device != peer || *created_hlc > Hlc::MAX)
+        {
+            return Err(MailboxError::CryptoMismatch);
+        }
+    }
+    Ok(envelopes)
+}
+
+fn elapsed_ms(now_ms: u64, started: Instant) -> u64 {
+    now_ms.saturating_add(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
 }
 
 fn parse_head_device_id(key: &str, heads_prefix: &str) -> Option<DeviceId> {

@@ -26,11 +26,11 @@ flowchart LR
 | `orava-store` | SQLite schema、迁移、操作日志、版本向量查询、内容寻址的 Blob 目录、搜索（FTS5 + nucleo） | core |
 | `orava-sync` | 同步引擎：握手、差量计算、批量发送、实时推送、应用远端 Op、防回环；**定义 `Transport` trait，网络只通过它访问** | core, store |
 | `orava-net` | `Transport` 的 iroh 实现：Endpoint、局域网发现、中继、配对协议、blob 传输 | sync（trait） |
-| `orava-mailbox` | `Transport` 的 WebDAV/S3 实现（第三阶段） | sync（trait） |
+| `orava-mailbox` | 离线加密信箱引擎（已落地 Cloudflare R2 / 自定义 S3），定义 `MailboxObjectStore` 端口 trait（预留 WebDAV 扩展） | core, store, sync |
 | `orava-platform` | 各平台的剪贴板监听、写回、回贴 | core |
 | `app`（Tauri） | 组装各模块，向前端暴露命令和事件 | 全部 |
 
-同步引擎不认识 iroh，只认识 `Transport`。这样测试时可以换成内存传输，离线信箱也能当作一个"慢速对端"接进来。
+`orava-sync` 不认识 iroh，只认识 `Transport`，测试时可直接替换为内存传输；离线加密信箱则由独立 crate `orava-mailbox` 通过 `MailboxObjectStore` 对象存储端口实现，复用同一套 `OpEnvelope` 与 `Store` 的 `(origin, seq)` 版本向量及去重语义，避免把对象存储硬塞进面向长连接流的 `Transport`。
 
 ```rust
 trait Transport: Send + Sync {
@@ -219,7 +219,7 @@ fn apply(op, origin, seq):
 
 ## 7. 离线加密信箱（Cloudflare R2 / S3 兼容，已实现）
 
-解决 P2P 的固有短板：两台设备必须同时在线。核心逻辑位于 `crates/orava-mailbox`，通过 `MailboxObjectStore` trait 抽象对象存储（首版实现纯 Rust AWS SigV4 `S3ObjectStore`，为后续 WebDAV 预留扩展接缝），复用同一套 `OpEnvelope` 与 `Store::apply_remote_op_capped`，与 P2P 共享 `(origin, seq)` 版本向量和 `content_hash` 去重。
+解决 P2P 的固有短板：两台设备必须同时在线。核心逻辑位于 `crates/orava-mailbox`，通过 `MailboxObjectStore` trait 抽象对象存储（首版实现纯 Rust AWS SigV4 `S3ObjectStore`，启用系统/环境代理支持并在 DNS 解析层拒绝非公网 IP 防 DNS rebinding；为后续 WebDAV 预留扩展接缝），复用同一套 `OpEnvelope` 与 `Store::apply_trusted_remote_op_capped`（在 SQLite 单写线程内二次复核来源信任与接收权限），与 P2P 共享 `(origin, seq)` 版本向量和 `content_hash` 去重。
 
 ```text
 {prefix}{group_id}/heads/{device_id}.json.enc          -- 单设备加密头索引（AES-256-GCM）
@@ -228,10 +228,10 @@ fn apply(op, origin, seq):
 {prefix}{group_id}/probes/{random_hex}.bin             -- 连接探针临时对象（验证后立即删除）
 ```
 
-- **密钥派生与端到端加密**：以已配对设备共享的 256-bit `GroupKey` 经 HKDF-SHA256 派生 `group_id`、`ops_key`、`blobs_key`、`cfg_key` 4 把域隔离密钥；所有密文采用统一帧头 `ORMB\x01` + 12 字节随机 nonce + `AES-256-GCM`（AAD 绑定逻辑路径或用途）。云端仅可见密文与体积，无法获知明文或真实 `content_hash`。
-- **严格 3 步原子投放与大图解耦**：本机有新剪贴变化时 3 秒防抖触发，按「① 上传缺失小图 → ② 上传加密 ops 批次 → ③ 更新加密 head → 持久化游标 `mailbox_pushed_seq_v1`」顺序执行；大图超限/超时不阻断文字投递；查看或粘贴缺失大图时优先走 P2P `orava-blob/1`，无在线对端或失败时自动回退从信箱补拉。
-- **5 层弱网容错**：分层超时（建连 10s / 小对象 30s / 大对象 60s）、单飞互斥、临时错误指数退避（`15s → 45s → 2m → 5m → 15m`）、硬错误立即熔断（`401/403`、`404`、组密钥不匹配）以及本机过期批次定期清理（默认 30 天，可选 `7 / 30 / 90` 天，绝不删他机目录与本机历史）。
-- **带 4 条硬保护的 `orava-cfg/1` 配置同步**：独立于 `orava-sync/1` 与 `oplog`（100% 兼容旧版节点），凭据仅存系统钥匙串 `mailbox_s3_credentials_v1` 绝不写盘或进 `oplog`：① 强制公网 HTTPS 且先通过 `PUT → GET → 校验 → DELETE` 探针才允许保存与推送；② 界面显著提示创建单 Bucket 最小权限 API Token；③ 单机 `mailboxSyncConfig` 开关可随时独立退出同步；④ 移除设备时若曾同步过配置，强制提醒吊销并轮换云端 API Token。详细规格见 [2026-12-19-s3-offline-mailbox.md](./specs/2026-12-19-s3-offline-mailbox.md)。
+- **密钥派生、端到端加密与云端可见边界**：以已配对设备共享的 256-bit `GroupKey` 经 HKDF-SHA256 派生 `group_id`、`ops_key`、`blobs_key`、`cfg_key` 4 把域隔离密钥；所有密文采用统一帧头 `ORMB\x01` + 12 字节随机 nonce + `AES-256-GCM`（AAD 绑定逻辑路径或用途）。云端无法读取剪贴板明文、来源应用、真实 `content_hash`（由 `keyed-BLAKE3` 隐藏）或设备组拓扑；但对象存储服务端仍可见密文与对象体积、对象数量、对象路径中的 `device_id` 与批次序号范围，以及各对象的上传时间戳与同步活跃频次。
+- **严格 3 步原子投放与大图解耦**：本机有新剪贴变化时 3 秒防抖触发，按「① 上传缺失小图 → ② 上传加密 ops 批次 → ③ 更新加密 head → 持久化游标 `mailbox_pushed_seq_v1`」顺序执行（目标指纹与游标以单事务成对读写，更换 Bucket / Prefix 或轮换 `GroupKey` 时自动归零重推）。临时超时的小图不阻塞文字投递，并进入有界延迟补传队列在后续同步周期自动重试；超过 `autoFetchImageMaxMb`（或设为仅手动 `0`）的大图不会自动上传至云端信箱也不阻塞文字。预览或粘贴缺失图片时优先走 P2P `orava-blob/1`，无在线对端或失败时自动回退调用 `MailboxEngine::fetch_blob_by_hash` 从信箱补拉（适用于云端已存在该附件的场景）。
+- **5 层弱网容错**：分层超时（建连 10s / 小对象 30s / 大对象 60s）、单飞互斥、临时错误指数退避（`15s → 45s → 2m → 5m → 15m`，网络恢复、系统唤醒或手动「立即同步」清退避但不解除硬错误熔断）、硬错误立即熔断（`401/403`、`404`、组密钥不匹配）以及本机过期批次定期清理（默认 30 天，可选 `7 / 30 / 90` 天，仅清理连续过期前缀并始终保留最新批次，绝不删他机目录与本机历史）。
+- **带 4 条硬保护的 `orava-cfg/1` 配置同步与旧版兼容**：独立于 `orava-sync/1` 与 `oplog`，与 `v0.1.2` 旧版节点 100% 兼容（旧版节点对未知 ALPN `orava-cfg/1` 返回不支持并被静默忽略，仅不支持自动接收信箱配置，既有 P2P 同步完全不受影响）。凭据仅存系统钥匙串 `mailbox_s3_credentials_v1` 绝不写盘或进 `oplog`；配置版本 `mailboxConfigHlc` 在 JSON/IPC 中以十进制字符串传递（兼容数字与字符串反序列化）以避免 JS 53 位精度截断，通用 `settings_set` 始终保留已提交信箱字段，不能绕过探针与 `expectedConfigHlc` 乐观锁覆写配置。4 条硬保护：① 强制公网 HTTPS 且先通过 `PUT → GET → 校验 → DELETE` 探针才允许保存与推送；② 界面显著提示创建单 Bucket 最小权限 API Token；③ 单机 `mailboxSyncConfig` 开关可随时独立退出同步；④ 移除设备时先落盘轮换新 `GroupKey` 并退役重建旧信箱引擎，若曾同步过配置则强制提醒吊销并轮换云端 API Token。详细规格见 [2026-12-19-s3-offline-mailbox.md](./specs/2026-12-19-s3-offline-mailbox.md)。
 
 ## 8. 连接与传输（每个对端一个状态机）
 
@@ -266,7 +266,7 @@ stateDiagram-v2
 | 陌生设备接入 | 只接受可信列表里的公钥；配对需要一次性邀请秘钥（SPAKE2 数字码为后续规划） |
 | 恶意 HTML（XSS、追踪像素） | 入库时用 `ammonia` 清洗；预览放在沙箱 iframe 里，CSP 禁止脚本和远程资源 |
 | 敏感内容外泄 | 识别密码管理器的标记（macOS ConcealedType、Windows 的排除监控格式）→ 不入库、不同步；支持按来源应用设置黑名单 |
-| 设备丢失 | 在其他设备上移除它 → 广播 `DeviceRemoved` 并立即断连与封禁 blob 通道（组密钥轮换与本地 SQLCipher 加密为后续规划） |
+| 设备丢失 | 在其他设备上移除它 → 先落盘轮换新 `GroupKey` 并退役重建信箱引擎，广播 `DeviceRemoved`、立即断连并封禁 blob 通道；若曾同步信箱配置则强制提示轮换云端 API Token（本地 SQLCipher 加密为后续规划） |
 | 伪造成员变更 | `DeviceAdded/Removed` 必须由已信任设备签名 |
 
 ## 10. 测试策略
@@ -282,4 +282,4 @@ stateDiagram-v2
 | --- | --- | --- |
 | P1 | 已落地 | 操作日志 + 版本向量、邀请配对、局域网发现与同步文本 / HTML / 图片、防回环、设备管理界面 |
 | P2 | 已落地 | 基于 `iroh` 1.7 的跨网打洞与可控中继（自动 / 自建中继 / 仅直连，见 [decisions.md 第 12 条](./decisions.md)）、自定义 `orava-blob/1` 复用通道与按需/自动拉取（见 [decisions.md 第 15 条](./decisions.md)） |
-| 后续规划（P3 及安全增强） | 待实现 | 离线加密信箱（WebDAV / S3 / 官方托管）、移动端、SPAKE2 6 位数字码配对、移除设备后的组密钥轮换、墓碑压缩回收 |
+| P3（部分已落地） | 进行中 | 离线加密信箱（Cloudflare R2 / 自定义公网 HTTPS S3 兼容存储）、`orava-cfg/1` 加密配置同步与移除设备后的本机 `GroupKey` 轮换均已落地；后续规划包含 WebDAV 后端扩展、移动端、SPAKE2 6 位数字码配对、本地 SQLCipher 加密与墓碑压缩回收 |

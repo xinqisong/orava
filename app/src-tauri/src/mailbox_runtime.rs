@@ -3,20 +3,24 @@
 //! - 桥接按需补拉大图回退（P2P 不可达时由信箱补拉）；
 //! - 桥接 `orava-cfg/1` 加密配置信封的推送、重连补推与 LWW 接收落盘（带路线 A 4 条硬保护）。
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+mod config;
+mod peers;
+pub(crate) use config::{CredentialChange, next_hlc};
+
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use orava_core::{ClipId, DeviceId, Hlc, HlcClock};
 use orava_mailbox::{
     MailboxConfig, MailboxConfigEnvelope, MailboxConfigPayload, MailboxCredentials, MailboxCrypto,
-    MailboxEngine, MailboxRunState, MailboxSyncSummary, S3ObjectStore,
+    MailboxEngine, MailboxError, MailboxRunState, MailboxSyncSummary, S3ObjectStore,
 };
 use orava_store::{Store, SyncMode};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 
 use crate::error::IpcError;
 use crate::hotkey;
@@ -33,7 +37,6 @@ pub const SETTING_MAILBOX_CONFIG_SENDER: &str = "mailbox_config_sender_v1";
 const PUSH_DEBOUNCE_WINDOW: Duration = Duration::from_secs(3);
 const PUSH_DEBOUNCE_MAX_WAIT: Duration = Duration::from_secs(10);
 const STARTUP_SYNC_DELAY: Duration = Duration::from_secs(2);
-const PRUNE_INTERVAL_MS: u64 = 6 * 60 * 60 * 1_000;
 
 /// 面向前端观测的信箱运行状态（对应规格 §7.3）。
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize, Type)]
@@ -120,14 +123,37 @@ struct MailboxRuntimeInner {
     settings: Arc<RwLock<AppSettings>>,
     sync: SyncRuntime,
     is_dev: bool,
-    engine: RwLock<Option<MailboxEngine>>,
+    engine: watch::Sender<Option<MailboxEngine>>,
     init_error_code: RwLock<Option<String>>,
     credentials_checked: AtomicBool,
     has_credentials: AtomicBool,
     push_debounce_tx: mpsc::UnboundedSender<()>,
-    config_notify: Arc<Notify>,
-    last_prune_ms: AtomicU64,
+    config_notify: Notify,
+    retry_changed: Notify,
     cfg_apply_lock: tokio::sync::Mutex<()>,
+}
+
+fn poll_delay(backoff: &orava_mailbox::BackoffState, now: u64, poll: u32) -> Option<Duration> {
+    if backoff.circuit_broken {
+        return None;
+    }
+    let poll = if ALLOWED_MAILBOX_POLL_INTERVAL_SECS.contains(&poll) {
+        poll
+    } else {
+        DEFAULT_MAILBOX_POLL_INTERVAL_SECS
+    };
+    Some(match backoff.next_retry_ms {
+        Some(at) => Duration::from_millis(at.saturating_sub(now)),
+        None => Duration::from_secs(u64::from(poll)),
+    })
+}
+
+fn reset_backoff_on_network_restore(engine: &MailboxEngine) -> bool {
+    if engine.backoff_snapshot().circuit_broken {
+        return false;
+    }
+    engine.reset_backoff();
+    true
 }
 
 impl MailboxRuntime {
@@ -149,13 +175,13 @@ impl MailboxRuntime {
                 settings,
                 sync,
                 is_dev,
-                engine: RwLock::new(None),
+                engine: watch::channel(None).0,
                 init_error_code: RwLock::new(None),
                 credentials_checked: AtomicBool::new(false),
                 has_credentials: AtomicBool::new(false),
                 push_debounce_tx,
-                config_notify: Arc::new(Notify::new()),
-                last_prune_ms: AtomicU64::new(0),
+                config_notify: Notify::new(),
+                retry_changed: Notify::new(),
                 cfg_apply_lock: tokio::sync::Mutex::new(()),
             }),
         };
@@ -163,6 +189,14 @@ impl MailboxRuntime {
         runtime.spawn_debounce_push_loop(push_debounce_rx);
         runtime.spawn_poll_loop();
         runtime
+    }
+
+    pub fn network_restored(&self) {
+        if let Some(engine) = self.current_engine()
+            && reset_backoff_on_network_restore(&engine)
+        {
+            self.trigger_sync_soon();
+        }
     }
 
     pub fn is_dev(&self) -> bool {
@@ -173,12 +207,16 @@ impl MailboxRuntime {
         self.inner.sync.engine.local_id()
     }
 
-    pub fn current_engine(&self) -> Option<MailboxEngine> {
-        self.inner
-            .engine
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+    pub(crate) fn subscribe_engine(&self) -> watch::Receiver<Option<MailboxEngine>> {
+        self.inner.engine.subscribe()
+    }
+
+    pub(crate) fn current_engine(&self) -> Option<MailboxEngine> {
+        self.inner.engine.borrow().clone()
+    }
+
+    pub(crate) fn retire_engine(&self) {
+        self.inner.engine.send_replace(None);
     }
 
     pub fn is_circuit_broken(&self) -> bool {
@@ -201,8 +239,8 @@ impl MailboxRuntime {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .mailbox_enabled;
-        if enabled {
-            let _ = self.inner.push_debounce_tx.send(());
+        if enabled && self.inner.push_debounce_tx.send(()).is_err() {
+            tracing::warn!("mailbox debounce task stopped");
         }
     }
 
@@ -212,37 +250,20 @@ impl MailboxRuntime {
     }
 
     /// 按当前 `AppSettings`、`GroupKey` 与系统钥匙串凭据重建 `MailboxEngine`。
-    pub async fn rebuild_engine(&self) {
-        let settings = self
-            .inner
-            .settings
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-
+    pub(crate) async fn rebuild_engine(&self) {
+        self.retire_engine();
+        let settings = self.settings_snapshot();
         if !settings.mailbox_enabled {
-            *self
-                .inner
-                .engine
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             *self
                 .inner
                 .init_error_code
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            self.inner.config_notify.notify_one();
+            self.trigger_sync_soon();
             self.emit_status_changed();
             return;
         }
-
-        let is_dev = self.inner.is_dev;
-        let creds_res =
-            tokio::task::spawn_blocking(move || secrets::load_mailbox_credentials(is_dev))
-                .await
-                .unwrap_or_else(|_| Err("keyring task failed".to_owned()));
-
-        let creds = match creds_res {
+        let creds = match self.load_committed_credentials().await {
             Ok(Some(c)) => {
                 self.set_credentials_known(true);
                 c
@@ -257,55 +278,28 @@ impl MailboxRuntime {
                 return;
             }
         };
-
-        let Some(config) = settings.to_mailbox_config() else {
+        let Some(config) = self.settings_snapshot().to_mailbox_config() else {
             self.set_init_error("mailbox_invalid_config");
             return;
         };
-
-        let group_key = self.inner.sync.current_group_key();
-        let object_store = match S3ObjectStore::new(&config, creds) {
-            Ok(store) => Arc::new(store),
-            Err(err) => {
-                self.set_init_error(err.error_code());
-                return;
-            }
-        };
-
-        match MailboxEngine::new(
-            self.local_id(),
-            self.inner.store.clone(),
-            Arc::clone(&self.inner.clock),
-            config,
-            &group_key,
-            object_store,
-        ) {
+        match self.make_engine(config, creds) {
             Ok(engine) => {
-                *self
-                    .inner
-                    .engine
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(engine);
+                self.inner.engine.send_replace(Some(engine));
                 *self
                     .inner
                     .init_error_code
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                self.inner.config_notify.notify_one();
+                self.trigger_sync_soon();
                 self.emit_status_changed();
             }
-            Err(err) => {
-                self.set_init_error(err.error_code());
-            }
+            Err(err) => self.set_init_error(err.error_code()),
         }
     }
 
     fn set_init_error(&self, code: &str) {
-        *self
-            .inner
-            .engine
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        tracing::warn!(error_code = code, "mailbox engine unavailable");
+        self.retire_engine();
         *self
             .inner
             .init_error_code
@@ -314,40 +308,46 @@ impl MailboxRuntime {
         self.emit_status_changed();
     }
 
+    fn make_engine(
+        &self,
+        config: MailboxConfig,
+        creds: MailboxCredentials,
+    ) -> Result<MailboxEngine, MailboxError> {
+        let object_store = Arc::new(S3ObjectStore::new(&config, creds)?);
+        MailboxEngine::new(
+            self.local_id(),
+            self.inner.store.clone(),
+            Arc::clone(&self.inner.clock),
+            config,
+            &self.inner.sync.current_group_key(),
+            object_store,
+        )
+    }
+
     /// 构造一次性临时 `MailboxEngine` 执行连接探针测试（绝不修改当前运行态或落盘配置）。
     pub async fn test_connection_ephemeral(
         &self,
         config: MailboxConfig,
         creds: MailboxCredentials,
     ) -> Result<u64, orava_mailbox::MailboxError> {
-        config.validate()?;
-        creds.validate()?;
-        let object_store = Arc::new(S3ObjectStore::new(&config, creds)?);
-        let group_key = self.inner.sync.current_group_key();
-        let engine = MailboxEngine::new(
-            self.local_id(),
-            self.inner.store.clone(),
-            Arc::clone(&self.inner.clock),
-            config,
-            &group_key,
-            object_store,
-        )?;
-        engine.test_connection().await
+        self.make_engine(config, creds)?.test_connection().await
     }
 
-    /// 检查系统钥匙串是否已保存离线信箱凭据（首次按需探测并缓存，避免高频阻塞）。
-    pub async fn has_stored_credentials(&self) -> bool {
+    async fn has_stored_credentials(&self) -> bool {
         if self.inner.credentials_checked.load(Ordering::Acquire) {
             return self.inner.has_credentials.load(Ordering::Acquire);
         }
-        let is_dev = self.inner.is_dev;
-        let present = tokio::task::spawn_blocking(move || {
-            matches!(secrets::load_mailbox_credentials(is_dev), Ok(Some(_)))
-        })
-        .await
-        .unwrap_or(false);
-        self.set_credentials_known(present);
-        present
+        let _guard = self.lock_config().await;
+        match self.load_committed_credentials().await {
+            Ok(creds) => {
+                self.set_credentials_known(creds.is_some());
+                creds.is_some()
+            }
+            Err(_) => {
+                tracing::warn!("mailbox credential lookup failed");
+                false
+            }
+        }
     }
 
     /// 返回当前信箱实时状态机视图（对应规格 §7.3）。
@@ -359,7 +359,10 @@ impl MailboxRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let has_creds = self.has_stored_credentials().await;
-        let configured = has_creds && settings.to_mailbox_config().is_some();
+        let configured = has_creds
+            && settings
+                .to_mailbox_config()
+                .is_some_and(|c| c.validate().is_ok());
 
         if !settings.mailbox_enabled {
             return MailboxStatusDto {
@@ -438,6 +441,7 @@ impl MailboxRuntime {
 
     /// 手动「立即同步」：若处于熔断态先返回对应错误码提示修复配置，否则重置退避并立即单飞同步。
     pub async fn sync_now(&self) -> Result<MailboxSyncSummaryDto, IpcError> {
+        let mut generation = self.subscribe_engine();
         let Some(engine) = self.current_engine() else {
             let enabled = self
                 .inner
@@ -446,7 +450,9 @@ impl MailboxRuntime {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .mailbox_enabled;
             if !enabled {
-                return Err(IpcError::Platform("mailbox_disabled".to_owned()));
+                return Err(IpcError::InvalidArgument(
+                    "mailbox_invalid_config".to_owned(),
+                ));
             }
             let code = self
                 .inner
@@ -469,13 +475,20 @@ impl MailboxRuntime {
 
         let now_ms = current_unix_ms();
         self.emit_status_changed();
-        match engine.sync_now(now_ms).await {
+        let result = tokio::select! {
+            biased;
+            _ = generation.changed() => return Err(IpcError::InvalidArgument("mailbox_invalid_config".into())),
+            result = engine.sync_now(now_ms) => result,
+        };
+        self.inner.retry_changed.notify_one();
+        match result {
             Ok(summary) => {
                 self.notify_pulled_updates(&summary);
                 self.emit_status_changed();
                 Ok(summary.into())
             }
             Err(err) => {
+                self.refresh_after_pull();
                 tracing::warn!(error_code = err.error_code(), "manual mailbox sync failed");
                 self.emit_status_changed();
                 Err(IpcError::Platform(err.error_code().to_owned()))
@@ -485,6 +498,7 @@ impl MailboxRuntime {
 
     /// 按需从云端信箱补拉某条记录缺失的 Blob（P2P 不可达或失败时由宿主回退调用）。
     pub async fn fetch_clip_missing_blobs(&self, clip_id: ClipId) -> bool {
+        let mut generation = self.subscribe_engine();
         let Some(engine) = self.current_engine() else {
             return false;
         };
@@ -492,6 +506,7 @@ impl MailboxRuntime {
             return false;
         }
         let Ok(missing) = self.inner.store.missing_blobs_for_clip(clip_id).await else {
+            tracing::warn!("failed to read missing attachment list");
             return false;
         };
         if missing.is_empty() {
@@ -499,17 +514,26 @@ impl MailboxRuntime {
         }
         let mut any_downloaded = false;
         for hash in missing {
-            match engine.fetch_blob_by_hash(hash).await {
+            let result = tokio::select! {
+                biased;
+                _ = generation.changed() => return false,
+                result = engine.fetch_blob_by_hash(hash) => result,
+            };
+            match result {
                 Ok(true) => {
                     any_downloaded = true;
                 }
                 Ok(false) => {}
                 Err(err) => {
                     tracing::warn!(
-                        blob_hash = %hash,
                         error_code = err.error_code(),
                         "mailbox on-demand blob fallback failed"
                     );
+                    self.inner.retry_changed.notify_one();
+                    self.emit_status_changed();
+                    if err.is_fatal_circuit_breaker() {
+                        break;
+                    }
                 }
             }
         }
@@ -519,297 +543,29 @@ impl MailboxRuntime {
             .missing_blobs_for_clip(clip_id)
             .await
             .map(|m| !m.is_empty())
-            .unwrap_or(true);
+            .unwrap_or_else(|_| {
+                tracing::warn!("cannot check remaining attachments");
+                true
+            });
         if any_downloaded {
             if let Some(state) = self.inner.app.try_state::<AppState>() {
                 state.image_previews.clear_thumbnails();
             }
-            let _ = self.inner.app.emit(
-                "clip_blob_arrived",
-                ClipBlobArrivedEvent {
-                    clip_ids: vec![clip_id.to_string()],
-                },
-            );
+            if self
+                .inner
+                .app
+                .emit(
+                    "clip_blob_arrived",
+                    ClipBlobArrivedEvent {
+                        clip_ids: vec![clip_id.to_string()],
+                    },
+                )
+                .is_err()
+            {
+                tracing::warn!("cannot notify attachment arrival");
+            }
         }
         !remaining
-    }
-
-    /// 将当前已测通的信箱配置封装为 `orava-cfg/1` 加密信封，推送给所有已信任设备。
-    pub fn broadcast_config_to_trusted_peers(&self) {
-        let runtime = self.clone();
-        tauri::async_runtime::spawn(async move {
-            let Some(encoded) = runtime.build_outbound_config_envelope().await else {
-                return;
-            };
-            let Some(transport) = runtime.inner.sync.current_transport() else {
-                return;
-            };
-            let Ok(devices) = runtime.inner.store.list_devices().await else {
-                return;
-            };
-            let local_id = runtime.local_id();
-            for dev in devices {
-                if dev.device_id == local_id || !dev.trusted || dev.sync_mode == SyncMode::Off {
-                    continue;
-                }
-                let _ = transport
-                    .send_config_envelope(dev.device_id, &encoded)
-                    .await;
-            }
-        });
-    }
-
-    /// 当某台可信设备重新建立 P2P `Live` 连接时，若本机开启了配置同步且已有测通配置，补推最新信封。
-    pub fn push_config_to_peer_if_enabled(&self, peer: DeviceId) {
-        let runtime = self.clone();
-        tauri::async_runtime::spawn(async move {
-            if peer == runtime.local_id() {
-                return;
-            }
-            let Some(encoded) = runtime.build_outbound_config_envelope().await else {
-                return;
-            };
-            let Some(transport) = runtime.inner.sync.current_transport() else {
-                return;
-            };
-            let _ = transport.send_config_envelope(peer, &encoded).await;
-        });
-    }
-
-    async fn build_outbound_config_envelope(&self) -> Option<Vec<u8>> {
-        let settings = self
-            .inner
-            .settings
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if !settings.mailbox_sync_config || !settings.mailbox_ever_synced_config {
-            return None;
-        }
-        let raw_hlc = settings.mailbox_config_hlc?;
-        let config_hlc = Hlc::from_i64(raw_hlc).ok()?;
-        let config = settings.to_mailbox_config()?;
-        config.validate().ok()?;
-
-        let is_dev = self.inner.is_dev;
-        let creds = tokio::task::spawn_blocking(move || secrets::load_mailbox_credentials(is_dev))
-            .await
-            .ok()?
-            .ok()??;
-        creds.validate().ok()?;
-
-        let sender = self
-            .inner
-            .store
-            .get_setting(SETTING_MAILBOX_CONFIG_SENDER)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|hex| DeviceId::from_hex(&hex))
-            .unwrap_or_else(|| self.local_id());
-
-        let group_key = self.inner.sync.current_group_key();
-        let crypto = MailboxCrypto::from_group_key(&group_key).ok()?;
-        let payload = MailboxConfigPayload {
-            enabled: settings.mailbox_enabled,
-            config,
-            credentials: creds,
-            config_hlc,
-            sender,
-        };
-        let envelope = crypto.seal_config_envelope(&payload).ok()?;
-        envelope.encode().ok()
-    }
-
-    /// 处理入站 `orava-cfg/1` 加密配置信封：遵守保护 3、验证可信设备与组密钥、执行 LWW 裁决并原子落盘。
-    pub async fn handle_inbound_config_envelope(&self, peer_id: DeviceId, raw_bytes: Vec<u8>) {
-        let _guard = self.inner.cfg_apply_lock.lock().await;
-
-        if peer_id == self.local_id() {
-            return;
-        }
-
-        // 保护 3（单机退出开关）：关闭配置同步时绝不接受远端覆盖
-        let sync_config_enabled = self
-            .inner
-            .settings
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .mailbox_sync_config;
-        if !sync_config_enabled {
-            tracing::debug!(
-                peer = %peer_id,
-                "ignoring inbound orava-cfg/1 because mailbox_sync_config is disabled"
-            );
-            return;
-        }
-
-        // 二次校验发送方必须为当前可信设备
-        let is_trusted = self
-            .inner
-            .store
-            .get_device(peer_id)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|dev| dev.trusted);
-        if !is_trusted {
-            tracing::debug!(peer = %peer_id, "ignoring orava-cfg/1 from untrusted peer");
-            return;
-        }
-
-        let envelope = match MailboxConfigEnvelope::decode(&raw_bytes) {
-            Ok(env) => env,
-            Err(_) => {
-                tracing::warn!(peer = %peer_id, "failed to decode inbound orava-cfg/1 envelope");
-                return;
-            }
-        };
-
-        let group_key = self.inner.sync.current_group_key();
-        let crypto = match MailboxCrypto::from_group_key(&group_key) {
-            Ok(c) => c,
-            Err(_) => return,
-        };
-
-        // 解密 + 复验公网 HTTPS 与凭据格式
-        let payload = match crypto.open_config_envelope(&envelope) {
-            Ok(p) => p,
-            Err(err) => {
-                tracing::warn!(
-                    peer = %peer_id,
-                    error_code = err.error_code(),
-                    "rejected invalid or tampered orava-cfg/1 envelope"
-                );
-                return;
-            }
-        };
-
-        let local_sender = self
-            .inner
-            .store
-            .get_setting(SETTING_MAILBOX_CONFIG_SENDER)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|hex| DeviceId::from_hex(&hex));
-
-        // 序列化写入设置，避免与设置页并发覆盖
-        let writer_state = self.inner.app.try_state::<hotkey::Runtime>();
-        let _settings_writer = match &writer_state {
-            Some(rt) => Some(rt.writer.lock().await),
-            None => None,
-        };
-
-        let prev = self
-            .inner
-            .settings
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if !prev.mailbox_sync_config {
-            return;
-        }
-        let local_hlc = prev
-            .mailbox_config_hlc
-            .and_then(|raw| Hlc::from_i64(raw).ok());
-        if !should_accept_config_lww(local_hlc, local_sender, payload.config_hlc, payload.sender) {
-            tracing::debug!(
-                peer = %peer_id,
-                "ignoring stale or equal orava-cfg/1 mailbox configuration"
-            );
-            return;
-        }
-
-        // 先推进本地时钟（忽略过度超前错误）
-        {
-            let mut clock = self
-                .inner
-                .clock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _ = clock.observe(payload.config_hlc, current_unix_ms());
-        }
-
-        // 先原子写入系统钥匙串，失败则中止，绝不让 settings.json 与钥匙串撕裂
-        let is_dev = self.inner.is_dev;
-        let creds_to_save = payload.credentials.clone();
-        let save_creds_res = tokio::task::spawn_blocking(move || {
-            secrets::save_mailbox_credentials(is_dev, &creds_to_save)
-        })
-        .await
-        .unwrap_or_else(|_| Err("keyring task failed".to_owned()));
-        if save_creds_res.is_err() {
-            tracing::warn!("failed to save synced mailbox credentials into OS keyring");
-            return;
-        }
-        self.set_credentials_known(true);
-
-        let normalized_prefix = payload
-            .config
-            .normalized_prefix()
-            .unwrap_or_else(|_| payload.config.prefix.clone());
-        let effective_region = payload
-            .config
-            .effective_region()
-            .unwrap_or_else(|_| payload.config.region.clone());
-
-        let next = AppSettings {
-            mailbox_enabled: payload.enabled,
-            mailbox_provider: payload.config.provider.into(),
-            mailbox_account_id: payload.config.account_id.clone(),
-            mailbox_endpoint: payload.config.endpoint.clone(),
-            mailbox_region: effective_region,
-            mailbox_bucket: Some(payload.config.bucket.clone()),
-            mailbox_prefix: normalized_prefix,
-            mailbox_path_style: payload.config.path_style,
-            mailbox_retention_days: payload.config.retention_days,
-            mailbox_config_hlc: Some(payload.config_hlc.to_i64()),
-            mailbox_ever_synced_config: true,
-            ..prev
-        };
-
-        let Ok(json) = serde_json::to_string(&next) else {
-            return;
-        };
-        if self
-            .inner
-            .store
-            .set_setting(SETTINGS_KEY, &json)
-            .await
-            .is_err()
-        {
-            tracing::warn!("failed to persist synced mailbox settings");
-            return;
-        }
-        if self
-            .inner
-            .store
-            .set_setting(SETTING_MAILBOX_CONFIG_SENDER, &payload.sender.to_hex())
-            .await
-            .is_err()
-        {
-            tracing::warn!("failed to persist mailbox config sender");
-        }
-
-        {
-            let mut guard = self
-                .inner
-                .settings
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *guard = next.clone();
-        }
-        drop(_settings_writer);
-
-        self.rebuild_engine().await;
-        let _ = self.inner.app.emit("settings_changed", &next);
-        self.emit_status_changed();
-        tracing::info!(
-            peer = %peer_id,
-            enabled = next.mailbox_enabled,
-            "applied synced mailbox configuration via orava-cfg/1"
-        );
     }
 
     fn spawn_debounce_push_loop(&self, mut rx: mpsc::UnboundedReceiver<()>) {
@@ -833,6 +589,7 @@ impl MailboxRuntime {
                     }
                 }
 
+                let mut generation = runtime.subscribe_engine();
                 let Some(engine) = runtime.current_engine() else {
                     continue;
                 };
@@ -840,8 +597,14 @@ impl MailboxRuntime {
                 if !engine.backoff_snapshot().should_auto_run(now_ms) {
                     continue;
                 }
-                match engine.push_pending(now_ms).await {
-                    Ok(summary) => {
+                let result = tokio::select! {
+                    biased;
+                    _ = generation.changed() => continue,
+                    result = engine.push_auto(now_ms) => result,
+                };
+                match result {
+                    Ok(None) => continue,
+                    Ok(Some(summary)) => {
                         if summary.pushed_ops > 0 || summary.uploaded_blobs > 0 {
                             tracing::debug!(
                                 pushed_ops = summary.pushed_ops,
@@ -858,6 +621,9 @@ impl MailboxRuntime {
                         );
                     }
                 }
+                if engine.backoff_snapshot().last_error_code.is_some() {
+                    runtime.inner.retry_changed.notify_one();
+                }
                 runtime.emit_status_changed();
             }
         });
@@ -868,36 +634,29 @@ impl MailboxRuntime {
         tauri::async_runtime::spawn(async move {
             // 延迟 2 秒完成首次引擎构建与同步，避免争抢主面板首帧启动预算
             tokio::time::sleep(STARTUP_SYNC_DELAY).await;
-            runtime.rebuild_engine().await;
-            runtime.run_auto_cycle().await;
-
-            loop {
-                let poll_secs = {
-                    let s = runtime
-                        .inner
-                        .settings
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .mailbox_poll_interval_secs;
-                    if ALLOWED_MAILBOX_POLL_INTERVAL_SECS.contains(&s) {
-                        s
-                    } else {
-                        DEFAULT_MAILBOX_POLL_INTERVAL_SECS
-                    }
-                };
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(u64::from(poll_secs))) => {
-                        runtime.run_auto_cycle().await;
-                    }
-                    _ = runtime.inner.config_notify.notified() => {
-                        runtime.run_auto_cycle().await;
-                    }
+            {
+                let _guard = runtime.lock_config().await;
+                if runtime.current_engine().is_none() {
+                    runtime.rebuild_engine().await;
                 }
+            }
+            loop {
+                let wait = runtime.current_engine().and_then(|engine| {
+                    let poll = runtime.settings_snapshot().mailbox_poll_interval_secs;
+                    poll_delay(&engine.backoff_snapshot(), current_unix_ms(), poll)
+                });
+                tokio::select! {
+                    _ = runtime.inner.retry_changed.notified() => continue,
+                    _ = runtime.inner.config_notify.notified() => {}
+                    _ = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => {}
+                }
+                runtime.run_auto_cycle().await;
             }
         });
     }
 
     async fn run_auto_cycle(&self) {
+        let mut generation = self.subscribe_engine();
         let Some(engine) = self.current_engine() else {
             return;
         };
@@ -906,33 +665,22 @@ impl MailboxRuntime {
             return;
         }
         self.emit_status_changed();
-        match engine.sync_auto(now_ms).await {
+        let result = tokio::select! {
+            biased;
+            _ = generation.changed() => return,
+            result = engine.sync_auto(now_ms) => result,
+        };
+        match result {
             Ok(Some(summary)) => {
                 self.notify_pulled_updates(&summary);
-                let last_prune = self.inner.last_prune_ms.load(Ordering::Acquire);
-                if last_prune == 0 || now_ms.saturating_sub(last_prune) >= PRUNE_INTERVAL_MS {
-                    match engine.prune_expired(now_ms).await {
-                        Ok(pruned) => {
-                            self.inner.last_prune_ms.store(now_ms, Ordering::Release);
-                            if pruned > 0 {
-                                tracing::info!(
-                                    pruned_batches = pruned,
-                                    "pruned expired mailbox batches"
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                error_code = err.error_code(),
-                                "mailbox periodic prune failed"
-                            );
-                        }
-                    }
-                }
                 self.emit_status_changed();
             }
-            Ok(None) => {}
+            Ok(None) => {
+                // 到期时另有单飞任务持锁，避免循环以零延迟抢锁。
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
             Err(err) => {
+                self.refresh_after_pull();
                 tracing::warn!(
                     error_code = err.error_code(),
                     "mailbox background auto sync failed"
@@ -943,24 +691,39 @@ impl MailboxRuntime {
     }
 
     fn notify_pulled_updates(&self, summary: &MailboxSyncSummary) {
-        if summary.downloaded_blobs > 0
-            && let Some(state) = self.inner.app.try_state::<AppState>()
-        {
+        if summary.pulled_ops > 0 || summary.downloaded_blobs > 0 {
+            self.refresh_after_pull();
+        }
+    }
+
+    // 批次逐条提交，后续网络失败也不能让前端错过已落库的变更。
+    fn refresh_after_pull(&self) {
+        if let Some(state) = self.inner.app.try_state::<AppState>() {
             state.image_previews.clear_thumbnails();
         }
-        if summary.pulled_ops > 0 || summary.downloaded_blobs > 0 {
-            let _ = self.inner.app.emit(
+        if self
+            .inner
+            .app
+            .emit(
                 "clips_changed",
                 ClipsChangedEvent {
                     id: String::new(),
                     deduped: false,
                 },
-            );
+            )
+            .is_err()
+        {
+            tracing::warn!("cannot notify mailbox clip changes");
+        }
+        if self.inner.app.emit("sync_changed", ()).is_err() {
+            tracing::warn!("cannot notify mailbox device changes");
         }
     }
 
     pub fn emit_status_changed(&self) {
-        let _ = self.inner.app.emit("mailbox_status_changed", ());
+        if self.inner.app.emit("mailbox_status_changed", ()).is_err() {
+            tracing::warn!("cannot notify mailbox status change");
+        }
     }
 }
 
@@ -968,6 +731,278 @@ impl MailboxRuntime {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_obeys_retry_deadlines_and_stops_on_fatal_errors() {
+        let mut backoff = orava_mailbox::BackoffState::default();
+        assert_eq!(poll_delay(&backoff, 0, 300), Some(Duration::from_secs(300)));
+        // 非法轮询间隔自动回退默认 60 秒，避免 0 秒空转。
+        assert_eq!(poll_delay(&backoff, 0, 0), Some(Duration::from_secs(60)));
+        for delay in [15, 45, 120, 300, 900] {
+            backoff.record_error(&MailboxError::Timeout, 1000);
+            assert_eq!(
+                poll_delay(&backoff, 1000, 60),
+                Some(Duration::from_secs(delay))
+            );
+        }
+        // 到期前保持剩余时长，到期时刻立即触发而不负溢出。
+        let deadline = backoff.next_retry_ms.unwrap();
+        assert_eq!(
+            poll_delay(&backoff, deadline - 1, 60),
+            Some(Duration::from_millis(1))
+        );
+        assert_eq!(poll_delay(&backoff, deadline, 60), Some(Duration::ZERO));
+        assert_eq!(
+            poll_delay(&backoff, deadline + 500, 60),
+            Some(Duration::ZERO)
+        );
+        // 同步成功后恢复正常轮询间隔，不再以 0ms 紧循环空转。
+        backoff.record_success(deadline, true, false);
+        assert_eq!(
+            poll_delay(&backoff, deadline, 60),
+            Some(Duration::from_secs(60))
+        );
+        backoff.record_error(&MailboxError::AuthFailed, 2000);
+        backoff.reset_backoff();
+        assert_eq!(poll_delay(&backoff, 3000, 60), None);
+    }
+
+    #[tokio::test]
+    async fn network_restore_clears_transient_backoff_but_preserves_circuit_breaker() {
+        struct FailingStore;
+        impl orava_mailbox::MailboxObjectStore for FailingStore {
+            fn put_object<'a>(
+                &'a self,
+                _: &'a str,
+                _: Vec<u8>,
+                _: orava_mailbox::RequestClass,
+            ) -> orava_mailbox::BoxFuture<'a, Result<(), MailboxError>> {
+                Box::pin(async { Err(MailboxError::Timeout) })
+            }
+            fn get_object<'a>(
+                &'a self,
+                _: &'a str,
+                _: orava_mailbox::RequestClass,
+            ) -> orava_mailbox::BoxFuture<'a, Result<Option<Vec<u8>>, MailboxError>> {
+                Box::pin(async { Err(MailboxError::Timeout) })
+            }
+            fn head_object<'a>(
+                &'a self,
+                _: &'a str,
+                _: orava_mailbox::RequestClass,
+            ) -> orava_mailbox::BoxFuture<'a, Result<Option<orava_mailbox::ObjectMeta>, MailboxError>>
+            {
+                Box::pin(async { Err(MailboxError::Timeout) })
+            }
+            fn delete_object<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> orava_mailbox::BoxFuture<'a, Result<(), MailboxError>> {
+                Box::pin(async { Err(MailboxError::Timeout) })
+            }
+            fn list_prefix<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> orava_mailbox::BoxFuture<'a, Result<Vec<orava_mailbox::ObjectMeta>, MailboxError>>
+            {
+                Box::pin(async { Err(MailboxError::Timeout) })
+            }
+        }
+
+        struct AuthFailingStore;
+        impl orava_mailbox::MailboxObjectStore for AuthFailingStore {
+            fn put_object<'a>(
+                &'a self,
+                _: &'a str,
+                _: Vec<u8>,
+                _: orava_mailbox::RequestClass,
+            ) -> orava_mailbox::BoxFuture<'a, Result<(), MailboxError>> {
+                Box::pin(async { Err(MailboxError::AuthFailed) })
+            }
+            fn get_object<'a>(
+                &'a self,
+                _: &'a str,
+                _: orava_mailbox::RequestClass,
+            ) -> orava_mailbox::BoxFuture<'a, Result<Option<Vec<u8>>, MailboxError>> {
+                Box::pin(async { Err(MailboxError::AuthFailed) })
+            }
+            fn head_object<'a>(
+                &'a self,
+                _: &'a str,
+                _: orava_mailbox::RequestClass,
+            ) -> orava_mailbox::BoxFuture<'a, Result<Option<orava_mailbox::ObjectMeta>, MailboxError>>
+            {
+                Box::pin(async { Err(MailboxError::AuthFailed) })
+            }
+            fn delete_object<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> orava_mailbox::BoxFuture<'a, Result<(), MailboxError>> {
+                Box::pin(async { Err(MailboxError::AuthFailed) })
+            }
+            fn list_prefix<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> orava_mailbox::BoxFuture<'a, Result<Vec<orava_mailbox::ObjectMeta>, MailboxError>>
+            {
+                Box::pin(async { Err(MailboxError::AuthFailed) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let cfg = MailboxConfig::cloudflare_r2("0123456789abcdef0123456789abcdef", "orava-box");
+        let group_key = orava_sync::GroupKey::generate();
+        let engine = MailboxEngine::new(
+            DeviceId::from_bytes([7; 32]),
+            store.clone(),
+            Arc::default(),
+            cfg.clone(),
+            &group_key,
+            Arc::new(FailingStore),
+        )
+        .unwrap();
+
+        assert!(engine.sync_auto(10_000).await.is_err());
+        assert_eq!(engine.backoff_snapshot().consecutive_failures, 1);
+        assert!(engine.backoff_snapshot().next_retry_ms.is_some());
+        assert!(reset_backoff_on_network_restore(&engine));
+        assert_eq!(engine.backoff_snapshot().consecutive_failures, 0);
+        assert_eq!(engine.backoff_snapshot().next_retry_ms, None);
+
+        let broken = MailboxEngine::new(
+            DeviceId::from_bytes([8; 32]),
+            store,
+            Arc::default(),
+            cfg,
+            &group_key,
+            Arc::new(AuthFailingStore),
+        )
+        .unwrap();
+        assert!(broken.sync_auto(10_000).await.is_err());
+        assert!(broken.backoff_snapshot().circuit_broken);
+        assert!(!reset_backoff_on_network_restore(&broken));
+        assert!(broken.backoff_snapshot().circuit_broken);
+    }
+
+    #[tokio::test]
+    async fn engine_retirement_cancels_inflight_old_namespace_push() {
+        struct BlockingStore {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+            heads_written: Arc<Mutex<Vec<String>>>,
+        }
+        impl orava_mailbox::MailboxObjectStore for BlockingStore {
+            fn put_object<'a>(
+                &'a self,
+                key: &'a str,
+                _: Vec<u8>,
+                _: orava_mailbox::RequestClass,
+            ) -> orava_mailbox::BoxFuture<'a, Result<(), MailboxError>> {
+                Box::pin(async move {
+                    if key.contains("/ops/") {
+                        self.entered.notify_one();
+                        self.release.notified().await;
+                    } else if key.contains("/heads/") {
+                        self.heads_written.lock().unwrap().push(key.to_owned());
+                    }
+                    Ok(())
+                })
+            }
+            fn get_object<'a>(
+                &'a self,
+                _: &'a str,
+                _: orava_mailbox::RequestClass,
+            ) -> orava_mailbox::BoxFuture<'a, Result<Option<Vec<u8>>, MailboxError>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn head_object<'a>(
+                &'a self,
+                _: &'a str,
+                _: orava_mailbox::RequestClass,
+            ) -> orava_mailbox::BoxFuture<'a, Result<Option<orava_mailbox::ObjectMeta>, MailboxError>>
+            {
+                Box::pin(async { Ok(None) })
+            }
+            fn delete_object<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> orava_mailbox::BoxFuture<'a, Result<(), MailboxError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn list_prefix<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> orava_mailbox::BoxFuture<'a, Result<Vec<orava_mailbox::ObjectMeta>, MailboxError>>
+            {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let identity = orava_sync::DeviceIdentity::generate();
+        let local_id = identity.device_id();
+        let clock = Arc::new(Mutex::new(HlcClock::default()));
+        let sync = orava_sync::SyncEngine::new(
+            identity,
+            "local",
+            "windows",
+            store.clone(),
+            Arc::clone(&clock),
+            orava_sync::SyncConfig::default(),
+        );
+        let hlc = clock.lock().unwrap().tick(10_000).unwrap();
+        let bytes = b"before-rotation".to_vec();
+        let clip = orava_core::PreparedClip {
+            id: ClipId::new_v7(10_000),
+            content_hash: orava_core::ContentHash::compute(&bytes),
+            origin_device: local_id,
+            created_hlc: hlc,
+            kind: orava_core::Kind::Text,
+            preview_text: "before-rotation".into(),
+            source_app: None,
+            total_size: bytes.len() as u64,
+            formats: vec![orava_core::Format::new("text/plain", bytes)],
+        };
+        store.insert(clip.clone()).await.unwrap();
+        sync.record_local_clip(&clip).await.unwrap();
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let heads_written = Arc::new(Mutex::new(Vec::new()));
+        let cloud = Arc::new(BlockingStore {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            heads_written: Arc::clone(&heads_written),
+        });
+        let cfg = MailboxConfig::cloudflare_r2("0123456789abcdef0123456789abcdef", "orava-box");
+        let old_key = orava_sync::GroupKey::generate();
+        let old_engine =
+            MailboxEngine::new(local_id, store.clone(), clock, cfg, &old_key, cloud).unwrap();
+        let (tx, mut rx) = watch::channel(Some(old_engine.clone()));
+
+        let inflight = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = rx.changed() => false,
+                res = old_engine.push_auto(10_000) => res.is_ok(),
+            }
+        });
+        entered.notified().await;
+        // 退役旧引擎（模拟移除设备/密钥轮换）立即中断旧命名空间上传，不推进 Head 与游标。
+        tx.send_replace(None);
+        assert!(!inflight.await.unwrap());
+        release.notify_one();
+        assert!(heads_written.lock().unwrap().is_empty());
+        assert_eq!(
+            store
+                .get_setting(orava_mailbox::SETTING_PUSHED_SEQ)
+                .await
+                .unwrap(),
+            None
+        );
+    }
 
     #[test]
     fn lww_accepts_strictly_newer_hlc_or_higher_sender_tiebreak() {

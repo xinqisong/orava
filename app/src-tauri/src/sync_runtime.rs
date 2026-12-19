@@ -222,20 +222,26 @@ impl SyncRuntime {
         let cfg_authorizer: ProbeAuthorizer = Arc::new(move |peer| {
             let engine = cfg_auth_engine.clone();
             Box::pin(async move {
-                peer != engine.local_id()
-                    && engine
-                        .store()
-                        .get_device(peer)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some_and(|dev| dev.trusted)
+                match engine.store().get_device(peer).await {
+                    Ok(Some(device)) => active_peer(&device, engine.local_id()),
+                    Ok(None) => false,
+                    Err(_) => {
+                        tracing::warn!("cannot verify mailbox configuration peer");
+                        false
+                    }
+                }
             })
         });
         let cfg_app = net_app.clone();
+        let cfg_slots = Arc::new(tokio::sync::Semaphore::new(4));
         let on_config_envelope: OnConfigEnvelopeFn = Arc::new(move |peer, payload| {
             let app = cfg_app.clone();
+            let slot = Arc::clone(&cfg_slots).try_acquire_owned();
             Box::pin(async move {
+                let Ok(_slot) = slot else {
+                    tracing::warn!("too many concurrent mailbox configuration frames");
+                    return;
+                };
                 if let Some(state) = app.try_state::<crate::state::AppState>() {
                     state
                         .mailbox
@@ -261,6 +267,7 @@ impl SyncRuntime {
                     };
                     let peer_engine = net_engine.clone();
                     let network_engine = net_engine.clone();
+                    let network_app = net_app.clone();
                     let peer_permit = permit.clone();
                     let network_permit = permit.clone();
                     path_writer.lock().await.clear();
@@ -289,6 +296,11 @@ impl SyncRuntime {
                             on_network_changed: Some(Arc::new(move || {
                                 if network_permit.is_current() {
                                     network_engine.reconnect_all();
+                                    if let Some(state) =
+                                        network_app.try_state::<crate::state::AppState>()
+                                    {
+                                        state.mailbox.network_restored();
+                                    }
                                 }
                             })),
                             cfg_authorizer: Some(Arc::clone(&cfg_authorizer)),
@@ -457,16 +469,24 @@ impl SyncRuntime {
             .clone()
     }
 
-    pub fn replace_group_key(&self, next: GroupKey) {
-        {
-            let mut guard = self
-                .group_key
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *guard = next.clone();
-        }
-        secrets::store_group_key(self.is_dev, &next);
+    /// 必须先落盘，防止撤销信任后重启又回到旧云端命名空间。
+    pub(crate) fn replace_group_key(&self, next: GroupKey) -> Result<(), crate::error::IpcError> {
+        replace_group_key_with(&self.group_key, next, |key| {
+            secrets::store_group_key(self.is_dev, key)
+        })
     }
+}
+
+fn replace_group_key_with(
+    slot: &RwLock<GroupKey>,
+    next: GroupKey,
+    persist: impl FnOnce(&GroupKey) -> Result<(), ()>,
+) -> Result<(), crate::error::IpcError> {
+    persist(&next).map_err(|_| crate::error::IpcError::Storage("mailbox_storage_error".into()))?;
+    *slot
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+    Ok(())
 }
 
 fn active_peer(device: &DeviceRecord, local_id: DeviceId) -> bool {
@@ -701,5 +721,22 @@ mod path_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn group_key_rotation_keeps_previous_key_when_keyring_persist_fails() {
+        let old = GroupKey::generate();
+        let next = GroupKey::generate();
+        let slot = RwLock::new(old.clone());
+
+        let err = replace_group_key_with(&slot, next.clone(), |_| Err(())).unwrap_err();
+        assert!(matches!(
+            err,
+            crate::error::IpcError::Storage(code) if code == "mailbox_storage_error"
+        ));
+        assert!(*slot.read().unwrap() == old);
+
+        replace_group_key_with(&slot, next.clone(), |_| Ok(())).unwrap();
+        assert!(*slot.read().unwrap() == next);
     }
 }

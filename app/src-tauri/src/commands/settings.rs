@@ -44,10 +44,6 @@ pub(crate) async fn update(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     let mut next = change(&prev);
-    // 离线信箱配置版本与粘性同步标志仅由 mailbox_save_config / orava-cfg/1 管理，普通 settings_set 不得覆盖或清空
-    next.mailbox_config_hlc = prev.mailbox_config_hlc;
-    next.mailbox_ever_synced_config =
-        prev.mailbox_ever_synced_config || next.mailbox_ever_synced_config;
     validate_dock_settings(&next)?;
     validate_sync_settings(&prev, &mut next)?;
     if next.max_items > 100_000 {
@@ -113,13 +109,10 @@ pub(crate) async fn update(
         .engine
         .set_config_and_transport(next.to_sync_config(), next.to_sync_transport_config());
     if prev.auto_fetch_image_max_mb != next.auto_fetch_image_max_mb
-        || prev.mailbox_poll_interval_secs != next.mailbox_poll_interval_secs
-        || prev.mailbox_retention_days != next.mailbox_retention_days
-        || prev.mailbox_enabled != next.mailbox_enabled
+        && let Some(engine) = state.mailbox.current_engine()
     {
-        state.mailbox.rebuild_engine().await;
+        engine.set_auto_fetch_blob_max_bytes(u64::from(next.auto_fetch_image_max_mb) * 1024 * 1024);
     }
-
     crate::edge_dock::changed(app, &prev, &next);
     crate::tray::refresh_labels(app, &next);
     let _ = app.emit("settings_changed", &next);
@@ -146,6 +139,8 @@ fn validate_dock_settings(next: &AppSettings) -> Result<(), IpcError> {
 }
 
 fn validate_sync_settings(prev: &AppSettings, next: &mut AppSettings) -> Result<(), IpcError> {
+    // 通用设置的全量快照可能过期，且不能用它绕过钥匙串、探针、版本及单机退出校验。
+    next.copy_mailbox_from(prev);
     // The existing frontend can change allowRelay while echoing the previous relayMode.
     if prev.relay_mode == next.relay_mode && prev.allow_relay != next.allow_relay {
         next.relay_mode = if next.allow_relay {
@@ -215,6 +210,26 @@ pub async fn storage_stats(state: State<'_, AppState>) -> Result<StorageStatsDto
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generic_settings_cannot_reconfigure_mailbox() {
+        let prev = AppSettings {
+            mailbox_enabled: true,
+            mailbox_account_id: Some("1234567890abcdef".into()),
+            mailbox_bucket: Some("trusted".into()),
+            mailbox_prefix: "safe/".into(),
+            mailbox_sync_config: false,
+            mailbox_config_hlc: Some(i64::MAX),
+            mailbox_ever_synced_config: true,
+            ..Default::default()
+        };
+        let mut next = AppSettings {
+            mailbox_endpoint: Some("https://other.example".into()),
+            ..Default::default()
+        };
+        validate_sync_settings(&prev, &mut next).unwrap();
+        assert_eq!(prev, next);
+    }
 
     #[test]
     fn validates_and_normalizes_sync_transport_settings() {

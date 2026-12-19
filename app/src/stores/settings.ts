@@ -58,7 +58,7 @@ interface SettingsState {
 
 let revision = 0
 
-export const useSettingsStore = create<SettingsState>((set) => ({
+export const useSettingsStore = create<SettingsState>((set, get) => ({
   settings: DEFAULT_SETTINGS,
   loaded: false,
 
@@ -70,7 +70,7 @@ export const useSettingsStore = create<SettingsState>((set) => ({
       applyAppearance(loaded)
       set({ settings: loaded, loaded: true })
     } catch {
-      if (request !== revision) return
+      if (request !== revision || get().loaded) return
       applyAppearance(DEFAULT_SETTINGS)
       set({ loaded: true })
     }
@@ -83,6 +83,10 @@ export const useSettingsStore = create<SettingsState>((set) => ({
       revision += 1
       applyAppearance(saved)
       set({ settings: saved, loaded: true })
+    } else if (JSON.stringify(saved) !== JSON.stringify(get().settings)) {
+      // settings_changed 可能来自先提交的信箱配置，也可能晚于本次写入。
+      // 下一项排队的补丁必须基于宿主已合并的快照。
+      await get().load()
     }
     return saved
   },

@@ -20,6 +20,11 @@ fn crypto_roundtrip_aad_tamper_wrong_key_and_blob_key_hiding() {
 
     // 同一 GroupKey 派生确定性，不同 GroupKey 隔离
     assert_eq!(crypto_a.group_id(), crypto_a2.group_id());
+    // 独立 HKDF-SHA256 向量，固定 salt 和 info 的字节串。
+    assert_eq!(
+        crypto_a.group_id(),
+        "a2509600d1cdb82a272c7f380ef2c383086567f4c462f80eafe530d20294f9a1"
+    );
     assert_eq!(crypto_a.group_id().len(), 64);
     assert_ne!(crypto_a.group_id(), crypto_b.group_id());
 
@@ -28,6 +33,9 @@ fn crypto_roundtrip_aad_tamper_wrong_key_and_blob_key_hiding() {
     let plain = b"sensitive clipboard text payload";
     let sealed1 = crypto_a.seal_ops(plain, &aad).unwrap();
     let sealed2 = crypto_a.seal_ops(plain, &aad).unwrap();
+    assert_eq!(&sealed1[..5], b"ORMB\x01");
+    assert_eq!(sealed1.len(), 5 + 12 + plain.len() + 16);
+    assert_ne!(&sealed1[5..17], &sealed2[5..17]);
     // 随机 nonce 确保同明文密文不同
     assert_ne!(sealed1, sealed2);
     assert_eq!(crypto_a.open_ops(&sealed1, &aad).unwrap(), plain);
@@ -110,6 +118,19 @@ fn config_envelope_roundtrip_and_credential_redaction() {
     let decoded_env = MailboxConfigEnvelope::decode(&wire).unwrap();
     let opened = crypto_a.open_config_envelope(&decoded_env).unwrap();
     assert_eq!(opened, payload);
+    let cfg_aad = crypto_a.cfg_aad(payload.config_hlc);
+    for result in [
+        crypto_a.open_ops(&decoded_env.ciphertext, &cfg_aad),
+        crypto_a.open_blob(&decoded_env.ciphertext, &cfg_aad),
+    ] {
+        assert!(matches!(result, Err(MailboxError::CryptoMismatch)));
+    }
+    let mut renamed = decoded_env.clone();
+    renamed.sender = DeviceId::from_bytes([8; 32]);
+    assert!(matches!(
+        crypto_a.open_config_envelope(&renamed),
+        Err(MailboxError::CryptoMismatch)
+    ));
 
     // 不同 GroupKey 拒绝
     assert!(matches!(
@@ -124,6 +145,39 @@ fn config_envelope_roundtrip_and_credential_redaction() {
         crypto_a.open_config_envelope(&forged),
         Err(MailboxError::CryptoMismatch)
     ));
+    let mut appended = wire;
+    appended.push(0);
+    assert!(MailboxConfigEnvelope::decode(&appended).is_err());
+    let mut invalid = payload;
+    invalid.config_hlc = serde_json::from_str("9223372036854775808").unwrap();
+    assert!(crypto_a.seal_config_envelope(&invalid).is_err());
+}
+
+#[test]
+fn diagnostics_do_not_expose_s3_credentials_or_untrusted_error_text() {
+    let credentials = MailboxCredentials::new("private-id", "private-key");
+    let signed = sign_v4(
+        "GET",
+        "/",
+        &[],
+        "s3.example.com",
+        &[],
+        b"",
+        &credentials,
+        "auto",
+        "s3",
+        Utc::now(),
+    )
+    .unwrap();
+    let diagnostic = format!("{signed:?}");
+    assert!(!diagnostic.contains(credentials.access_key_id()));
+    assert!(!diagnostic.contains(&signed.signature));
+    let xml_err =
+        parse_list_objects_v2_xml(b"<ListBucketResult><private-content></wrong>").unwrap_err();
+    let sync_err = MailboxError::from(orava_sync::SyncError::Codec("private-content".to_owned()));
+    for err in [xml_err, sync_err] {
+        assert!(!format!("{err:?} {err}").contains("private-content"));
+    }
 }
 
 #[test]
@@ -150,6 +204,22 @@ fn sigv4_matches_aws_official_s3_test_vectors() {
         ts,
     )
     .unwrap();
+    assert_eq!(
+        out1.canonical_request,
+        concat!(
+            "GET\n/test.txt\n\nhost:examplebucket.s3.amazonaws.com\nrange:bytes=0-9\n",
+            "x-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n",
+            "x-amz-date:20130524T000000Z\n\nhost;range;x-amz-content-sha256;x-amz-date\n",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        )
+    );
+    assert_eq!(
+        out1.string_to_sign,
+        concat!(
+            "AWS4-HMAC-SHA256\n20130524T000000Z\n20130524/us-east-1/s3/aws4_request\n",
+            "7344ae5b7ee6c3e7e6b0fe0640412a37625d1fbfff95c48bbb2dc43964946972"
+        )
+    );
     assert_eq!(
         out1.signature,
         "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
@@ -221,6 +291,26 @@ fn sigv4_matches_aws_official_s3_test_vectors() {
 }
 
 #[test]
+fn list_does_not_report_partial_or_malformed_responses_as_success() {
+    for invalid in [
+        "",
+        "<html></html>",
+        "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>",
+        "<ListBucketResult><IsTruncated>false</IsTruncated>",
+        "<ListBucketResult><IsTruncated>???</IsTruncated></ListBucketResult>",
+        "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>x&bad;</Key></Contents></ListBucketResult>",
+    ] {
+        assert!(
+            matches!(
+                parse_list_objects_v2_xml(invalid.as_bytes()),
+                Err(MailboxError::Xml(_))
+            ),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn list_objects_v2_xml_pagination_and_error_code_parsing() {
     let page1_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
@@ -287,6 +377,7 @@ fn public_https_url_and_mailbox_config_validation() {
         "https://s3.us-east-1.amazonaws.com",
         "https://1.1.1.1:8443",
         "https://[2606:4700:4700::1111]",
+        "https://[::ffff:1.1.1.1]",
     ] {
         assert!(
             validate_public_https_url(valid).is_ok(),
@@ -323,6 +414,21 @@ fn public_https_url_and_mailbox_config_validation() {
         "https://[2001:db8::1]",
         "https://[::ffff:127.0.0.1]",
         "https://[::ffff:192.168.1.1]",
+        "https://[::ffff:100.126.0.1]",
+        "https://[2001:2::1]",
+        "https://[2002:7f00:1::1]",
+        "https://[3fff:fff::1]",
+        "https://192.88.99.2",
+        "https://127.1",
+        "https://0x7f000001",
+        "https://s3..example.com",
+        "https://@s3.example.com",
+        "https:///s3.example.com",
+        "https:s3.example.com",
+        "https://s3.example.com\\bucket",
+        "https://s3.example.com:0",
+        "https://s3.example.com/path%zz",
+        "https://s3.example.com/path%+2",
         "https://user:pass@s3.amazonaws.com",
         "https://s3.amazonaws.com?foo=bar",
         "https://s3.amazonaws.com#frag",
@@ -360,4 +466,31 @@ fn public_https_url_and_mailbox_config_validation() {
     let mut bad_bucket = r2.clone();
     bad_bucket.bucket = "Invalid_Bucket".to_owned();
     assert!(bad_bucket.validate().is_err());
+}
+
+#[test]
+fn config_is_valid_after_normalization_and_ignores_no_untrusted_fields() {
+    let r2 = MailboxConfig::cloudflare_r2("a1b2c3d4e5f67890", "my-orava-bucket");
+    for prefix in ["foo/./bar", ".", "orava/\t", &"a".repeat(128)] {
+        let mut cfg = r2.clone();
+        cfg.prefix = prefix.to_owned();
+        assert!(
+            cfg.validate().is_err(),
+            "unexpected valid prefix {prefix:?}"
+        );
+    }
+    let mut cfg = r2;
+    cfg.prefix = "team notes/#tag+?".to_owned();
+    assert!(cfg.validate().is_ok());
+    cfg.prefix = "松".repeat(127);
+    cfg.prefix = cfg.normalized_prefix().unwrap();
+    assert!(cfg.validate().is_ok());
+    cfg.endpoint = Some("https://user:secret@private.local".into());
+    assert!(cfg.validate().is_err());
+    let mut cfg = MailboxConfig::custom_s3("https://1.1.1.1", "auto", "valid-bucket");
+    cfg.path_style = false;
+    assert!(cfg.validate().is_err());
+    cfg.path_style = true;
+    cfg.account_id = Some("private-field".into());
+    assert!(cfg.validate().is_err());
 }
