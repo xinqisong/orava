@@ -4,8 +4,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import logoDarkUrl from '@/assets/logo-small-dark.svg'
-import logoLightUrl from '@/assets/logo-small.svg'
+import appIconUrl from '@/assets/app-icon-128.png'
 
 // 此栏仅由无系统装饰的 Windows 设置宿主启用。所有操作只针对当前窗口。
 export function SettingsTitleBar() {
@@ -64,8 +63,7 @@ export function SettingsTitleBar() {
   return (
     <header className="settings-titlebar" data-maximized={maximized} data-tauri-drag-region="deep">
       <div className="settings-title">
-        <img src={logoLightUrl} alt="" draggable={false} className="orava-logo-light" />
-        <img src={logoDarkUrl} alt="" draggable={false} className="orava-logo-dark" />
+        <img src={appIconUrl} alt="" draggable={false} />
         <span>{t('settings.title')}</span>
       </div>
       {failed ? <span role="alert">{t('settings.frame.windowError')}</span> : null}

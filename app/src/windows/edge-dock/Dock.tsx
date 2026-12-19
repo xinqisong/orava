@@ -1,13 +1,13 @@
 import { ArrowExpand01Icon, Cancel01Icon, Settings01Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { animate, motion, useReducedMotion } from 'motion/react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { type CSSProperties, useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { GlassButton, GlassCard, GlassTabs } from '@/components/glass'
 import { authorizeGlassTuning } from '@/components/glass/tuning'
 import { Skeleton } from '@/components/ui/Skeleton'
-import { isDockFloating } from '@/lib/edgeDock'
+import { dockSizeVariables, isDockFloating } from '@/lib/edgeDock'
 import {
   isTauriEnvironment,
   onClipBlobArrived,
@@ -60,8 +60,10 @@ function blurActiveElement() {
 
 export function Dock() {
   const { t } = useTranslation()
+  const loaded = useSettingsStore((state) => state.loaded)
   const edgeDockEnabled = useSettingsStore((state) => state.settings.edgeDockEnabled ?? true)
   const edgeDockEdge = useSettingsStore((state) => state.settings.edgeDockEdge ?? 'right')
+  const edgeDockSize = useSettingsStore((state) => state.settings.edgeDockSize)
   const edgeDockStyle = useSettingsStore((state) => state.settings.edgeDockStyle ?? 'squirrel')
   const edgeDockFloatX = useSettingsStore((state) => state.settings.edgeDockFloatX ?? null)
   const edgeDockFloatY = useSettingsStore((state) => state.settings.edgeDockFloatY ?? null)
@@ -379,10 +381,11 @@ export function Dock() {
       </aside>
     )
   }
-  if (!viewState.visible) return null
+  if (!loaded || !viewState.visible) return null
 
   return (
     <main
+      style={open ? undefined : (dockSizeVariables(edgeDockSize) as CSSProperties)}
       data-edge={effectiveEdge}
       data-floating={effectiveFloating ? 'true' : 'false'}
       data-style={edgeDockStyle}

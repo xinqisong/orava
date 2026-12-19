@@ -118,29 +118,6 @@
   box-shadow: none;
 }
 
-/* 根据当前主题自动切换亮/暗版 logo，无需 JS 轮询 */
-.orava-logo-dark {
-  display: none;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) .orava-logo-light {
-    display: none;
-  }
-
-  :root:not([data-theme='light']) .orava-logo-dark {
-    display: block;
-  }
-}
-
-:root[data-theme='dark'] .orava-logo-light {
-  display: none;
-}
-
-:root[data-theme='dark'] .orava-logo-dark {
-  display: block;
-}
-
 /* 卡片正文底部 32 px 渐隐（使用 var(--text-primary) 仅取不透明 alpha 通道，避免颜色字面量） */
 .orava-card-fade {
   mask-image: linear-gradient(to bottom, var(--text-primary) 72%, transparent 100%);

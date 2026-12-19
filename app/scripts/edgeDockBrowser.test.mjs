@@ -20,7 +20,8 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
  import { useSettingsStore as store } from '/stores/settings.ts'
  const settings={...store.getState().settings,language:'en'}
  globalThis.change=patch=>store.getState().applyExternal({...Object.assign(settings,patch)})
- commands.settingsGet=async()=>({...settings})
+ const ready=new Promise(resolve=>{globalThis.loadDock=resolve})
+ commands.settingsGet=async()=>{globalThis.loadingDock=true;await ready;return {...settings}}
  ${appInfoMock}
  globalThis.delayClips=false
  commands.clipsPage=async()=>{
@@ -45,7 +46,15 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
  let settings={...store.getState().settings,language:'en'}
  globalThis.changeSettings=patch=>store.getState().applyExternal({...Object.assign(settings,patch)})
  commands.settingsGet=async()=>({...settings})
- commands.settingsSet=async next=>{settings=next;return next}
+ globalThis.sizeWrites=[]
+ commands.settingsSet=async next=>{
+   if(next.edgeDockSize!==settings.edgeDockSize){
+     globalThis.sizeWrites.push(next.edgeDockSize)
+     await new Promise(r=>setTimeout(r,100))
+   }
+   settings=next
+   return next
+ }
  ${appInfoMock}
  commands.storageStats=async()=>({count:0,totalBytes:0,dataDir:''})
  commands.syncStatus=async()=>({enabled:false,state:'idle',deviceId:'dev',deviceName:'dev',listenAddrs:[],devices:[],relayMode:'default',customRelayUrl:null})
@@ -86,7 +95,10 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
     }
   })
   await page.goto(new URL('/windows/edge-dock/index.html', server.resolvedUrls.local[0]).href)
+  await page.waitForFunction(() => globalThis.loadingDock)
   const handle = page.locator('.handle')
+  assert.equal(await handle.count(), 0, 'avoid showing default geometry before settings load')
+  await page.evaluate(() => globalThis.loadDock())
   await handle.waitFor()
 
   // 亮/暗主题 × 3 样式 × 左/右边缘：检查松鼠本体尺寸、贴边、悬停小 × 显隐与居中不裁切，且悬停不再自动展开抽屉
@@ -457,6 +469,44 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
     }
   }
 
+  // 独立列出原生期望值，避免用被测公式生成断言。此时已开启减少动态效果。
+  for (const [edgeDockSize, side, dot, docked, line] of [
+    [40, 56, 40, [42, 64], [26, 56]],
+    [60, 76, 50, [56, 80], [32, 80]],
+    [96, 112, 80, [90, 128], [51, 128]],
+  ]) {
+    for (const edgeDockStyle of ['squirrel', 'tab', 'minimal']) {
+      for (const floating of [false, true]) {
+        const minimal = edgeDockStyle === 'minimal'
+        const length = minimal ? dot : side
+        const dims = floating ? [length, length] : minimal ? line : docked
+        await page.evaluate((patch) => globalThis.change(patch), {
+          edgeDockSize,
+          edgeDockStyle,
+          edgeDockFloatX: floating ? 500 : null,
+          edgeDockFloatY: floating ? 500 : null,
+        })
+        await handle.hover()
+        await waitCloseOpacity('1')
+        const box = await page.locator('main').boundingBox()
+        assert.deepEqual([box.width, box.height], dims)
+        const body = await handle.boundingBox()
+        if (floating && !minimal) {
+          assert.deepEqual([body.width, body.height], [edgeDockSize, edgeDockSize])
+          assert.equal(body.x - box.x, 8)
+          assert.equal(body.y - box.y, 8)
+        }
+        const badge = await closeBadge.boundingBox()
+        assert.ok(badge.x >= box.x && badge.x + badge.width <= box.x + box.width)
+        assert.ok(badge.y >= box.y && badge.y + badge.height <= box.y + box.height)
+        const visual = await closeDot.boundingBox()
+        assert.deepEqual([visual.width, visual.height], [16, 16])
+        await assertCloseIconCentered()
+        await page.mouse.move(240, 240)
+      }
+    }
+  }
+
   // 自由态：右键菜单自适应展开方向与贴回文案；点击松鼠展开对称抽屉，Esc 收起
   await page.evaluate(() =>
     globalThis.change({
@@ -470,6 +520,8 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
   await handle.click({ button: 'right' })
   await page.getByRole('menu').waitFor()
   assert.equal(await page.locator('main').getAttribute('data-edge'), 'left')
+  await checkMenuGutters(252, 188)
+  assert.equal((await handle.boundingBox()).width, 40)
   assert.equal(await page.getByRole('menuitem', { name: 'Snap to right edge' }).count(), 1)
   await handle.click()
   await page.getByRole('menu').waitFor({ state: 'hidden' })
@@ -505,6 +557,62 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
     const noOverflow = await dockCard.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)
     assert.ok(noOverflow, `edge-dock settings card overflowed in ${theme} theme`)
   }
+  const slider = dockCard.getByRole('slider', { name: 'Icon size' })
+  const reset = dockCard.getByRole('button', { name: 'Restore default' })
+  assert.deepEqual(await slider.evaluate((el) => [el.min, el.max, el.step, el.value]), [
+    '40',
+    '96',
+    '2',
+    '60',
+  ])
+  assert.ok(await reset.isDisabled())
+  // 同一帧的输入只提交一次，尚未写完时滑块继续响应，失焦与原生 change 都要补发。
+  async function slide(values, finish) {
+    return slider.evaluate(
+      (el, { values, finish }) => {
+        el.focus()
+        const set = Object.getOwnPropertyDescriptor(
+          globalThis.HTMLInputElement.prototype,
+          'value',
+        ).set
+        for (const n of values) {
+          set.call(el, String(n))
+          el.dispatchEvent(new globalThis.Event('input', { bubbles: true }))
+        }
+        if (finish === 'blur') el.blur()
+        else if (finish) el.dispatchEvent(new globalThis.Event(finish, { bubbles: true }))
+        return globalThis.document.querySelector('#edge-dock output').textContent
+      },
+      { values, finish },
+    )
+  }
+  assert.equal(await slide([62, 64, 66, 68, 70]), '70 px')
+  await page.waitForFunction(() => globalThis.sizeWrites.length === 1)
+  assert.ok(await slider.isEnabled())
+  assert.equal(await slide([72, 80, 96], 'change'), '96 px')
+  assert.equal(await slide([68, 40], 'blur'), '40 px')
+  await page.waitForFunction(() => globalThis.sizeWrites.length >= 3)
+  assert.deepEqual(await page.evaluate(() => globalThis.sizeWrites), [70, 96, 40])
+  assert.equal(await slider.inputValue(), '40')
+  await slider.press('ArrowRight')
+  assert.equal(await slider.inputValue(), '42')
+  await reset.click()
+  await page.waitForFunction(() => globalThis.sizeWrites.at(-1) === 60)
+  // 真实按压、拖动、松手。保存期间滑块不能失去指针，松手时取最后的值。
+  await slider.scrollIntoViewIfNeeded()
+  const track = await slider.boundingBox()
+  await page.mouse.move(track.x + 1, track.y + track.height / 2)
+  await page.mouse.down()
+  await page.waitForFunction(() => globalThis.sizeWrites.at(-1) === 40)
+  assert.ok(await slider.isEnabled())
+  await page.mouse.move(track.x + track.width - 1, track.y + track.height / 2, { steps: 8 })
+  await page.mouse.up()
+  assert.equal(await slider.inputValue(), '96')
+  await page.waitForFunction(() => globalThis.sizeWrites.at(-1) === 96)
+  await reset.click()
+  await page.waitForFunction(() => globalThis.sizeWrites.at(-1) === 60)
+  assert.equal(await slider.inputValue(), '60')
+  assert.ok(await reset.isDisabled())
   // 贴边左侧切换到自由悬浮时，轻玻璃高亮镜片应立即撤除，避免残留在「左侧」按钮上
   const edgeGroup = dockCard.getByRole('radiogroup', { name: 'Dock edge' })
   await dockCard.getByRole('radio', { name: 'Left' }).click()

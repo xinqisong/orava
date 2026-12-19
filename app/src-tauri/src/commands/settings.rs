@@ -7,7 +7,7 @@ use crate::hotkey;
 use crate::state::{
     ALLOWED_AUTO_FETCH_IMAGE_MAX_MB, ALLOWED_MAILBOX_POLL_INTERVAL_SECS,
     ALLOWED_MAILBOX_RETENTION_DAYS, ALLOWED_UNIVERSAL_CLIPBOARD_WINDOW_SECS, AppSettings, AppState,
-    RelayModeSetting, StorageStatsDto, is_valid_dock_float_pos,
+    RelayModeSetting, StorageStatsDto, is_valid_dock_float_pos, is_valid_dock_size,
 };
 
 /// 读取当前应用设置。
@@ -130,6 +130,11 @@ pub(super) fn validate_custom_relay_url(url: &str) -> Result<(), IpcError> {
 }
 
 fn validate_dock_settings(next: &AppSettings) -> Result<(), IpcError> {
+    if !is_valid_dock_size(next.edge_dock_size) {
+        return Err(IpcError::InvalidArgument(
+            "edgeDockSize must be within 40..=96".to_owned(),
+        ));
+    }
     if !is_valid_dock_float_pos(next.edge_dock_float_x, next.edge_dock_float_y) {
         return Err(IpcError::InvalidArgument(
             "edgeDockFloatX and edgeDockFloatY must both be null or within 0..=1000".to_owned(),
@@ -345,6 +350,22 @@ mod tests {
                 validate_sync_settings(&prev, &mut next),
                 Err(IpcError::InvalidArgument(_))
             ));
+        }
+    }
+
+    #[test]
+    fn validates_edge_dock_size_bounds() {
+        for size in [0, 39, 40, 60, 96, 97, u16::MAX] {
+            let settings = AppSettings {
+                edge_dock_size: size,
+                ..Default::default()
+            };
+            let result = validate_dock_settings(&settings);
+            if (40..=96).contains(&size) {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(result, Err(IpcError::InvalidArgument(_))));
+            }
         }
     }
 

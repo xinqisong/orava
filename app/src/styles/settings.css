@@ -107,6 +107,7 @@
 }
 
 .settings-title img {
+  border-radius: var(--radius-control-inset);
   width: var(--space-5);
   height: var(--space-5);
 }
@@ -210,6 +211,7 @@
 }
 
 .settings-brand img {
+  border-radius: var(--radius-card-inset);
   width: var(--settings-brand-size);
   height: var(--settings-brand-size);
 }
@@ -432,6 +434,39 @@
 
 .settings-label > .settings-note {
   margin-top: var(--space-1);
+}
+
+.settings-dock-size {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  max-width: 100%;
+  min-width: 0;
+}
+
+.settings-dock-size input {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  height: var(--settings-choice-h);
+  accent-color: var(--lg-interaction-accent);
+  cursor: pointer;
+}
+
+.settings-dock-size input:disabled {
+  cursor: default;
+}
+
+.settings-dock-size input:focus-visible {
+  outline: var(--panel-focus) solid var(--lg-focus);
+  outline-offset: var(--lg-hairline);
+}
+
+.settings-dock-size output {
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  color: var(--lg-ink);
 }
 
 .settings-reduced {

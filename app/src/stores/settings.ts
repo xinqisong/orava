@@ -1,12 +1,14 @@
 import { create } from 'zustand'
 
 import { type AppSettings, commands } from '@/lib/ipc'
+import { DOCK_SIZE_DEFAULT } from '@/lib/edgeDock'
 import { applyAppearance } from '@/lib/theme'
 
 const DEFAULT_SETTINGS: AppSettings = {
   edgeDockEnabled: true,
   edgeDockEdge: 'right',
   edgeDockStyle: 'squirrel',
+  edgeDockSize: DOCK_SIZE_DEFAULT,
   edgeDockHoverDelayMs: 250,
   edgeDockVerticalPct: 50,
   edgeDockHideFullscreen: true,

@@ -218,7 +218,12 @@ fn configure_window_builder<'a, R: tauri::Runtime, M: Manager<R>>(
     }
 }
 
-fn create(app: &AppHandle) -> anyhow::Result<tauri::WebviewWindow> {
+fn create(app: &AppHandle, settings: &AppSettings) -> anyhow::Result<tauri::WebviewWindow> {
+    let (width, height) = dock::collapsed_logical_size(
+        settings.edge_dock_style == EdgeDockStyle::Minimal,
+        settings.edge_dock_float_pos().is_some(),
+        settings.edge_dock_size,
+    );
     let builder = tauri::WebviewWindowBuilder::new(
         app,
         LABEL,
@@ -234,7 +239,7 @@ fn create(app: &AppHandle) -> anyhow::Result<tauri::WebviewWindow> {
     .shadow(false)
     .always_on_top(true)
     .transparent(true)
-    .inner_size(56.0, 80.0);
+    .inner_size(width, height);
     let win = configure_window_builder(builder).build()?;
 
     let handle = app.clone();
@@ -278,8 +283,15 @@ fn resolve_layout(
 ) -> anyhow::Result<dock::Layout> {
     let minimal = settings_val.edge_dock_style == EdgeDockStyle::Minimal;
     if let Some((fx, fy)) = settings_val.edge_dock_float_pos() {
-        dock::place_floating(all_screens, fx, fy, minimal, mode)
-            .ok_or_else(|| anyhow::anyhow!("no monitor"))
+        dock::place_floating(
+            all_screens,
+            fx,
+            fy,
+            minimal,
+            settings_val.edge_dock_size,
+            mode,
+        )
+        .ok_or_else(|| anyhow::anyhow!("no monitor"))
     } else {
         let left = settings_val.edge_dock_edge == EdgeDockEdge::Left;
         let monitor =
@@ -289,6 +301,7 @@ fn resolve_layout(
             left,
             settings_val.edge_dock_vertical_pct,
             minimal,
+            settings_val.edge_dock_size,
             mode,
         );
         Ok(dock::Layout {
@@ -315,7 +328,7 @@ fn layout(app: &AppHandle, request: Option<DockMode>) -> anyhow::Result<DockLayo
 
     // 即使启动时已有全屏应用，也必须创建隐藏窗口注册退出全屏通知。
     let existing = match app.get_webview_window(LABEL) {
-        None if checked(app, &settings_val) => Some(create(app)?),
+        None if checked(app, &settings_val) => Some(create(app, &settings_val)?),
         other => other,
     };
     if !visible(
@@ -532,6 +545,7 @@ async fn finish_drag_drop(
                     x_permille,
                     y_permille,
                     minimal,
+                    prefs.edge_dock_size,
                     DockMode::Collapsed,
                 )
                 .map_or(prefs.edge_dock_edge, |l| drag_edge(l.handle_left))
@@ -723,6 +737,7 @@ pub async fn edge_dock_drag_start(
         position: start_pos,
         vertical_pct: initial_settings.edge_dock_vertical_pct,
         minimal,
+        size: initial_settings.edge_dock_size,
         threshold_px,
     };
     let mut latest: Option<dock::DragPreview> = None;
@@ -759,6 +774,7 @@ pub async fn edge_dock_drag_start(
         final_cursor,
         initial_settings.edge_dock_vertical_pct,
         minimal,
+        start.size,
     ) else {
         drop(tracking_guard);
         let prefs = current(&app);

@@ -128,6 +128,9 @@ pub struct Layout {
     pub handle_left: bool,
 }
 
+pub const DOCK_SIZE_MIN: u16 = 40;
+pub const DOCK_SIZE_MAX: u16 = 96;
+pub const DOCK_SIZE_DEFAULT: u16 = 60;
 pub const EDGE_SNAP_DISTANCE_LOGICAL_PX: f64 = 48.0;
 pub const FLOAT_PERMILLE_MAX: u16 = 1000;
 const HINT_HEIGHT_LOGICAL_PX: f64 = 72.0;
@@ -221,12 +224,20 @@ fn valid_scale(scale: f64) -> f64 {
     }
 }
 
-fn collapsed_logical_size(minimal: bool) -> (f64, f64) {
-    if minimal { (32.0, 80.0) } else { (56.0, 80.0) }
-}
-
-fn floating_collapsed_logical_size(minimal: bool) -> (f64, f64) {
-    if minimal { (50.0, 50.0) } else { (76.0, 76.0) }
+/// 与 app/src/lib/edgeDock.ts 同步，先按逻辑像素取整，再应用所在屏幕的 DPI。
+pub fn collapsed_logical_size(minimal: bool, floating: bool, size: u16) -> (f64, f64) {
+    let body = f64::from(size.clamp(DOCK_SIZE_MIN, DOCK_SIZE_MAX));
+    let ratio = body / f64::from(DOCK_SIZE_DEFAULT);
+    let scaled = |base: f64, min: f64| (base * ratio).round().max(min);
+    match (minimal, floating) {
+        (false, true) => (body + 16.0, body + 16.0),
+        (true, true) => {
+            let side = scaled(50.0, 40.0);
+            (side, side)
+        }
+        (false, false) => (scaled(56.0, 42.0), scaled(80.0, 64.0)),
+        (true, false) => (scaled(32.0, 26.0), scaled(80.0, 56.0)),
+    }
 }
 
 fn expanded_logical_size(mode: DockMode) -> Option<(f64, f64)> {
@@ -245,12 +256,18 @@ struct FloatingBox {
     scale: f64,
 }
 
-fn clamp_floating_box(screen: Screen, center_x: i32, center_y: i32, minimal: bool) -> FloatingBox {
+fn clamp_floating_box(
+    screen: Screen,
+    center_x: i32,
+    center_y: i32,
+    minimal: bool,
+    size: u16,
+) -> FloatingBox {
     let work = screen.work;
     let work_w = work.width().max(1);
     let work_h = work.height().max(1);
     let scale = valid_scale(screen.scale);
-    let (logical_w, logical_h) = floating_collapsed_logical_size(minimal);
+    let (logical_w, logical_h) = collapsed_logical_size(minimal, true, size);
     let width = ((logical_w * scale).round() as i32).clamp(1, work_w);
     let height = ((logical_h * scale).round() as i32).clamp(1, work_h);
     let x = center_x
@@ -284,6 +301,7 @@ pub struct DragStart {
     pub position: (i32, i32),
     pub vertical_pct: u8,
     pub minimal: bool,
+    pub size: u16,
     pub threshold_px: f64,
 }
 
@@ -303,24 +321,20 @@ pub fn drag_preview(
     let snap = detect_edge_snap(screens, current.0);
     let active_screen = nearest_screen(screens, current.0, current.1)?;
     let scale = valid_scale(active_screen.scale);
-    let (floating, handle_left, vertical_pct, (logical_w, logical_h)) = match snap {
+    let (floating, handle_left, vertical_pct) = match snap {
         Some(left) => {
             let target_screen = outer(screens, left)?;
             let pct = compute_vertical_pct(target_screen.work, current.1, start.vertical_pct);
-            (false, left, pct, collapsed_logical_size(start.minimal))
+            (false, left, pct)
         }
         None => {
             let pct = compute_vertical_pct(active_screen.work, current.1, start.vertical_pct);
             let left_half = virtual_desktop_is_left(screens, current.0).unwrap_or(false);
-            (
-                true,
-                left_half,
-                pct,
-                floating_collapsed_logical_size(start.minimal),
-            )
+            (true, left_half, pct)
         }
     };
 
+    let (logical_w, logical_h) = collapsed_logical_size(start.minimal, floating, start.size);
     let width = ((logical_w * scale).round() as i32).max(1);
     let height = ((logical_h * scale).round() as i32).max(1);
     let x_hi = bounds.right.saturating_sub(width).max(bounds.left);
@@ -383,11 +397,19 @@ pub fn drag_drop(
     cursor: (i32, i32),
     initial_vertical_pct: u8,
     minimal: bool,
+    size: u16,
 ) -> Option<DragDrop> {
     if let Some(left) = detect_edge_snap(screens, cursor.0) {
         let target = outer(screens, left)?;
         let vertical_pct = compute_vertical_pct(target.work, cursor.1, initial_vertical_pct);
-        let placement = place(target, left, vertical_pct, minimal, DockMode::Collapsed);
+        let placement = place(
+            target,
+            left,
+            vertical_pct,
+            minimal,
+            size,
+            DockMode::Collapsed,
+        );
         return Some(DragDrop {
             anchor: DockAnchor::Docked { left, vertical_pct },
             placement,
@@ -396,7 +418,7 @@ pub fn drag_drop(
 
     let bounds = virtual_work_bounds(screens)?;
     let screen = nearest_screen(screens, cursor.0, cursor.1)?;
-    let box_rect = clamp_floating_box(screen, cursor.0, cursor.1, minimal);
+    let box_rect = clamp_floating_box(screen, cursor.0, cursor.1, minimal, size);
 
     let center_x = box_rect.x.saturating_add(box_rect.width / 2);
     let center_y = box_rect.y.saturating_add(box_rect.height / 2);
@@ -423,6 +445,7 @@ pub fn place_floating(
     x_permille: u16,
     y_permille: u16,
     minimal: bool,
+    size: u16,
     mode: DockMode,
 ) -> Option<Layout> {
     let bounds = virtual_work_bounds(screens)?;
@@ -439,7 +462,7 @@ pub fn place_floating(
     let work = screen.work;
     let work_w = work.width().max(1);
     let work_h = work.height().max(1);
-    let box_rect = clamp_floating_box(screen, target_x, target_y, minimal);
+    let box_rect = clamp_floating_box(screen, target_x, target_y, minimal, size);
     let icon_cy = box_rect.y.saturating_add(box_rect.height / 2);
 
     let left_space = box_rect.x.saturating_sub(work.left);
@@ -562,7 +585,14 @@ pub fn drawer_drag_drop(
     if let Some(left) = detect_span_edge_snap(screens, left_edge, right_edge) {
         let target = outer(screens, left)?;
         let vertical_pct = compute_vertical_pct(target.work, center_y, initial_vertical_pct);
-        let placement = place(target, left, vertical_pct, false, DockMode::Drawer);
+        let placement = place(
+            target,
+            left,
+            vertical_pct,
+            false,
+            DOCK_SIZE_DEFAULT,
+            DockMode::Drawer,
+        );
         return Some(DragDrop {
             anchor: DockAnchor::Docked { left, vertical_pct },
             placement,
@@ -625,11 +655,12 @@ pub fn place(
     left: bool,
     vertical_pct: u8,
     minimal: bool,
+    size: u16,
     mode: DockMode,
 ) -> Placement {
     let work = screen.work;
     let (logical_w, logical_h) =
-        expanded_logical_size(mode).unwrap_or_else(|| collapsed_logical_size(minimal));
+        expanded_logical_size(mode).unwrap_or_else(|| collapsed_logical_size(minimal, false, size));
     let work_w = work.width().max(1);
     let work_h = work.height().max(1);
     let scale = valid_scale(screen.scale);
@@ -682,6 +713,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn size_tracks_preview_drop_and_anchor_without_resizing_expanded_windows() {
+        let screen = Screen {
+            left: 0,
+            right: 1000,
+            work: Rect::new(0, 0, 1000, 1000),
+            scale: 1.0,
+        };
+        for (size, minimal, floating, w, h) in [
+            (40, false, 56, 42, 64),
+            (60, false, 76, 56, 80),
+            (96, false, 112, 90, 128),
+            (40, true, 40, 26, 56),
+            (60, true, 50, 32, 80),
+            (96, true, 80, 51, 128),
+        ] {
+            let start = DragStart {
+                size,
+                minimal,
+                ..drag_start()
+            };
+            for (x, width, height) in [(500, floating, floating), (0, w, h), (1000, w, h)] {
+                let cursor = (x, 500);
+                let preview = drag_preview(&[screen], &start, cursor, true).unwrap();
+                let dropped = drag_drop(&[screen], cursor, 50, minimal, size).unwrap();
+                let placed = if x == 500 {
+                    place_floating(&[screen], 500, 500, minimal, size, DockMode::Collapsed)
+                        .unwrap()
+                        .placement
+                } else {
+                    place(screen, x == 0, 50, minimal, size, DockMode::Collapsed)
+                };
+                assert_eq!((placed.width, placed.height), (width, height));
+                assert_eq!(placed.x, (x - width / 2).clamp(0, 1000 - width));
+                assert_eq!(placed.y + height / 2, 500);
+                assert_eq!(preview.placement, placed);
+                assert_eq!(dropped.placement, placed);
+            }
+            for (mode, dims) in [(DockMode::Drawer, (384, 510)), (DockMode::Menu, (252, 188))] {
+                let p = place_floating(&[screen], 500, 500, minimal, size, mode)
+                    .unwrap()
+                    .placement;
+                assert_eq!((p.width, p.height), dims);
+            }
+        }
+    }
+
+    #[test]
     fn outer_edges_and_anchor() {
         let a = Screen {
             left: -1600,
@@ -704,11 +782,22 @@ mod tests {
             let right = outer(screens, false).unwrap();
             assert_eq!(left.left, screens[0].left);
             assert_eq!(right.right, 1920);
-            assert_eq!(place(right, false, 50, true, DockMode::Collapsed).x, 1888);
+            assert_eq!(
+                place(
+                    right,
+                    false,
+                    50,
+                    true,
+                    DOCK_SIZE_DEFAULT,
+                    DockMode::Collapsed
+                )
+                .x,
+                1888
+            );
         }
         for (pct, y) in [(0, 50), (15, 50), (50, 400), (85, 750), (99, 750)] {
             for mode in [DockMode::Collapsed, DockMode::Drawer, DockMode::Menu] {
-                let placement = place(a, true, pct, false, mode);
+                let placement = place(a, true, pct, false, DOCK_SIZE_DEFAULT, mode);
                 assert_eq!(placement.x, -1600);
                 let expected_width = match mode {
                     DockMode::Drawer => 576,
@@ -727,6 +816,7 @@ mod tests {
             position: (1910, 500),
             vertical_pct: 50,
             minimal: false,
+            size: DOCK_SIZE_DEFAULT,
             threshold_px: 4.0,
         }
     }
@@ -783,7 +873,8 @@ mod tests {
         assert_eq!(mid_preview.placement.y, 300 - 38);
 
         // 落点在屏幕中间（距边缘 > 48px）：保持自由悬浮并换算千分比
-        let dropped_mid = drag_drop(&screens, (1200, 300), 50, false).expect("free drop");
+        let dropped_mid =
+            drag_drop(&screens, (1200, 300), 50, false, DOCK_SIZE_DEFAULT).expect("free drop");
         assert_eq!(
             dropped_mid.anchor,
             DockAnchor::Floating {
@@ -803,7 +894,8 @@ mod tests {
         assert_eq!(near_left.placement.width, 56);
         assert_eq!(near_left.placement.height, 80);
 
-        let dropped_left = drag_drop(&screens, (48, 20), 50, false).expect("snap left");
+        let dropped_left =
+            drag_drop(&screens, (48, 20), 50, false, DOCK_SIZE_DEFAULT).expect("snap left");
         assert_eq!(
             dropped_left.anchor,
             DockAnchor::Docked {
@@ -815,14 +907,16 @@ mod tests {
         assert_eq!(dropped_left.placement.y, 150 - 40);
 
         // 距左缘 49px：超出 48px 磁吸区，保持自由悬浮
-        let just_outside_left = drag_drop(&screens, (49, 500), 50, false).expect("float near left");
+        let just_outside_left =
+            drag_drop(&screens, (49, 500), 50, false, DOCK_SIZE_DEFAULT).expect("float near left");
         assert!(matches!(
             just_outside_left.anchor,
             DockAnchor::Floating { .. }
         ));
 
         // 距右缘刚好 48px（1920 - 48 = 1872）且超出底部上限：钳制 85% 并吸附右缘
-        let dropped_right = drag_drop(&screens, (1872, 990), 50, false).expect("snap right");
+        let dropped_right =
+            drag_drop(&screens, (1872, 990), 50, false, DOCK_SIZE_DEFAULT).expect("snap right");
         assert_eq!(
             dropped_right.anchor,
             DockAnchor::Docked {
@@ -852,19 +946,22 @@ mod tests {
         let screens = [left_screen, right_screen];
 
         // 双屏拼缝附近（x = 0 或 x = -10）：绝不磁吸到拼缝，而是自由悬浮在所在屏工作区内
-        let seam_right = drag_drop(&screens, (10, 400), 50, false).expect("seam right float");
+        let seam_right =
+            drag_drop(&screens, (10, 400), 50, false, DOCK_SIZE_DEFAULT).expect("seam right float");
         assert!(matches!(seam_right.anchor, DockAnchor::Floating { .. }));
         assert!(seam_right.placement.x >= right_screen.work.left);
         assert!(seam_right.placement.x + seam_right.placement.width <= right_screen.work.right);
 
-        let seam_left = drag_drop(&screens, (-10, 400), 50, false).expect("seam left float");
+        let seam_left =
+            drag_drop(&screens, (-10, 400), 50, false, DOCK_SIZE_DEFAULT).expect("seam left float");
         assert!(matches!(seam_left.anchor, DockAnchor::Floating { .. }));
         assert!(seam_left.placement.x >= left_screen.work.left);
         assert!(seam_left.placement.x + seam_left.placement.width <= left_screen.work.right);
         assert_eq!(seam_left.placement.width, 114); // 76 * 1.5
 
         // 最左屏左缘 72px 内（-1600 + 72 = -1528）：磁吸最左缘
-        let outer_left = drag_drop(&screens, (-1528, 400), 50, false).expect("outer left snap");
+        let outer_left = drag_drop(&screens, (-1528, 400), 50, false, DOCK_SIZE_DEFAULT)
+            .expect("outer left snap");
         assert_eq!(
             outer_left.anchor,
             DockAnchor::Docked {
@@ -876,16 +973,16 @@ mod tests {
         assert_eq!(outer_left.placement.width, 84);
 
         // 最左屏左缘 73px（-1527）：超出 48*1.5 磁吸区，自由悬浮
-        let outer_left_float =
-            drag_drop(&screens, (-1527, 400), 50, false).expect("outer left float");
+        let outer_left_float = drag_drop(&screens, (-1527, 400), 50, false, DOCK_SIZE_DEFAULT)
+            .expect("outer left float");
         assert!(matches!(
             outer_left_float.anchor,
             DockAnchor::Floating { .. }
         ));
 
         // 最右屏右缘 48px 内（1920 - 48 = 1872）：极简样式磁吸最右缘
-        let outer_right_minimal =
-            drag_drop(&screens, (1872, 990), 50, true).expect("minimal right snap");
+        let outer_right_minimal = drag_drop(&screens, (1872, 990), 50, true, DOCK_SIZE_DEFAULT)
+            .expect("minimal right snap");
         assert_eq!(
             outer_right_minimal.anchor,
             DockAnchor::Docked {
@@ -907,9 +1004,26 @@ mod tests {
         }];
 
         // 图标在左半屏（x = 250‰ -> 480px）：右键菜单向右展开（handle_left = true）；抽屉以目标点为中心放置
-        let collapsed_left = place_floating(&single, 250, 500, false, DockMode::Collapsed).unwrap();
-        let drawer_left = place_floating(&single, 250, 500, false, DockMode::Drawer).unwrap();
-        let menu_left = place_floating(&single, 250, 500, false, DockMode::Menu).unwrap();
+        let collapsed_left = place_floating(
+            &single,
+            250,
+            500,
+            false,
+            DOCK_SIZE_DEFAULT,
+            DockMode::Collapsed,
+        )
+        .unwrap();
+        let drawer_left = place_floating(
+            &single,
+            250,
+            500,
+            false,
+            DOCK_SIZE_DEFAULT,
+            DockMode::Drawer,
+        )
+        .unwrap();
+        let menu_left =
+            place_floating(&single, 250, 500, false, DOCK_SIZE_DEFAULT, DockMode::Menu).unwrap();
         assert!(collapsed_left.floating);
         assert!(drawer_left.floating);
         assert!(menu_left.handle_left);
@@ -923,10 +1037,26 @@ mod tests {
         assert_eq!(drawer_left.placement.y, 500 - 510 / 2);
 
         // 图标在右半屏（x = 750‰ -> 1440px）：右键菜单向左展开（handle_left = false）；抽屉以目标点为中心并夹紧顶边
-        let collapsed_right =
-            place_floating(&single, 750, 100, false, DockMode::Collapsed).unwrap();
-        let drawer_right = place_floating(&single, 750, 100, false, DockMode::Drawer).unwrap();
-        let menu_right = place_floating(&single, 750, 100, false, DockMode::Menu).unwrap();
+        let collapsed_right = place_floating(
+            &single,
+            750,
+            100,
+            false,
+            DOCK_SIZE_DEFAULT,
+            DockMode::Collapsed,
+        )
+        .unwrap();
+        let drawer_right = place_floating(
+            &single,
+            750,
+            100,
+            false,
+            DOCK_SIZE_DEFAULT,
+            DockMode::Drawer,
+        )
+        .unwrap();
+        let menu_right =
+            place_floating(&single, 750, 100, false, DOCK_SIZE_DEFAULT, DockMode::Menu).unwrap();
         assert!(!menu_right.handle_left);
         assert_eq!(
             menu_right.placement.x + menu_right.placement.width,
@@ -938,7 +1068,15 @@ mod tests {
         assert!(drawer_right.placement.y + drawer_right.placement.height <= single[0].work.bottom);
 
         // 极简悬浮收起态尺寸为 50x50
-        let minimal_float = place_floating(&single, 500, 500, true, DockMode::Collapsed).unwrap();
+        let minimal_float = place_floating(
+            &single,
+            500,
+            500,
+            true,
+            DOCK_SIZE_DEFAULT,
+            DockMode::Collapsed,
+        )
+        .unwrap();
         assert_eq!(minimal_float.placement.width, 50);
         assert_eq!(minimal_float.placement.height, 50);
 
@@ -950,7 +1088,7 @@ mod tests {
             scale: 1.5,
         }];
         for mode in [DockMode::Collapsed, DockMode::Drawer, DockMode::Menu] {
-            let layout = place_floating(&shrunk, 999, 999, false, mode).unwrap();
+            let layout = place_floating(&shrunk, 999, 999, false, DOCK_SIZE_DEFAULT, mode).unwrap();
             assert!(layout.placement.x >= shrunk[0].work.left);
             assert!(layout.placement.x + layout.placement.width <= shrunk[0].work.right);
             assert!(layout.placement.y >= shrunk[0].work.top);
@@ -994,16 +1132,30 @@ mod tests {
         else {
             panic!("expected floating anchor");
         };
-        let refreshed = place_floating(&single, x_permille, y_permille, false, DockMode::Drawer)
-            .expect("refresh drawer");
+        let refreshed = place_floating(
+            &single,
+            x_permille,
+            y_permille,
+            false,
+            DOCK_SIZE_DEFAULT,
+            DockMode::Drawer,
+        )
+        .expect("refresh drawer");
         assert!((refreshed.placement.x - dropped.placement.x).abs() <= 1);
         assert!((refreshed.placement.y - dropped.placement.y).abs() <= 1);
         assert_eq!(refreshed.placement.width, 384);
         assert_eq!(refreshed.placement.height, 510);
 
         // 点关闭后松鼠落到新窗口中心位置
-        let collapsed = place_floating(&single, x_permille, y_permille, false, DockMode::Collapsed)
-            .expect("collapsed after close");
+        let collapsed = place_floating(
+            &single,
+            x_permille,
+            y_permille,
+            false,
+            DOCK_SIZE_DEFAULT,
+            DockMode::Collapsed,
+        )
+        .expect("collapsed after close");
         let drawer_cx = dropped.placement.x + dropped.placement.width / 2;
         let drawer_cy = dropped.placement.y + dropped.placement.height / 2;
         let mascot_cx = collapsed.placement.x + collapsed.placement.width / 2;
@@ -1121,7 +1273,14 @@ mod tests {
 
         // 贴边右侧：提示条停留在右屏右缘，高度为 72px
         let docked_drawer = Layout {
-            placement: place(dual[1], false, 50, false, DockMode::Drawer),
+            placement: place(
+                dual[1],
+                false,
+                50,
+                false,
+                DOCK_SIZE_DEFAULT,
+                DockMode::Drawer,
+            ),
             floating: false,
             handle_left: false,
         };
@@ -1131,8 +1290,9 @@ mod tests {
         assert_eq!(docked_hint.y, 500 - 36);
 
         // 自由悬浮在左屏（1.5x）：提示条留在左屏悬浮位置而非跳回右屏贴边，高度按 1.5x 缩放为 108px
-        let floating_drawer = place_floating(&dual, 200, 500, false, DockMode::Drawer)
-            .expect("floating drawer on left monitor");
+        let floating_drawer =
+            place_floating(&dual, 200, 500, false, DOCK_SIZE_DEFAULT, DockMode::Drawer)
+                .expect("floating drawer on left monitor");
         let floating_hint = place_hint(&dual, floating_drawer).expect("floating hint");
         assert_eq!(floating_hint.x, floating_drawer.placement.x);
         assert_eq!(floating_hint.width, floating_drawer.placement.width);

@@ -275,6 +275,7 @@ export type AppSettings_Deserialize = {
   edgeDockEnabled?: boolean
   edgeDockEdge?: EdgeDockEdge
   edgeDockStyle?: EdgeDockStyle
+  edgeDockSize?: number
   edgeDockHoverDelayMs?: number
   edgeDockVerticalPct?: number
   edgeDockHideFullscreen?: boolean
@@ -324,6 +325,7 @@ export type AppSettings_Serialize = {
   edgeDockEnabled: boolean
   edgeDockEdge: EdgeDockEdge
   edgeDockStyle: EdgeDockStyle
+  edgeDockSize: number
   edgeDockHoverDelayMs: number
   edgeDockVerticalPct: number
   edgeDockHideFullscreen: boolean

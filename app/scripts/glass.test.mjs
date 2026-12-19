@@ -6,6 +6,7 @@ import { createServer } from 'vite'
 // Run from app with node --test scripts/glass.test.mjs and a local Edge or Chrome.
 test('Labs switches the live renderer and respects accessibility preferences', async (t) => {
   const server = await createServer({
+    cacheDir: '../node_modules/.vite-glass',
     server: { port: 0, strictPort: false, open: false },
     plugins: [
       {

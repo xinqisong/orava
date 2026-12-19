@@ -11,8 +11,6 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import appIconUrl from '@/assets/app-icon-128.png'
-import logoDarkUrl from '@/assets/logo-dark.svg'
-import logoLightUrl from '@/assets/logo.svg'
 import { GlassButton, GlassCard, GlassSwitch, GlassTabs } from '@/components/glass'
 import { authorizeGlassTuning, glassTuningAvailable } from '@/components/glass/tuning'
 import { GlassLabSettings } from '@/features/settings/GlassLabSettings'
@@ -260,8 +258,7 @@ export function Settings() {
         <div className="settings-sidebar-body">
           {!integrated ? (
             <div className="settings-brand">
-              <img src={logoLightUrl} alt="" className="orava-logo-light" />
-              <img src={logoDarkUrl} alt="" className="orava-logo-dark" />
+              <img src={appIconUrl} alt="" draggable={false} />
               <span>{t('settings.title')}</span>
             </div>
           ) : null}
@@ -392,7 +389,8 @@ export function Settings() {
               {appInfo?.edgeDockSupported && (
                 <EdgeDockSettings
                   settings={settings}
-                  disabled={!loaded || saving}
+                  disabled={!loaded}
+                  saving={saving}
                   save={applyPartial}
                 />
               )}

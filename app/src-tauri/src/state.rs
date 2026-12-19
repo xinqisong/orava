@@ -133,6 +133,15 @@ fn parse_disk_float_coord(value: Option<&serde_json::Value>) -> Result<Option<u1
     }
 }
 
+fn default_edge_dock_size() -> u16 {
+    orava_platform::dock::DOCK_SIZE_DEFAULT
+}
+
+pub(crate) fn is_valid_dock_size(size: u16) -> bool {
+    use orava_platform::dock::{DOCK_SIZE_MAX, DOCK_SIZE_MIN};
+    (DOCK_SIZE_MIN..=DOCK_SIZE_MAX).contains(&size)
+}
+
 fn dock_delay() -> u32 {
     250
 }
@@ -266,6 +275,8 @@ pub struct AppSettings {
     pub edge_dock_edge: EdgeDockEdge,
     #[serde(default)]
     pub edge_dock_style: EdgeDockStyle,
+    #[serde(default = "default_edge_dock_size")]
+    pub edge_dock_size: u16,
     #[serde(default = "dock_delay")]
     pub edge_dock_hover_delay_ms: u32,
     #[serde(default = "dock_height")]
@@ -394,6 +405,7 @@ impl AppSettings {
             "edgeDockHideFullscreen",
             "edgeDockEdge",
             "edgeDockStyle",
+            "edgeDockSize",
             "edgeDockHoverDelayMs",
             "edgeDockVerticalPct",
         ] {
@@ -401,6 +413,10 @@ impl AppSettings {
                 let valid = match key {
                     "edgeDockEdge" => serde_json::from_value::<EdgeDockEdge>(v.clone()).is_ok(),
                     "edgeDockStyle" => serde_json::from_value::<EdgeDockStyle>(v.clone()).is_ok(),
+                    "edgeDockSize" => v
+                        .as_u64()
+                        .and_then(|n| u16::try_from(n).ok())
+                        .is_some_and(is_valid_dock_size),
                     "edgeDockHoverDelayMs" => v
                         .as_u64()
                         .and_then(|n| u32::try_from(n).ok())
@@ -517,6 +533,7 @@ impl Default for AppSettings {
             edge_dock_enabled: true,
             edge_dock_edge: Default::default(),
             edge_dock_style: Default::default(),
+            edge_dock_size: default_edge_dock_size(),
             edge_dock_hover_delay_ms: dock_delay(),
             edge_dock_vertical_pct: dock_height(),
             edge_dock_hide_fullscreen: true,
@@ -990,6 +1007,41 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_size_recovers_independently_from_disk() {
+        let mut value = serde_json::to_value(AppSettings {
+            paused: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(value["edgeDockSize"], 60);
+        value.as_object_mut().unwrap().remove("edgeDockSize");
+        assert_eq!(
+            AppSettings::from_disk(&value.to_string())
+                .unwrap()
+                .edge_dock_size,
+            60
+        );
+        for invalid in serde_json::json!([null, "60", -1, 39, 97, 65536, 50.5])
+            .as_array()
+            .unwrap()
+        {
+            value["edgeDockSize"] = invalid.clone();
+            let recovered = AppSettings::from_disk(&value.to_string()).unwrap();
+            assert!(recovered.paused);
+            assert_eq!(recovered.edge_dock_size, 60);
+        }
+        for size in [40, 60, 96] {
+            value["edgeDockSize"] = serde_json::json!(size);
+            assert_eq!(
+                AppSettings::from_disk(&value.to_string())
+                    .unwrap()
+                    .edge_dock_size,
+                size
+            );
+        }
+    }
 
     #[test]
     fn edge_dock_settings() {

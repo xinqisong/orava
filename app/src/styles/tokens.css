@@ -480,19 +480,19 @@
   --dock-line-h: 80px;
   --dock-collapsed-w: 56px;
   --dock-collapsed-h: 80px;
-  --dock-collapsed-line-w: 32px;
-  --dock-collapsed-line-h: 80px;
+  --dock-min-w: 32px;
+  --dock-min-h: 80px;
   --dock-ear: 56px;
   --dock-menu-ear: 40px;
   --dock-float-size: 76px;
-  --dock-float-minimal: 50px;
+  --dock-float-min: 50px;
   --dock-float-body: 60px;
   --dock-float-minimal-body: 36px;
   --dock-float-icon: 54px;
   --dock-float-tab-icon: 44px;
   --dock-float-dot: 16px;
   --dock-close-hit: 20px;
-  --dock-close-visual: 16px;
+  --dock-close-size: 16px;
 
   /* Lightweight capture and pin chrome. Annotations use stable, theme-independent inks. */
   --capture-bg: #171719;

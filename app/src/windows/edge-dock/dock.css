@@ -17,8 +17,8 @@ main[data-edge='left'] {
 }
 
 main[data-style='minimal']:not([data-open='true']) {
-  width: min(100vw, var(--dock-collapsed-line-w));
-  height: min(100vh, var(--dock-collapsed-line-h));
+  width: min(100vw, var(--dock-min-w));
+  height: min(100vh, var(--dock-min-h));
 }
 
 main[data-floating='true']:not([data-open='true']) {
@@ -27,8 +27,8 @@ main[data-floating='true']:not([data-open='true']) {
 }
 
 main[data-floating='true'][data-style='minimal']:not([data-open='true']) {
-  width: min(100vw, var(--dock-float-minimal));
-  height: min(100vh, var(--dock-float-minimal));
+  width: min(100vw, var(--dock-float-min));
+  height: min(100vh, var(--dock-float-min));
 }
 
 /* Windows 透明窗口在阴影外侧保留透明留边，避免 --shadow-panel 被窗口边缘硬切 */
@@ -212,8 +212,8 @@ main:not([data-open='true'], [data-dragging='true']) .handle-close:focus-visible
   box-sizing: border-box;
   display: grid;
   place-items: center;
-  width: var(--dock-close-visual);
-  height: var(--dock-close-visual);
+  width: var(--dock-close-size);
+  height: var(--dock-close-size);
   border-radius: var(--radius-pill);
   background: var(--dock-close-bg);
   color: var(--dock-close-fg);
