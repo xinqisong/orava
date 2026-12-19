@@ -1,0 +1,33 @@
+[package]
+name = "orava-mailbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+blake3 = { workspace = true }
+chrono = "0.4"
+hmac = { workspace = true }
+orava-core = { workspace = true }
+orava-store = { workspace = true }
+orava-sync = { workspace = true }
+postcard = { workspace = true }
+quick-xml = "0.42"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = "2.5"
+zeroize = "1.9"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
