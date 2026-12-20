@@ -53,8 +53,8 @@ impl TestNode {
         match outcome {
             CaptureOutcome::Skip(_) => None,
             CaptureOutcome::New(prepared) => {
-                let inserted = self.engine.insert_clip(prepared).await.unwrap();
-                Some(inserted.summary.id)
+                let commit = self.engine.insert_clip(prepared).await.unwrap();
+                Some(commit.inserted.summary.id)
             }
         }
     }
@@ -1202,7 +1202,7 @@ async fn qa_device_pause_during_catchup_skips_pending_ops_and_preserves_pairing(
             wire.recv().await.unwrap(),
             Some(SyncMsg::Ack { .. })
         ));
-        wire.send(SyncMsg::Ack { vv }).await.unwrap();
+        wire.send(SyncMsg::Ack { vv: vv.clone() }).await.unwrap();
         pending.await.unwrap().unwrap();
         assert!(!qa_has_text(&a, "paused-in-flight-test").await);
         assert_eq!(a.engine.store().version_vector().await.unwrap(), before);
@@ -1784,7 +1784,7 @@ mod live_regressions {
         let vv = handshake(&mut *wire, &b).await;
         // 对端已收完差量，尚未发回最后一个 Ack。
         let id = a.copy_text("during ack", 5000).await.unwrap();
-        wire.send(SyncMsg::Ack { vv }).await.unwrap();
+        wire.send(SyncMsg::Ack { vv: vv.clone() }).await.unwrap();
         let msg = timeout(Duration::from_secs(2), wire.recv())
             .await
             .unwrap()
@@ -1792,6 +1792,78 @@ mod live_regressions {
         assert!(
             matches!(msg,Some(SyncMsg::Push{op}) if matches!(op.op,orava_sync::Op::ClipAdded{id:received,..} if received==id))
         );
+        drop(wire);
+        timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn lagged_live_broadcast_recovers_all_ops_after_final_ack() {
+        let (a, b) = paired().await;
+        let (mut wire, task) = incoming(&a, &b).await;
+        let vv = handshake(&mut *wire, &b).await;
+
+        // 在对端发回最终 Ack 前提交超过 broadcast 容量(256) 的本地记录，制造 RecvError::Lagged。
+        let total = 270usize;
+        let mut expected_ids = Vec::with_capacity(total);
+        for i in 0..total {
+            let id = a
+                .copy_text(&format!("lagged-{i}"), 6_000 + i as u64)
+                .await
+                .unwrap();
+            expected_ids.push(id);
+        }
+
+        wire.send(SyncMsg::Ack { vv: vv.clone() }).await.unwrap();
+
+        let a_id = a.engine.local_id();
+        let mut received_seqs = std::collections::BTreeSet::new();
+        let mut received_ids = std::collections::HashSet::new();
+        while received_ids.len() < total {
+            let msg = timeout(Duration::from_secs(5), wire.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .expect("live session closed before delivering lagged ops");
+            match msg {
+                SyncMsg::Ops { ops, has_more } => {
+                    for op in ops {
+                        if op.origin == a_id {
+                            received_seqs.insert(op.seq);
+                            if let orava_sync::Op::ClipAdded { id, .. } = op.op {
+                                received_ids.insert(id);
+                            }
+                        }
+                    }
+                    if !has_more {
+                        let mut ack_entries = vv.entries.clone();
+                        if let Some(&max_seq) = received_seqs.iter().next_back() {
+                            ack_entries.insert(a_id, max_seq);
+                        }
+                        wire.send(SyncMsg::Ack {
+                            vv: VersionVector {
+                                entries: ack_entries,
+                            },
+                        })
+                        .await
+                        .unwrap();
+                    }
+                }
+                SyncMsg::Push { op } if op.origin == a_id => {
+                    received_seqs.insert(op.seq);
+                    if let orava_sync::Op::ClipAdded { id, .. } = op.op {
+                        received_ids.insert(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for id in expected_ids {
+            assert!(received_ids.contains(&id), "missing lagged clip {id}");
+        }
         drop(wire);
         timeout(Duration::from_secs(2), task)
             .await
@@ -1990,7 +2062,7 @@ mod live_regressions {
         let (mut wire, task) = incoming(&a, &b).await;
         let vv = handshake(&mut *wire, &b).await;
         wire.send(SyncMsg::Ack { vv: vv.clone() }).await.unwrap();
-        wire.send(SyncMsg::Ack { vv }).await.unwrap();
+        wire.send(SyncMsg::Ack { vv: vv.clone() }).await.unwrap();
         wire.send(SyncMsg::Ops {
             ops: vec![],
             has_more: false,
@@ -2092,7 +2164,7 @@ mod live_regressions {
             .set_keepalive_timings(Duration::from_millis(30), Duration::from_millis(100));
         let (mut wire, task) = incoming(&a, &b).await;
         let vv = handshake(&mut *wire, &b).await;
-        wire.send(SyncMsg::Ack { vv }).await.unwrap();
+        wire.send(SyncMsg::Ack { vv: vv.clone() }).await.unwrap();
         assert_eq!(
             timeout(Duration::from_secs(1), wire.recv())
                 .await
@@ -2349,8 +2421,8 @@ async fn copy_large_image(node: &TestNode, png: Vec<u8>, now_ms: u64) -> orava_c
     let CaptureOutcome::New(prepared) = outcome else {
         panic!("expected new image clip");
     };
-    let inserted = node.engine.insert_clip(prepared).await.unwrap();
-    inserted.summary.id
+    let commit = node.engine.insert_clip(prepared).await.unwrap();
+    commit.inserted.summary.id
 }
 
 #[tokio::test]
@@ -3831,11 +3903,34 @@ async fn remote_pin_advances_local_capture_and_same_ms_edits() {
     for pin in [false, true, false] {
         a.set_pinned(id, pin, 1000).await;
         send(&a, &b, 6000).await;
+        let latest_a_op = a
+            .engine
+            .store()
+            .ops_since_origin(a.engine.local_id(), 0, 32, 1 << 20)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let latest_env = orava_sync::OpEnvelope::decode(&latest_a_op.payload).unwrap();
         for node in [&a, &b] {
             assert_eq!(
                 node.engine.store().get(id).await.unwrap().summary.pinned,
                 pin
             );
+            // 校验双端 clip_meta 寄存器版本完全等于 (latest_env.hlc, a)：同版本写入必须判负。
+            let (won, _) = node
+                .engine
+                .store()
+                .change_local_meta::<()>(
+                    id,
+                    orava_store::LocalMeta::Pinned(!pin),
+                    latest_env.hlc,
+                    a.engine.local_id(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(!won, "both nodes must hold identical clip_meta LWW version");
         }
     }
     let captured = a.copy_text("after remote", 1000).await.unwrap();
@@ -3855,4 +3950,83 @@ async fn remote_pin_advances_local_capture_and_same_ms_edits() {
         a.capture_ctx.lock().unwrap().clock.lock().unwrap().last(),
         created
     );
+}
+
+#[tokio::test]
+async fn disabled_sync_change_meta_updates_local_without_oplog() {
+    let net = MemoryNetwork::new();
+    let a = TestNode::new("a", &net, SyncConfig::default());
+    let id = a.copy_text("will pin offline", 1_000).await.unwrap();
+    let vv_before = a.engine.store().version_vector().await.unwrap();
+
+    a.engine.set_config(SyncConfig {
+        enabled: false,
+        ..SyncConfig::default()
+    });
+
+    let pin_commit = a
+        .engine
+        .change_meta(id, orava_store::LocalMeta::Pinned(true), 2_000)
+        .await
+        .unwrap();
+    assert!(pin_commit.won);
+    assert!(!pin_commit.synced);
+    assert!(a.engine.store().get(id).await.unwrap().summary.pinned);
+    assert_eq!(a.engine.store().version_vector().await.unwrap(), vv_before);
+
+    let del_commit = a
+        .engine
+        .change_meta(id, orava_store::LocalMeta::Deleted, 2_001)
+        .await
+        .unwrap();
+    assert!(del_commit.won);
+    assert!(!del_commit.synced);
+    assert_eq!(a.engine.store().count().await.unwrap(), 0);
+    assert_eq!(a.engine.store().version_vector().await.unwrap(), vv_before);
+}
+
+#[tokio::test]
+async fn membership_tick_does_not_poison_shared_clock_with_far_future_device_hlc() {
+    let net = MemoryNetwork::new();
+    let a = TestNode::new("a", &net, SyncConfig::default());
+    let b = TestNode::new("b", &net, SyncConfig::default());
+    let now_ms = 10_000u64;
+    let far_future = orava_core::Hlc::new(now_ms + 3_600_000, 0).unwrap();
+
+    a.engine
+        .store()
+        .upsert_device(orava_store::DeviceRecord {
+            device_id: b.engine.local_id(),
+            name: "future-peer".into(),
+            platform: "test".into(),
+            trusted: true,
+            sync_mode: orava_store::SyncMode::Both,
+            added_by: Some(a.engine.local_id()),
+            added_hlc: Some(far_future),
+            last_seen_ms: Some(now_ms),
+            last_direct_addrs: Vec::new(),
+            last_relay_url: None,
+            manual_direct_addrs: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let removed = a
+        .engine
+        .record_device_removed(b.engine.local_id(), now_ms)
+        .await
+        .unwrap();
+    assert!(removed.hlc > far_future);
+
+    // 共享时钟不得被远未来成员记录污染，后续本机捕获仍使用当前时间。
+    let clip_id = a.copy_text("local after removal", now_ms).await.unwrap();
+    let created = a
+        .engine
+        .store()
+        .get(clip_id)
+        .await
+        .unwrap()
+        .summary
+        .created_hlc;
+    assert_eq!(created.physical_ms(), now_ms);
 }

@@ -230,7 +230,7 @@ app/src-tauri/src/
 | --- | --- |
 | Tauri 主线程 | 只处理窗口、托盘、热键事件 |
 | 平台监听线程 | 每个平台一个，只负责把 `RawClip` 送进通道 |
-| 捕获任务（tokio） | 从通道取 `RawClip`，调用 `prepare` 和 `store.insert`，发事件 |
+| 捕获任务（tokio） | 从通道取 `RawClip`，调用 `prepare` 和 `commit_capture`，提交后发事件 |
 | Store 写线程 | 唯一写连接，顺序执行写命令 |
 | `spawn_blocking` | 读查询、大内容哈希、写 blob |
 
@@ -248,8 +248,8 @@ sequenceDiagram
   PL->>CAP: RawClip（通道）
   CAP->>CORE: prepare(raw, ctx)
   CORE-->>CAP: New(PreparedClip) 或 Skip
-  CAP->>ST: insert
-  ST-->>CAP: Inserted { id, deduped }
+  CAP->>ST: commit_capture（同事务写库与 oplog）
+  ST-->>CAP: LocalClipCommit { inserted, synced }
   CAP-->>UI: 事件 clips_changed（只带摘要）
 ```
 

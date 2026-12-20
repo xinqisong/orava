@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 
 use orava_core::{CaptureContext, CaptureOutcome, RawClip, prepare};
-use orava_store::{Inserted, Store};
-use orava_sync::SyncEngine;
+use orava_store::Store;
+use orava_sync::{LocalClipCommit, SyncEngine};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc;
 
@@ -21,11 +21,15 @@ pub async fn commit_capture(
     store: &Store,
     engine: Option<&SyncEngine>,
     clip: orava_core::PreparedClip,
-) -> Result<Inserted, orava_store::StoreError> {
+) -> Result<LocalClipCommit, orava_store::StoreError> {
     if let Some(engine) = engine {
         engine.insert_clip(clip).await
     } else {
-        store.insert(clip).await
+        let inserted = store.insert(clip).await?;
+        Ok(LocalClipCommit {
+            inserted,
+            synced: false,
+        })
     }
 }
 
@@ -40,7 +44,7 @@ pub async fn run_capture_pipeline<F>(
     mut rx: mpsc::UnboundedReceiver<RawClip>,
     mut on_inserted: F,
 ) where
-    F: FnMut(Inserted),
+    F: FnMut(LocalClipCommit),
 {
     let mut writes_since_evict: u32 = 0;
 
@@ -77,16 +81,17 @@ pub async fn run_capture_pipeline<F>(
                     commit_capture(&store, sync_engine.as_ref().filter(|_| syncing), prepared)
                         .await;
                 match result {
-                    Ok(inserted) => {
+                    Ok(committed) => {
                         tracing::debug!(
-                            id = %inserted.summary.id,
+                            id = %committed.inserted.summary.id,
                             ?kind,
                             total_size,
-                            deduped = inserted.deduped,
+                            deduped = committed.inserted.deduped,
+                            synced = committed.synced,
                             "captured clipboard item"
                         );
 
-                        on_inserted(inserted);
+                        on_inserted(committed);
 
                         // 每 20 次写入检查一次保留策略，无限制时 Store 不投递写任务
                         writes_since_evict = writes_since_evict.saturating_add(1);
@@ -139,11 +144,13 @@ pub fn spawn_capture_loop(
             settings,
             Some(sync_engine),
             async_rx,
-            move |inserted| {
-                mailbox.notify_local_change();
+            move |committed| {
+                if committed.synced {
+                    mailbox.notify_local_change();
+                }
                 let payload = ClipsChangedEvent {
-                    id: inserted.summary.id.to_string(),
-                    deduped: inserted.deduped,
+                    id: committed.inserted.summary.id.to_string(),
+                    deduped: committed.inserted.deduped,
                 };
                 if let Err(err) = app.emit("clips_changed", payload) {
                     tracing::warn!(error = %err, "failed to emit clips_changed event");

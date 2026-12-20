@@ -17,8 +17,8 @@ pub use crypto::{
     verify_pairing_mac,
 };
 pub use engine::{
-    ApplyOutcome, DEFAULT_UNIVERSAL_CLIPBOARD_WINDOW_MS, PeerConnectionState, SyncConfig,
-    SyncEngine, SyncEvent, SyncPermit, SyncSwitch,
+    ApplyOutcome, DEFAULT_UNIVERSAL_CLIPBOARD_WINDOW_MS, LocalClipCommit, LocalMetaCommit,
+    PeerConnectionState, SyncConfig, SyncEngine, SyncEvent, SyncPermit, SyncSwitch,
 };
 pub use error::{SyncError, TransportError};
 pub use memory::{MemoryNetwork, MemoryTransport};

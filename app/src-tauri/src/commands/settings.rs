@@ -112,10 +112,13 @@ async fn begin_update<'a>(
             "maxAgeDays exceeds limit".to_owned(),
         ));
     }
-    if next.ignored_apps.len() > 256 {
+    if next.ignored_apps.len() > 256 || next.ignored_apps.iter().any(|app| app.len() > 256) {
         return Err(IpcError::InvalidArgument(
             "too many ignored apps".to_owned(),
         ));
+    }
+    if !matches!(next.language.as_str(), "system" | "zh-CN" | "en") {
+        return Err(IpcError::InvalidArgument("unsupported language".to_owned()));
     }
 
     Ok((writer, prev, next))
@@ -261,9 +264,72 @@ mod tests {
         let saved = clear.merge(&saved);
         assert_eq!(saved.max_age_days, 0);
         assert!(saved.screenshot_shortcut.is_none());
-        for bad in [r#"{"paused":null}"#, r#"{"mailboxEnabled":false}"#] {
+        for bad in [
+            r#"{"paused":null}"#,
+            r#"{"mailboxEnabled":false}"#,
+            r#"{"maxItems":-1}"#,
+            r#"{"panelLayout":null}"#,
+            r#"{"panelLayout":"unknown"}"#,
+        ] {
             assert!(serde_json::from_str::<SettingsPatch>(bad).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn patch_validation_rejects_invalid_values_without_partial_mutation() {
+        use crate::state::SettingsPatch;
+        use std::sync::RwLock;
+
+        let runtime = hotkey::Runtime::default();
+        let initial = AppSettings {
+            relay_mode: RelayModeSetting::Custom,
+            allow_relay: true,
+            custom_relay_url: Some("https://relay.example.com".into()),
+            edge_dock_float_x: Some(400),
+            edge_dock_float_y: Some(500),
+            max_items: 200,
+            max_age_days: 14,
+            ..Default::default()
+        };
+        let latest = RwLock::new(initial.clone());
+
+        let apply = async |json: &str| {
+            let patch: SettingsPatch = serde_json::from_str(json).unwrap();
+            let (_writer, _, next) =
+                begin_update(&runtime, &latest, |prev| patch.merge(prev)).await?;
+            *latest.write().unwrap() = next;
+            Ok::<(), IpcError>(())
+        };
+
+        // 非法补丁全部拒绝且不留半修改状态。
+        for bad in [
+            r#"{"customRelayUrl":null}"#,
+            r#"{"edgeDockFloatX":null}"#,
+            r#"{"edgeDockFloatY":1200}"#,
+            r#"{"edgeDockHoverDelayMs":123}"#,
+            r#"{"edgeDockVerticalPct":10}"#,
+            r#"{"edgeDockSize":41}"#,
+            r#"{"language":"fr-FR"}"#,
+        ] {
+            assert!(
+                matches!(apply(bad).await, Err(IpcError::InvalidArgument(_))),
+                "expected InvalidArgument for {bad}"
+            );
+            assert_eq!(*latest.read().unwrap(), initial);
+        }
+
+        // 合法补丁：成对清空浮点坐标、切换 relay 模式并清空 URL、0 映射到不限。
+        apply(r#"{"edgeDockFloatX":null,"edgeDockFloatY":null,"relayMode":"default","customRelayUrl":null,"maxItems":0,"maxAgeDays":0}"#)
+            .await
+            .unwrap();
+        let saved = latest.into_inner().unwrap();
+        assert_eq!(
+            (saved.edge_dock_float_x, saved.edge_dock_float_y),
+            (None, None)
+        );
+        assert_eq!(saved.relay_mode, RelayModeSetting::Default);
+        assert!(saved.custom_relay_url.is_none());
+        assert_eq!((saved.max_items, saved.max_age_days), (0, 0));
     }
 
     #[test]

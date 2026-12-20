@@ -169,7 +169,9 @@ pub(crate) fn append_encoded<T>(
         .unwrap_or(0)
         .checked_add(1)
         .ok_or_else(|| StoreError::Corrupted("oplog sequence exhausted".into()))?;
-    let (payload, result) = encode(next_seq as u64)?;
+    let next_seq_u64 = u64::try_from(next_seq)
+        .map_err(|_| StoreError::Corrupted("negative oplog sequence".into()))?;
+    let (payload, result) = encode(next_seq_u64)?;
     tx.execute(
         "INSERT INTO oplog (origin_device, seq, hlc, op) VALUES (?1, ?2, ?3, ?4)",
         params![

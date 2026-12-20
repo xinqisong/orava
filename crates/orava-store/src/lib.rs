@@ -1126,7 +1126,8 @@ fn exec_insert(
             Hlc::MAX,
         )?;
         // 旧版没有代码识别；同一富文本哈希可能附带不同的纯文本，先核对预览。
-        if matches!(summary.kind, Kind::Text | Kind::RichText)
+        if won
+            && matches!(summary.kind, Kind::Text | Kind::RichText)
             && clip.kind == Kind::Code
             && summary.preview_text == clip.preview_text
         {
@@ -1651,17 +1652,31 @@ fn query_get(
 }
 
 fn query_latest_hlc(conn: &Connection, limit: Hlc) -> Result<Hlc, StoreError> {
-    let max_clip: Option<i64> = conn.query_row(
+    let cap = limit.to_i64();
+    let max_sort: Option<i64> = conn.query_row(
         "SELECT MAX(sort_hlc) FROM clips WHERE sort_hlc <= ?1",
-        [limit.to_i64()],
+        [cap],
+        |row| row.get(0),
+    )?;
+    let max_created: Option<i64> = conn.query_row(
+        "SELECT MAX(created_hlc) FROM clips WHERE created_hlc <= ?1",
+        [cap],
         |row| row.get(0),
     )?;
     let max_meta: Option<i64> = conn.query_row(
         "SELECT MAX(hlc) FROM clip_meta WHERE hlc <= ?1",
-        [limit.to_i64()],
+        [cap],
         |row| row.get(0),
     )?;
-    let max_raw = max_clip.unwrap_or(0).max(max_meta.unwrap_or(0));
+    let max_oplog: Option<i64> =
+        conn.query_row("SELECT MAX(hlc) FROM oplog WHERE hlc <= ?1", [cap], |row| {
+            row.get(0)
+        })?;
+    let max_raw = max_sort
+        .unwrap_or(0)
+        .max(max_created.unwrap_or(0))
+        .max(max_meta.unwrap_or(0))
+        .max(max_oplog.unwrap_or(0));
     Hlc::from_i64(max_raw).map_err(|e| StoreError::Corrupted(format!("invalid max hlc: {e}")))
 }
 

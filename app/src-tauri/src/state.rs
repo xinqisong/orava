@@ -361,16 +361,37 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(d).map(Some)
 }
 
+/// 仅供 `SettingsPatch` IPC 反序列化使用：严格拒绝未知或非字符串 `panelLayout`，
+/// 同时保留 `AppSettings` 读盘反序列化对旧/新版本布局值的容错回退。
+#[derive(Debug)]
+pub struct StrictPanelLayout(PanelLayout);
+
+impl From<StrictPanelLayout> for PanelLayout {
+    fn from(value: StrictPanelLayout) -> Self {
+        value.0
+    }
+}
+
+impl<'de> Deserialize<'de> for StrictPanelLayout {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "bottom_cards" => Ok(Self(PanelLayout::BottomCards)),
+            "centered_list" => Ok(Self(PanelLayout::CenteredList)),
+            _ => Err(serde::de::Error::custom("invalid panel layout")),
+        }
+    }
+}
+
 // 白名单同时定义反序列化、IPC 类型与合并，信箱字段不能通过普通补丁修改。
 macro_rules! settings_patch_fields {
-    ($($name:ident: $ty:ty,)* ) => {
+    ($($name:ident: $de_ty:ty => $ipc_ty:ty,)* ) => {
         #[derive(Debug, Default, Deserialize, Type)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         pub struct SettingsPatch {
             $(
                 #[serde(default, deserialize_with = "present")]
-                #[specta(optional, type = $ty)]
-                pub $name: Option<$ty>,
+                #[specta(optional, type = $ipc_ty)]
+                pub $name: Option<$de_ty>,
             )*
             #[serde(default, deserialize_with = "present")]
             #[specta(optional, type = Option<u32>)]
@@ -383,7 +404,7 @@ macro_rules! settings_patch_fields {
         impl SettingsPatch {
             pub fn merge(self, prev: &AppSettings) -> AppSettings {
                 let mut next = prev.clone();
-                $(if let Some(value) = self.$name { next.$name = value; })*
+                $(if let Some(value) = self.$name { next.$name = value.into(); })*
                 if let Some(limit) = self.max_items { next.max_items = limit.unwrap_or_default(); }
                 if let Some(limit) = self.max_age_days { next.max_age_days = limit.unwrap_or_default(); }
                 next
@@ -393,36 +414,36 @@ macro_rules! settings_patch_fields {
 }
 
 settings_patch_fields! {
-    auto_check_updates: bool,
-    edge_dock_enabled: bool,
-    edge_dock_edge: EdgeDockEdge,
-    edge_dock_style: EdgeDockStyle,
-    edge_dock_size: u16,
-    edge_dock_hover_delay_ms: u32,
-    edge_dock_vertical_pct: u8,
-    edge_dock_hide_fullscreen: bool,
-    edge_dock_float_x: Option<u16>,
-    edge_dock_float_y: Option<u16>,
-    theme: ThemeMode,
-    glass_material: GlassMaterial,
-    liquid_glass_effect: bool,
-    language: String,
-    density: DensityMode,
-    panel_layout: PanelLayout,
-    shortcut: String,
-    screenshot_shortcut: Option<String>,
-    paused: bool,
-    ignored_apps: Vec<String>,
-    sync_enabled: bool,
-    allow_relay: bool,
-    relay_mode: RelayModeSetting,
-    custom_relay_url: Option<String>,
-    lan_discovery: bool,
-    sync_port: Option<u16>,
-    universal_clipboard: bool,
-    universal_clipboard_window_secs: u32,
-    auto_fetch_image_max_mb: u32,
-    show_sensitive_previews: bool,
+    auto_check_updates: bool => bool,
+    edge_dock_enabled: bool => bool,
+    edge_dock_edge: EdgeDockEdge => EdgeDockEdge,
+    edge_dock_style: EdgeDockStyle => EdgeDockStyle,
+    edge_dock_size: u16 => u16,
+    edge_dock_hover_delay_ms: u32 => u32,
+    edge_dock_vertical_pct: u8 => u8,
+    edge_dock_hide_fullscreen: bool => bool,
+    edge_dock_float_x: Option<u16> => Option<u16>,
+    edge_dock_float_y: Option<u16> => Option<u16>,
+    theme: ThemeMode => ThemeMode,
+    glass_material: GlassMaterial => GlassMaterial,
+    liquid_glass_effect: bool => bool,
+    language: String => String,
+    density: DensityMode => DensityMode,
+    panel_layout: StrictPanelLayout => PanelLayout,
+    shortcut: String => String,
+    screenshot_shortcut: Option<String> => Option<String>,
+    paused: bool => bool,
+    ignored_apps: Vec<String> => Vec<String>,
+    sync_enabled: bool => bool,
+    allow_relay: bool => bool,
+    relay_mode: RelayModeSetting => RelayModeSetting,
+    custom_relay_url: Option<String> => Option<String>,
+    lan_discovery: bool => bool,
+    sync_port: Option<u16> => Option<u16>,
+    universal_clipboard: bool => bool,
+    universal_clipboard_window_secs: u32 => u32,
+    auto_fetch_image_max_mb: u32 => u32,
+    show_sensitive_previews: bool => bool,
 }
 
 impl Serialize for AppSettings {

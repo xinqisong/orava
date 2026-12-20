@@ -260,15 +260,15 @@ pub async fn clips_paste(
     }
 }
 
-async fn commit_meta(state: &AppState, id: ClipId, change: LocalMeta) -> Result<(), IpcError> {
+async fn commit_meta(state: &AppState, id: ClipId, change: LocalMeta) -> Result<bool, IpcError> {
     match state
         .sync
         .engine
         .change_meta(id, change, current_unix_ms())
         .await
     {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(IpcError::Storage("newer metadata already exists".into())),
+        Ok(commit) if commit.won => Ok(commit.synced),
+        Ok(_) => Err(IpcError::Storage("newer metadata already exists".into())),
         Err(orava_sync::SyncError::Store(err)) => Err(map_store_err(err)),
         Err(err) => Err(IpcError::Internal(err.to_string())),
     }
@@ -282,8 +282,10 @@ pub async fn clips_delete(
     id: String,
 ) -> Result<(), IpcError> {
     let clip_id = parse_clip_id(&id)?;
-    commit_meta(&state, clip_id, LocalMeta::Deleted).await?;
-    state.mailbox.notify_local_change();
+    let synced = commit_meta(&state, clip_id, LocalMeta::Deleted).await?;
+    if synced {
+        state.mailbox.notify_local_change();
+    }
 
     let _ = app.emit(
         "clips_removed",
@@ -303,8 +305,10 @@ pub async fn clips_set_pinned(
     pinned: bool,
 ) -> Result<(), IpcError> {
     let clip_id = parse_clip_id(&id)?;
-    commit_meta(&state, clip_id, LocalMeta::Pinned(pinned)).await?;
-    state.mailbox.notify_local_change();
+    let synced = commit_meta(&state, clip_id, LocalMeta::Pinned(pinned)).await?;
+    if synced {
+        state.mailbox.notify_local_change();
+    }
 
     let _ = app.emit(
         "clips_updated",

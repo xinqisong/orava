@@ -849,12 +849,15 @@ pub fn publish_edited_png(
 
     // This is the intentional write, not the listener echo. Reuse the device,
     // policy and clock, but keep the listener's guard armed, including on retries.
-    let ctx = capture
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut intent = CaptureContext::new(ctx.device_id)
-        .with_policy(ctx.policy.clone())
-        .with_clock(ctx.clock.clone());
+    // 克隆后立即释放 capture_ctx 锁，避免在大图 blake3 哈希期间阻塞剪贴板监听与回声登记。
+    let mut intent = {
+        let ctx = capture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        CaptureContext::new(ctx.device_id)
+            .with_policy(ctx.policy.clone())
+            .with_clock(ctx.clock.clone())
+    };
     let outcome = prepare(
         RawClip {
             formats: vec![Format::new("image/png", bytes)],
@@ -909,7 +912,7 @@ async fn save_history(app: &AppHandle, prepared: PreparedClip, sync_allowed: boo
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         sync_allowed && prefs.sync_enabled && !prefs.paused
     };
-    let Ok(inserted) = crate::capture::commit_capture(
+    let Ok(committed) = crate::capture::commit_capture(
         &state.store,
         allowed.then_some(&state.sync.engine),
         prepared,
@@ -922,11 +925,11 @@ async fn save_history(app: &AppHandle, prepared: PreparedClip, sync_allowed: boo
     let _ = app.emit(
         "clips_changed",
         ClipsChangedEvent {
-            id: inserted.summary.id.to_string(),
-            deduped: inserted.deduped,
+            id: committed.inserted.summary.id.to_string(),
+            deduped: committed.inserted.deduped,
         },
     );
-    if allowed {
+    if committed.synced {
         state.mailbox.notify_local_change();
     }
 }

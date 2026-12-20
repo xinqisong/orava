@@ -682,6 +682,22 @@ struct EngineInner {
     pending_universal: Mutex<VecDeque<PendingUniversalClip>>,
 }
 
+/// `SyncEngine::insert_clip` 的提交结果。
+#[derive(Debug, Clone)]
+pub struct LocalClipCommit {
+    pub inserted: Inserted,
+    /// 本次写入是否同事务追加了可同步的 `oplog` 信封。
+    pub synced: bool,
+}
+
+/// `SyncEngine::change_meta` 的提交结果。
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct LocalMetaCommit {
+    pub won: bool,
+    /// 本次写入是否同事务追加了可同步的 `oplog` 信封。
+    pub synced: bool,
+}
+
 impl SyncEngine {
     pub fn new(
         identity: DeviceIdentity,
@@ -1254,10 +1270,11 @@ impl SyncEngine {
     }
 
     /// 在写线程中按实际去重结果生成信封，提交后才广播。
-    pub async fn insert_clip(&self, clip: PreparedClip) -> Result<Inserted, StoreError> {
+    pub async fn insert_clip(&self, clip: PreparedClip) -> Result<LocalClipCommit, StoreError> {
         let _guard = self.inner.local_append_lock.lock().await;
         let origin = self.local_id();
         if origin != clip.origin_device {
+            tracing::warn!("clip origin device does not match local sync identity");
             return Err(StoreError::EncodeOp);
         }
         let encode: ClipEncoder<OpEnvelope> = Box::new(move |seq, clip, inserted| {
@@ -1278,10 +1295,11 @@ impl SyncEngine {
             .store
             .insert_local(clip, self.config().enabled.then_some(encode))
             .await?;
+        let synced = env.is_some();
         if let Some(env) = env {
             self.broadcast_committed(env);
         }
-        Ok(inserted)
+        Ok(LocalClipCommit { inserted, synced })
     }
 
     /// 与远端接收共用时钟，避免本机物理时钟落后导致取消置顶失效。
@@ -1290,7 +1308,7 @@ impl SyncEngine {
         id: ClipId,
         change: LocalMeta,
         now_ms: u64,
-    ) -> Result<bool, SyncError> {
+    ) -> Result<LocalMetaCommit, SyncError> {
         let _guard = self.inner.local_append_lock.lock().await;
         let origin = self.local_id();
         let hlc = self
@@ -1327,10 +1345,11 @@ impl SyncEngine {
                 self.config().enabled.then_some(encode),
             )
             .await?;
+        let synced = env.is_some();
         if let Some(env) = env {
             self.broadcast_committed(env);
         }
-        Ok(won)
+        Ok(LocalMetaCommit { won, synced })
     }
 
     /// 将一条本机新入库的剪贴记录写入 `oplog` 并广播给在线对端。
@@ -1613,7 +1632,7 @@ impl SyncEngine {
                         })
                 };
                 match result {
-                    Ok((applied, true)) => {
+                    Ok((applied, true, _)) => {
                         if wait_for_images {
                             let _ = self.fetch_missing_blobs_from(&transport, peer).await;
                         } else {
@@ -1621,7 +1640,7 @@ impl SyncEngine {
                         }
                         Ok(applied)
                     }
-                    Ok((applied, false)) => Ok(applied),
+                    Ok((applied, false, _)) => Ok(applied),
                     Err(error) => {
                         attempt.exchange(false);
                         attempt.finish(PeerConnectionState::Backoff);
@@ -2060,7 +2079,7 @@ impl SyncEngine {
         // 在取差量快照前订阅，覆盖最后一批 Ops 与进入 Live 之间的提交。
         // 两条路径重叠的事件由对端按 (origin, seq) 幂等处理。
         let mut local_rx = self.inner.local_op_tx.subscribe();
-        let (_, receives_images) = self
+        let (_, receives_images, mut peer_vv) = self
             .run_catchup_handshake(&mut *session, peer, is_initiator, attempt)
             .await?;
         let _ = self
@@ -2147,9 +2166,15 @@ impl SyncEngine {
                             }
                         }
                         SyncMsg::Ack { vv } => {
+                            peer_vv = vv;
                             if self.peer_allows_send(peer).await? {
-                                self.send_missing_ops(&mut *session, peer, &vv, OpsSendMode::Live)
-                                    .await?;
+                                self.send_missing_ops(
+                                    &mut *session,
+                                    peer,
+                                    &peer_vv,
+                                    OpsSendMode::Live,
+                                )
+                                .await?;
                             }
                         }
                         SyncMsg::Ping => {
@@ -2193,9 +2218,17 @@ impl SyncEngine {
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            // 滞后时补发一轮版本向量差量即可恢复
-                            let local_vv = VersionVector::from_map(self.inner.store.version_vector().await?);
-                            session.send(SyncMsg::Ack { vv: local_vv }).await?;
+                            // 先重新订阅再按 peer_vv 补发缺口：避免重推已包含在差量里的旧积压，同时覆盖补发期间的新提交。
+                            local_rx = self.inner.local_op_tx.subscribe();
+                            if self.peer_allows_send(peer).await? {
+                                self.send_missing_ops(
+                                    &mut *session,
+                                    peer,
+                                    &peer_vv,
+                                    OpsSendMode::Live,
+                                )
+                                .await?;
+                            }
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
@@ -2358,7 +2391,7 @@ impl SyncEngine {
             .run_catchup_handshake(&mut *session, peer, false, &attempt)
             .await
         {
-            Ok((applied, receives_images)) => {
+            Ok((applied, receives_images, _)) => {
                 if receives_images {
                     let _ = self.fetch_missing_blobs_from(&transport, peer).await;
                 }
@@ -2387,7 +2420,7 @@ impl SyncEngine {
         peer: DeviceId,
         is_initiator: bool,
         attempt: &PeerAttempt,
-    ) -> Result<(usize, bool), SyncError> {
+    ) -> Result<(usize, bool, VersionVector), SyncError> {
         let step_timeout = *self
             .inner
             .handshake_timeout
@@ -2404,7 +2437,7 @@ impl SyncEngine {
         is_initiator: bool,
         attempt: &PeerAttempt,
         step_timeout: Duration,
-    ) -> Result<(usize, bool), SyncError> {
+    ) -> Result<(usize, bool, VersionVector), SyncError> {
         attempt.phase(PeerConnectionState::Handshaking);
         let local_vv = VersionVector::from_map(self.inner.store.version_vector().await?);
         let hello = SyncMsg::Hello {
@@ -2464,13 +2497,16 @@ impl SyncEngine {
 
         let final_vv = VersionVector::from_map(self.inner.store.version_vector().await?);
         handshake_send(session, SyncMsg::Ack { vv: final_vv }, step_timeout).await?;
-        match handshake_recv(session, step_timeout).await? {
-            Some(SyncMsg::Ack { .. }) => attempt.exchange(true),
+        let peer_vv = match handshake_recv(session, step_timeout).await? {
+            Some(SyncMsg::Ack { vv }) => {
+                attempt.exchange(true);
+                vv
+            }
             None => return Err(SyncError::Transport(crate::error::TransportError::Closed)),
             Some(_) => return Err(SyncError::Codec("expected Ack during catchup".to_owned())),
-        }
+        };
 
-        Ok((applied_count, allow_recv))
+        Ok((applied_count, allow_recv, peer_vv))
     }
 
     async fn expect_hello(
@@ -2836,7 +2872,11 @@ impl SyncEngine {
             hlc,
             op,
         };
-        Ok((env.encode().map_err(|_| StoreError::EncodeOp)?, env))
+        let encoded = env.encode().map_err(|err| {
+            tracing::warn!(error = %err, "failed to encode local sync envelope");
+            StoreError::EncodeOp
+        })?;
+        Ok((encoded, env))
     }
 
     fn broadcast_committed(&self, env: OpEnvelope) {
@@ -3319,8 +3359,14 @@ impl SyncEngine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if previous > clock.last() {
+            if previous.physical_ms().saturating_sub(now_ms) > orava_core::DEFAULT_MAX_DRIFT_MS {
+                // 超前过多的历史成员记录不能污染共享剪贴板时钟，仅确保本次成员事件严格晚于它。
+                return HlcClock::new(previous)
+                    .tick(now_ms)
+                    .map_err(|e| SyncError::Clock(e.to_string()));
+            }
             return clock
-                .observe(previous, now_ms.max(previous.physical_ms()))
+                .observe(previous, now_ms)
                 .map_err(|e| SyncError::Clock(e.to_string()));
         }
         clock

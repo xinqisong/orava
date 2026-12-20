@@ -62,8 +62,10 @@ const server = await createServer({
  }
  commands.settingsGet=async()=>({...currentSettings})
  commands.settingsPatch=async next=>{
-   const general=Object.fromEntries(Object.entries(next).filter(([key])=>!key.startsWith('mailbox')))
-   currentSettings={...currentSettings,...general}
+   if (Object.keys(next).some(key=>key.startsWith('mailbox'))) {
+     throw new Error('unknown field in SettingsPatch')
+   }
+   currentSettings={...currentSettings,...next}
    return {...currentSettings}
  }
  globalThis.saveDuringRemoteUpdate=async()=>{
@@ -76,7 +78,13 @@ const server = await createServer({
    await store.getState().save({autoFetchImageMaxMb:5})
    commands.settingsPatch=save
    await store.getState().save({syncPort:12345})
-   return {limit:currentSettings.autoFetchImageMaxMb,version:store.getState().settings.mailboxConfigHlc}
+   let rejectedMailboxPatch = false
+   try {
+     await commands.settingsPatch({mailboxEnabled:false})
+   } catch {
+     rejectedMailboxPatch = true
+   }
+   return {limit:currentSettings.autoFetchImageMaxMb,version:store.getState().settings.mailboxConfigHlc,rejectedMailboxPatch}
  }
  commands.appInfo=async()=>({isDev:false})
  commands.syncStatus=async()=>({
@@ -333,6 +341,7 @@ if (process.env.MAILBOX_PREVIEW) {
     assert.deepEqual(await small.evaluate(() => globalThis.saveDuringRemoteUpdate()), {
       limit: 5,
       version: '9223372036854775807',
+      rejectedMailboxPatch: true,
     })
     await small.close()
 

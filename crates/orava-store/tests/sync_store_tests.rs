@@ -1245,3 +1245,216 @@ async fn skewed_pin_and_same_millisecond_unpin_converge_in_clip_meta() {
     a.tombstone_delete(id, Hlc::MAX, bid).await.unwrap();
     assert_eq!(a.latest_hlc_within_drift(1000).await.unwrap(), clock.last());
 }
+
+#[tokio::test]
+async fn latest_hlc_within_drift_covers_created_hlc_meta_and_oplog_and_filters_outliers() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let local_dev = DeviceId::from_bytes([1; 32]);
+    let remote_dev = DeviceId::from_bytes([2; 32]);
+    let now_ms = 10_000u64;
+    let local_cap = Hlc::new(now_ms, orava_core::MAX_LOGICAL).unwrap();
+
+    // 1. 远端 +5s 快钟 ClipAdded：sort_hlc 被封顶在 now_ms，但 created_hlc 和 oplog.hlc 为 now_ms + 5000。
+    let clip_id = ClipId::new_v7(now_ms + 5_000);
+    let skew_hlc = Hlc::new(now_ms + 5_000, 3).unwrap();
+    store
+        .apply_remote_op_capped(
+            remote_dev,
+            1,
+            skew_hlc,
+            vec![1],
+            RemoteOpMutation::ClipAdded {
+                id: clip_id,
+                content_hash: ContentHash::compute(b"skewed clip"),
+                origin_device: remote_dev,
+                created_hlc: skew_hlc,
+                kind: Kind::Text,
+                preview_text: "skewed clip".into(),
+                source_app: None,
+                total_size: 11,
+                formats: vec![RemoteFormat::Inline {
+                    mime: "text/plain".into(),
+                    bytes: b"skewed clip".to_vec(),
+                }],
+            },
+            local_cap,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get(clip_id).await.unwrap().summary.sort_hlc,
+        local_cap
+    );
+    assert_eq!(
+        store.latest_hlc_within_drift(now_ms).await.unwrap(),
+        skew_hlc
+    );
+
+    // 2. 仅写入 oplog 的事件（例如成员事件或已被硬删记录对应的日志）在 60s 窗口内也必须被恢复。
+    let oplog_hlc = Hlc::new(now_ms + 12_000, 7).unwrap();
+    store
+        .append_local_op(local_dev, oplog_hlc, vec![2])
+        .await
+        .unwrap();
+    assert_eq!(
+        store.latest_hlc_within_drift(now_ms).await.unwrap(),
+        oplog_hlc
+    );
+
+    // 3. 超前 > 60s 的异常时间（覆盖 clips.created_hlc / clip_meta.hlc / oplog.hlc）全部被启动过滤。
+    let outlier = Hlc::new(now_ms + orava_core::DEFAULT_MAX_DRIFT_MS + 5_000, 1).unwrap();
+    let outlier_clip = ClipId::new_v7(now_ms + 100_000);
+    store
+        .apply_remote_op_capped(
+            remote_dev,
+            2,
+            outlier,
+            vec![3],
+            RemoteOpMutation::ClipAdded {
+                id: outlier_clip,
+                content_hash: ContentHash::compute(b"future clip"),
+                origin_device: remote_dev,
+                created_hlc: outlier,
+                kind: Kind::Text,
+                preview_text: "future clip".into(),
+                source_app: None,
+                total_size: 11,
+                formats: vec![RemoteFormat::Inline {
+                    mime: "text/plain".into(),
+                    bytes: b"future clip".to_vec(),
+                }],
+            },
+            local_cap,
+        )
+        .await
+        .unwrap();
+    store
+        .apply_remote_op_capped(
+            remote_dev,
+            3,
+            outlier,
+            vec![4],
+            RemoteOpMutation::MetaSet {
+                clip_id,
+                field: "pinned".into(),
+                value: vec![1],
+                hlc: outlier,
+                device: remote_dev,
+            },
+            local_cap,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.latest_hlc_within_drift(now_ms).await.unwrap(),
+        oplog_hlc
+    );
+}
+
+#[tokio::test]
+async fn encoder_error_and_blob_oplog_failure_roll_back_rows_and_sequence() {
+    use orava_core::{CaptureContext, CaptureOutcome, Format, RawClip, prepare};
+    use orava_store::LocalMeta;
+
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let conn = Connection::open(dir.path().join("orava.db")).unwrap();
+    let dev = DeviceId::from_bytes([7; 32]);
+
+    // 1. 编码回调失败时，clips、clip_formats、blobs 与序号全部回滚。
+    let big_bytes = vec![0xABu8; orava_store::INLINE_THRESHOLD_BYTES + 1024];
+    let CaptureOutcome::New(big_clip) = prepare(
+        RawClip {
+            formats: vec![Format::new("image/png", big_bytes.clone())],
+            source_app: None,
+            is_sensitive: false,
+            captured_at_ms: 1_000,
+        },
+        &mut CaptureContext::new(dev),
+    ) else {
+        panic!("expected prepared image clip");
+    };
+    let err = store
+        .insert_local::<u64>(
+            big_clip.clone(),
+            Some(Box::new(|_, _, _| Err(StoreError::EncodeOp))),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::EncodeOp));
+    assert_eq!(store.count().await.unwrap(), 0);
+    assert!(store.version_vector().await.unwrap().is_empty());
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+
+    // 2. SQL 注入 oplog 写入失败时，Blob 引用表与 clips 一同回滚，恢复后重试序号仍从 1 开始。
+    conn.execute_batch(
+        "CREATE TRIGGER fail_blob_log AFTER INSERT ON oplog BEGIN SELECT RAISE(ABORT,'injected'); END;",
+    )
+    .unwrap();
+    assert!(
+        store
+            .insert_local(
+                big_clip.clone(),
+                Some(Box::new(|seq, _, _| Ok((vec![1], seq)))),
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(store.count().await.unwrap(), 0);
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM clip_formats", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap(),
+        0
+    );
+
+    conn.execute_batch("DROP TRIGGER fail_blob_log").unwrap();
+    let (inserted, seq) = store
+        .insert_local(big_clip, Some(Box::new(|seq, _, _| Ok((vec![1], seq)))))
+        .await
+        .unwrap();
+    assert_eq!(seq, Some(1));
+    assert_eq!(
+        conn.query_row("SELECT refcount FROM blobs", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+
+    // 3. 元数据编码回调失败时，clip_meta 与序号一并回滚，重试获得连续序号 2。
+    let meta_err = store
+        .change_local_meta::<u64>(
+            inserted.summary.id,
+            LocalMeta::Pinned(true),
+            Hlc::new(2_000, 0).unwrap(),
+            dev,
+            Some(Box::new(|_| Err(StoreError::EncodeOp))),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(meta_err, StoreError::EncodeOp));
+    assert!(!store.get(inserted.summary.id).await.unwrap().summary.pinned);
+    assert_eq!(
+        store
+            .change_local_meta(
+                inserted.summary.id,
+                LocalMeta::Pinned(true),
+                Hlc::new(2_000, 0).unwrap(),
+                dev,
+                Some(Box::new(|seq| Ok((vec![2], seq)))),
+            )
+            .await
+            .unwrap(),
+        (true, Some(2))
+    );
+}

@@ -68,8 +68,12 @@ async fn capture_pipeline_integrates_fake_clipboard_with_store_and_echo_guard() 
     drop(async_tx);
 
     let mut events = Vec::new();
-    run_capture_pipeline(store.clone(), ctx, settings, None, async_rx, |ins| {
-        events.push((ins.summary.preview_text, ins.deduped));
+    run_capture_pipeline(store.clone(), ctx, settings, None, async_rx, |commit| {
+        assert!(!commit.synced);
+        events.push((
+            commit.inserted.summary.preview_text,
+            commit.inserted.deduped,
+        ));
     })
     .await;
 
@@ -113,6 +117,7 @@ async fn committed_captures_and_metadata_share_the_engine_log() {
     );
     let ctx = Arc::new(Mutex::new(ctx));
     let prefs = Arc::new(RwLock::new(AppSettings::default()));
+    let synced_flags = Arc::new(Mutex::new(Vec::new()));
     let capture = |text: &str, time| {
         let (tx, rx) = mpsc::unbounded_channel();
         tx.send(RawClip {
@@ -123,13 +128,16 @@ async fn committed_captures_and_metadata_share_the_engine_log() {
         })
         .unwrap();
         drop(tx);
+        let flags = Arc::clone(&synced_flags);
         run_capture_pipeline(
             store.clone(),
             ctx.clone(),
             prefs.clone(),
             Some(engine.clone()),
             rx,
-            |_| {},
+            move |commit| {
+                flags.lock().unwrap().push(commit.synced);
+            },
         )
     };
     capture("normal", 1000).await;
@@ -144,7 +152,8 @@ async fn committed_captures_and_metadata_share_the_engine_log() {
         .items[0]
         .id;
     for change in [LocalMeta::Pinned(true), LocalMeta::Deleted] {
-        assert!(engine.change_meta(id, change, 1000).await.unwrap());
+        let commit = engine.change_meta(id, change, 1000).await.unwrap();
+        assert!(commit.won && commit.synced);
     }
 
     #[cfg(windows)]
@@ -157,7 +166,8 @@ async fn committed_captures_and_metadata_share_the_engine_log() {
         let saved = orava_lib::capture::commit_capture(&store, Some(&engine), shot)
             .await
             .unwrap();
-        assert_eq!(saved.summary.kind, orava_core::Kind::Image);
+        assert!(saved.synced);
+        assert_eq!(saved.inserted.summary.kind, orava_core::Kind::Image);
     }
     let ops = store
         .ops_since_origin(origin, 0, 20, 1 << 20)
@@ -216,10 +226,16 @@ async fn committed_captures_and_metadata_share_the_engine_log() {
         .id;
     assert!(store.is_local_restore(restored).await.unwrap());
     for change in [LocalMeta::Pinned(true), LocalMeta::Deleted] {
-        assert!(engine.change_meta(restored, change, 2000).await.unwrap());
+        let commit = engine.change_meta(restored, change, 2000).await.unwrap();
+        assert!(commit.won && !commit.synced);
     }
     prefs.write().unwrap().sync_enabled = false;
     capture("local only", 3000).await;
+    // 前两次普通捕获应唤醒同步，备份恢复去重和关闭同步期间捕获均不唤醒同步。
+    assert_eq!(
+        *synced_flags.lock().unwrap(),
+        vec![true, true, false, false]
+    );
     assert_eq!(
         store
             .ops_since_origin(origin, 0, 20, 1 << 20)
