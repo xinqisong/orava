@@ -11,6 +11,7 @@ import {
   normalizeDockSize,
 } from '../src/lib/edgeDock.ts'
 import {
+  drawerRefreshTimer,
   menuLeaveTimer,
   outcome,
   resolveClipQuery,
@@ -149,4 +150,28 @@ test('dock size normalization and geometry stay clamped and synchronized', () =>
     assert.ok(minimalDock.width >= 26 && minimalDock.height >= 56)
     assert.ok(minimalFloat.width >= 40 && minimalFloat.height >= 40)
   }
+})
+
+test('drawer batches bursts, masks immediately and cancels refresh on close', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const events = []
+  const timer = drawerRefreshTimer(
+    () => events.push('reload'),
+    () => events.push('mask'),
+  )
+  for (let i = 0; i < 20; i++) timer.schedule()
+  t.mock.timers.tick(79)
+  assert.deepEqual(events, [])
+  timer.schedule()
+  t.mock.timers.tick(1)
+  assert.deepEqual(events, ['reload'])
+  timer.schedule()
+  timer.sensitive()
+  assert.deepEqual(events, ['reload', 'mask', 'reload'])
+  t.mock.timers.tick(80)
+  timer.schedule()
+  timer.dispose()
+  timer.schedule()
+  t.mock.timers.tick(80)
+  assert.deepEqual(events, ['reload', 'mask', 'reload'])
 })

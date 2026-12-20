@@ -80,12 +80,31 @@ export function Panel() {
     queuedRefresh.current = null
   }, [])
   const scheduleRefresh = useCallback(() => {
+    useClipsStore.getState().invalidateRequests()
     if (queuedRefresh.current !== null) return
     queuedRefresh.current = window.setTimeout(() => {
       queuedRefresh.current = null
       void refreshClips()
     }, 80)
   }, [refreshClips])
+  // 首屏或筛选查询被事件打断时，按当前筛选条件补拉，避免停留在上一组结果。
+  const applyUpdated = useCallback(
+    (id: string, pinned: boolean) => {
+      const { pinnedOnly } = filterToQueryParams(useQueryStore.getState().filter)
+      const clips = useClipsStore.getState()
+      clips.applyUpdated(id, pinned, pinnedOnly)
+      if (clips.refreshing || (pinnedOnly && pinned && !clips.ids.includes(id))) scheduleRefresh()
+    },
+    [scheduleRefresh],
+  )
+  const applyRemoved = useCallback(
+    (id: string) => {
+      const clips = useClipsStore.getState()
+      clips.applyRemoved(id)
+      if (clips.refreshing) scheduleRefresh()
+    },
+    [scheduleRefresh],
+  )
   const sensitive = useSensitiveClips(refreshClips)
   const { close: closeSensitive, invalidate: invalidateSensitive } = sensitive
 
@@ -160,12 +179,11 @@ export function Panel() {
           void refreshClips()
         }),
         onClipsUpdated(({ id, pinned }) => {
-          const { pinnedOnly } = filterToQueryParams(useQueryStore.getState().filter)
-          useClipsStore.getState().applyUpdated(id, pinned, pinnedOnly)
+          applyUpdated(id, pinned)
         }),
         onClipsRemoved(({ id }) => {
           invalidateSensitive(id)
-          useClipsStore.getState().applyRemoved(id)
+          applyRemoved(id)
         }),
         onClipsCleared(() => {
           closeSensitive()
@@ -208,7 +226,15 @@ export function Panel() {
         fn()
       }
     }
-  }, [refreshClips, scheduleRefresh, cancelQueuedRefresh, closeSensitive, invalidateSensitive])
+  }, [
+    applyUpdated,
+    applyRemoved,
+    refreshClips,
+    scheduleRefresh,
+    cancelQueuedRefresh,
+    closeSensitive,
+    invalidateSensitive,
+  ])
 
   const handlePaste = useCallback(
     (id: string, plainTextOnly: boolean) => {
@@ -250,15 +276,14 @@ export function Panel() {
       void commands
         .clipsSetPinned(id, nextPinned)
         .then(() => {
-          const { pinnedOnly } = filterToQueryParams(useQueryStore.getState().filter)
-          useClipsStore.getState().applyUpdated(id, nextPinned, pinnedOnly)
+          applyUpdated(id, nextPinned)
           useSelectionStore
             .getState()
             .showToast(nextPinned ? t('toast.pinned') : t('toast.unpinned'))
         })
         .catch(() => {})
     },
-    [t],
+    [applyUpdated, t],
   )
 
   const handleDelete = useCallback(
@@ -266,12 +291,12 @@ export function Panel() {
       void commands
         .clipsDelete(id)
         .then(() => {
-          useClipsStore.getState().applyRemoved(id)
+          applyRemoved(id)
           useSelectionStore.getState().showToast(t('toast.deleted'))
         })
         .catch(() => {})
     },
-    [t],
+    [applyRemoved, t],
   )
 
   const handleHidePanel = useCallback(() => {

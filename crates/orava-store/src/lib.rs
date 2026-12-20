@@ -26,8 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use orava_core::{
-    ClipId, ClipSummary, ContentHash, DeviceId, Format, Hlc, Kind, PreparedClip,
-    RetentionCandidate, RetentionPolicy, select_evictions,
+    ClipId, ClipSummary, ContentHash, DeviceId, Format, Hlc, Kind, PreparedClip, RetentionPolicy,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -70,7 +69,7 @@ pub struct Page<T> {
     pub next_cursor: Option<PageCursor>,
 }
 
-/// 搜索查询参数（M0 使用 LIKE 匹配，M1 升级为 FTS5 trigram + nucleo，保持接口不变）。
+/// 搜索查询参数（字节候选预过滤 + LIKE）。
 #[derive(Debug, Clone)]
 pub struct SearchQuery {
     pub query: String,
@@ -86,7 +85,7 @@ pub struct Inserted {
     pub deduped: bool,
 }
 
-/// 单个格式的元信息（供前端判断是否走 `orava://blob/{hash}` 流式读取）。
+/// 单个格式的存储元信息。
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct FormatMeta {
     pub mime: String,
@@ -471,6 +470,9 @@ impl Store {
 
     /// 按保留策略淘汰超期或超量的非置顶记录，返回淘汰条数。
     pub async fn evict(&self, policy: &RetentionPolicy, now_ms: u64) -> Result<usize, StoreError> {
+        if policy.max_items.is_none() && policy.max_age_ms.is_none() {
+            return Ok(0);
+        }
         let policy = *policy;
         self.send_write(|reply| WriteCmd::Evict {
             policy,
@@ -1315,37 +1317,36 @@ fn exec_evict(
     policy: &RetentionPolicy,
     now_ms: u64,
 ) -> Result<usize, StoreError> {
-    let candidates = {
-        let mut stmt = conn.prepare(
-            "SELECT c.id, c.sort_hlc, CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned, c.sensitive
-             FROM clips c
-             LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
-             LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
-             WHERE dm.value IS NULL OR dm.value != X'01'",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            let id_raw: Vec<u8> = row.get(0)?;
-            let hlc_raw: i64 = row.get(1)?;
-            let pinned: i64 = row.get(2)?;
-            Ok((id_raw, hlc_raw, pinned != 0))
-        })?;
-
-        let mut list = Vec::new();
-        for item in rows {
-            let (id_raw, hlc_raw, pinned) = item?;
-            let id = parse_clip_id(&id_raw)?;
-            let sort_hlc = Hlc::from_i64(hlc_raw)
-                .map_err(|e| StoreError::Corrupted(format!("invalid sort_hlc: {e}")))?;
-            list.push(RetentionCandidate {
-                id,
-                sort_hlc,
-                pinned,
-            });
+    // 与 select_evictions 一致：严格早于边界毫秒才过期，逻辑计数不影响年龄。
+    let cutoff_ms = now_ms.saturating_sub(policy.max_age_ms.unwrap_or(u64::MAX));
+    let cutoff = Hlc::new(cutoff_ms, 0).ok().map(Hlc::to_i64);
+    let mut to_evict = Vec::new();
+    const ELIGIBLE: &str = "SELECT c.id FROM clips c
+        LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
+        LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
+        WHERE pm.value IS NOT X'01' AND dm.value IS NOT X'01'";
+    let mut collect = |condition: &str, args: &[&dyn rusqlite::ToSql]| -> Result<(), StoreError> {
+        let mut stmt = conn.prepare(&format!("{ELIGIBLE} {condition}"))?;
+        let mut rows = stmt.query(args)?;
+        while let Some(row) = rows.next()? {
+            to_evict.push(parse_clip_id(&row.get::<_, Vec<u8>>(0)?)?);
         }
-        list
+        Ok(())
     };
-
-    let to_evict = select_evictions(&candidates, policy, now_ms);
+    if let Some(cutoff) = cutoff {
+        if cutoff > 0 {
+            collect("AND c.sort_hlc < ?1", &[&cutoff])?;
+        }
+        if let Some(limit) = policy.max_items.and_then(|n| i64::try_from(n).ok()) {
+            collect(
+                "AND c.sort_hlc >= ?1 ORDER BY c.sort_hlc DESC, c.id DESC LIMIT -1 OFFSET ?2",
+                &[&cutoff, &limit],
+            )?;
+        }
+    } else {
+        // 边界已超过 HLC 可表示的最大时间。
+        collect("", &[])?;
+    }
     exec_delete_ids(conn, blobs_dir, &to_evict, false)
 }
 
@@ -1383,6 +1384,27 @@ fn exec_set_setting(conn: &Connection, key: &str, value: &str) -> Result<(), Sto
     Ok(())
 }
 
+macro_rules! page_sql {
+    ($cursor:literal) => {
+        concat!(
+            "SELECT c.id, c.kind,
+                CASE WHEN c.sensitive = 0 OR (?6 AND c.kind != 'image') THEN c.preview_text ELSE '' END,
+                CASE WHEN c.sensitive = 0 THEN c.source_app END, c.created_hlc, c.sort_hlc, c.total_size,
+                CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned, c.sensitive
+         FROM classified_clips c
+         LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
+         LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
+         WHERE (dm.value IS NULL OR dm.value != X'01')
+           AND (?1 IS NULL OR c.kind = ?1)
+           AND (?2 = 0 OR pm.value = X'01')",
+            $cursor,
+            " ORDER BY c.sort_hlc DESC, c.id DESC LIMIT ?5"
+        )
+    };
+}
+const FIRST_PAGE_SQL: &str = page_sql!("");
+const CURSOR_PAGE_SQL: &str = page_sql!(" AND (c.sort_hlc, c.id) < (?3, ?4)");
+
 fn query_page(
     conn: &Connection,
     q: &PageQuery,
@@ -1393,34 +1415,19 @@ fn query_page(
     let kind_str = q.kind.map(Kind::as_str);
     let pinned_flag = i64::from(q.pinned_only);
 
-    let (cursor_hlc, cursor_id) = match q.cursor {
-        Some(c) => (Some(c.sort_hlc.to_i64()), Some(c.id.as_bytes().to_vec())),
-        None => (None, None),
+    let sql = if q.cursor.is_some() {
+        CURSOR_PAGE_SQL
+    } else {
+        FIRST_PAGE_SQL
     };
-
-    let mut stmt = conn.prepare(
-        "SELECT c.id, c.kind,
-                CASE WHEN c.sensitive = 0 OR (?6 AND c.kind != 'image') THEN c.preview_text ELSE '' END,
-                CASE WHEN c.sensitive = 0 THEN c.source_app END, c.created_hlc, c.sort_hlc, c.total_size,
-                CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned, c.sensitive
-         FROM classified_clips c
-         LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
-         LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
-         WHERE (dm.value IS NULL OR dm.value != X'01')
-           AND (?1 IS NULL OR c.kind = ?1)
-           AND (?2 = 0 OR pm.value = X'01')
-           AND (?3 IS NULL OR c.sort_hlc < ?3 OR (c.sort_hlc = ?3 AND c.id < ?4))
-         ORDER BY c.sort_hlc DESC, c.id DESC
-         LIMIT ?5",
-    )?;
-
+    let mut stmt = conn.prepare(sql)?;
     let mut items: Vec<ClipSummary> = stmt
         .query_map(
             params![
                 kind_str,
                 pinned_flag,
-                cursor_hlc,
-                cursor_id,
+                q.cursor.map(|c| c.sort_hlc.to_i64()),
+                q.cursor.as_ref().map(|c| c.id.as_bytes().as_slice()),
                 fetch_limit,
                 show_sensitive
             ],
@@ -1732,4 +1739,28 @@ fn dir_size(path: &Path) -> u64 {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+    #[test]
+    fn cursor_page_seeks_into_sort_index() -> Result<(), StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        migrate::run_migrations(&mut conn)?;
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {CURSOR_PAGE_SQL}"))?;
+        let plan = stmt
+            .query_map(
+                params![None::<String>, false, 100, &[0u8; 16][..], 41, false],
+                |row| row.get::<_, String>(3),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("SEARCH clips USING INDEX clips_sort")
+                    && line.contains("sort_hlc")),
+            "{plan:?}"
+        );
+        Ok(())
+    }
 }

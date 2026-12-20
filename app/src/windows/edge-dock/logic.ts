@@ -97,3 +97,28 @@ export function resolveDockSwitchLabelKey(floating: boolean, edge: 'left' | 'rig
   if (!floating) return 'dock.switch'
   return edge === 'left' ? 'dock.snapLeft' : 'dock.snapRight'
 }
+
+export function drawerRefreshTimer(reload: () => void, mask: () => void) {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let disposed = false
+  return {
+    schedule() {
+      if (disposed || timer !== undefined) return
+      timer = setTimeout(() => {
+        timer = undefined
+        reload()
+      }, 80)
+    },
+    sensitive() {
+      if (disposed) return
+      clearTimeout(timer)
+      timer = undefined
+      mask()
+      reload()
+    },
+    dispose() {
+      disposed = true
+      clearTimeout(timer)
+    },
+  }
+}

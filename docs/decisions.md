@@ -20,7 +20,7 @@
 ## 2. 技术栈：Tauri 2 + Rust 核心 + React 19（2026-12-10）
 
 - 选型原则：只看项目需要，不考虑团队已有技能。
-- 曾考虑 **GPUI + gpui-component**（原生 GPU 渲染，占用最低），**因为不能原样渲染 HTML 富文本而否决**。富文本预览是硬需求。
+- 曾考虑 **GPUI + gpui-component**（原生 GPU 渲染，占用最低），**因为不能原样渲染 HTML 富文本而否决**。富文本预览是长期目标。当前只保存原格式并展示文本摘要，前端没有 HTML 资源入口。`ammonia` 清洗与沙箱预览仍在规划中。
 - GPUI 内嵌 WebView 的方案还是实验性的：原生视图会盖住 GPUI 的弹层，纯 Wayland 下也有问题，所以不可行。
 - Electron 和 JVM（Compose Multiplatform）与"低占用"目标冲突，排除。
 - 前端选 React 19 + shadcn（Base UI）+ Tailwind v4 + motion + zustand。比较过 Svelte 和 Solid，它们更轻，但在这个规模的应用里只省几 MB；shadcn 生态和参考 Kettu 的设计体系对"高颜值"更重要。
@@ -32,7 +32,7 @@
 
 ## 4. 同步：本地优先 + P2P + 端到端加密（2026-12-10）
 
-传输层用 iroh（QUIC、按公钥连接、打洞 + 中继）；数据模型用操作日志 + 版本向量 + LWW；离线信箱作为第三阶段的可选项。详见 [sync-design.md](./sync-design.md)。
+传输层用 iroh（QUIC、按公钥连接、打洞 + 中继）；数据模型用操作日志 + 版本向量 + LWW；可选离线信箱已支持 S3 / R2。详见 [sync-design.md](./sync-design.md)。
 
 ## 5. 项目命名：Kopio（2026-12-10）
 
@@ -77,9 +77,9 @@ Kopio 是芬兰语的"复制"，和 Kettu（芬兰语"狐狸"）是同一种命�
 
 详见 [code-architecture.md](./code-architecture.md)。
 
-- **只在真的会变的地方抽 trait**：一个接口有两个以上实现（含测试替身）才定义 trait。目前只有平台端口（`ClipboardSource` / `ClipboardSink` / `Paster`，四个平台 + 测试替身）和 `Transport`（iroh、离线信箱、内存实现）。
+- **只在真的会变的地方抽 trait**：一个接口有两个以上实现（含测试替身）才定义 trait。P2P 的 `Transport` 由 iroh 与内存测试实现提供。离线信箱独立使用 `MailboxObjectStore`，由 S3 / R2 和内存测试替身实现。
 - **存储和搜索不定义端口**：取消 architecture.md 初稿里的 `ClipRepo` / `BlobStore` / `SearchIndex`，`orava-store` 直接提供具体的 `Store` 类型；测试用临时目录里的真实 SQLite。
-- **`orava-search` 并入 `orava-store`**：FTS5 索引和剪贴记录在同一个数据库、同一个事务里更新，共用读连接池；拆开反而要跨 crate 传递连接和事务。以后搜索逻辑变重再拆。
+- **`orava-search` 并入 `orava-store`**：预览文本和来源应用先做字节候选预过滤，再用 SQLite `LIKE` 匹配，共用存储读连接池。FTS5 trigram + `nucleo` 尚未启用。
 - **"最后使用时间"作为可同步的可变字段**：再次复制已有内容时写 `clip_meta` 的 `touched` 字段（LWW，产生 `MetaSet` Op），多台设备上的排序一致；`clips` 表加本地派生列 `sort_hlc` 供分页查询走索引，不同步。
 
 ## 12. 同步连接策略与默认固定端口（2026-12-17，取代第 8 条）

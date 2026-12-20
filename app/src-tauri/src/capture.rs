@@ -89,7 +89,7 @@ pub async fn run_capture_pipeline<F>(
 
                         on_inserted(inserted);
 
-                        // 每新增 20 条执行一次轻量保留淘汰，避免每次复制多查全表
+                        // 每 20 次写入检查一次保留策略，无限制时 Store 不投递写任务
                         writes_since_evict = writes_since_evict.saturating_add(1);
                         if writes_since_evict >= 20 {
                             writes_since_evict = 0;

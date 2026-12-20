@@ -22,6 +22,31 @@ use crate::state::{
     RelayModeSetting, current_unix_ms,
 };
 
+fn list_change(
+    event: &Result<SyncEvent, tokio::sync::broadcast::error::RecvError>,
+) -> Option<ClipsChangedEvent> {
+    match event {
+        Ok(SyncEvent::RemoteClipArrived { summary, merged }) => Some(ClipsChangedEvent {
+            id: summary.id.to_string(),
+            deduped: *merged,
+        }),
+        Ok(SyncEvent::RemoteMetaApplied {
+            clip_id,
+            field: MetaField::Touched,
+            ..
+        }) => Some(ClipsChangedEvent {
+            id: clip_id.to_string(),
+            deduped: true,
+        }),
+        // 与信箱批量刷新约定一致，空 ID 表示整页失效。
+        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Some(ClipsChangedEvent {
+            id: String::new(),
+            deduped: false,
+        }),
+        _ => None,
+    }
+}
+
 type ActiveTransport = Option<(SyncPermit, Arc<IrohTransport>)>;
 type AddressUpdates = Arc<tokio::sync::Mutex<HashMap<DeviceId, LearnedPath>>>;
 const PATH_WRITE_INTERVAL: Duration = Duration::from_secs(5);
@@ -90,16 +115,14 @@ impl SyncRuntime {
         let ev_clipboard = Arc::clone(&clipboard);
         tauri::async_runtime::spawn(async move {
             loop {
-                match events_rx.recv().await {
-                    Ok(SyncEvent::RemoteClipArrived { summary, merged }) => {
-                        let _ = ev_app.emit(
-                            "clips_changed",
-                            ClipsChangedEvent {
-                                id: summary.id.to_string(),
-                                deduped: merged,
-                            },
-                        );
-                    }
+                let event = events_rx.recv().await;
+                if let Some(change) = list_change(&event)
+                    && ev_app.emit("clips_changed", change).is_err()
+                {
+                    tracing::warn!("cannot notify sync clip changes");
+                }
+                match event {
+                    Ok(SyncEvent::RemoteClipArrived { .. }) => {}
                     Ok(SyncEvent::RemoteMetaApplied {
                         clip_id,
                         field,
@@ -738,5 +761,36 @@ mod path_tests {
 
         replace_group_key_with(&slot, next.clone(), |_| Ok(())).unwrap();
         assert!(*slot.read().unwrap() == next);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod notification_tests {
+    use super::*;
+
+    #[test]
+    fn remote_touch_refreshes_existing_clip() {
+        let clip_id = ClipId::new_v7(42);
+        let event = Ok(SyncEvent::RemoteMetaApplied {
+            clip_id,
+            field: MetaField::Touched,
+            value: vec![],
+        });
+        let change = list_change(&event).expect("touch must refresh the list");
+        assert_eq!(change.id, clip_id.to_string());
+        assert!(change.deduped);
+    }
+
+    #[tokio::test]
+    async fn overflow_refreshes_the_whole_list() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(256);
+        for _ in 0..257 {
+            assert!(tx.send(SyncEvent::DeviceListChanged).is_ok());
+        }
+        let change = list_change(&rx.recv().await).expect("lag must refresh the list");
+        assert!(change.id.is_empty());
+        assert!(!change.deduped);
+        assert!(list_change(&rx.recv().await).is_none());
     }
 }

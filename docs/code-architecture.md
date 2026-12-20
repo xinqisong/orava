@@ -17,14 +17,14 @@
 
 | 端口 | 实现个数 | 结论 |
 | --- | --- | --- |
-| `ClipboardWatcher` / `ClipboardWriter` / `Paster`（本文改名为 `ClipboardSource` / `ClipboardSink` / `Paster`） | Windows、macOS、X11、Wayland + 测试替身 | **保留 trait**，是真正的接缝 |
+| `ClipboardWatcher` / `ClipboardWriter` / `Paster`（本文改名为 `ClipboardSource` / `ClipboardSink` / `Paster`） | Windows、非 Windows 通用 fallback、测试替身 | **保留 trait**，是真正的接缝 |
 | `Transport` | iroh、内存测试实现 | **保留 trait**（在 `orava-sync`） |
 | `MailboxObjectStore` | `S3ObjectStore`（R2 / S3）、内存故障注入测试替身、规划 WebDAV | **保留 trait**（在 `orava-mailbox`） |
 | `ClipRepo` / `BlobStore` | 只有 SQLite + 磁盘目录 | **不抽 trait**，`orava-store` 直接提供具体的 `Store` 类型；测试用临时目录里的真实 SQLite |
-| `SearchIndex` | 只有 SQLite FTS5 + nucleo | **不抽 trait**，并且**并入 `orava-store`**（见下） |
+| `SearchIndex` | 字节候选预过滤 + SQLite `LIKE` | **不抽 trait**，并且**并入 `orava-store`**（见下） |
 
-**调整一：`orava-search` 并入 `orava-store`，作为其中的 `search` 模块。**
-FTS5 索引和剪贴记录在同一个数据库里、同一个事务里更新，用同一个读连接池。拆成两个 crate，就要把连接和事务跨 crate 传来传去，接口反而变复杂。以后如果 nucleo 打分、拼音匹配等逻辑变重，再拆出去也不迟。
+**调整一：搜索并入 `orava-store`。**
+`search_candidate.rs` 提供字节候选预过滤，`query_search` 与分页共用 SQLite 读连接池。当前没有需要单独维护的全文索引。
 
 **调整二：存储和搜索不定义端口 trait。**
 这样 `orava-core` 里的端口只剩平台相关的三个，接口更少。同步引擎 `orava-sync` 直接依赖 `orava-store` 的具体类型（sync-design.md 本来就写的是依赖 core 和 store）。
@@ -35,8 +35,8 @@ FTS5 索引和剪贴记录在同一个数据库里、同一个事务里更新，
 flowchart TD
   app["app/src-tauri（组装、Command、窗口、托盘、热键、截图、同步运行时、orava:// 协议）"]
   core["orava-core（纯逻辑 + 平台端口 trait）"]
-  store["orava-store（SQLite + Blob + FTS5/nucleo 搜索）"]
-  platform["orava-platform（Win / macOS / X11 / Wayland + 窗口与截图适配）"]
+  store["orava-store（SQLite + Blob + LIKE 搜索）"]
+  platform["orava-platform（Windows / 非 Windows fallback + 窗口与截图适配）"]
   sync["orava-sync（同步引擎 + Transport trait）"]
   net["orava-net（iroh 1.7：orava-sync/1 + orava-blob/1 + orava-pair/1 + orava-cfg/1）"]
   mailbox["orava-mailbox（R2 / S3 离线加密信箱 + MailboxObjectStore trait）"]
@@ -97,7 +97,7 @@ pub enum CaptureOutcome {
 | --- | --- | --- |
 | `EchoGuard` | `remember(hash, now)`、`is_echo(hash, now) -> bool` | 防回环：任何写入系统剪贴板的路径都先 `remember`，监听到变化时 `prepare` 用它跳过自己写入的内容。带 TTL 的小 LRU |
 | `Hlc` | `tick(now_ms) -> Hlc`、`observe(remote, now_ms)` | M0 只用 `tick` |
-| `retention` | `select_evictions(stats, policy) -> Vec<ClipId>` | 超出"保留条数 / 天数"时选出要淘汰的记录，置顶的永不淘汰 |
+| `retention` | `select_evictions(candidates, policy, now_ms) -> Vec<ClipId>` | 超出"保留条数 / 天数"时选出要淘汰的记录，置顶的永不淘汰 |
 
 ### 4.4 平台端口
 
@@ -136,8 +136,8 @@ impl Store {
     pub async fn get(&self, id: ClipId) -> Result<ClipDetail, StoreError>;
     pub async fn delete(&self, id: ClipId) -> Result<(), StoreError>;
     pub async fn set_pinned(&self, id: ClipId, pinned: bool) -> Result<(), StoreError>;  // M1
-    pub async fn evict(&self, policy: &RetentionPolicy) -> Result<usize, StoreError>;
-    pub fn blob_path(&self, hash: &ContentHash) -> Option<PathBuf>;  // 给 orava:// 协议流式读取
+    pub async fn evict(&self, policy: &RetentionPolicy, now_ms: u64) -> Result<usize, StoreError>;
+    pub fn blob_path_for_preview(&self, hash: &ContentHash) -> Option<PathBuf>;  // 兼容图片预览的可见性校验
 }
 ```
 
@@ -147,8 +147,12 @@ impl Store {
 - **读连接池**：自己实现的小连接池（4 个连接，WAL 模式），读操作在 `spawn_blocking` 里执行。
 - **迁移**：`migrations/0001_init.sql` 等文件用 `include_str!` 嵌入，按 `PRAGMA user_version` 顺序执行；已发布的迁移文件不再修改。
 - **Blob 目录**：小于 64 KB 的内容内联在 `clip_formats` 表里；更大的内容写入 `blobs/ab/cd/<hash>`，先写临时文件再原子重命名，按哈希去重并维护引用计数。
-- **搜索**：已切换为 **SQLite FTS5 trigram 召回 + `nucleo` 模糊打分**，中英文子串与模糊匹配均在 Rust 端完成。
+- **搜索**：`orava_search_candidate` 对预览文本和来源应用做字节候选预过滤，SQLite `LIKE` 复核转义后的子串，排除敏感和已删除记录。FTS5 trigram 与 `nucleo` 仍在规划中。
+- **分页**：首屏直接取最新记录，后续用 `(sort_hlc, id) < (?, ?)` 在 `clips_sort` 上定位，两列都按降序排列。类型以 `classified_clips` 的本地分类为准。
+- **淘汰**：无限制时跳过写队列。SQL 排除置顶与已删除项，先按物理时间选出超期 ID，再从未过期项中按分页顺序跳过保留配额。用 `orava-core::select_evictions` 作为等价性测试基准。
 - 表结构按 sync-design.md §2.2 建好并持续演进（含 `oplog`、`clip_meta`、`devices` 本地端点缓存列迁移 `0006` 等）。
+
+原始 HTML 随格式存储供回写，前端只显示文本摘要。`ammonia` 清洗和沙箱富文本预览尚未启用。`orava://localhost/clip-image/{id}/thumb` 提供缩略图。兼容路径 `orava://blob/{hash}` 在 `spawn_blocking` 中用 `fs::read` 读取整张图片，读前读后均校验可见性，最终返回 `Response<Vec<u8>>`。
 
 ### 5.3 "最近复制"的排序（已确认）
 
@@ -156,21 +160,18 @@ impl Store {
 
 ## 6. orava-platform：平台适配
 
-对外只有一个入口，按平台返回实现了 core 端口的对象：
+剪贴板入口按平台返回实现了 core 端口的对象：
 
 ```rust
 pub fn clipboard() -> Result<SystemClipboard, PlatformError>;  // 实现 ClipboardSource + ClipboardSink
 ```
 
-内部按平台分目录，`#[cfg(target_os)]` 和 `unsafe` 只出现在这个 crate 里：
+系统 API 与 `unsafe` 归属 `crates/orava-platform`。`app/src-tauri` 只允许少量与 Tauri 窗口句柄或构造强相关的 `target_os` 分支。
 
-| 目录 | 监听 | 读写内容 | 敏感标记 |
+| 实现 | 监听与来源 | 原生敏感标记 | 自动回贴 |
 | --- | --- | --- | --- |
-| `windows/` | 独立线程上的只收消息隐藏窗口 + `AddClipboardFormatListener`，收到 `WM_CLIPBOARDUPDATE` 后读取 | `clipboard-rs` | `ExcludeClipboardContentFromMonitorProcessing`、`CanIncludeInClipboardHistory = 0`、`Clipboard Viewer Ignore` |
-| `macos/` | 独立线程轮询 `NSPasteboard.changeCount`，空闲 500 ms、活跃 150 ms | `clipboard-rs` | `org.nspasteboard.ConcealedType`、`TransientType` |
-| `x11/` | `x11rb` + XFixes 订阅 CLIPBOARD 选区变化 | `clipboard-rs` | `x-kde-passwordManagerHint` |
-
-来源应用：Windows 用剪贴板所有者窗口找到进程名；macOS 用前台应用；X11 用 `_NET_ACTIVE_WINDOW` 的 `WM_CLASS`。拿不到时留空，不影响入库。
+| Windows | `AddClipboardFormatListener` 和剪贴板所有者进程 | `ExcludeClipboardContentFromMonitorProcessing` 等 | 支持 |
+| macOS / Linux 的 `fallback.rs` | `clipboard-rs` 通用监听与读写，来源为空 | 占位，`is_sensitive = false` | 记忆目标为空操作，回贴返回 `Unavailable` |
 
 解析剪贴板格式的部分（例如识别敏感标记、选主格式）写成纯函数并测试；调用系统 API 的部分不测（AGENTS.md 第四节）。
 
@@ -214,7 +215,7 @@ app/src-tauri/src/
 ├── panel.rs           # 面板窗口：启动时创建并隐藏、定位到鼠标所在显示器的工作区、失焦关闭
 ├── tray.rs            # 托盘菜单（含 tray/brand.rs 图标配色适配）
 ├── hotkey.rs          # 全局快捷键注册与冲突反馈
-├── protocol.rs        # orava://blob、thumb、html、screenshot；校验参数、设置 CSP 响应头
+├── protocol.rs        # 图片、缩略图和截图资源，校验窗口及参数，不提供 HTML
 ├── paths.rs           # 数据目录：正式版 Orava，开发版 Orava Dev
 └── logging.rs         # tracing + 按天滚动
 ```
@@ -291,6 +292,8 @@ app/src/
 ```
 
 - **clips store** 保存 `ids: ClipId[]` 和 `byId: Map`，事件来了只插入或更新一条，不整表重拉；组件用窄 selector 订阅单条记录，新内容到达时只有新卡片重新渲染。
+- **列表刷新**：远端 `Touched` 发出 `clips_changed`。广播积压丢事件时同时发出 `sync_changed` 和全量列表刷新通知。信箱批次应用后或拉取出错时刷新，覆盖已部分提交的情况。
+- **并发请求**：Panel 的置顶和删除操作立即使旧查询失效。Panel 和展开的 Dock 在 80 ms 内合并列表刷新，敏感内容立即隐藏。同步设置先订阅事件，再读取一次状态快照。
 - **前端不做业务判断**：类型识别、预览截断、搜索都由 Rust 端返回结果，前端只负责显示和键盘交互。
 
 ## 9. 错误处理
@@ -304,7 +307,7 @@ app/src/
 | 模块 | 测什么 | 怎么测 |
 | --- | --- | --- |
 | `orava-core` | `prepare` 的每种跳过原因、规范化与去重、类型识别、`EchoGuard` 的 TTL、HLC 单调性、淘汰策略 | 单元测试 + proptest（HLC、去重） |
-| `orava-store` | 迁移、插入去重、分页游标、FTS5 + nucleo 搜索、删除与 blob 引用计数、淘汰 | 临时目录里的真实 SQLite |
+| `orava-store` | 迁移、插入去重、分页游标、字节预过滤 + LIKE 搜索、删除与 blob 引用计数、淘汰 | 临时目录里的真实 SQLite |
 | `orava-platform` | 敏感标记识别、主格式选择、窗口几何边界等纯函数 | 单元测试 |
 | `orava-sync` | 同步收敛、乱序缓冲、防回环、成员变更 LWW 与重配对保护、退避与大对象拉取策略 | 内存 `Transport` + 单元测试 / proptest |
 | `orava-net` | 分帧限额、配对挑战应答与失败次数限制、`orava-blob/1` 复用与断连恢复、`orava-cfg/1` 授权与确认 | 本地回环 QUIC 集成测试 |

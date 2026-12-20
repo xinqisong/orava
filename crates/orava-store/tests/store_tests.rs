@@ -618,3 +618,134 @@ async fn sensitive_image_preview_is_item_scoped_inline_and_blob() {
         );
     }
 }
+
+#[tokio::test]
+async fn equal_sort_times_page_once_per_id() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let mut ctx = CaptureContext::new(DeviceId::from_bytes([1; 32]));
+    let mut expected = Vec::new();
+    for i in 0..11 {
+        let mut clip = make_clip(&mut ctx, &format!("tie {i}"), None, 100 + i);
+        clip.created_hlc = Hlc::new(100, 7).unwrap();
+        expected.push(store.insert(clip).await.unwrap().summary.id);
+    }
+    expected.sort_by(|a, b| b.cmp(a));
+    let mut cursor = None;
+    let mut actual = Vec::new();
+    loop {
+        let page = store
+            .page(PageQuery {
+                cursor,
+                limit: 3,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        actual.extend(page.items.iter().map(|item| item.id));
+        assert!(actual.len() <= expected.len());
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+        assert_eq!(page.items.len(), 3);
+    }
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn unlimited_retention_never_needs_a_writer() {
+    let dir = tempdir().unwrap();
+    drop(Store::open(dir.path()).unwrap());
+    let store = Store::open_read_only(dir.path()).unwrap();
+    let policy = RetentionPolicy {
+        max_items: None,
+        max_age_ms: None,
+    };
+    assert_eq!(store.evict(&policy, 100).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn sql_evictions_match_core_with_pins_ties_and_age_boundary() {
+    use orava_core::{RetentionCandidate, select_evictions};
+    for (max_items, max_age_ms) in [
+        (Some(2), None),
+        (None, Some(50)),
+        (Some(2), Some(50)),
+        (Some(0), Some(200)),
+        (None, Some(0)),
+    ] {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let dev = DeviceId::from_bytes([2; 32]);
+        let mut ctx = CaptureContext::new(dev);
+        let mut candidates = Vec::new();
+        for (i, ms) in [1, 49, 50, 50, 50, 101, 120].into_iter().enumerate() {
+            let mut clip = make_clip(&mut ctx, &format!("age {i}"), None, 100 + i as u64);
+            clip.created_hlc = Hlc::new(ms, 7).unwrap();
+            let item = store.insert(clip).await.unwrap().summary;
+            let pinned = i == 0 || i == 6;
+            store
+                .set_pinned(item.id, pinned, Hlc::new(200, 0).unwrap(), dev)
+                .await
+                .unwrap();
+            candidates.push(RetentionCandidate {
+                id: item.id,
+                sort_hlc: item.sort_hlc,
+                pinned,
+            });
+        }
+        let policy = RetentionPolicy {
+            max_items,
+            max_age_ms,
+        };
+        let expected = select_evictions(&candidates, &policy, 100);
+        assert_eq!(store.evict(&policy, 100).await.unwrap(), expected.len());
+        let page = store
+            .page(PageQuery {
+                limit: 20,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for item in candidates {
+            assert_eq!(
+                page.items.iter().any(|c| c.id == item.id),
+                !expected.contains(&item.id)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn tombstones_are_neither_counted_nor_evicted() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let mut ctx = CaptureContext::new(DeviceId::from_bytes([1; 32]));
+    let live = store
+        .insert(make_clip(&mut ctx, "live", None, 100))
+        .await
+        .unwrap();
+    let deleted = store
+        .insert(make_clip(&mut ctx, "deleted", None, 200))
+        .await
+        .unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("orava.db")).unwrap();
+    db.execute("INSERT INTO clip_meta (clip_id,field,value,hlc,device) VALUES (?1,'deleted',X'01',1,zeroblob(32))",
+        [deleted.summary.id.as_bytes().as_slice()]).unwrap();
+    let mut policy = RetentionPolicy {
+        max_items: Some(1),
+        max_age_ms: None,
+    };
+    assert_eq!(store.evict(&policy, 300).await.unwrap(), 0);
+    assert_eq!(
+        store.page(PageQuery::default()).await.unwrap().items[0].id,
+        live.summary.id
+    );
+    policy.max_age_ms = Some(0);
+    assert_eq!(store.evict(&policy, 300).await.unwrap(), 1);
+    let remaining: Vec<u8> = db
+        .query_row("SELECT id FROM clips", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(remaining, deleted.summary.id.as_bytes());
+}

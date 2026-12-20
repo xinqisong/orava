@@ -37,6 +37,7 @@ import {
   CLOSE_FADE_MS,
   LEAVE_FADE_DELAY_MS,
   NOTICE_DURATION_MS,
+  drawerRefreshTimer,
   menuLeaveTimer,
   outcome,
   resolveClipQuery,
@@ -259,24 +260,32 @@ export function Dock() {
         },
       )
     }
-    reload()
+    const refresh = drawerRefreshTimer(reload, () => {
+      setItems(null)
+    })
+    function schedule() {
+      requestSeq++
+      refresh.schedule()
+    }
     const unlisteners = [
-      onClipsChanged(reload),
-      onClipsUpdated(reload),
-      onClipsRemoved(reload),
-      onClipsCleared(reload),
-      onClipsRestored(reload),
+      onClipsChanged(schedule),
+      onClipsUpdated(schedule),
+      onClipsRemoved(schedule),
+      onClipsCleared(schedule),
+      onClipsRestored(schedule),
       onClipsSensitiveChanged(() => {
-        setItems(null)
-        reload()
+        refresh.sensitive()
       }),
       onClipBlobArrived(() => {
+        // 重新挂载此前加载失败后被隐藏的缩略图。
         setItems(null)
-        reload()
+        schedule()
       }),
     ]
+    reload()
     return () => {
       requestSeq++
+      refresh.dispose()
       for (const unlisten of unlisteners) {
         void unlisten.then((fn) => {
           fn()

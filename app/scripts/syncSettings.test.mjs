@@ -4,6 +4,7 @@ import { chromium } from 'playwright-core'
 import { createServer } from 'vite'
 
 const server = await createServer({
+  cacheDir: '../node_modules/.vite-sync-settings',
   server: { port: process.env.SYNC_PREVIEW ? 15361 : 0, strictPort: false, open: false },
   plugins: [
     {
@@ -29,7 +30,10 @@ const server = await createServer({
  commands.settingsGet=async()=>({...currentSettings})
  commands.settingsSet=async next=>{currentSettings={...next}; return {...currentSettings}}
  commands.appInfo=async()=>({isDev:false})
- commands.syncStatus=async()=>({
+ globalThis.statusReads=0
+ commands.syncStatus=async()=>{
+ globalThis.statusReads++
+ return ({
    enabled:true,
    transportReady:true,
    transportStartFailed:false,
@@ -58,7 +62,7 @@ const server = await createServer({
    localDeviceId:'abcdef0123456789abcdef0123456789',
    deviceName:'Workstation',
    onlineCount:1,
- })
+ })}
  commands.syncPairWithToken=async token=>{throw {kind:'platform',message:token}}
  commands.mailboxStatus=async()=>({
    enabled:false,
@@ -110,6 +114,7 @@ else
         // 1. 顶部标题栏状态徽章 + 5 个清晰分区
         const statusBadge = page.locator('[data-sync-status-badge]')
         await statusBadge.waitFor()
+        assert.equal(await page.evaluate(() => globalThis.statusReads), 1)
         const badgeText = await statusBadge.innerText()
         assert.equal(badgeText, lang === 'en' ? 'Online · 1 device' : '已在线 · 1 台设备')
 

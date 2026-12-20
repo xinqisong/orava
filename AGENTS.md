@@ -6,7 +6,7 @@
 
 ## 项目
 
-**Orava**（芬兰语"松鼠"，同时是项目吉祥物）：一款跨平台（Windows / macOS / Linux）、低占用、高性能、高颜值的剪贴板管理器，支持富文本预览和跨设备端到端加密同步。
+**Orava**（芬兰语"松鼠"，同时是项目吉祥物）：一款跨平台（Windows / macOS / Linux）、低占用、高性能、高颜值的剪贴板管理器，支持富文本的纯文本摘要和跨设备端到端加密同步。
 
 - 架构总览：[docs/architecture.md](./docs/architecture.md)
 - 同步设计：[docs/sync-design.md](./docs/sync-design.md)
@@ -32,8 +32,8 @@
   | 前端首屏 JS（gzip） | ≤ 300 KB |
 
 - **不阻塞主线程**：Tauri 主线程只处理窗口和事件。文件、数据库、网络、哈希、图片处理一律放到异步任务、`spawn_blocking` 或 rayon 线程池里。Command 默认写成 `async`。
-- **WebView 只负责显示**：监听、去重、清洗、搜索、同步都在 Rust 里做。不要把业务逻辑放进前端。
-- **大数据不走 IPC**：图片、文件、完整 HTML 通过 `orava://` 自定义协议从磁盘流式读取，禁止 base64 后经 Command 传输。
+- **WebView 只负责显示**：监听、去重、摘要生成、搜索、同步都在 Rust 里做。不要把业务逻辑放进前端。
+- **大数据不走 IPC**：图片预览走 `orava://` 自定义协议。兼容路径 `orava://blob/{hash}` 仅提供获准的图片，后台整块读取后返回。禁止将文件、图片或完整 HTML 转 base64 经 Command 传输。
 - **前端保持流畅**：长列表必须虚拟化；zustand 一律用窄 selector 订阅，例如 `useClipStore((s) => s.activeId)`；重模块（代码高亮等）用动态 `import()` 按需加载。
 - **只对 `transform` / `opacity` 做动画**，不对会触发布局的属性做动画（展开/折叠除外），保持显示器刷新率（60 / 120 Hz）。
 - **先测量再优化**：性能相关的 PR 必须附上改动前后的数据（内存、耗时、帧率）。没有测量的优化只是猜测。
@@ -51,8 +51,8 @@
 
 剪贴板里可能有密码、密钥、隐私内容，**按最高敏感级别对待**。
 
-- **剪贴板 HTML 一律视为不可信**：入库前在 Rust 端用 `ammonia` 清洗；预览只能放在 `sandbox` iframe 里，配严格 CSP（禁止脚本，只允许 `orava:` 图片）。**禁止 `dangerouslySetInnerHTML`**。
-- **敏感内容不入库、不同步**：识别 macOS `org.nspasteboard.ConcealedType`、Windows `ExcludeClipboardContentFromMonitorProcessing`、Linux `x-kde-passwordManagerHint`。
+- **剪贴板 HTML 一律视为不可信**：存储层保留原格式供回写，界面只显示文本摘要，禁止提供 HTML 资源或使用 `dangerouslySetInnerHTML`。未来开放富文本预览前必须落实 `ammonia` 清洗、沙箱 iframe 和严格 CSP。
+- **系统标记为敏感的内容应跳过捕获与同步**。目前仅 Windows 完整支持原生敏感标记识别与自动回贴。macOS / Linux 的 `fallback` 仅提供基本监听和读写，不能依赖它过滤密码管理器内容。
 - **日志、崩溃报告、错误信息中禁止出现剪贴板内容**，只记录 ID、类型、大小。
 - **Tauri capability 最小化**：只开放需要的命令和插件权限。新增权限要在 PR 中说明理由。
 - **不放宽 CSP**，除非在 PR 中说明理由。
@@ -84,10 +84,10 @@ Tauri 2、Rust（stable，edition 2024）、React 19、TypeScript（strict）、
 | 国际化 | i18next + react-i18next（简体中文、英文） |
 | IPC 类型 | tauri-specta（从 Rust 生成 TS 类型） |
 | 剪贴板读写 | `clipboard-rs`，平台缺口由 `orava-platform` 补齐 |
-| 存储 | `rusqlite`（bundled，WAL）+ FTS5 trigram |
-| 模糊匹配 | `nucleo` |
+| 存储 | `rusqlite`（bundled，WAL），字节候选预过滤 + `LIKE` |
+| 模糊匹配 | FTS5 trigram + `nucleo`（规划，尚未启用） |
 | 哈希 | `blake3` |
-| HTML 清洗 | `ammonia` |
+| HTML 清洗 | `ammonia`（规划，尚未启用） |
 | 图片缩放 | `fast_image_resize` |
 | P2P 传输 | `iroh` |
 | 错误处理 | 库 crate 用 `thiserror`，`app` crate 用 `anyhow` |
@@ -100,11 +100,11 @@ Tauri 2、Rust（stable，edition 2024）、React 19、TypeScript（strict）、
 ```text
 crates/
 ├── orava-core/      领域模型 + 纯逻辑规则 + 平台端口 trait；不做 IO，不依赖其他 workspace crate
-├── orava-store/     SQLite + Blob 目录 + 搜索（FTS5 + nucleo）
-├── orava-platform/  windows/ macos/ x11/ wayland/
-├── orava-sync/      同步引擎；定义 Transport trait，网络只通过它访问
+├── orava-store/     SQLite + Blob 目录 + 搜索（字节预过滤 + LIKE）
+├── orava-platform/  windows/ 与非 Windows 通用 fallback
+├── orava-sync/      同步引擎，定义 P2P 的 Transport trait
 ├── orava-net/       iroh 实现的 Transport
-└── orava-mailbox/   WebDAV / S3 实现的 Transport（离线信箱，P3）
+└── orava-mailbox/   独立的 MailboxObjectStore（S3 / R2，WebDAV 规划中）
 app/
 ├── src-tauri/       组装、Command、窗口、托盘、热键、orava:// 协议
 └── src/             React 前端
@@ -117,8 +117,8 @@ app/
 ```
 
 - **依赖方向**：`orava-core` 不依赖其他 workspace crate；`orava-store`、`orava-platform` 只依赖 `orava-core`；`orava-sync` 依赖 core 和 store；只有 `app` 知道全部具体实现，并负责组装。
-- **只在真的会变的地方抽 trait**：一个接口有两个以上实现（含测试替身）才定义 trait，目前只有平台端口和 `Transport`。只有一个实现时直接用具体类型，测试也直接测真实实现（例如临时目录里的 SQLite）。
-- **平台差异只放在 `orava-platform`**，其他 crate 中不出现 `#[cfg(target_os = ...)]`。
+- **只在真的会变的地方抽 trait**：一个接口有两个以上实现（含测试替身）才定义 trait，例如平台端口、P2P 的 `Transport` 和信箱的 `MailboxObjectStore`。只有一个实现时直接用具体类型，测试也直接测真实实现（例如临时目录里的 SQLite）。
+- **平台边界**：系统 API 只放在 `crates/orava-platform`。`app/src-tauri` 仅允许少量直接依赖 Tauri 窗口句柄或窗口构造的 `target_os` 分支，禁止借此直接调用系统 API。
 - **`unsafe` 只允许出现在 `orava-platform`**，每处都要写 `// SAFETY:` 注释说明为什么安全。
 - **SQLite 只有一个写连接**（单写线程），读走连接池。表结构变更必须写迁移脚本，不允许修改已发布的迁移。
 
@@ -133,7 +133,7 @@ app/
 
 **只测核心，测就测到位：**
 
-- **要测的**：领域逻辑（去重、敏感策略、保留策略、HLC）；存储与迁移；搜索；同步收敛（proptest 随机网络分区）与防回环；安全边界（HTML 清洗、IPC 参数校验、配对、加解密）；平台适配层中解析剪贴板格式的部分；前端核心纯逻辑（如状态归约、同步配置映射、截图首帧就绪编排）可用 `node --test` 覆盖。
+- **要测的**：领域逻辑（去重、敏感策略、保留策略、HLC）；存储与迁移；搜索；同步收敛（proptest 随机网络分区）与防回环；安全边界（HTML 资源隔离、IPC 参数校验、配对、加解密）；平台适配层中解析剪贴板格式的部分；前端核心纯逻辑（如状态归约、同步配置映射、截图首帧就绪编排）可用 `node --test` 覆盖。
 - **不测的**：纯 UI 样式、布局、文案、窗口外观、简单的胶水代码。
 - **修 bug 先写一个会失败的测试**，再修复。
 - 同步引擎通过内存实现的 `Transport` 来测试，不依赖真实网络。
@@ -170,7 +170,7 @@ app/
 - **Linux 剪贴板所有权**：X11 / Wayland 下内容由写入它的进程提供，进程退出内容就没了。写剪贴板的逻辑必须由常驻的主进程负责。
 - **Wayland 限制**：全局监听依赖 data-control 协议（GNOME 支持受限），自动回贴受限。这两点都要有兜底方案和界面提示，不能静默失败。
 - **防回环**：任何写入系统剪贴板的代码路径，都必须先登记"自己写入"的内容哈希，否则监听器会再次捕获，同步时会出现死循环。
-- **macOS 权限**：自动回贴需要辅助功能权限。没有授权时要引导用户开启，不能静默失败。
+- **macOS 权限（规划）**：自动回贴需要辅助功能权限。没有授权时要引导用户开启，不能静默失败。
 - **三个平台同等重要**：涉及路径、进程、快捷键的代码要处理每个平台的差异；Windows 上比较路径不区分大小写。
 
 ## Agent skills

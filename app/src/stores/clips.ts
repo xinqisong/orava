@@ -18,6 +18,7 @@ interface ClipsState {
   imageRevisionById: Record<string, number>
   nextCursor: PageCursorDto | null
   initialized: boolean
+  refreshing: boolean
   loading: boolean
   loadingMore: boolean
   error: string | null
@@ -28,6 +29,7 @@ interface ClipsState {
     keepSelection?: boolean
   }) => Promise<void>
   loadMore: (params: { kind: ClipKindDto | null; pinnedOnly: boolean }) => Promise<void>
+  invalidateRequests: () => void
   applyPreviewPolicy: (show: boolean) => void
   applyUpdated: (id: string, pinned: boolean, pinnedOnly: boolean) => void
   applyRemoved: (id: string) => void
@@ -72,6 +74,7 @@ export const useClipsStore = create<ClipsState>((set, get) => ({
   imageRevisionById: {},
   nextCursor: null,
   initialized: false,
+  refreshing: false,
   loading: true,
   loadingMore: false,
   error: null,
@@ -80,7 +83,13 @@ export const useClipsStore = create<ClipsState>((set, get) => ({
     const seq = ++activeRequestSeq
     const requestedPreview = allowPreviews()
     const isInitialLoad = !get().initialized
-    set({ loading: isInitialLoad, loadingMore: false, nextCursor: null, error: null })
+    set({
+      refreshing: true,
+      loading: isInitialLoad,
+      loadingMore: false,
+      nextCursor: null,
+      error: null,
+    })
     try {
       const trimmed = query.trim()
       const { items, nextCursor } = trimmed
@@ -98,14 +107,22 @@ export const useClipsStore = create<ClipsState>((set, get) => ({
         byId[item.id] = clean
         ids.push(item.id)
       }
-      set({ ids, byId, nextCursor, initialized: true, loading: false, error: null })
+      set({
+        ids,
+        byId,
+        nextCursor,
+        initialized: true,
+        refreshing: false,
+        loading: false,
+        error: null,
+      })
       if (previouslyActive) {
         const index = ids.indexOf(previouslyActive)
         if (index !== -1) selection.setActiveIndex(index)
       }
     } catch (err) {
       if (seq === activeRequestSeq) {
-        set({ initialized: true, loading: false, error: errorToMessage(err) })
+        set({ initialized: true, refreshing: false, loading: false, error: errorToMessage(err) })
       }
     }
   },
@@ -136,9 +153,16 @@ export const useClipsStore = create<ClipsState>((set, get) => ({
     }
   },
 
+  invalidateRequests: () => {
+    // 事件可能指向正在加载的下一页，尚未出现在 byId 中。保留游标供重试。
+    activeRequestSeq += 1
+    const { refreshing, loadingMore } = get()
+    if (refreshing || loadingMore) set({ refreshing: false, loading: false, loadingMore: false })
+  },
+
   applyPreviewPolicy: (show) => {
     // Invalidate every outstanding page on either change; turning OFF erases cached values now.
-    activeRequestSeq += 1
+    get().invalidateRequests()
     set((state) => {
       if (show) return { loadingMore: false, nextCursor: null }
       const byId = Object.fromEntries(
@@ -152,6 +176,7 @@ export const useClipsStore = create<ClipsState>((set, get) => ({
   },
 
   applyUpdated: (id, pinned, pinnedOnly) => {
+    get().invalidateRequests()
     set((state) => {
       const existing = state.byId[id]
       if (!existing) return state
@@ -162,6 +187,7 @@ export const useClipsStore = create<ClipsState>((set, get) => ({
   },
 
   applyRemoved: (id) => {
+    get().invalidateRequests()
     set((state) => {
       if (!(id in state.byId)) return state
       const rest = Object.fromEntries(Object.entries(state.byId).filter(([k]) => k !== id))
@@ -187,8 +213,11 @@ export const useClipsStore = create<ClipsState>((set, get) => ({
   applySensitivity: (id, sensitive, searching) => {
     // Invalidate both the ordinary query and pagination. A response from before the
     // mark must not restore a sensitive preview, even if it resolves much later.
-    activeRequestSeq += 1
-    if (searching && sensitive) get().applyRemoved(id)
+    if (searching && sensitive) {
+      get().applyRemoved(id)
+      return
+    }
+    get().invalidateRequests()
     set((state) => {
       const existing = state.byId[id]
       let byId = state.byId
@@ -207,9 +236,8 @@ export const useClipsStore = create<ClipsState>((set, get) => ({
   },
 
   endMask: (id) => {
-    activeRequestSeq += 1
+    get().invalidateRequests()
     masksInFlight.delete(id)
-    set({ loadingMore: false })
   },
 
   clearAll: () => {
@@ -220,6 +248,7 @@ export const useClipsStore = create<ClipsState>((set, get) => ({
       imageRevisionById: {},
       nextCursor: null,
       initialized: true,
+      refreshing: false,
       loading: false,
       loadingMore: false,
     })

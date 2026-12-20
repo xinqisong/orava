@@ -387,18 +387,25 @@ export function SyncSettings({ saving, feedback, onApplySettings, onFeedback }: 
       if (active) void refreshStatus()
     }
 
-    fetchStatus()
-    window.addEventListener('focus', fetchStatus)
-    void onSyncChanged(() => {
-      fetchStatus()
-    }).then((fn) => {
-      if (active) {
+    // 订阅完成后的快照覆盖注册期间的变化，StrictMode 已卸载的实例不读状态。
+    const subscribe = async () => {
+      try {
+        const fn = await onSyncChanged(() => {
+          if (unlisten) fetchStatus()
+        })
+        if (!active) {
+          fn()
+          return
+        }
         unlisten = fn
-        fetchStatus()
-      } else {
-        fn()
+      } catch {
+        console.warn('Unable to subscribe to sync changes')
       }
-    })
+      if (!active) return
+      window.addEventListener('focus', fetchStatus)
+      fetchStatus()
+    }
+    void subscribe()
 
     return () => {
       active = false
