@@ -217,6 +217,7 @@ impl Drop for DeviceRemovalLease {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.target);
+        self.engine.notify_supervisor();
     }
 }
 
@@ -685,6 +686,7 @@ struct EngineInner {
     keepalive_timings: RwLock<(Duration, Duration)>,
     blob_retry_backoff: RwLock<Vec<Duration>>,
     sync_switch: watch::Sender<SyncSwitch>,
+    stopping: AtomicBool,
     out_of_order: Mutex<BTreeMap<DeviceId, BTreeMap<u64, OpEnvelope>>>,
     local_append_lock: tokio::sync::Mutex<()>,
     peer_status: RwLock<BTreeMap<DeviceId, PeerStatus>>,
@@ -755,6 +757,7 @@ impl SyncEngine {
                         .collect(),
                 ),
                 sync_switch,
+                stopping: AtomicBool::new(false),
                 out_of_order: Mutex::new(BTreeMap::new()),
                 local_append_lock: tokio::sync::Mutex::new(()),
                 peer_status: RwLock::new(BTreeMap::new()),
@@ -818,12 +821,21 @@ impl SyncEngine {
         self.update_config(config, |current| *current = transport);
     }
 
-    fn update_config(&self, config: SyncConfig, update: impl FnOnce(&mut SyncTransportConfig)) {
+    /// 退役全部传输许可。退出期间的晚到设置提交不能重新开启网络。
+    pub fn stop_sync(&self) {
+        self.inner.stopping.store(true, Ordering::Release);
+        self.set_config(self.config());
+    }
+
+    fn update_config(&self, mut config: SyncConfig, update: impl FnOnce(&mut SyncTransportConfig)) {
         let mut guard = self
             .inner
             .config
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.inner.stopping.load(Ordering::Acquire) {
+            config.enabled = false;
+        }
         let prior_transport = self.inner.sync_switch.borrow().transport.clone();
         let mut new_transport = prior_transport.clone();
         update(&mut new_transport);
@@ -1434,7 +1446,13 @@ impl SyncEngine {
         device: DeviceInfo,
         now_ms: u64,
     ) -> Result<OpEnvelope, SyncError> {
+        if self.removing(device.device_id) {
+            return Err(SyncError::Paused);
+        }
         let _guard = self.inner.membership_lock.lock().await;
+        if self.removing(device.device_id) {
+            return Err(SyncError::Paused);
+        }
         let hlc = self.membership_tick(device.device_id, now_ms).await?;
         let peer = device.device_id;
         self.inner
@@ -1502,6 +1520,9 @@ impl SyncEngine {
         lease: DeviceRemovalLease,
         now_ms: u64,
     ) -> Result<OpEnvelope, SyncError> {
+        if !Arc::ptr_eq(&self.inner, &lease.engine.inner) {
+            return Err(SyncError::Pairing("foreign removal lease".into()));
+        }
         let engine = self.clone();
         // Finish revocation even if the initiating IPC is cancelled during the flush.
         tokio::spawn(async move {
@@ -1870,6 +1891,7 @@ impl SyncEngine {
                 dev.device_id != local_id
                     && dev.trusted
                     && dev.sync_mode.allows_recv()
+                    && !self.removing(dev.device_id)
                     && self.is_peer_live(dev.device_id)
             })
             .map(|dev| dev.device_id)
@@ -3331,6 +3353,7 @@ impl SyncEngine {
             return Err(SyncError::Paused);
         }
         match self.inner.store.get_device(peer).await? {
+            _ if self.removing(peer) => Err(SyncError::Paused),
             Some(dev) if dev.trusted && dev.sync_mode == SyncMode::Off => Err(SyncError::Paused),
             Some(dev) if dev.trusted => Ok(()),
             _ => Err(SyncError::UntrustedDevice(peer)),
@@ -3349,7 +3372,7 @@ impl SyncEngine {
             .store
             .get_device(peer)
             .await?
-            .is_some_and(|d| d.trusted))
+            .is_some_and(|d| !self.removing(peer) && d.trusted))
     }
 
     /// Return a clipboard blob only to an approved recipient allowed to receive from us.
@@ -3370,7 +3393,7 @@ impl SyncEngine {
             .store
             .get_device(peer)
             .await?
-            .is_some_and(|d| d.trusted && d.sync_mode.allows_send()))
+            .is_some_and(|d| !self.removing(peer) && d.trusted && d.sync_mode.allows_send()))
     }
 
     async fn peer_allows_recv(&self, peer: DeviceId) -> Result<bool, SyncError> {
@@ -3382,7 +3405,7 @@ impl SyncEngine {
             .store
             .get_device(peer)
             .await?
-            .is_some_and(|d| d.trusted && d.sync_mode.allows_recv()))
+            .is_some_and(|d| !self.removing(peer) && d.trusted && d.sync_mode.allows_recv()))
     }
 
     async fn membership_tick(&self, peer: DeviceId, now_ms: u64) -> Result<Hlc, SyncError> {
@@ -3461,7 +3484,8 @@ async fn run_peer_dialer(
         }
 
         match engine.inner.store.get_device(peer).await {
-            Ok(Some(dev)) if dev.trusted && dev.sync_mode != SyncMode::Off => {}
+            Ok(Some(dev))
+                if dev.trusted && dev.sync_mode != SyncMode::Off && !engine.removing(peer) => {}
             Ok(_) => {
                 engine.notify_supervisor();
                 tokio::select! {

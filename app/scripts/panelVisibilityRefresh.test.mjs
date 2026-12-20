@@ -62,6 +62,7 @@ test('hidden panel marks ordinary clip events dirty without IPC or store redraw 
   }
 
   const controller = createPanelVisibilityController({
+    suspendRequests: () => false,
     scheduleRefresh: () => {
       scheduleCalls += 1
     },
@@ -141,6 +142,7 @@ test('sensitive hide, clear, and preview policy disable take effect immediately 
   }
 
   const controller = createPanelVisibilityController({
+    suspendRequests: () => false,
     scheduleRefresh: () => {
       ipcCalls += 1
     },
@@ -190,10 +192,68 @@ test('sensitive hide, clear, and preview policy disable take effect immediately 
   assert.equal(ipcCalls, 0)
 
   // 3. 隐藏态清空历史必须零延迟清空前端缓存与关闭敏感弹窗，同时置脏等待下次显示。
-  controller.onClipsCleared()
   assert.equal(closedSensitive, 1)
+  controller.onClipsCleared()
+  assert.equal(closedSensitive, 2)
   assert.deepEqual(useClipsStore.getState().ids, [])
   assert.deepEqual(useClipsStore.getState().byId, {})
   assert.equal(ipcCalls, 0)
   assert.equal(controller.isDirty(), true)
+})
+
+test('hiding before the scheduled refresh preserves dirty state until the host shows the panel', () => {
+  let queued = false
+  const calls = []
+  const panel = createPanelVisibilityController({
+    suspendRequests: () => false,
+    scheduleRefresh: () => {
+      queued = true
+    },
+    cancelQueuedRefresh: () => {
+      const pending = queued
+      queued = false
+      return pending
+    },
+    closeSensitive: () => {},
+    isListReady: () => true,
+    refreshNow: (keep) => calls.push(keep),
+  })
+  panel.onClipsChanged()
+  panel.onPanelHidden()
+  assert.equal(panel.isDirty(), true)
+  panel.onDocumentVisibilityChange(false)
+  assert.deepEqual(calls, [])
+  panel.onPanelShown(false)
+  assert.deepEqual(calls, [false])
+})
+
+test('hide invalidates an in-flight query and coalesces hidden filter changes', async () => {
+  await seedStore()
+  const { promise, resolve } = Promise.withResolvers()
+  commands.clipsSearch = () => promise
+  const clips = useClipsStore.getState()
+  const stale = clips.refresh({ query: 'secret', kind: null, pinnedOnly: false })
+  const before = useClipsStore.getState().ids
+  const calls = []
+  let filter = 'text'
+  const panel = createPanelVisibilityController({
+    cancelQueuedRefresh: () => false,
+    closeSensitive: () => {},
+    suspendRequests: () => {
+      clips.invalidateRequests()
+      return true
+    },
+    isListReady: () => true,
+    refreshNow: () => calls.push(filter),
+  })
+  panel.onPanelHidden()
+  panel.onQueryChanged()
+  filter = 'image'
+  panel.onQueryChanged()
+  resolve([])
+  await stale
+  assert.equal(useClipsStore.getState().ids, before)
+  assert.deepEqual(calls, [])
+  panel.onPanelShown()
+  assert.deepEqual(calls, ['image'])
 })

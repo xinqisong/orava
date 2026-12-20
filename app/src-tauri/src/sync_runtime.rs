@@ -53,7 +53,7 @@ const PATH_WRITE_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(crate) struct PeerAddressSlot {
-    flushing: bool,
+    flushing: Option<Arc<()>>,
     pub(crate) pending: LearnedPath,
 }
 
@@ -63,18 +63,49 @@ pub(crate) struct PeerAddressSlot {
 #[derive(Default)]
 pub(crate) struct PeerAddressUpdates {
     transport_publish: tokio::sync::RwLock<()>,
-    peers: Mutex<HashMap<DeviceId, Arc<tokio::sync::Mutex<PeerAddressSlot>>>>,
+    peers: Mutex<HashMap<DeviceId, AddressEntry>>,
+}
+
+#[derive(Default)]
+struct AddressEntry {
+    users: usize,
+    slot: Arc<tokio::sync::Mutex<PeerAddressSlot>>,
 }
 
 pub(crate) struct PeerAddressGuard<'a> {
-    _publish_read: tokio::sync::RwLockReadGuard<'a, ()>,
     slot: tokio::sync::OwnedMutexGuard<PeerAddressSlot>,
+    // 放在 slot 之后，先释放槽锁再回收空闲条目。
+    _registration: SlotRegistration<'a>,
+    _publish_read: tokio::sync::RwLockReadGuard<'a, ()>,
+}
+
+struct SlotRegistration<'a> {
+    owner: &'a PeerAddressUpdates,
+    peer: DeviceId,
+}
+
+impl Drop for SlotRegistration<'_> {
+    fn drop(&mut self) {
+        let mut map = self
+            .owner
+            .peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // 登记与计数都受同一把 map 锁保护，同时释放及取消等待也能回收最后一个槽。
+        let Some(entry) = map.get_mut(&self.peer) else {
+            return;
+        };
+        entry.users -= 1;
+        if entry.users == 0 && entry.slot.try_lock().is_ok_and(|s| s.flushing.is_none()) {
+            map.remove(&self.peer);
+        }
+    }
 }
 
 impl PeerAddressGuard<'_> {
     pub(crate) fn clear_pending(&mut self) {
         self.slot.pending = LearnedPath::default();
-        self.slot.flushing = false;
+        self.slot.flushing = None;
     }
 }
 
@@ -84,14 +115,18 @@ impl PeerAddressUpdates {
             .peers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(map.entry(peer).or_default())
+        let entry = map.entry(peer).or_default();
+        entry.users += 1;
+        Arc::clone(&entry.slot)
     }
 
     pub(crate) async fn lock_peer(&self, peer: DeviceId) -> PeerAddressGuard<'_> {
         let publish_read = self.transport_publish.read().await;
+        let registration = SlotRegistration { owner: self, peer };
         let slot = self.slot_handle(peer).lock_owned().await;
         PeerAddressGuard {
             _publish_read: publish_read,
+            _registration: registration,
             slot,
         }
     }
@@ -100,7 +135,8 @@ impl PeerAddressUpdates {
         self.transport_publish.write().await
     }
 
-    pub(crate) fn clear_all(&self) {
+    async fn clear_all(&self) {
+        let _publish = self.lock_transport_publish().await;
         self.peers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -152,6 +188,8 @@ impl SyncRuntime {
             config.clone(),
         );
         engine.set_config_and_transport(config, transport_config);
+        let stopping = engine.clone();
+        lifecycle.register_stop_hook("sync_permits", move || stopping.stop_sync());
         let transport_slot: Arc<RwLock<ActiveTransport>> = Arc::new(RwLock::new(None));
         let failed_start: Arc<RwLock<Option<SyncPermit>>> = Arc::new(RwLock::new(None));
         let net_failure = Arc::clone(&failed_start);
@@ -313,7 +351,11 @@ impl SyncRuntime {
                     .await
                     .ok()
                     .flatten()
-                    .is_some_and(|dev| dev.trusted && dev.sync_mode != orava_store::SyncMode::Off)
+                    .is_some_and(|dev| {
+                        !engine.is_removing(peer)
+                            && dev.trusted
+                            && dev.sync_mode != orava_store::SyncMode::Off
+                    })
             })
         });
         let cfg_auth_engine = engine.clone();
@@ -324,7 +366,9 @@ impl SyncRuntime {
                     return false;
                 }
                 match engine.store().get_device(peer).await {
-                    Ok(Some(device)) => active_peer(&device, engine.local_id()),
+                    Ok(Some(device)) => {
+                        !engine.is_removing(peer) && active_peer(&device, engine.local_id())
+                    }
                     Ok(None) => false,
                     Err(_) => {
                         tracing::warn!("cannot verify mailbox configuration peer");
@@ -375,12 +419,12 @@ impl SyncRuntime {
                     let network_app = net_app.clone();
                     let peer_permit = permit.clone();
                     let network_permit = permit.clone();
-                    path_writer.clear_all();
+                    path_writer.clear_all().await;
                     let learned = path_listener(
                         net_engine.store().clone(),
                         Arc::clone(&path_writer),
                         permit.clone(),
-                        net_engine.local_id(),
+                        net_engine.clone(),
                         PATH_WRITE_INTERVAL,
                     );
                     let bind = IrohTransport::bind_probing(
@@ -423,10 +467,10 @@ impl SyncRuntime {
                             let publish_guard = path_writer.lock_transport_publish().await;
                             match permit.run(net_engine.store().list_devices()).await {
                                 Ok(Ok(devices)) => {
-                                    for device in devices
-                                        .iter()
-                                        .filter(|d| active_peer(d, net_engine.local_id()))
-                                    {
+                                    for device in devices.iter().filter(|d| {
+                                        !net_engine.is_removing(d.device_id)
+                                            && active_peer(d, net_engine.local_id())
+                                    }) {
                                         set_known_addrs(&transport, device);
                                     }
                                 }
@@ -671,9 +715,13 @@ impl LearnedPath {
         }
     }
 
-    async fn persist(self, store: &Store, peer: DeviceId, local_id: DeviceId) -> bool {
+    async fn persist(self, store: &Store, peer: DeviceId, engine: &SyncEngine) -> bool {
         let device = match store.get_device(peer).await {
-            Ok(Some(device)) if active_peer(&device, local_id) => device,
+            Ok(Some(device))
+                if !engine.is_removing(peer) && active_peer(&device, engine.local_id()) =>
+            {
+                device
+            }
             Ok(_) => return false,
             Err(_) => {
                 tracing::warn!("failed to read peer before saving path");
@@ -706,30 +754,33 @@ fn path_listener(
     store: Store,
     writer: Arc<PeerAddressUpdates>,
     permit: SyncPermit,
-    local_id: DeviceId,
+    engine: SyncEngine,
     interval: Duration,
 ) -> OnPeerPathLearnedFn {
     Arc::new(move |peer, direct, relay| {
         let store = store.clone();
         let writer = writer.clone();
+        let engine = engine.clone();
+        let local_id = engine.local_id();
         let permit = permit.clone();
         Box::pin(async move {
             let mut guard = writer.lock_peer(peer).await;
-            if !permit.is_current() || peer == local_id {
+            if !permit.is_current() || peer == local_id || engine.is_removing(peer) {
                 return;
             }
-            if guard.slot.flushing {
+            if guard.slot.flushing.is_some() {
                 guard.slot.pending.merge(direct, relay);
                 return;
             }
             // 首条立即写，每台设备只保留一个定时任务，且仅持该设备的槽锁，不阻塞其他设备。
             if !(LearnedPath { direct, relay })
-                .persist(&store, peer, local_id)
+                .persist(&store, peer, &engine)
                 .await
             {
                 return;
             }
-            guard.slot.flushing = true;
+            let timer = Arc::new(());
+            guard.slot.flushing = Some(timer.clone());
             guard.slot.pending = LearnedPath::default();
             drop(guard);
             tokio::spawn(async move {
@@ -738,16 +789,25 @@ fn path_listener(
                         loop {
                             tokio::time::sleep(interval).await;
                             let mut guard = writer.lock_peer(peer).await;
-                            if !guard.slot.flushing {
+                            if !guard
+                                .slot
+                                .flushing
+                                .as_ref()
+                                .is_some_and(|active| Arc::ptr_eq(active, &timer))
+                            {
+                                break;
+                            }
+                            if engine.is_removing(peer) {
+                                guard.clear_pending();
                                 break;
                             }
                             let pending = std::mem::take(&mut guard.slot.pending);
                             if pending.direct.is_empty() && pending.relay.is_none() {
-                                guard.slot.flushing = false;
+                                guard.slot.flushing = None;
                                 break;
                             }
-                            if !pending.persist(&store, peer, local_id).await {
-                                guard.slot.flushing = false;
+                            if !pending.persist(&store, peer, &engine).await {
+                                guard.slot.flushing = None;
                                 break;
                             }
                         }
@@ -817,10 +877,45 @@ mod path_tests {
             store.clone(),
             Arc::new(PeerAddressUpdates::default()),
             engine.sync_permit().unwrap(),
-            engine.local_id(),
+            engine.clone(),
             Duration::from_millis(100),
         );
         (dir, store, peer, listener, engine)
+    }
+
+    #[tokio::test]
+    async fn stop_revokes_permits_even_after_late_patch() {
+        let (_dir, _store, _peer, _learned, engine) = setup(orava_store::SyncMode::Both).await;
+        let permit = engine.sync_permit().unwrap();
+        engine.stop_sync();
+        engine.set_config(SyncConfig::default());
+        assert!(!permit.is_current());
+        assert!(engine.sync_permit().is_err());
+    }
+
+    #[tokio::test]
+    async fn removal_blocks_path_learning() {
+        let (_dir, store, peer, learned, engine) = setup(orava_store::SyncMode::Both).await;
+        let _lease = engine.begin_device_removal(peer).unwrap();
+        learned(peer, vec!["10.0.0.1:5000".into()], None).await;
+        assert!(
+            store
+                .get_device(peer)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_direct_addrs
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_address_slots_are_reclaimed() {
+        let updates = PeerAddressUpdates::default();
+        for i in 0..100 {
+            drop(updates.lock_peer(DeviceId::from_bytes([i; 32])).await);
+        }
+        assert!(updates.peers.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

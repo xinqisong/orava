@@ -192,7 +192,7 @@ export function Settings() {
     [saveSettings, t],
   )
 
-  const handleBeforeClose = useCallback(() => drainPendingSaves(saves.current), [])
+  const handleBeforeClose = useCallback(() => drainPendingSaves(() => saves.current), [])
 
   const mod = modKeyLabel()
 

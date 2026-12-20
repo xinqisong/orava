@@ -88,6 +88,56 @@ impl ManagedEntry {
     }
 }
 
+/// 窗口延迟动作共用代次。检查与消费在同一临界区，旧回调无法清除新请求。
+#[derive(Default)]
+pub(crate) struct DeferredAction(Mutex<(u64, bool)>);
+
+impl DeferredAction {
+    pub fn begin(&self) -> u64 {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.0 = state.0.wrapping_add(1);
+        state.1 = true;
+        state.0
+    }
+
+    pub fn cancel(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1 = false;
+    }
+
+    pub fn active(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1
+    }
+
+    pub fn is_current(&self, generation: u64) -> bool {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            == (generation, true)
+    }
+
+    pub fn finish(&self, generation: u64) -> bool {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *state != (generation, true) {
+            return false;
+        }
+        state.1 = false;
+        true
+    }
+}
+
 type StopHook = (&'static str, Box<dyn FnOnce() + Send>);
 
 struct LifecycleInner {
@@ -203,21 +253,28 @@ impl Lifecycle {
             });
     }
 
-    /// 同步执行全部停止钩子并广播取消信号（幂等，可用于 `RunEvent::Exit` 兜底）。
-    pub fn trigger_stop_and_cancel(&self) {
-        let hooks = {
-            let mut guard = self
+    // WatchHandle::stop 内部会 join 系统线程。并行发起停止，短暂等待快速钩子，
+    // 慢钩子与其余任务共享总截止时间，不能占住主线程或异步执行器。
+    async fn stop_and_cancel(&self, deadline: tokio::time::Instant) {
+        let hooks = std::mem::take(
+            &mut *self
                 .inner
                 .stop_hooks
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::take(&mut *guard)
-        };
-        for (category, hook) in hooks {
-            tracing::debug!(category, "running shutdown stop hook");
-            hook();
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let stops: Vec<_> = hooks
+            .into_iter()
+            .map(|(category, hook)| (category, tokio::task::spawn_blocking(hook)))
+            .collect();
+        for (category, mut handle) in stops {
+            match tokio::time::timeout_at(deadline, &mut handle).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => tracing::warn!(category, "shutdown hook failed"),
+                Err(_) => self.register_tokio_task(category, handle),
+            }
         }
-        let _ = self.inner.cancel_tx.send_replace(true);
+        self.inner.cancel_tx.send_replace(true);
     }
 
     /// 按既定顺序执行优雅退出：
@@ -236,7 +293,8 @@ impl Lifecycle {
         };
         let tasks_deadline = final_deadline.checked_sub(flush_reserve).unwrap_or(started);
 
-        self.trigger_stop_and_cancel();
+        self.stop_and_cancel(started + Duration::from_millis(50).min(timeout / 4))
+            .await;
 
         let entries = {
             let mut guard = self
@@ -352,44 +410,25 @@ impl Lifecycle {
     }
 }
 
-/// 异步执行完整优雅退出并调用 `app.exit(exit_code)`（供自动更新安装完成后直接 await）。
-pub async fn shutdown_and_exit(app: &AppHandle, exit_code: i32) {
-    let Some(lifecycle) = app.try_state::<Lifecycle>() else {
-        app.exit(exit_code);
-        return;
-    };
-    if !lifecycle.try_begin_shutdown() {
-        return;
-    }
-    let store = app
-        .try_state::<crate::state::AppState>()
-        .map(|s| s.store.clone());
-    let report = lifecycle
-        .shutdown(DEFAULT_SHUTDOWN_TIMEOUT, store.as_ref())
-        .await;
-    tracing::info!(
-        completed = report.completed_tasks.len(),
-        timed_out = report.timed_out_tasks.len(),
-        store_flushed = report.store_flushed,
-        "Orava graceful shutdown complete"
-    );
-    lifecycle.mark_ready_to_exit();
-    app.exit(exit_code);
+/// 所有入口共享一次不可被 IPC 取消的退出任务。Exit 已不可拦截，仅异步兜底。
+pub fn request_exit(app: &AppHandle, exit_code: i32) {
+    start_shutdown(app, Some(exit_code));
 }
 
-/// 非阻塞发起优雅退出（供托盘菜单和 `RunEvent::ExitRequested` 在主线程调用，不阻塞 UI 事件循环）。
-pub fn request_exit(app: &AppHandle, exit_code: i32) {
+pub fn start_shutdown(app: &AppHandle, exit_code: Option<i32>) {
     let Some(lifecycle) = app.try_state::<Lifecycle>() else {
-        app.exit(exit_code);
+        if let Some(code) = exit_code {
+            app.exit(code);
+        }
         return;
     };
     if !lifecycle.try_begin_shutdown() {
         return;
     }
     let lifecycle = lifecycle.inner().clone();
-    let app_handle = app.clone();
+    let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let store = app_handle
+        let store = app
             .try_state::<crate::state::AppState>()
             .map(|s| s.store.clone());
         let report = lifecycle
@@ -402,7 +441,9 @@ pub fn request_exit(app: &AppHandle, exit_code: i32) {
             "Orava graceful shutdown complete"
         );
         lifecycle.mark_ready_to_exit();
-        app_handle.exit(exit_code);
+        if let Some(code) = exit_code {
+            app.exit(code);
+        }
     });
 }
 
@@ -521,5 +562,18 @@ mod tests {
         let report = lifecycle.shutdown(Duration::from_secs(1), None).await;
         assert_eq!(report.completed_tasks, vec!["capture_bridge"]);
         assert!(report.timed_out_tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn blocking_watcher_cannot_extend_the_deadline() {
+        let lc = Lifecycle::new();
+        lc.register_stop_hook("capture_watcher", || {
+            std::thread::sleep(Duration::from_millis(500))
+        });
+        let start = std::time::Instant::now();
+        let report = lc.shutdown(Duration::from_millis(80), None).await;
+        assert!(start.elapsed() < Duration::from_millis(400));
+        assert!(lc.token().is_cancelled());
+        assert_eq!(report.timed_out_tasks, ["capture_watcher"]);
     }
 }

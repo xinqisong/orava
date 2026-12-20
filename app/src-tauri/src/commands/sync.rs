@@ -10,7 +10,7 @@ use orava_store::{DeviceRecord, SyncMode};
 use orava_sync::{GroupKey, PairingInvite, PeerConnectionState, SyncError, Transport};
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::error::IpcError;
 use crate::state::{AppState, RelayModeSetting, current_unix_ms};
@@ -217,7 +217,7 @@ async fn paired_device(
         .get_device(peer)
         .await
         .map_err(sync_storage_error)?
-        .filter(|d| d.trusted)
+        .filter(|d| d.trusted && !engine.is_removing(peer))
         .ok_or_else(invalid)
 }
 
@@ -492,53 +492,64 @@ pub async fn sync_set_device_mode(
 
 /// 移除一台已配对设备，广播签名的 `DeviceRemoved` Op 并轮换本机设备组密钥（sync-design.md §3.3）。
 #[tauri::command]
-pub async fn sync_remove_device(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    device_id: String,
-) -> Result<(), IpcError> {
+pub async fn sync_remove_device(app: AppHandle, device_id: String) -> Result<(), IpcError> {
     let peer = DeviceId::from_hex(&device_id)
         .ok_or_else(|| IpcError::InvalidArgument("invalid deviceId".to_owned()))?;
-    // 1. 仅在轮换组密钥与退役旧信箱引擎期间持有配置锁，不跨 250ms 网络踢出等待，也不持有其他设备地址锁。
-    let removal_lease = {
-        let _guard = state.mailbox.lock_config().await;
-        let _device = paired_device(&state.sync.engine, peer).await?;
-        let lease = state
-            .sync
-            .engine
-            .begin_device_removal(peer)
-            .map_err(|_| IpcError::InvalidArgument("invalid paired device".into()))?;
-        // 轮换失败时不宣称已移除；lease Drop 会自动清理 removing 标记。
+    // 轮换一旦发起，IPC 取消也要走完成员撤销、地址清理和引擎恢复。
+    tokio::spawn(async move {
+        let state = app.state::<AppState>();
+        remove_device(&app, &state, peer).await
+    })
+    .await
+    .map_err(|_| IpcError::Storage("device removal interrupted".into()))?
+}
+
+async fn remove_device(app: &AppHandle, state: &AppState, peer: DeviceId) -> Result<(), IpcError> {
+    let guard = state.mailbox.lock_config().await;
+    let mut retired = false;
+    let result = revoke_peer(&state.sync.engine, peer, guard, async {
         let sync = state.sync.clone();
         tokio::task::spawn_blocking(move || sync.replace_group_key(GroupKey::generate()))
             .await
             .map_err(|_| IpcError::Storage("mailbox_storage_error".into()))??;
         state.mailbox.retire_engine();
-        lease
-    };
-    // 2. 锁外执行成员撤销（含面向在线对端的 250ms 广播刷新等待）；期间 removing 租约阻断配置收发与并发修改。
-    if let Err(err) = state
-        .sync
-        .engine
-        .finish_device_removal(removal_lease, current_unix_ms())
-        .await
-    {
-        let _guard = state.mailbox.lock_config().await;
-        if state.mailbox.current_engine().is_none() {
-            state.mailbox.rebuild_engine().await;
-        }
-        return Err(sync_storage_error(err));
+        retired = true;
+        Ok(())
+    })
+    .await;
+    if result.is_ok() {
+        state.sync.clear_peer_addrs_after_removal(peer).await;
     }
-    // 3. 仅短暂锁定该目标设备地址槽，清理待落盘地址并立即踢出底层连接。
-    state.sync.clear_peer_addrs_after_removal(peer).await;
-    // 4. 短暂重获配置锁按最新组密钥重建信箱引擎（若并发配置保存已重建则不重复构建）。
-    {
+    // 不论撤销成功或失败，都只恢复本次已退役且尚未被并发配置重建的引擎。
+    if retired {
         let _guard = state.mailbox.lock_config().await;
         if state.mailbox.current_engine().is_none() {
             state.mailbox.rebuild_engine().await;
         }
     }
+    result?;
     let _ = app.emit("sync_changed", ());
+    Ok(())
+}
+
+/// 1. 仅在配置锁下登记租约并轮换密钥，不等待地址写入。
+/// 2. 等待在线撤销广播期间不持有配置锁、地址锁。
+async fn revoke_peer(
+    engine: &orava_sync::SyncEngine,
+    peer: DeviceId,
+    config: tokio::sync::MutexGuard<'_, ()>,
+    rotate: impl std::future::Future<Output = Result<(), IpcError>>,
+) -> Result<(), IpcError> {
+    paired_device(engine, peer).await?;
+    let lease = engine
+        .begin_device_removal(peer)
+        .map_err(|_| IpcError::InvalidArgument("invalid paired device".into()))?;
+    rotate.await?;
+    drop(config);
+    engine
+        .finish_device_removal(lease, current_unix_ms())
+        .await
+        .map_err(sync_storage_error)?;
     Ok(())
 }
 
@@ -562,6 +573,7 @@ pub async fn sync_now(state: State<'_, AppState>) -> Result<SyncNowDto, IpcError
                 .into_iter()
                 .filter(|dev| {
                     dev.trusted
+                        && !engine.is_removing(dev.device_id)
                         && dev.sync_mode != SyncMode::Off
                         && dev.device_id != engine.local_id()
                 })
@@ -640,6 +652,10 @@ pub async fn sync_set_device_manual_addrs(
         .set_device_manual_addrs(peer, normalized.clone())
         .await
         .map_err(sync_storage_error)?;
+    // 写入已按旧授权开始，但不得在撤销登记后重新放行目标的连接。
+    if state.sync.engine.is_removing(peer) {
+        return Err(IpcError::InvalidArgument("invalid paired device".into()));
+    }
     device.manual_direct_addrs.clone_from(&normalized);
     state.sync.refresh_peer_addrs(&device);
     drop(_peer_guard);
@@ -834,5 +850,109 @@ mod tests {
         assert!(!engine.is_removing(peer_a));
         assert!(paired_device(&engine, peer_a).await.is_err());
         assert!(paired_device(&engine, peer_b).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn removal_lease_belongs_to_one_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = orava_store::Store::open(dir.path()).unwrap();
+        let engine = || {
+            orava_sync::SyncEngine::new(
+                orava_sync::DeviceIdentity::generate(),
+                "self",
+                "test",
+                store.clone(),
+                Arc::default(),
+                orava_sync::SyncConfig::default(),
+            )
+        };
+        let a = engine();
+        let b = engine();
+        let peer = orava_sync::DeviceIdentity::generate().device_id();
+        let lease = a.begin_device_removal(peer).unwrap();
+        assert!(b.finish_device_removal(lease, 10000).await.is_err());
+        assert!(!a.is_removing(peer));
+    }
+
+    #[tokio::test]
+    async fn online_revocation_releases_config_and_peer_slots_during_flush() {
+        use orava_sync::{DeviceIdentity, MemoryNetwork, SyncConfig, SyncEngine};
+        use std::time::Duration;
+        let net = MemoryNetwork::new();
+        let node = || {
+            let dir = tempfile::tempdir().unwrap();
+            let store = orava_store::Store::open(dir.path()).unwrap();
+            let identity = DeviceIdentity::generate();
+            let transport: Arc<dyn Transport> = net.register(identity.device_id(), store.clone());
+            let engine = SyncEngine::new(
+                identity,
+                "peer",
+                "test",
+                store,
+                Arc::default(),
+                SyncConfig::default(),
+            );
+            (dir, engine, transport)
+        };
+        let (_a, a, ta) = node();
+        let (_b, b, tb) = node();
+        let (_c, c, _tc) = node();
+        let peer = b.local_id();
+        let other = c.local_id();
+        a.record_device_added(b.local_device_info(), 1000)
+            .await
+            .unwrap();
+        a.record_device_added(c.local_device_info(), 1001)
+            .await
+            .unwrap();
+        b.record_device_added(a.local_device_info(), 1002)
+            .await
+            .unwrap();
+        let outgoing = tb.connect(a.local_id()).await.unwrap();
+        let incoming = ta.accept().await.unwrap();
+        let local = a.clone();
+        let left = tokio::spawn(async move { local.handle_session(incoming, ta, false).await });
+        let right = tokio::spawn(async move { b.handle_session(outgoing, tb, true).await });
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while a.peer_states().get(&peer) != Some(&PeerConnectionState::Live) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let config = tokio::sync::Mutex::new(());
+        let addresses = crate::sync_runtime::PeerAddressUpdates::default();
+        let guard = config.lock().await;
+        let previous_write = addresses.lock_peer(peer).await;
+        let removal = revoke_peer(&a, peer, guard, async {
+            assert!(a.is_removing(peer));
+            assert!(config.try_lock().is_err());
+            drop(previous_write);
+            Ok(())
+        });
+        let concurrent = async {
+            let _config = config.lock().await;
+            assert!(a.is_removing(peer));
+            let _other = addresses.lock_peer(other).await;
+            let _target = addresses.lock_peer(peer).await;
+            assert!(paired_device(&a, peer).await.is_err());
+            a.store()
+                .set_device_manual_addrs(other, vec!["10.0.0.2:5000".into()])
+                .await
+                .unwrap();
+            assert!(a.is_removing(peer));
+        };
+        let (result, progress) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(3), removal),
+            tokio::time::timeout(Duration::from_millis(210), concurrent)
+        );
+        progress.unwrap();
+        result.unwrap().unwrap();
+        assert_eq!(
+            paired_device(&a, other).await.unwrap().manual_direct_addrs,
+            ["10.0.0.2:5000"]
+        );
+        left.abort();
+        right.abort();
     }
 }

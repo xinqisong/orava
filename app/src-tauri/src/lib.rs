@@ -319,9 +319,7 @@ pub fn run() -> Result<()> {
                 lifecycle::handle_exit_requested(app, &api, code);
             }
             tauri::RunEvent::Exit => {
-                if let Some(lc) = app.try_state::<lifecycle::Lifecycle>() {
-                    lc.trigger_stop_and_cancel();
-                }
+                lifecycle::start_shutdown(app, None);
             }
             _ => {}
         });

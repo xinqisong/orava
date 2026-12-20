@@ -195,8 +195,8 @@ impl MailboxRuntime {
                                 .inner
                                 .settings
                                 .write()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) = next.clone();
-                            Ok((next, rebuild))
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+                            Ok(rebuild)
                         }
                         Err(_) => Err(storage_error()),
                     }
@@ -206,8 +206,8 @@ impl MailboxRuntime {
         };
 
         // 3. 通用写锁已释放：若 SQLite 事务失败则执行钥匙串补偿回滚；成功则重建信箱引擎并广播事件。
-        let (next, rebuild) = match commit_result {
-            Ok(pair) => pair,
+        let rebuild = match commit_result {
+            Ok(rebuild) => rebuild,
             Err(err) => {
                 tracing::warn!("mailbox settings transaction failed");
                 if let Some((old, _)) = rollback
@@ -231,12 +231,23 @@ impl MailboxRuntime {
         } else {
             self.inner.engine.send_modify(|_| {});
         }
-        if self.inner.app.emit("settings_changed", &next).is_err() {
-            tracing::warn!("failed to notify settings change");
-        }
+        // 通用补丁可能在重建期间已经发出更新。在读锁内选取并广播当前快照，
+        // 避免晚到的旧事件重新打开已经关闭的敏感预览。
+        notify_current_settings(&self.inner.settings, |latest| {
+            if self.inner.app.emit("settings_changed", latest).is_err() {
+                tracing::warn!("failed to notify settings change");
+            }
+        });
         self.emit_status_changed();
         Ok(())
     }
+}
+
+fn notify_current_settings(settings: &RwLock<AppSettings>, notify: impl FnOnce(&AppSettings)) {
+    let latest = settings
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    notify(&latest);
 }
 
 #[cfg(test)]
@@ -258,5 +269,19 @@ mod tests {
         let next = next_hlc(Some(old.to_i64()), 1_799_999_999_998).unwrap();
         assert!(next > old);
         assert!(next_hlc(Some(i64::MAX), 1).is_err());
+    }
+
+    #[test]
+    fn rebuild_notification_preserves_newer_general_patch() {
+        let settings = RwLock::new(AppSettings {
+            mailbox_config_hlc: Some(42),
+            show_sensitive_previews: true,
+            ..Default::default()
+        });
+        settings.write().unwrap().show_sensitive_previews = false;
+        notify_current_settings(&settings, |latest| {
+            assert_eq!(latest.mailbox_config_hlc, Some(42));
+            assert!(!latest.show_sensitive_previews);
+        });
     }
 }

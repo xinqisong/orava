@@ -125,6 +125,7 @@ struct MailboxRuntimeInner {
     sync: SyncRuntime,
     is_dev: bool,
     engine: watch::Sender<Option<MailboxEngine>>,
+    stopping: AtomicBool,
     init_error_code: RwLock<Option<String>>,
     credentials_checked: AtomicBool,
     has_credentials: AtomicBool,
@@ -178,6 +179,7 @@ impl MailboxRuntime {
                 sync,
                 is_dev,
                 engine: watch::channel(None).0,
+                stopping: AtomicBool::new(false),
                 init_error_code: RwLock::new(None),
                 credentials_checked: AtomicBool::new(false),
                 has_credentials: AtomicBool::new(false),
@@ -190,6 +192,7 @@ impl MailboxRuntime {
 
         let retire_runtime = runtime.clone();
         lifecycle.register_stop_hook("mailbox_engine", move || {
+            retire_runtime.inner.stopping.store(true, Ordering::Release);
             retire_runtime.retire_engine();
         });
         let debounce_handle = runtime.spawn_debounce_push_loop(push_debounce_rx, lifecycle.token());
@@ -247,7 +250,10 @@ impl MailboxRuntime {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .mailbox_enabled;
-        if enabled && self.inner.push_debounce_tx.send(()).is_err() {
+        if enabled
+            && !self.inner.stopping.load(Ordering::Acquire)
+            && self.inner.push_debounce_tx.send(()).is_err()
+        {
             tracing::warn!("mailbox debounce task stopped");
         }
     }
@@ -292,7 +298,22 @@ impl MailboxRuntime {
         };
         match self.make_engine(config, creds) {
             Ok(engine) => {
-                self.inner.engine.send_replace(Some(engine));
+                // 引擎构造期间通用设置可能更新。与通用写入按同一顺序读取设置、发布引擎。
+                {
+                    let settings = self
+                        .inner
+                        .settings
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    engine.set_auto_fetch_blob_max_bytes(
+                        u64::from(settings.auto_fetch_image_max_mb) * 1024 * 1024,
+                    );
+                    self.inner.engine.send_modify(|slot| {
+                        if !self.inner.stopping.load(Ordering::Acquire) {
+                            *slot = Some(engine);
+                        }
+                    });
+                }
                 *self
                     .inner
                     .init_error_code

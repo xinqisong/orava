@@ -1,5 +1,6 @@
 import { Cancel01Icon, Copy01Icon, MinusSignIcon, SquareIcon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
+import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -12,9 +13,16 @@ export function SettingsTitleBar({ onBeforeClose }: { onBeforeClose?: () => Prom
   const [maximized, setMaximized] = useState(false)
   const [failed, setFailed] = useState(false)
   const closingRef = useRef(false)
+  const reopen = useRef(0)
 
   useEffect(() => {
     const win = getCurrentWindow()
+    const reopened = listen('settings_reopened', () => {
+      reopen.current++
+      closingRef.current = false
+    }).catch(() => {
+      setFailed(true)
+    })
     let frame = 0
     let ticket = 0
     const update = () => {
@@ -34,6 +42,7 @@ export function SettingsTitleBar({ onBeforeClose }: { onBeforeClose?: () => Prom
     update()
     window.addEventListener('resize', update)
     return () => {
+      void reopened.then((stop) => stop?.())
       ticket++
       cancelAnimationFrame(frame)
       window.removeEventListener('resize', update)
@@ -46,16 +55,19 @@ export function SettingsTitleBar({ onBeforeClose }: { onBeforeClose?: () => Prom
       closingRef.current = true
     }
     const win = getCurrentWindow()
+    const generation = reopen.current
     setFailed(false)
     try {
       if (action === 'close' && onBeforeClose) {
         await onBeforeClose()
+        if (generation !== reopen.current) return
       }
       await win[action]()
       if (action === 'toggleMaximize') setMaximized(await win.isMaximized())
     } catch {
-      if (action === 'close') closingRef.current = false
       setFailed(true)
+    } finally {
+      if (action === 'close' && generation === reopen.current) closingRef.current = false
     }
   }
 

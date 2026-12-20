@@ -21,7 +21,7 @@ import {useSettingsStore} from '/stores/settings.ts'
 const params=new URLSearchParams(location.search)
 const settings={...useSettingsStore.getState().settings,language:params.get('lang')||'zh-CN',theme:params.get('theme')||'light'}
 const release={currentVersion:'0.1.3',latestVersion:'0.2.0',status:'available',canAutoInstall:!params.has('manual'),releaseUrl:'https://github.com/xinqisong/orava/releases/tag/v0.2.0',publishedAt:'2026-12-19T02:00:00Z',releaseNotes:'支持一键升级与重启。\\nImproved keyboard navigation.\\n<img src=x onerror=alert(1)>\\n'+'Long release note '.repeat(45),assetSizeBytes:12582912}
-const mock=window.updates={mode:params.get('state')||'current',checks:0,requested:params.has('tray'),settings,
+const mock=window.updates={deviceName:'Initial',syncChanged(name){mock.deviceName=name;return emit('sync_changed')},mode:params.get('state')||'current',checks:0,requested:params.has('tray'),settings,
 tray(){ mock.requested=true;return emit('update_changed') },
 progress(phase){return emit('update_progress',{phase,downloadedBytes:phase==='downloading'?6291456:12582912,totalBytes:12582912})}}
 mockIPC(async (cmd,args)=>{
@@ -29,6 +29,8 @@ mockIPC(async (cmd,args)=>{
   case 'app_info':return {name:'Orava',version:'0.1.3',isDev:false,aboutSupportAvailable:true}
   case 'settings_get':return {...settings}
   case 'settings_patch':Object.assign(settings,args.patch);return {...settings}
+  case 'sync_status':return {enabled:true,transportReady:true,devices:[],localDirectAddrs:[],localDeviceId:'abcdef0123456789abcdef0123456789',deviceName:mock.deviceName,onlineCount:0}
+  case 'mailbox_status':return {enabled:false,configured:false,state:'disabled',pendingOpsCount:0,circuitBroken:false}
   case 'storage_stats':return {count:0,totalBytes:0,dataDir:''}
   case 'update_snapshot':{
    const requested=mock.requested;mock.requested=false

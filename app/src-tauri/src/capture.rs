@@ -69,7 +69,6 @@ struct QueueEntry {
     raw: RawClip,
     bytes: usize,
     small_text: bool,
-    has_image: bool,
 }
 
 struct QueueInner {
@@ -129,7 +128,7 @@ fn raw_clip_bytes(raw: &RawClip) -> usize {
 fn raw_clip_has_image(raw: &RawClip) -> bool {
     raw.formats
         .iter()
-        .any(|f| !f.bytes.is_empty() && f.normalized_mime().starts_with("image/"))
+        .any(|f| f.normalized_mime().starts_with("image/"))
 }
 
 impl CaptureQueueTx {
@@ -159,6 +158,7 @@ impl CaptureQueueTx {
         if bytes > max_bytes {
             inner.dropped_oversized = inner.dropped_oversized.saturating_add(1);
             let dropped = inner.dropped_oversized;
+            drop(inner);
             tracing::warn!(
                 payload_bytes = bytes,
                 max_queue_bytes = max_bytes,
@@ -171,13 +171,15 @@ impl CaptureQueueTx {
         let needs_room =
             inner.items.len() >= max_items || inner.queued_bytes.saturating_add(bytes) > max_bytes;
 
-        let mut evicted = 0usize;
+        let mut victims = Vec::new();
+        let mut evicted_bytes = 0usize;
         if needs_room {
             if !small_text {
                 inner.dropped_backpressure = inner.dropped_backpressure.saturating_add(1);
                 let dropped = inner.dropped_backpressure;
                 let queued_items = inner.items.len();
                 let queued_bytes = inner.queued_bytes;
+                drop(inner);
                 tracing::warn!(
                     payload_bytes = bytes,
                     has_image,
@@ -191,50 +193,45 @@ impl CaptureQueueTx {
                 return PushOutcome::RejectedBackpressure;
             }
 
-            let mut evicted_bytes = 0usize;
             while inner.items.len() >= max_items
                 || inner.queued_bytes.saturating_add(bytes) > max_bytes
             {
-                let victim_idx = inner
+                let idx = inner
                     .items
                     .iter()
-                    .position(|entry| entry.has_image && !entry.small_text)
-                    .or_else(|| inner.items.iter().position(|entry| !entry.small_text))
-                    .or(Some(0));
-                let Some(idx) = victim_idx else {
+                    .position(|entry| !entry.small_text)
+                    .unwrap_or(0);
+                // 单条已通过总量检查，只有非空队列才可能超限。
+                let Some(removed) = inner.items.remove(idx) else {
                     break;
                 };
-                if let Some(removed) = inner.items.remove(idx) {
-                    inner.queued_bytes = inner.queued_bytes.saturating_sub(removed.bytes);
-                    evicted_bytes = evicted_bytes.saturating_add(removed.bytes);
-                    evicted += 1;
-                    inner.evicted_items = inner.evicted_items.saturating_add(1);
-                } else {
-                    break;
-                }
-            }
-            if evicted > 0 {
-                tracing::warn!(
-                    evicted,
-                    evicted_bytes,
-                    incoming_bytes = bytes,
-                    evicted_total = inner.evicted_items,
-                    "capture queue evicted older payloads to preserve small text clip"
-                );
+                inner.queued_bytes -= removed.bytes;
+                evicted_bytes += removed.bytes;
+                victims.push(removed);
+                inner.evicted_items = inner.evicted_items.saturating_add(1);
             }
         }
-
+        let total = inner.evicted_items;
         inner.items.push_back(QueueEntry {
             raw,
             bytes,
             small_text,
-            has_image,
         });
         inner.queued_bytes = inner.queued_bytes.saturating_add(bytes);
         drop(inner);
         self.shared.notify.notify_one();
 
+        // 大缓冲区释放与日志都在锁外，消费端可以立即出队。
+        let evicted = victims.len();
+        drop(victims);
         if evicted > 0 {
+            tracing::warn!(
+                evicted,
+                evicted_bytes,
+                incoming_bytes = bytes,
+                evicted_total = total,
+                "capture queue evicted older payloads to preserve small text clip"
+            );
             PushOutcome::EnqueuedAfterEviction { evicted }
         } else {
             PushOutcome::Enqueued
@@ -265,6 +262,27 @@ impl CaptureQueueTx {
             dropped_oversized: inner.dropped_oversized,
             dropped_backpressure: inner.dropped_backpressure,
             evicted_items: inner.evicted_items,
+        }
+    }
+}
+
+impl Drop for CaptureQueueRx {
+    fn drop(&mut self) {
+        let mut inner = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.closed = true;
+        let pending = std::mem::take(&mut inner.items);
+        let bytes = std::mem::take(&mut inner.queued_bytes);
+        drop(inner);
+        if !pending.is_empty() {
+            tracing::warn!(
+                queued_items = pending.len(),
+                queued_bytes = bytes,
+                "capture consumer stopped with pending items"
+            );
         }
     }
 }
@@ -589,5 +607,36 @@ mod tests {
         }
         // 最旧大图 (ts=2) 被淘汰，保留其余大图 (ts=3) 与全部 3 条小文本 (4, 6, 7)
         assert_eq!(received_ts, vec![3, 4, 6, 7]);
+    }
+
+    #[tokio::test]
+    async fn oldest_non_priority_payload_goes_first_and_ledger_drains() {
+        let (tx, mut rx) = bounded_capture_queue(CaptureQueueLimits {
+            max_items: 2,
+            max_bytes: 12,
+            small_text_bytes: 3,
+        });
+        tx.try_push(make_text_clip("1234567", 1));
+        tx.try_push(make_image_clip(5, 2));
+        assert_eq!(
+            tx.try_push(make_text_clip("abc", 3)),
+            PushOutcome::EnqueuedAfterEviction { evicted: 1 }
+        );
+        assert_eq!(tx.stats().queued_bytes, 8);
+        tx.close();
+        assert_eq!(rx.recv().await.unwrap().captured_at_ms, 2);
+        assert_eq!(tx.stats().queued_bytes, 3);
+        assert_eq!(rx.recv().await.unwrap().captured_at_ms, 3);
+        assert!(rx.recv().await.is_none());
+        assert_eq!(tx.stats().queued_bytes, 0);
+    }
+
+    #[test]
+    fn abandoned_receiver_releases_payloads_and_closes_queue() {
+        let (tx, rx) = bounded_capture_queue(Default::default());
+        tx.try_push(make_image_clip(1024, 1));
+        drop(rx);
+        assert_eq!(tx.stats().queued_bytes, 0);
+        assert_eq!(tx.try_push(make_text_clip("abc", 2)), PushOutcome::Closed);
     }
 }

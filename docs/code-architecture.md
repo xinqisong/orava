@@ -92,7 +92,7 @@ pub enum CaptureOutcome {
 }
 ```
 
-内部依次做：敏感标记检查 → 忽略应用检查 → 选主格式 → 规范化（换行统一为 LF、去掉首尾空白用于哈希、HTML 先保留原文）→ 计算哈希 → 查回声守卫 → 识别类型（链接 / 颜色等）→ 截断生成预览文本。应用层捕获任务在 `capture_ctx` 锁外执行 `analyze_raw`（`>= 256 KiB` 卸载到 `spawn_blocking`），仅短暂加锁检查 `EchoGuard` 与推进共享 `HlcClock`。
+内部依次做：敏感标记检查 → 忽略应用检查 → 去空与体积检查 → 选主格式 → 规范化（换行统一为 LF、去掉首尾空白用于哈希、HTML 先保留原文）→ 计算哈希与识别类型（链接 / 颜色等）→ 截断生成预览文本 → 查回声守卫 → 推进时钟。应用层捕获任务在 `capture_ctx` 锁外执行 `analyze_raw`（`>= 256 KiB` 卸载到 `spawn_blocking`），仅短暂加锁检查 `EchoGuard` 与推进共享 `HlcClock`。
 
 ### 4.3 其他纯逻辑模块
 
@@ -122,7 +122,7 @@ core 里同时提供一个 `FakeClipboard`（`#[cfg(any(test, feature = "fake"))
 
 ### Windows 桌面悬浮条
 
-`orava-platform::dock` 负责屏幕选择、缩放、窗口样式、收起态与展开抽屉的无焦点拖动几何计算（含 `window_rect`、`drawer_drag_preview`、`drawer_drag_drop`）及事件钩子（`Watch::drop` 自动注销 WinEvent 钩子）。`app/src-tauri/src/edge_dock.rs` 管理窗口和 IPC，并按当前模式分流收起松鼠拖动与展开抽屉整窗平移：当 `edgeDockEnabled` 变为 `false` 时，在 2 秒鼠标穿透找回提示结束后真正销毁 `edge-dock` 窗口释放 WebView 资源（仅启用态下的临时隐藏或全屏自动隐藏保持 `hide()` 以维持退出全屏监听）；重新启用时按保存的停靠/悬浮坐标与尺寸重建窗口。设置、托盘与抽屉通过同一设置写锁保存并广播。直贴复用剪贴板回写、附件下载与防回环登记，等待期间目标改变就只复制，不恢复旧窗口焦点。
+`orava-platform::dock` 负责屏幕选择、缩放、窗口样式、收起态与展开抽屉的无焦点拖动几何计算（含 `window_rect`、`drawer_drag_preview`、`drawer_drag_drop`）及事件钩子（`Watch::drop` 自动注销 WinEvent 钩子）。`app/src-tauri/src/edge_dock.rs` 管理窗口和 IPC，并按当前模式分流收起松鼠拖动与展开抽屉整窗平移：当 `edgeDockEnabled` 变为 `false` 时，通常直接销毁。通过悬浮条菜单关闭时，等待 2 秒鼠标穿透提示结束（全屏时可跳过），仅当前代次仍有效且未重新启用时销毁 `edge-dock` 窗口释放 WebView 资源（仅启用态下的临时隐藏或全屏自动隐藏保持 `hide()` 以维持退出全屏监听）；重新启用时按保存的停靠/悬浮坐标与尺寸重建窗口。设置、托盘与抽屉通过同一设置写锁保存并广播。直贴复用剪贴板回写、附件下载与防回环登记，等待期间目标改变就只复制，不恢复旧窗口焦点。
 
 ## 5. orava-store：存储与搜索
 
@@ -237,9 +237,9 @@ app/src-tauri/src/
 | 捕获桥接与消费任务 | `orava-capture-bridge` 非阻塞投递到有界 `CaptureQueue`（上限 32 条 / 128 MiB，过载优先保 `<= 256 KiB` 非图片文本并记录脱敏告警）；消费任务锁外执行 `analyze_raw`，短锁执行 `finalize_analyzed`，移交所有权给 `commit_capture` |
 | Store 写线程 | 唯一写连接，顺序执行写命令；提供 FIFO `Store::flush()`（含非阻塞 `PRAGMA wal_checkpoint(PASSIVE)`） |
 | `spawn_blocking` | 读查询、大内容（`>= 256 KiB`）分析哈希、钥匙串读写、写 blob |
-| 优雅退出协调器（`lifecycle.rs`） | 托盘退出、自动更新安装退出与 `RunEvent::ExitRequested`/`Exit` 统一收敛：先停剪贴板监听与新触发 → 广播取消信号 → 2 秒总预算内等待捕获桥接/消费、同步、信箱任务结束并冲洗 `Store::flush()` → 超时仅记录脱敏任务类别告警后继续退出 |
+| 优雅退出协调器（`lifecycle.rs`） | 托盘退出、更新安装和 `ExitRequested` 共享一次异步退出任务。2 秒总预算内并行发起停止监听、关闭队列、退役信箱和撤销同步许可，广播取消后等待在途任务，预留最多 300 ms 给 `Store::flush()`。超时中止可取消任务并按类别告警。已进入不可拦截的 `Exit` 时仅异步兜底，无法保证进程等待完成 |
 
-跨 IO 锁约束：设备移除通过 `SyncEngine::begin_device_removal` 租约在锁外完成 250 ms 在线踢出等待；设备地址学习与手动直连地址按 `DeviceId` 隔离槽锁；信箱 `commit_config` 仅在快照合并与 `set_settings_pair` 的最小临界区持有全局设置写锁，钥匙串 IO 与引擎重建均在该锁外执行。详见 [2026-12-20-memory-and-lifecycle.md](specs/2026-12-20-memory-and-lifecycle.md)。
+跨 IO 锁约束：设备移除只持配置锁登记租约、轮换密钥和退役信箱。地址写入回读后复核租约，撤销落库后只锁目标槽清理。通过 `SyncEngine::begin_device_removal` 租约在锁外完成 250 ms 在线踢出等待；设备地址学习与手动直连地址按 `DeviceId` 隔离槽锁，无等待者和延迟写入后回收槽。端点重启清表和快照发布都持发布写锁。信箱 `commit_config` 仅在快照合并与 `set_settings_pair` 的最小临界区持有全局设置写锁，钥匙串 IO 与引擎重建均在该锁外执行。重建结束按当前通用设置发布引擎及通知，避免补丁被晚到快照覆盖。详见 [2026-12-20-memory-and-lifecycle.md](specs/2026-12-20-memory-and-lifecycle.md)。
 
 ### 7.2 两条主链路
 
@@ -304,7 +304,7 @@ app/src/
 
 - **clips store** 保存 `ids` 顺序与 `byId` 索引，置顶与删除直接修补本地状态，其余列表变更通过防抖刷新首屏；组件用窄 selector 订阅单条记录，减少无关重渲染。
 - **列表刷新**：远端 `Touched` 发出 `clips_changed`。广播积压丢事件时同时发出 `sync_changed` 和全量列表刷新通知。信箱批次应用后或拉取出错时刷新，覆盖已部分提交的情况。
-- **并发请求与窗口节流**：Panel 的置顶和删除操作立即使旧查询失效；Panel 隐藏期间收到普通 `clips_changed` / `clips_updated` / `clips_removed` / `clip_blob_arrived` 仅置脏不触发 IPC 与重绘，待下次 `panel_shown` 时统一刷新，而敏感隐藏/清空与敏感预览关闭仍零延迟即时擦除前端缓存。Settings 非首屏重面板（同步、隐私/备份、实验室、关于更新）采用 `React.lazy` + `Suspense` 按标签页懒加载，关闭前有界排空保存链。同步设置先订阅事件，再读取一次状态快照。
+- **并发请求与窗口节流**：Panel 的置顶和删除操作立即使旧查询失效；Panel 隐藏期间收到普通 `clips_changed` / `clips_updated` / `clips_removed` / `clips_restored` / `clip_blob_arrived` 仅置脏不触发 IPC 与重绘，隐藏时失效在途查询并保留已排队刷新，待下次 `panel_shown` 时按最新筛选统一刷新，而敏感隐藏/清空与敏感预览关闭仍零延迟即时擦除前端缓存。Settings 非首屏重面板（同步、隐私/备份、实验室、关于更新）采用 `React.lazy` + `Suspense` 按标签页懒加载，标题栏关闭前最多等待保存链 1.5 秒，宿主再为在途补丁等待最多 2 秒。重开取消旧代次，已投递销毁消息则待旧窗口注销后重建。托盘检查更新由顶层 `useUpdates` 先订阅再读取请求快照。同步设置先订阅事件，再读取一次状态快照。
 - **前端不做业务判断**：类型识别、预览截断、搜索都由 Rust 端返回结果，前端只负责显示和键盘交互。
 
 ## 9. 错误处理

@@ -5,7 +5,7 @@
  */
 export interface PanelVisibilityHandlers {
   scheduleRefresh: () => void
-  cancelQueuedRefresh: () => void
+  cancelQueuedRefresh: () => boolean
   refreshNow: (keepSelection?: boolean) => void
   applyUpdated: (id: string, pinned: boolean) => void
   applyRemoved: (id: string) => void
@@ -16,12 +16,14 @@ export interface PanelVisibilityHandlers {
   invalidateSensitive: (id: string) => void
   closeSensitive: () => void
   isListReady: () => boolean
+  suspendRequests: () => boolean
 }
 
 export interface PanelVisibilityController {
   isHidden: () => boolean
   isDirty: () => boolean
   onPanelHidden: () => void
+  onQueryChanged: () => void
   onPanelShown: (keepSelection?: boolean) => void
   onDocumentVisibilityChange: (documentHidden: boolean) => void
   onClipsChanged: () => void
@@ -40,20 +42,34 @@ export function createPanelVisibilityController(
 ): PanelVisibilityController {
   let hidden = initialHidden
   let dirty = false
+  let hostHidden = false
+
+  function hide() {
+    hidden = true
+    if (handlers.suspendRequests()) dirty = true
+    if (handlers.cancelQueuedRefresh()) dirty = true
+  }
 
   return {
     isHidden: () => hidden,
     isDirty: () => dirty,
 
-    onPanelHidden() {
-      hidden = true
+    onQueryChanged() {
       handlers.cancelQueuedRefresh()
+      dirty = hidden
+      if (!hidden) handlers.refreshNow(false)
+    },
+
+    onPanelHidden() {
+      hostHidden = true
+      hide()
     },
 
     onPanelShown(keepSelection = true) {
+      hostHidden = false
       hidden = false
       handlers.closeSensitive()
-      handlers.cancelQueuedRefresh()
+      if (handlers.cancelQueuedRefresh()) dirty = true
       if (dirty || !handlers.isListReady()) {
         dirty = false
         handlers.refreshNow(keepSelection)
@@ -62,9 +78,8 @@ export function createPanelVisibilityController(
 
     onDocumentVisibilityChange(documentHidden: boolean) {
       if (documentHidden) {
-        hidden = true
-        handlers.cancelQueuedRefresh()
-      } else if (hidden) {
+        hide()
+      } else if (hidden && !hostHidden) {
         hidden = false
         if (dirty || !handlers.isListReady()) {
           dirty = false
@@ -145,6 +160,7 @@ export function createPanelVisibilityController(
     onSensitivePreviewPolicyChanged(enabled: boolean) {
       // 关闭敏感预览必须零延迟即时擦除缓存中的敏感摘要。
       handlers.cancelQueuedRefresh()
+      if (!enabled) handlers.closeSensitive()
       handlers.applyPreviewPolicy(enabled)
       if (hidden) {
         dirty = true

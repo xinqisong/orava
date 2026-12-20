@@ -224,7 +224,7 @@ export function Dock() {
         setDragState(payload.dragging ? payload : null)
       }),
       onDockHint(() => {
-        setRestoreHint(true)
+        if (!useSettingsStore.getState().settings.edgeDockEnabled) setRestoreHint(true)
       }),
     ]
     return () => {
@@ -333,7 +333,7 @@ export function Dock() {
         return
       }
       await commands.edgeDockAction(dockAction)
-      if (dockAction === 'disable') {
+      if (dockAction === 'disable' && !useSettingsStore.getState().settings.edgeDockEnabled) {
         setRestoreHint(true)
       }
       applyLayout({ anchor: null, floating: settingsFloating, edge: fallbackFloatingEdge })

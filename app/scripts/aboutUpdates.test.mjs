@@ -18,6 +18,27 @@ test('About updates: opt-in, check, release, install progress, errors, retry and
     if (m.type() === 'error') errors.push(m.text())
   })
   const url = server.resolvedUrls.local[0] + 'windows/settings/index.html'
+  // 阻塞首次模块加载，先让顶层宿主收到事件。解除阻塞后必须渲染最新结果。
+  const holdChunk = async (name) => {
+    const pattern = new RegExp('/' + name + '[.]tsx')
+    const { promise, resolve } = Promise.withResolvers()
+    await page.route(pattern, resolve, { times: 1 })
+    return { request: promise }
+  }
+  const sync = await holdChunk('SyncSettings')
+  const about = await holdChunk('AboutSettings')
+  await page.goto(url)
+  await page.getByText('同步', { exact: true }).first().click()
+  const syncRoute = await sync.request
+  await page.evaluate(() => globalThis.updates.syncChanged('After event'))
+  await syncRoute.continue()
+  await page.getByText(/After event/).waitFor()
+  await page.evaluate(() => globalThis.updates.tray())
+  const aboutRoute = await about.request
+  await page.waitForFunction(() => globalThis.updates.checks === 1)
+  await aboutRoute.continue()
+  await page.locator('.about-updates').getByText('已是最新版').waitFor()
+  assert.equal(await page.evaluate(() => globalThis.updates.checks), 1)
   await page.goto(url)
   const button = (name) => page.getByRole('button', { name, exact: true })
   const card = page.locator('.about-updates')

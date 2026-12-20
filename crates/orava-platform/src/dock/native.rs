@@ -409,12 +409,16 @@ unsafe extern "system" fn proc(
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE | WM_POWERBROADCAST => notify(true),
         WM_NCDESTROY => {
-            let _ = DOCK_HWND.compare_exchange(hwnd.0 as isize, 0, SeqCst, SeqCst);
+            let owns_watch = DOCK_HWND
+                .compare_exchange(hwnd.0 as isize, 0, SeqCst, SeqCst)
+                .is_ok();
             // SAFETY: 在注册线程移除自己的子类过程；Watch::drop 同步注销全部事件钩子。
             unsafe {
                 let _ = RemoveWindowSubclass(hwnd, Some(proc), id);
             }
-            drop(WATCH.take());
+            if owns_watch {
+                drop(WATCH.take());
+            }
         }
         _ => {}
     }

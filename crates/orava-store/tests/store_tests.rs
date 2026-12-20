@@ -828,3 +828,14 @@ async fn filtered_cursor_paging_respects_local_kind_pins_and_tombstones_on_ties(
     }
     assert_eq!(actual, expected_code_pinned);
 }
+
+#[tokio::test]
+async fn flush_without_writer_returns_closed() {
+    let dir = tempdir().unwrap();
+    drop(Store::open(dir.path()).unwrap());
+    let reader = Store::open_read_only(dir.path()).unwrap();
+    assert!(matches!(
+        reader.flush().await,
+        Err(orava_store::StoreError::WriterClosed)
+    ));
+}

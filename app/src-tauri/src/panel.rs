@@ -32,20 +32,11 @@ struct BeforeParking {
 pub struct PanelWidth {
     #[cfg(target_os = "windows")]
     before_parking: Mutex<Option<BeforeParking>>,
-    settings_closing: AtomicBool,
+    settings_close: crate::lifecycle::DeferredAction,
+    settings_destroying: AtomicBool,
+    settings_reopen: AtomicBool,
 }
 
-impl PanelWidth {
-    pub(crate) fn mark_settings_closing(&self, closing: bool) {
-        self.settings_closing.store(closing, Ordering::SeqCst);
-    }
-
-    pub(crate) fn take_settings_closing(&self) -> bool {
-        self.settings_closing.swap(false, Ordering::SeqCst)
-    }
-}
-
-// 在物理像素下以工作区为锚点；不同 DPI 的副屏原点可以为负，不能用旧窗口的比例换算。
 fn panel_bounds(
     origin: PhysicalPosition<i32>,
     area: PhysicalSize<u32>,
@@ -367,11 +358,24 @@ pub fn handle_panel_blur(app: &AppHandle) {
 
 /// 按需打开（或聚焦）设置窗口；关闭即销毁，不常驻占用内存。
 pub fn open_settings_window(app: &AppHandle) {
+    let handle = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || open_settings_on_main(&handle)) {
+        tracing::warn!(%error,"settings UI dispatch failed");
+    }
+}
+
+fn open_settings_on_main(app: &AppHandle) {
+    let state = app.state::<PanelWidth>();
+    state.settings_close.cancel();
+    // destroy() 只投递消息。此时旧窗口仍可能在 Tauri 注册表内。
+    if state.settings_destroying.load(Ordering::SeqCst) {
+        state.settings_reopen.store(true, Ordering::SeqCst);
+        return;
+    }
     crate::screenshot::remember_foreground(app);
     if let Some(existing) = app.get_webview_window("settings") {
-        // 若此前因在途 settings_patch 进入隐藏排空阶段，用户再次打开则取消延迟销毁并恢复可见。
-        if let Some(state) = app.try_state::<PanelWidth>() {
-            state.mark_settings_closing(false);
+        if let Err(error) = existing.emit_to("settings", "settings_reopened", ()) {
+            tracing::warn!(%error,"settings reopen notification failed");
         }
         let _ = existing.show();
         let _ = existing.unminimize();
@@ -406,9 +410,6 @@ pub fn open_settings_window(app: &AppHandle) {
 
     match builder.build() {
         Ok(win) => {
-            if let Some(state) = app.try_state::<PanelWidth>() {
-                state.mark_settings_closing(false);
-            }
             let app_handle = app.clone();
             let win_handle = win.clone();
             win.on_window_event(move |event| match event {
@@ -416,14 +417,19 @@ pub fn open_settings_window(app: &AppHandle) {
                     let has_pending = app_handle
                         .try_state::<crate::hotkey::Runtime>()
                         .is_some_and(|rt| rt.has_in_flight_patches());
+                    let state=app_handle.state::<PanelWidth>();
+                    if state.settings_destroying.load(Ordering::SeqCst) {
+                        api.prevent_close();
+                        return;
+                    }
                     if !has_pending {
+                        state.settings_close.cancel();
+                        state.settings_destroying.store(true,Ordering::SeqCst);
                         // 无在途 settings_patch 时不拦截，立即销毁 WebView 释放常驻内存。
                         return;
                     }
                     api.prevent_close();
-                    if let Some(state) = app_handle.try_state::<PanelWidth>() {
-                        state.mark_settings_closing(true);
-                    }
+                    let generation=state.settings_close.begin();
                     let _ = win_handle.hide();
                     let drain_app = app_handle.clone();
                     let drain_win = win_handle.clone();
@@ -440,17 +446,27 @@ pub fn open_settings_window(app: &AppHandle) {
                                 "timed out waiting for in-flight settings_patch before destroying settings window"
                             );
                         }
-                        let should_destroy = drain_app
-                            .try_state::<PanelWidth>()
-                            .is_none_or(|state| state.take_settings_closing());
-                        if should_destroy && let Err(err) = drain_win.destroy() {
-                            tracing::warn!(error = %err, "failed to destroy settings window after drain");
+                        let ui=drain_app.clone();
+                        if let Err(error)=drain_app.run_on_main_thread(move || {
+                            let state=ui.state::<PanelWidth>();
+                            if !state.settings_close.finish(generation) { return; }
+                            state.settings_destroying.store(true,Ordering::SeqCst);
+                            if let Err(error)=drain_win.destroy() {
+                                state.settings_destroying.store(false,Ordering::SeqCst);
+                                tracing::warn!(%error,"settings destroy failed");
+                            }
+                        }) {
+                            tracing::warn!(%error,"settings close dispatch failed");
                         }
                     });
                 }
                 WindowEvent::Destroyed => {
-                    if let Some(state) = app_handle.try_state::<PanelWidth>() {
-                        state.mark_settings_closing(false);
+                    let state=app_handle.state::<PanelWidth>();
+                    state.settings_close.cancel();
+                    state.settings_destroying.store(false,Ordering::SeqCst);
+                    if state.settings_reopen.swap(false, Ordering::SeqCst) {
+                        let app=app_handle.clone();
+                        tauri::async_runtime::spawn(async move { open_settings_window(&app); });
                     }
                 }
                 _ => {}
@@ -569,12 +585,23 @@ mod tests {
         assert!(!runtime.has_in_flight_patches());
 
         let panel_state = PanelWidth::default();
-        panel_state.mark_settings_closing(true);
-        // 若在排空期间用户重新打开设置，则取消延迟销毁。
-        panel_state.mark_settings_closing(false);
-        assert!(!panel_state.take_settings_closing());
-        panel_state.mark_settings_closing(true);
-        assert!(panel_state.take_settings_closing());
-        assert!(!panel_state.take_settings_closing());
+        let close = &panel_state.settings_close;
+        let old = close.begin();
+        close.cancel();
+        let next = close.begin();
+        assert!(!close.finish(old));
+        assert!(close.finish(next));
+        assert!(!close.finish(next));
+        let rt = runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _guard = rt.begin_settings_patch();
+            tx.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        rx.await.unwrap();
+        task.abort();
+        assert!(task.await.is_err());
+        assert!(!runtime.has_in_flight_patches());
     }
 }

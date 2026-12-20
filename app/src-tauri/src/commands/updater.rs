@@ -155,7 +155,7 @@ pub async fn update_download_and_install(
         notify(&app);
         return Err(code);
     }
-    crate::lifecycle::shutdown_and_exit(&app, 0).await;
+    crate::lifecycle::request_exit(&app, 0);
     Ok(())
 }
 

@@ -8,7 +8,7 @@
     本脚本严格只读，不修改任何系统状态或应用数据。
 
 .PARAMETER ProcessName
-    主进程名称前缀（不含 .exe），默认 "orava"（兼容 Orava.exe 与开发构建 orava.exe）。
+    主进程名称（不含 .exe），默认 "orava"（兼容 Orava.exe 与开发构建 orava.exe）。
 
 .PARAMETER ProcessId
     可选：显式指定某个 Orava 主进程 PID。
@@ -107,11 +107,12 @@ function Get-ProcessRole {
     return 'child'
 }
 
-$rows = @(foreach ($proc in $tree) {
+$rows = @(@(foreach ($proc in $tree) {
     $pidInt = [int]$proc.ProcessId
     $wsBytes = [double]$proc.WorkingSetSize
     $privBytes = [double]$proc.PrivatePageCount
     $isRoot = $rootIds.Contains($pidInt)
+    if (-not $isRoot -and $proc.Name -ine "msedgewebview2.exe") { continue }
     [PSCustomObject]@{
         Pid           = $pidInt
         ParentPid     = [int]$proc.ParentProcessId
@@ -120,7 +121,7 @@ $rows = @(foreach ($proc in $tree) {
         WorkingSetMB  = [Math]::Round($wsBytes / 1MB, 2)
         PrivateMB     = [Math]::Round($privBytes / 1MB, 2)
     }
-}) | Sort-Object -Property @{ Expression = { if ($_.Role -eq 'main') { 0 } else { 1 } } }, @{ Expression = { $_.WorkingSetMB }; Descending = $true }
+}) | Sort-Object -Property @{ Expression = { if ($_.Role -eq 'main') { 0 } else { 1 } } }, @{ Expression = { $_.WorkingSetMB }; Descending = $true })
 
 $mainRows = @($rows | Where-Object { $_.Role -eq 'main' })
 $webviewRows = @($rows | Where-Object { $_.Role -like 'webview2-*' })
@@ -129,8 +130,11 @@ $totalWs = [Math]::Round((($rows | Measure-Object -Property WorkingSetMB -Sum).S
 $totalPriv = [Math]::Round((($rows | Measure-Object -Property PrivateMB -Sum).Sum), 2)
 $mainWs = [Math]::Round((($mainRows | Measure-Object -Property WorkingSetMB -Sum).Sum), 2)
 $mainPriv = [Math]::Round((($mainRows | Measure-Object -Property PrivateMB -Sum).Sum), 2)
-$wvWs = [Math]::Round((($webviewRows | Measure-Object -Property WorkingSetMB -Sum).Sum), 2)
-$wvPriv = [Math]::Round((($webviewRows | Measure-Object -Property PrivateMB -Sum).Sum), 2)
+$wvWs = $wvPriv = 0.0
+if ($webviewRows.Count -gt 0) {
+    $wvWs = [Math]::Round((($webviewRows | Measure-Object -Property WorkingSetMB -Sum).Sum), 2)
+    $wvPriv = [Math]::Round((($webviewRows | Measure-Object -Property PrivateMB -Sum).Sum), 2)
+}
 
 $summary = [PSCustomObject]@{
     timestampUtc      = (Get-Date).ToUniversalTime().ToString('o')

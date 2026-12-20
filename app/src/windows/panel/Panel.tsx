@@ -50,8 +50,6 @@ export function Panel() {
   const [shortcutError, setShortcutError] = useState<string | null>(null)
   const [screenshotSupported, setScreenshotSupported] = useState(false)
 
-  const searchText = useQueryStore((s) => s.searchText)
-  const filter = useQueryStore((s) => s.filter)
   const idsLength = useClipsStore((s) => s.ids.length)
   const moreClips = useClipsStore((s) => s.nextCursor !== null)
   const screenshotShortcut = useSettingsStore((s) => s.settings.screenshotShortcut)
@@ -78,8 +76,10 @@ export function Panel() {
 
   const queuedRefresh = useRef<ReturnType<typeof window.setTimeout> | null>(null)
   const cancelQueuedRefresh = useCallback(() => {
-    if (queuedRefresh.current !== null) window.clearTimeout(queuedRefresh.current)
+    if (queuedRefresh.current === null) return false
+    window.clearTimeout(queuedRefresh.current)
     queuedRefresh.current = null
+    return true
   }, [])
   const scheduleRefresh = useCallback(() => {
     useClipsStore.getState().invalidateRequests(true)
@@ -136,14 +136,6 @@ export function Panel() {
       .catch(() => {})
   }, [])
 
-  // 搜索或筛选变化时立即刷新（0 ms 防抖，Rust 端查询 < 16 ms）
-  useEffect(() => {
-    cancelQueuedRefresh()
-    const { kind, pinnedOnly } = filterToQueryParams(filter)
-    useSelectionStore.getState().setActiveIndex(0)
-    void useClipsStore.getState().refresh({ query: searchText, kind, pinnedOnly })
-  }, [cancelQueuedRefresh, filter, searchText])
-
   // 列表长度变化时把选中索引收紧到合法范围
   useEffect(() => {
     useSelectionStore.getState().clampIndex(idsLength)
@@ -178,6 +170,12 @@ export function Panel() {
         },
         invalidateSensitive,
         closeSensitive,
+        suspendRequests: () => {
+          const clips = useClipsStore.getState()
+          if (!clips.refreshing && !clips.loadingMore) return false
+          clips.invalidateRequests()
+          return true
+        },
         isListReady: () => {
           const { initialized, error } = useClipsStore.getState()
           return initialized && error === null
@@ -185,6 +183,15 @@ export function Panel() {
       },
       typeof document !== 'undefined' && document.hidden,
     )
+    // 查询切换也走同一可见性控制器。隐藏期间的切换只在显示时按最新条件补拉。
+    const changeQuery = () => {
+      useSelectionStore.getState().setActiveIndex(0)
+      controller.onQueryChanged()
+    }
+    const unsubscribeQuery = useQueryStore.subscribe((next, previous) => {
+      if (next.searchText !== previous.searchText || next.filter !== previous.filter) changeQuery()
+    })
+    changeQuery()
     const onVisibilityChange = () => {
       controller.onDocumentVisibilityChange(document.hidden)
     }
@@ -251,6 +258,7 @@ export function Panel() {
     void subscribe()
     return () => {
       active = false
+      unsubscribeQuery()
       unsubscribePreviewPolicy()
       document.removeEventListener('visibilitychange', onVisibilityChange)
       cancelQueuedRefresh()

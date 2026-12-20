@@ -257,3 +257,42 @@ async fn committed_captures_and_metadata_share_the_engine_log() {
         ops
     );
 }
+
+#[tokio::test]
+async fn offloaded_image_and_small_text_keep_fifo_order() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let (tx, rx) = bounded_capture_queue(Default::default());
+    for (i, format) in [
+        Format::new("image/png", vec![5; 256 * 1024]),
+        Format::text("next"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            tx.try_push(RawClip {
+                formats: vec![format],
+                source_app: None,
+                is_sensitive: false,
+                captured_at_ms: 1000 + i as u64
+            }),
+            PushOutcome::Enqueued
+        );
+    }
+    tx.close();
+    let mut kinds = vec![];
+    run_capture_pipeline(
+        store,
+        Arc::new(Mutex::new(CaptureContext::new(DeviceId::from_bytes(
+            [7; 32],
+        )))),
+        Arc::default(),
+        None,
+        rx,
+        ShutdownToken::never(),
+        |commit| kinds.push(commit.inserted.summary.kind),
+    )
+    .await;
+    assert_eq!(kinds, [orava_core::Kind::Image, orava_core::Kind::Text]);
+}

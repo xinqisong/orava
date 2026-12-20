@@ -6,7 +6,7 @@ use crate::{
     state::{AppSettings, AppState, EdgeDockEdge, EdgeDockStyle, PasteResultDto},
 };
 use orava_platform::dock::{self, DockMode, Rect};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 const LABEL: &str = "edge-dock";
@@ -62,30 +62,10 @@ struct DockState {
     fullscreen: AtomicBool,
     dragging: AtomicBool,
     drag_tracking: AtomicBool,
-    hint_active: AtomicBool,
-    hint_generation: AtomicU64,
+    hint: crate::lifecycle::DeferredAction,
 }
 
 impl DockState {
-    fn begin_hint(&self) -> u64 {
-        let generation = self.hint_generation.fetch_add(1, SeqCst).wrapping_add(1);
-        self.hint_active.store(true, SeqCst);
-        generation
-    }
-
-    fn finish_hint(&self, generation: u64) -> bool {
-        if self.hint_generation.load(SeqCst) == generation {
-            self.hint_active.store(false, SeqCst);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn cancel_hint(&self) {
-        self.hint_generation.fetch_add(1, SeqCst);
-        self.hint_active.store(false, SeqCst);
-    }
     fn mode(&self) -> DockMode {
         match self.mode.load(SeqCst) {
             1 => DockMode::Drawer,
@@ -165,7 +145,7 @@ fn refresh(app: &AppHandle) {
 pub fn changed(app: &AppHandle, prev: &AppSettings, next: &AppSettings) {
     let dock_state = app.state::<DockState>();
     if next.edge_dock_enabled {
-        dock_state.cancel_hint();
+        dock_state.hint.cancel();
     }
     if prev.edge_dock_enabled != next.edge_dock_enabled {
         dock_state.temporarily_hidden.store(false, SeqCst);
@@ -282,6 +262,21 @@ fn create(app: &AppHandle, settings: &AppSettings) -> anyhow::Result<tauri::Webv
         anyhow::bail!("cannot install dock");
     }
 
+    // 销毁消息排队期间可能再次启用。等旧标签释放后按最新设置重建。
+    let destroyed_app = app.clone();
+    win.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed)
+            && current(&destroyed_app).edge_dock_enabled
+            && !destroyed_app
+                .state::<crate::lifecycle::Lifecycle>()
+                .is_shutting_down()
+        {
+            let app = destroyed_app.clone();
+            tauri::async_runtime::spawn(async move {
+                refresh(&app);
+            });
+        }
+    });
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         while rx.recv().await.is_some() {
@@ -367,12 +362,12 @@ fn layout(app: &AppHandle, request: Option<DockMode>) -> anyhow::Result<DockLayo
     ) {
         dock_state.set_mode(DockMode::Collapsed);
         if let Some(win) = existing {
-            if should_destroy_window(&settings_val, dock_state.hint_active.load(SeqCst)) {
+            if should_destroy_window(&settings_val, dock_state.hint.active()) {
                 if let Err(error) = win.destroy() {
                     tracing::warn!(%error, "failed destroying disabled edge-dock window");
                     let _ = win.hide();
                 }
-            } else {
+            } else if settings_val.edge_dock_enabled {
                 win.hide()?;
                 win.emit("dock_layout", default_payload)?;
             }
@@ -850,17 +845,17 @@ pub async fn edge_dock_action(
             crate::tray::refresh_labels(&app, &current(&app));
         }
         DockAction::Disable | DockAction::Switch => {
-            let hint_gen = if action == DockAction::Disable && dock::supported() {
-                Some(app.state::<DockState>().begin_hint())
-            } else {
-                None
-            };
+            let mut hint_gen = None;
             if action == DockAction::Switch {
                 app.state::<DockState>().set_mode(DockMode::Collapsed);
             }
             let save_res = settings::update(&app, &state, |prev| {
                 let mut next = prev.clone();
                 if action == DockAction::Disable {
+                    // 在设置写锁内登记，避免排队中的启用操作取消尚未提交的提示。
+                    if dock::supported() {
+                        hint_gen = Some(app.state::<DockState>().hint.begin());
+                    }
                     next.edge_dock_enabled = false;
                 } else if prev.edge_dock_float_pos().is_some() {
                     next.edge_dock_float_x = None;
@@ -879,7 +874,7 @@ pub async fn edge_dock_action(
             .await;
             if let Err(err) = save_res {
                 if let Some(generation) = hint_gen {
-                    app.state::<DockState>().finish_hint(generation);
+                    app.state::<DockState>().hint.finish(generation);
                 }
                 return Err(err);
             }
@@ -933,8 +928,11 @@ pub async fn edge_dock_paste(
 fn show_hint(app: AppHandle, generation: u64) {
     let handle = app.clone();
     if let Err(error) = app.run_on_main_thread(move || {
+        if !handle.state::<DockState>().hint.is_current(generation) {
+            return;
+        }
         let dismiss_now = |app: &AppHandle| {
-            if app.state::<DockState>().finish_hint(generation) && !current(app).edge_dock_enabled {
+            if app.state::<DockState>().hint.finish(generation) && !current(app).edge_dock_enabled {
                 let _ = layout(app, None);
             }
         };
@@ -985,27 +983,29 @@ fn show_hint(app: AppHandle, generation: u64) {
                 if !dock::show(raw, placement) {
                     tracing::warn!("failed showing dock restore hint window");
                     dismiss_now(&handle);
+                    return;
                 }
             }
             Err(error) => {
                 tracing::warn!(%error, "failed resolving dock hwnd for restore hint");
                 dismiss_now(&handle);
+                return;
             }
         }
+        let app = handle;
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            if app.state::<DockState>().hint.finish(generation) && !current(&app).edge_dock_enabled
+            {
+                refresh(&app);
+            }
+        });
     }) {
         tracing::warn!(%error, "dock hint UI dispatch unavailable");
-        if app.state::<DockState>().finish_hint(generation) && !current(&app).edge_dock_enabled {
+        if app.state::<DockState>().hint.finish(generation) && !current(&app).edge_dock_enabled {
             refresh(&app);
         }
-        return;
     }
-
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        if app.state::<DockState>().finish_hint(generation) && !current(&app).edge_dock_enabled {
-            refresh(&app);
-        }
-    });
 }
 
 #[cfg(test)]
@@ -1065,15 +1065,18 @@ mod tests {
         assert!(should_destroy_window(&disabled, false));
 
         let state = DockState::default();
-        let g1 = state.begin_hint();
-        assert!(state.hint_active.load(SeqCst));
+        let g1 = state.hint.begin();
+        assert!(state.hint.active());
         // 重新启用后取消找回提示，旧代次计时器结束不得误触发销毁。
-        state.cancel_hint();
-        assert!(!state.hint_active.load(SeqCst));
-        assert!(!state.finish_hint(g1));
+        state.hint.cancel();
+        assert!(!state.hint.active());
+        assert!(!state.hint.finish(g1));
 
-        let g2 = state.begin_hint();
-        assert!(state.finish_hint(g2));
-        assert!(!state.hint_active.load(SeqCst));
+        let g2 = state.hint.begin();
+        assert!(!state.hint.finish(g1));
+        assert!(state.hint.is_current(g2));
+        assert!(state.hint.finish(g2));
+        assert!(!state.hint.finish(g2));
+        assert!(!state.hint.active());
     }
 }

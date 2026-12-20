@@ -1090,8 +1090,10 @@ fn run_writer_loop(mut conn: Connection, blobs_dir: PathBuf, rx: mpsc::Receiver<
                 ));
             }
             WriteCmd::Flush { reply } => {
-                let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-                let _ = reply.send(Ok(()));
+                let result = conn
+                    .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+                    .map_err(StoreError::from);
+                let _ = reply.send(result);
             }
         }
     }

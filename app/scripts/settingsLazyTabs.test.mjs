@@ -109,3 +109,21 @@ test('drainPendingSaves waits for in-flight settings_patch and honors bounded ti
   const elapsed = Date.now() - started
   assert.ok(elapsed >= 45 && elapsed < 500, `expected bounded timeout, got ${elapsed}ms`)
 })
+
+test('close drains saves appended while waiting for the previous write', async () => {
+  let resolve
+  let tail = Promise.resolve()
+  const waiting = drainPendingSaves(() => tail, 1000)
+  tail = new Promise((done) => {
+    resolve = done
+  })
+  let drained = false
+  const closing = waiting.then(() => {
+    drained = true
+  })
+  await new Promise((done) => setTimeout(done, 15))
+  assert.equal(drained, false)
+  resolve()
+  await closing
+  assert.equal(drained, true)
+})
