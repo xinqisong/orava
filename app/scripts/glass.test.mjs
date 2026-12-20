@@ -21,10 +21,10 @@ test('Labs switches the live renderer and respects accessibility preferences', a
     commands.settingsGet = async () => settings
     const channel = new BroadcastChannel('settings-test')
     channel.onmessage = ({data}) => useSettingsStore.getState().applyExternal(data)
-    commands.settingsSet = async next => {
-      settings = next
-      channel.postMessage(next)
-      return next
+    commands.settingsPatch = async next => {
+      settings = {...settings,...next}
+      channel.postMessage(settings)
+      return settings
     }
     commands.clipsPage = async () => ({items:[],nextCursor:null})
     commands.appInfo = async () => ({isDev:false})

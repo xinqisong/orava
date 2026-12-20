@@ -29,7 +29,7 @@ import { cn } from '@/lib/cn'
 import { onSettingsChanged } from '@/lib/events'
 import {
   type AppInfo_Serialize,
-  type AppSettings,
+  type SettingsPatch_Deserialize,
   commands,
   type DensityMode,
   type StorageStatsDto,
@@ -75,9 +75,9 @@ export function Settings() {
   const updates = useUpdates(setTab)
   const [appInfo, setAppInfo] = useState<AppInfo_Serialize | null>(null)
   const [stats, setStats] = useState<StorageStatsDto | null>(null)
-  const [maxItemsDraft, setMaxItemsDraft] = useState(String(settings.maxItems))
-  const [maxAgeDraft, setMaxAgeDraft] = useState(String(settings.maxAgeDays))
-  const [ignoredDraft, setIgnoredDraft] = useState(settings.ignoredApps.join('\n'))
+  const [maxItemsDraft, setMaxItemsDraft] = useState<string>()
+  const [maxAgeDraft, setMaxAgeDraft] = useState<string>()
+  const [ignoredDraft, setIgnoredDraft] = useState<string>()
   const saves = useRef(Promise.resolve(true))
   const [pendingSaves, setPendingSaves] = useState(0)
   const [savingSensitivePreview, setSavingSensitivePreview] = useState(false)
@@ -100,15 +100,7 @@ export function Settings() {
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
 
   useEffect(() => {
-    void useSettingsStore
-      .getState()
-      .load()
-      .then(() => {
-        const s = useSettingsStore.getState().settings
-        setMaxItemsDraft(String(s.maxItems))
-        setMaxAgeDraft(String(s.maxAgeDays))
-        setIgnoredDraft(s.ignoredApps.join('\n'))
-      })
+    void useSettingsStore.getState().load()
     void commands
       .appInfo()
       .then((info) => {
@@ -129,14 +121,7 @@ export function Settings() {
     let unlisten: (() => void) | null = null
     void onSettingsChanged((next) => {
       if (disposed) return
-      const previous = useSettingsStore.getState().settings
       useSettingsStore.getState().applyExternal(next)
-      // 改动外观、暂停记录等无关设置时，不覆盖仍在输入中的策略草稿。
-      if (previous.maxItems !== next.maxItems) setMaxItemsDraft(String(next.maxItems))
-      if (previous.maxAgeDays !== next.maxAgeDays) setMaxAgeDraft(String(next.maxAgeDays))
-      if (previous.ignoredApps.join('\n') !== next.ignoredApps.join('\n')) {
-        setIgnoredDraft(next.ignoredApps.join('\n'))
-      }
     }).then((fn) => {
       if (disposed) fn()
       else unlisten = fn
@@ -147,13 +132,13 @@ export function Settings() {
     }
   }, [])
 
-  const applyPartial = (patch: Partial<AppSettings>) => {
+  const applyPartial = (patch: SettingsPatch_Deserialize) => {
     setFeedback(null)
     setPendingSaves((n) => n + 1)
-    // 实际写入时取最新设置，连续切换不同控件不能串回旧值。
+    // 同窗口按输入顺序提交，宿主在写锁内合并。
     saves.current = saves.current.then(async () => {
       try {
-        await saveSettings({ ...useSettingsStore.getState().settings, ...patch })
+        await saveSettings(patch)
         if (patch.shortcut) setAppInfo((info) => info && { ...info, shortcutError: null })
         if (patch.screenshotShortcut !== undefined) {
           setAppInfo((info) => info && { ...info, screenshotShortcutError: null })
@@ -209,13 +194,24 @@ export function Settings() {
   }
 
   const handleSavePrivacy = () => {
-    const maxItems = Math.max(0, Number.parseInt(maxItemsDraft, 10) || 0)
-    const maxAgeDays = Math.max(0, Number.parseInt(maxAgeDraft, 10) || 0)
-    const ignoredApps = ignoredDraft
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean)
-    void applyPartial({ maxItems, maxAgeDays, ignoredApps })
+    // 未编辑的控件直接显示最新快照，绝不把旧草稿回填到其他字段。
+    const patch: SettingsPatch_Deserialize = {}
+    const limit = (draft: string) =>
+      draft === '' ? null : Math.max(0, Number.parseInt(draft, 10) || 0)
+    if (maxItemsDraft !== undefined) patch.maxItems = limit(maxItemsDraft)
+    if (maxAgeDraft !== undefined) patch.maxAgeDays = limit(maxAgeDraft)
+    if (ignoredDraft !== undefined)
+      patch.ignoredApps = ignoredDraft
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    if (!Object.keys(patch).length) return
+    void applyPartial(patch).then((ok) => {
+      if (!ok) return
+      setMaxItemsDraft((d) => (d === maxItemsDraft ? undefined : d))
+      setMaxAgeDraft((d) => (d === maxAgeDraft ? undefined : d))
+      setIgnoredDraft((d) => (d === ignoredDraft ? undefined : d))
+    })
   }
 
   const handleClearHistory = () => {
@@ -497,7 +493,7 @@ export function Settings() {
                     className="settings-field settings-number"
                     disabled={!loaded}
                     aria-label={t('settings.privacy.maxItems')}
-                    value={maxItemsDraft}
+                    value={maxItemsDraft ?? String(settings.maxItems)}
                     onChange={(e) => {
                       setMaxItemsDraft(e.target.value)
                     }}
@@ -514,7 +510,7 @@ export function Settings() {
                     className="settings-field settings-number"
                     disabled={!loaded}
                     aria-label={t('settings.privacy.maxAgeDays')}
-                    value={maxAgeDraft}
+                    value={maxAgeDraft ?? String(settings.maxAgeDays)}
                     onChange={(e) => {
                       setMaxAgeDraft(e.target.value)
                     }}
@@ -529,7 +525,7 @@ export function Settings() {
                     id="ignored-apps"
                     data-glass-skip=""
                     rows={3}
-                    value={ignoredDraft}
+                    value={ignoredDraft ?? settings.ignoredApps.join('\n')}
                     className="settings-field"
                     disabled={!loaded}
                     onChange={(e) => {

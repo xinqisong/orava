@@ -965,8 +965,7 @@ mod tests {
             total_size: bytes.len() as u64,
             formats: vec![orava_core::Format::new("text/plain", bytes)],
         };
-        store.insert(clip.clone()).await.unwrap();
-        sync.record_local_clip(&clip).await.unwrap();
+        sync.insert_clip(clip).await.unwrap();
 
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());

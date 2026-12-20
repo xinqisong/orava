@@ -6,8 +6,8 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use orava_core::{ClipId, Format, Hlc, compute_primary_hash};
+use orava_store::LocalMeta;
 use orava_store::{ImagePreviewAccess, PageCursor, PageQuery, SearchQuery, StoreError};
-use orava_sync::MetaField;
 use tauri::{AppHandle, Emitter, State, WebviewWindow};
 
 use crate::error::IpcError;
@@ -260,6 +260,20 @@ pub async fn clips_paste(
     }
 }
 
+async fn commit_meta(state: &AppState, id: ClipId, change: LocalMeta) -> Result<(), IpcError> {
+    match state
+        .sync
+        .engine
+        .change_meta(id, change, current_unix_ms())
+        .await
+    {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(IpcError::Storage("newer metadata already exists".into())),
+        Err(orava_sync::SyncError::Store(err)) => Err(map_store_err(err)),
+        Err(err) => Err(IpcError::Internal(err.to_string())),
+    }
+}
+
 /// 删除一条剪贴记录（写墓碑并记录同步 Op，使其同步到组内其他设备）。
 #[tauri::command]
 pub async fn clips_delete(
@@ -268,32 +282,7 @@ pub async fn clips_delete(
     id: String,
 ) -> Result<(), IpcError> {
     let clip_id = parse_clip_id(&id)?;
-    let (hlc, device) = {
-        let mut ctx = state
-            .capture_ctx
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let hlc = ctx
-            .clock
-            .tick(current_unix_ms())
-            .map_err(|e| IpcError::Internal(e.to_string()))?;
-        (hlc, ctx.device_id)
-    };
-
-    state
-        .store
-        .tombstone_delete(clip_id, hlc, device)
-        .await
-        .map_err(map_store_err)?;
-
-    if let Err(err) = state
-        .sync
-        .engine
-        .record_local_meta(clip_id, MetaField::Deleted, vec![1], hlc)
-        .await
-    {
-        tracing::warn!(error = %err, "failed to append delete sync op");
-    }
+    commit_meta(&state, clip_id, LocalMeta::Deleted).await?;
     state.mailbox.notify_local_change();
 
     let _ = app.emit(
@@ -314,32 +303,7 @@ pub async fn clips_set_pinned(
     pinned: bool,
 ) -> Result<(), IpcError> {
     let clip_id = parse_clip_id(&id)?;
-    let (hlc, device) = {
-        let mut ctx = state
-            .capture_ctx
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let hlc = ctx
-            .clock
-            .tick(current_unix_ms())
-            .map_err(|e| IpcError::Internal(e.to_string()))?;
-        (hlc, ctx.device_id)
-    };
-
-    state
-        .store
-        .set_pinned(clip_id, pinned, hlc, device)
-        .await
-        .map_err(map_store_err)?;
-
-    if let Err(err) = state
-        .sync
-        .engine
-        .record_local_meta(clip_id, MetaField::Pinned, vec![u8::from(pinned)], hlc)
-        .await
-    {
-        tracing::warn!(error = %err, "failed to append pin sync op");
-    }
+    commit_meta(&state, clip_id, LocalMeta::Pinned(pinned)).await?;
     state.mailbox.notify_local_change();
 
     let _ = app.emit(

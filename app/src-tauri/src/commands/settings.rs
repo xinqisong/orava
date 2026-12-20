@@ -23,12 +23,12 @@ pub async fn settings_get(state: State<'_, AppState>) -> Result<AppSettings, Ipc
 
 /// 更新并持久化应用设置，同时同步热键与捕获策略。
 #[tauri::command]
-pub async fn settings_set(
+pub async fn settings_patch(
     app: AppHandle,
     state: State<'_, AppState>,
-    next: AppSettings,
+    patch: crate::state::SettingsPatch,
 ) -> Result<AppSettings, IpcError> {
-    update(&app, &state, |_| next).await
+    update(&app, &state, |prev| patch.merge(prev)).await
 }
 
 pub(crate) async fn update(
@@ -37,30 +37,7 @@ pub(crate) async fn update(
     change: impl FnOnce(&AppSettings) -> AppSettings,
 ) -> Result<AppSettings, IpcError> {
     let runtime = app.state::<hotkey::Runtime>();
-    let _writer = runtime.writer.lock().await;
-    let prev = state
-        .settings
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    let mut next = change(&prev);
-    validate_dock_settings(&next)?;
-    validate_sync_settings(&prev, &mut next)?;
-    if next.max_items > 100_000 {
-        return Err(IpcError::InvalidArgument(
-            "maxItems exceeds limit".to_owned(),
-        ));
-    }
-    if next.max_age_days > 3_650 {
-        return Err(IpcError::InvalidArgument(
-            "maxAgeDays exceeds limit".to_owned(),
-        ));
-    }
-    if next.ignored_apps.len() > 256 {
-        return Err(IpcError::InvalidArgument(
-            "too many ignored apps".to_owned(),
-        ));
-    }
+    let (_writer, prev, next) = begin_update(&runtime, &state.settings, change).await?;
 
     if prev.show_sensitive_previews && !next.show_sensitive_previews {
         // Fail closed while a requested disable is being saved. A failed save
@@ -111,6 +88,39 @@ pub(crate) async fn update(
     Ok(next)
 }
 
+// 守卫交还调用方，锁持续到持久化、快照发布及运行时通知结束。
+async fn begin_update<'a>(
+    runtime: &'a hotkey::Runtime,
+    settings: &std::sync::RwLock<AppSettings>,
+    change: impl FnOnce(&AppSettings) -> AppSettings,
+) -> Result<(tokio::sync::MutexGuard<'a, ()>, AppSettings, AppSettings), IpcError> {
+    let writer = runtime.writer.lock().await;
+    let prev = settings
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let mut next = change(&prev);
+    validate_dock_settings(&next)?;
+    validate_sync_settings(&prev, &mut next)?;
+    if next.max_items > 100_000 {
+        return Err(IpcError::InvalidArgument(
+            "maxItems exceeds limit".to_owned(),
+        ));
+    }
+    if next.max_age_days > 3_650 {
+        return Err(IpcError::InvalidArgument(
+            "maxAgeDays exceeds limit".to_owned(),
+        ));
+    }
+    if next.ignored_apps.len() > 256 {
+        return Err(IpcError::InvalidArgument(
+            "too many ignored apps".to_owned(),
+        ));
+    }
+
+    Ok((writer, prev, next))
+}
+
 pub(super) fn validate_custom_relay_url(url: &str) -> Result<(), IpcError> {
     if url.len() > 256 || orava_net::validate_relay_url(url).is_err() {
         return Err(IpcError::InvalidArgument(
@@ -121,6 +131,11 @@ pub(super) fn validate_custom_relay_url(url: &str) -> Result<(), IpcError> {
 }
 
 fn validate_dock_settings(next: &AppSettings) -> Result<(), IpcError> {
+    if !crate::state::is_valid_dock_hover_delay(next.edge_dock_hover_delay_ms)
+        || !crate::state::is_valid_dock_vertical_pct(next.edge_dock_vertical_pct)
+    {
+        return Err(IpcError::InvalidArgument("invalid dock settings".into()));
+    }
     if !is_valid_dock_size(next.edge_dock_size) {
         return Err(IpcError::InvalidArgument(
             "edgeDockSize must be an even value within 40..=96".to_owned(),
@@ -135,7 +150,7 @@ fn validate_dock_settings(next: &AppSettings) -> Result<(), IpcError> {
 }
 
 fn validate_sync_settings(prev: &AppSettings, next: &mut AppSettings) -> Result<(), IpcError> {
-    // 通用设置的全量快照可能过期，且不能用它绕过钥匙串、探针、版本及单机退出校验。
+    // 包括托盘在内的通用写入口均不得绕过钥匙串、探针、版本及单机退出校验。
     next.copy_mailbox_from(prev);
     // The existing frontend can change allowRelay while echoing the previous relayMode.
     if prev.relay_mode == next.relay_mode && prev.allow_relay != next.allow_relay {
@@ -206,6 +221,50 @@ pub async fn storage_stats(state: State<'_, AppState>) -> Result<StorageStatsDto
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn patches_serialize_on_the_settings_writer_and_preserve_omitted_fields() {
+        use crate::state::SettingsPatch;
+        use std::sync::RwLock;
+        let runtime = hotkey::Runtime::default();
+        let latest = RwLock::new(AppSettings {
+            mailbox_enabled: true,
+            sync_port: Some(12345),
+            max_items: 300,
+            max_age_days: 7,
+            screenshot_shortcut: Some("Alt+Q".into()),
+            ..Default::default()
+        });
+        let submit = async |json: &'static str| {
+            let patch: SettingsPatch = serde_json::from_str(json).unwrap();
+            let (_writer, _, next) = begin_update(&runtime, &latest, |prev| patch.merge(prev))
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+            *latest.write().unwrap() = next;
+        };
+        tokio::join!(
+            submit(r#"{"paused":true}"#),
+            submit(r#"{"edgeDockSize":84}"#),
+            submit(r#"{"maxItems":null,"syncPort":null}"#)
+        );
+        let saved = latest.into_inner().unwrap();
+        assert!(saved.paused && saved.mailbox_enabled);
+        assert_eq!(
+            (saved.edge_dock_size, saved.max_items, saved.max_age_days),
+            (84, 0, 7)
+        );
+        assert_eq!(saved.sync_port, None);
+        assert_eq!(saved.screenshot_shortcut.as_deref(), Some("Alt+Q"));
+        let clear: SettingsPatch =
+            serde_json::from_str(r#"{"maxAgeDays":null,"screenshotShortcut":null}"#).unwrap();
+        let saved = clear.merge(&saved);
+        assert_eq!(saved.max_age_days, 0);
+        assert!(saved.screenshot_shortcut.is_none());
+        for bad in [r#"{"paused":null}"#, r#"{"mailboxEnabled":false}"#] {
+            assert!(serde_json::from_str::<SettingsPatch>(bad).is_err());
+        }
+    }
 
     #[test]
     fn generic_settings_cannot_reconfigure_mailbox() {

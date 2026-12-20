@@ -47,13 +47,17 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
  globalThis.changeSettings=patch=>store.getState().applyExternal({...Object.assign(settings,patch)})
  commands.settingsGet=async()=>({...settings})
  globalThis.sizeWrites=[]
- commands.settingsSet=async next=>{
-   if(next.edgeDockSize!==settings.edgeDockSize){
+ globalThis.patches=[]
+ globalThis.current=()=>settings
+ commands.settingsPatch=async next=>{
+   globalThis.patches.push(next)
+   if(next.maxItems===null) next={...next,maxItems:0}
+   if('edgeDockSize' in next && next.edgeDockSize!==settings.edgeDockSize){
      globalThis.sizeWrites.push(next.edgeDockSize)
      await new Promise(r=>setTimeout(r,100))
    }
-   settings=next
-   return next
+   settings={...settings,...next}
+   return settings
  }
  ${appInfoMock}
  commands.storageStats=async()=>({count:0,totalBytes:0,dataDir:''})
@@ -664,5 +668,21 @@ test('dock geometry, transparent hover, skeleton, context menu, paste, close and
   await page.getByText('Currently floating freely.', { exact: false }).waitFor({ state: 'hidden' })
   assert.equal(await edgeGroup.evaluate((el) => el.hasAttribute('data-light-lens')), true)
 
+  // 另一个窗口在编辑保留策略时改了天数与暂停状态。
+  await page.getByText('Privacy & Storage', { exact: true }).first().click()
+  await page.getByLabel('Max items', { exact: true }).fill('')
+  await page.evaluate(() => globalThis.changeSettings({ paused: true, maxAgeDays: 42 }))
+  await page.getByRole('button', { name: 'Save policy' }).click()
+  await page.waitForFunction(() => globalThis.current().maxItems === 0)
+  const { patches, current } = await page.evaluate(() => ({
+    patches: globalThis.patches,
+    current: globalThis.current(),
+  }))
+  assert.deepEqual(patches.at(-1), { maxItems: null })
+  assert.equal(current.maxAgeDays, 42)
+  assert.equal(current.paused, true)
+  assert.ok(patches.some((p) => p.edgeDockSize === 88))
+  for (const patch of patches.filter((p) => 'edgeDockSize' in p))
+    assert.deepEqual(Object.keys(patch), ['edgeDockSize'])
   assert.deepEqual(errors, [])
 })

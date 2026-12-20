@@ -97,11 +97,11 @@ const DOCK_VERTICAL_PCT_MIN: u8 = 15;
 const DOCK_VERTICAL_PCT_MAX: u8 = 85;
 pub const DOCK_FLOAT_PERMILLE_MAX: u16 = orava_platform::dock::FLOAT_PERMILLE_MAX;
 
-fn is_valid_dock_hover_delay(ms: u32) -> bool {
+pub(crate) fn is_valid_dock_hover_delay(ms: u32) -> bool {
     ALLOWED_DOCK_HOVER_DELAY_MS.contains(&ms)
 }
 
-fn is_valid_dock_vertical_pct(pct: u8) -> bool {
+pub(crate) fn is_valid_dock_vertical_pct(pct: u8) -> bool {
     (DOCK_VERTICAL_PCT_MIN..=DOCK_VERTICAL_PCT_MAX).contains(&pct)
 }
 
@@ -351,6 +351,78 @@ pub struct AppSettings {
     pub mailbox_config_hlc: Option<i64>,
     #[serde(default)]
     pub mailbox_ever_synced_config: bool,
+}
+
+// serde 对 Option 默认把 null 和缺失都解成 None。仅当键存在才调用此函数，
+// 外层 Some 表示修改，内层 T 可以是 Option（显式清空）。
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+// 白名单同时定义反序列化、IPC 类型与合并，信箱字段不能通过普通补丁修改。
+macro_rules! settings_patch_fields {
+    ($($name:ident: $ty:ty,)* ) => {
+        #[derive(Debug, Default, Deserialize, Type)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        pub struct SettingsPatch {
+            $(
+                #[serde(default, deserialize_with = "present")]
+                #[specta(optional, type = $ty)]
+                pub $name: Option<$ty>,
+            )*
+            #[serde(default, deserialize_with = "present")]
+            #[specta(optional, type = Option<u32>)]
+            pub max_items: Option<Option<u32>>,
+            #[serde(default, deserialize_with = "present")]
+            #[specta(optional, type = Option<u32>)]
+            pub max_age_days: Option<Option<u32>>,
+        }
+
+        impl SettingsPatch {
+            pub fn merge(self, prev: &AppSettings) -> AppSettings {
+                let mut next = prev.clone();
+                $(if let Some(value) = self.$name { next.$name = value; })*
+                if let Some(limit) = self.max_items { next.max_items = limit.unwrap_or_default(); }
+                if let Some(limit) = self.max_age_days { next.max_age_days = limit.unwrap_or_default(); }
+                next
+            }
+        }
+    }
+}
+
+settings_patch_fields! {
+    auto_check_updates: bool,
+    edge_dock_enabled: bool,
+    edge_dock_edge: EdgeDockEdge,
+    edge_dock_style: EdgeDockStyle,
+    edge_dock_size: u16,
+    edge_dock_hover_delay_ms: u32,
+    edge_dock_vertical_pct: u8,
+    edge_dock_hide_fullscreen: bool,
+    edge_dock_float_x: Option<u16>,
+    edge_dock_float_y: Option<u16>,
+    theme: ThemeMode,
+    glass_material: GlassMaterial,
+    liquid_glass_effect: bool,
+    language: String,
+    density: DensityMode,
+    panel_layout: PanelLayout,
+    shortcut: String,
+    screenshot_shortcut: Option<String>,
+    paused: bool,
+    ignored_apps: Vec<String>,
+    sync_enabled: bool,
+    allow_relay: bool,
+    relay_mode: RelayModeSetting,
+    custom_relay_url: Option<String>,
+    lan_discovery: bool,
+    sync_port: Option<u16>,
+    universal_clipboard: bool,
+    universal_clipboard_window_secs: u32,
+    auto_fetch_image_max_mb: u32,
+    show_sensitive_previews: bool,
 }
 
 impl Serialize for AppSettings {

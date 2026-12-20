@@ -975,7 +975,7 @@ mod tests {
 
     #[test]
     fn dock_permissions() {
-        assert!(!allows(LABEL, "settings_set"));
+        assert!(!allows(LABEL, "settings_patch"));
         assert!(!allows(LABEL, "clips_delete"));
         assert!(allows(LABEL, "app_info"));
         assert!(allows(LABEL, "settings_open"));

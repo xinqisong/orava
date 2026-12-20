@@ -26,7 +26,9 @@ impl TestNode {
         let store = Store::open(dir.path()).unwrap();
         let identity = DeviceIdentity::generate();
         let clock = Arc::new(Mutex::new(HlcClock::default()));
-        let capture_ctx = Arc::new(Mutex::new(CaptureContext::new(identity.device_id())));
+        let capture_ctx = Arc::new(Mutex::new(
+            CaptureContext::new(identity.device_id()).with_clock(Arc::clone(&clock)),
+        ));
         let transport: Arc<dyn Transport> = net.register(identity.device_id(), store.clone());
         let engine = SyncEngine::new(identity, name, "test", store, clock, config);
         Self {
@@ -51,48 +53,22 @@ impl TestNode {
         match outcome {
             CaptureOutcome::Skip(_) => None,
             CaptureOutcome::New(prepared) => {
-                let inserted = self.engine.store().insert(prepared.clone()).await.unwrap();
-                if inserted.deduped {
-                    let touched = prepared.created_hlc.to_i64().to_be_bytes().to_vec();
-                    self.engine
-                        .record_local_meta(
-                            inserted.summary.id,
-                            MetaField::Touched,
-                            touched,
-                            prepared.created_hlc,
-                        )
-                        .await
-                        .unwrap();
-                } else {
-                    self.engine.record_local_clip(&prepared).await.unwrap();
-                }
+                let inserted = self.engine.insert_clip(prepared).await.unwrap();
                 Some(inserted.summary.id)
             }
         }
     }
 
     async fn set_pinned(&self, id: orava_core::ClipId, pinned: bool, now_ms: u64) {
-        let hlc = self.capture_ctx.lock().unwrap().clock.tick(now_ms).unwrap();
         self.engine
-            .store()
-            .set_pinned(id, pinned, hlc, self.engine.local_id())
-            .await
-            .unwrap();
-        self.engine
-            .record_local_meta(id, MetaField::Pinned, vec![u8::from(pinned)], hlc)
+            .change_meta(id, orava_store::LocalMeta::Pinned(pinned), now_ms)
             .await
             .unwrap();
     }
 
     async fn delete_clip(&self, id: orava_core::ClipId, now_ms: u64) {
-        let hlc = self.capture_ctx.lock().unwrap().clock.tick(now_ms).unwrap();
         self.engine
-            .store()
-            .tombstone_delete(id, hlc, self.engine.local_id())
-            .await
-            .unwrap();
-        self.engine
-            .record_local_meta(id, MetaField::Deleted, vec![1], hlc)
+            .change_meta(id, orava_store::LocalMeta::Deleted, now_ms)
             .await
             .unwrap();
     }
@@ -629,7 +605,7 @@ async fn qa_unreachable_then_reconnect_catches_up_both_directions() {
 }
 
 #[tokio::test]
-async fn qa_pause_cancels_live_session_and_resumes_with_offline_records() {
+async fn qa_disabled_sync_keeps_local_changes_private_and_resumes_remote_catchup() {
     use orava_sync::PeerConnectionState;
     use std::time::Duration;
     let net = MemoryNetwork::new();
@@ -691,10 +667,12 @@ async fn qa_pause_cancels_live_session_and_resumes_with_offline_records() {
         Err(SyncError::Paused)
     ));
 
-    a.copy_text("qa-queued-during-pause", 2_000).await.unwrap();
+    let before = a.engine.store().version_vector().await.unwrap();
+    a.copy_text("qa-local-during-pause", 2_000).await.unwrap();
+    assert_eq!(before, a.engine.store().version_vector().await.unwrap());
     b.copy_text("qa-b-while-a-paused", 2_010).await.unwrap();
-    assert!(qa_has_text(&a, "qa-queued-during-pause").await);
-    assert!(!qa_has_text(&b, "qa-queued-during-pause").await);
+    assert!(qa_has_text(&a, "qa-local-during-pause").await);
+    assert!(!qa_has_text(&b, "qa-local-during-pause").await);
     assert!(!qa_has_text(&a, "qa-b-while-a-paused").await);
 
     a.engine.set_config(SyncConfig {
@@ -706,7 +684,7 @@ async fn qa_pause_cancels_live_session_and_resumes_with_offline_records() {
         Err(SyncError::Paused)
     ));
     sync_pair(&a, &b).await;
-    assert!(qa_has_text(&b, "qa-queued-during-pause").await);
+    assert!(!qa_has_text(&b, "qa-local-during-pause").await);
     assert!(qa_has_text(&a, "qa-b-while-a-paused").await);
 }
 
@@ -1800,6 +1778,29 @@ mod live_regressions {
     }
 
     #[tokio::test]
+    async fn committed_during_final_ack_reaches_live_peer() {
+        let (a, b) = paired().await;
+        let (mut wire, task) = incoming(&a, &b).await;
+        let vv = handshake(&mut *wire, &b).await;
+        // 对端已收完差量，尚未发回最后一个 Ack。
+        let id = a.copy_text("during ack", 5000).await.unwrap();
+        wire.send(SyncMsg::Ack { vv }).await.unwrap();
+        let msg = timeout(Duration::from_secs(2), wire.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(msg,Some(SyncMsg::Push{op}) if matches!(op.op,orava_sync::Op::ClipAdded{id:received,..} if received==id))
+        );
+        drop(wire);
+        timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn re_pair_advances_past_persisted_removal_after_clock_rollback() {
         let (a, b) = paired().await;
         let peer = b.engine.local_id();
@@ -2348,8 +2349,7 @@ async fn copy_large_image(node: &TestNode, png: Vec<u8>, now_ms: u64) -> orava_c
     let CaptureOutcome::New(prepared) = outcome else {
         panic!("expected new image clip");
     };
-    let inserted = node.engine.store().insert(prepared.clone()).await.unwrap();
-    node.engine.record_local_clip(&prepared).await.unwrap();
+    let inserted = node.engine.insert_clip(prepared).await.unwrap();
     inserted.summary.id
 }
 
@@ -3790,5 +3790,69 @@ async fn missing_blob_multi_page_pagination_and_not_found_fallback_to_other_peer
     assert!(
         b_store.missing_blobs(64).await.unwrap().is_empty(),
         "no missing blobs should remain after fetching from both peers"
+    );
+}
+
+#[tokio::test]
+async fn remote_pin_advances_local_capture_and_same_ms_edits() {
+    let net = MemoryNetwork::new();
+    let a = TestNode::new("slow", &net, SyncConfig::default());
+    let b = TestNode::new("fast", &net, SyncConfig::default());
+    pair_bidirectional(&a, &b, 100).await;
+    let send = async |from: &TestNode, to: &TestNode, now: u64| {
+        let origin = from.engine.local_id();
+        let after = to
+            .engine
+            .store()
+            .version_vector()
+            .await
+            .unwrap()
+            .get(&origin)
+            .copied()
+            .unwrap_or_default();
+        for row in from
+            .engine
+            .store()
+            .ops_since_origin(origin, after, 32, 1 << 20)
+            .await
+            .unwrap()
+        {
+            to.engine
+                .apply_envelope(orava_sync::OpEnvelope::decode(&row.payload).unwrap(), now)
+                .await
+                .unwrap();
+        }
+    };
+    let id = a.copy_text("skew", 1000).await.unwrap();
+    send(&a, &b, 6000).await;
+    b.set_pinned(id, true, 6000).await;
+    send(&b, &a, 1000).await;
+    assert!(a.engine.store().get(id).await.unwrap().summary.pinned);
+    for pin in [false, true, false] {
+        a.set_pinned(id, pin, 1000).await;
+        send(&a, &b, 6000).await;
+        for node in [&a, &b] {
+            assert_eq!(
+                node.engine.store().get(id).await.unwrap().summary.pinned,
+                pin
+            );
+        }
+    }
+    let captured = a.copy_text("after remote", 1000).await.unwrap();
+    let created = a
+        .engine
+        .store()
+        .get(captured)
+        .await
+        .unwrap()
+        .summary
+        .created_hlc;
+    assert_eq!(created.physical_ms(), 6000);
+    assert!(created.logical() > 3);
+    b.set_pinned(id, true, 100_000).await;
+    send(&b, &a, 1000).await;
+    assert_eq!(
+        a.capture_ctx.lock().unwrap().clock.lock().unwrap().last(),
+        created
     );
 }

@@ -5,6 +5,7 @@
 //! 规范化并计算 blake3 哈希 → 回声守卫检查 → 生成预览文本 → 分配 HLC 与 ClipId。
 
 mod code;
+use std::sync::{Arc, Mutex};
 
 use crate::echo::EchoGuard;
 use crate::hlc::{HlcClock, HlcError};
@@ -43,7 +44,7 @@ pub struct CaptureContext {
     pub device_id: DeviceId,
     pub policy: CapturePolicy,
     pub echo_guard: EchoGuard,
-    pub clock: HlcClock,
+    pub clock: Arc<Mutex<HlcClock>>,
 }
 
 impl CaptureContext {
@@ -52,7 +53,7 @@ impl CaptureContext {
             device_id,
             policy: CapturePolicy::default(),
             echo_guard: EchoGuard::default(),
-            clock: HlcClock::default(),
+            clock: Arc::default(),
         }
     }
 
@@ -66,7 +67,7 @@ impl CaptureContext {
         self
     }
 
-    pub fn with_clock(mut self, clock: HlcClock) -> Self {
+    pub fn with_clock(mut self, clock: Arc<Mutex<HlcClock>>) -> Self {
         self.clock = clock;
         self
     }
@@ -138,7 +139,12 @@ pub fn prepare(raw: RawClip, ctx: &mut CaptureContext) -> CaptureOutcome {
         return CaptureOutcome::Skip(SkipReason::Echo);
     }
 
-    let created_hlc = match ctx.clock.tick(raw.captured_at_ms) {
+    let created_hlc = match ctx
+        .clock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .tick(raw.captured_at_ms)
+    {
         Ok(hlc) => hlc,
         Err(err) => return CaptureOutcome::Skip(SkipReason::ClockError(err)),
     };

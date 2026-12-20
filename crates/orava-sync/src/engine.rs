@@ -13,8 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use orava_core::{ClipId, ClipSummary, ContentHash, DeviceId, Format, Hlc, HlcClock, PreparedClip};
 use orava_store::{
-    AppliedRemoteOp, DeviceRecord, INLINE_THRESHOLD_BYTES, RemoteFormat, RemoteOpMutation, Store,
-    SyncMode,
+    AppliedRemoteOp, ClipEncoder, DeviceRecord, INLINE_THRESHOLD_BYTES, Inserted, LocalMeta,
+    OpEncoder, RemoteFormat, RemoteOpMutation, Store, StoreError, SyncMode,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
@@ -1253,8 +1253,94 @@ impl SyncEngine {
         }
     }
 
+    /// 在写线程中按实际去重结果生成信封，提交后才广播。
+    pub async fn insert_clip(&self, clip: PreparedClip) -> Result<Inserted, StoreError> {
+        let _guard = self.inner.local_append_lock.lock().await;
+        let origin = self.local_id();
+        if origin != clip.origin_device {
+            return Err(StoreError::EncodeOp);
+        }
+        let encode: ClipEncoder<OpEnvelope> = Box::new(move |seq, clip, inserted| {
+            let hlc = clip.created_hlc;
+            let op = if inserted.deduped {
+                Op::MetaSet {
+                    clip_id: inserted.summary.id,
+                    field: MetaField::Touched,
+                    value: hlc.to_i64().to_be_bytes().to_vec(),
+                }
+            } else {
+                Self::clip_op(clip, origin)
+            };
+            Self::encode_local(origin, seq, hlc, op)
+        });
+        let (inserted, env) = self
+            .inner
+            .store
+            .insert_local(clip, self.config().enabled.then_some(encode))
+            .await?;
+        if let Some(env) = env {
+            self.broadcast_committed(env);
+        }
+        Ok(inserted)
+    }
+
+    /// 与远端接收共用时钟，避免本机物理时钟落后导致取消置顶失效。
+    pub async fn change_meta(
+        &self,
+        id: ClipId,
+        change: LocalMeta,
+        now_ms: u64,
+    ) -> Result<bool, SyncError> {
+        let _guard = self.inner.local_append_lock.lock().await;
+        let origin = self.local_id();
+        let hlc = self
+            .inner
+            .clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tick(now_ms)
+            .map_err(|e| SyncError::Clock(e.to_string()))?;
+        let encode: OpEncoder<OpEnvelope> = Box::new(move |seq| {
+            let (field, value) = match change {
+                LocalMeta::Pinned(p) => (MetaField::Pinned, u8::from(p)),
+                LocalMeta::Deleted => (MetaField::Deleted, 1),
+            };
+            Self::encode_local(
+                origin,
+                seq,
+                hlc,
+                Op::MetaSet {
+                    clip_id: id,
+                    field,
+                    value: vec![value],
+                },
+            )
+        });
+        let (won, env) = self
+            .inner
+            .store
+            .change_local_meta(
+                id,
+                change,
+                hlc,
+                origin,
+                self.config().enabled.then_some(encode),
+            )
+            .await?;
+        if let Some(env) = env {
+            self.broadcast_committed(env);
+        }
+        Ok(won)
+    }
+
     /// 将一条本机新入库的剪贴记录写入 `oplog` 并广播给在线对端。
     pub async fn record_local_clip(&self, clip: &PreparedClip) -> Result<OpEnvelope, SyncError> {
+        self.sync_permit()?;
+        self.append_and_broadcast_local_op(clip.created_hlc, Self::clip_op(clip, self.local_id()))
+            .await
+    }
+
+    fn clip_op(clip: &PreparedClip, origin: DeviceId) -> Op {
         let formats = clip
             .formats
             .iter()
@@ -1274,19 +1360,17 @@ impl SyncEngine {
             })
             .collect();
 
-        let op = Op::ClipAdded {
+        Op::ClipAdded {
             id: clip.id,
             content_hash: clip.content_hash,
-            origin_device: self.local_id(),
+            origin_device: origin,
             created_hlc: clip.created_hlc,
             kind: clip.kind,
             preview_text: clip.preview_text.clone(),
             source_app: clip.source_app.clone(),
             total_size: clip.total_size,
             formats,
-        };
-        self.append_and_broadcast_local_op(clip.created_hlc, op)
-            .await
+        }
     }
 
     /// 记录本地元数据变更（置顶 / 删除墓碑 / 再次复制 `touched`）并广播。
@@ -1297,7 +1381,7 @@ impl SyncEngine {
         value: Vec<u8>,
         hlc: Hlc,
     ) -> Result<Option<OpEnvelope>, SyncError> {
-        if self.inner.store.is_local_restore(clip_id).await? {
+        if !self.config().enabled || self.inner.store.is_local_restore(clip_id).await? {
             return Ok(None);
         }
         let op = Op::MetaSet {
@@ -1973,6 +2057,9 @@ impl SyncEngine {
     ) -> Result<LiveExit, SyncError> {
         let peer = session.peer_id();
         self.require_enabled_peer(peer).await?;
+        // 在取差量快照前订阅，覆盖最后一批 Ops 与进入 Live 之间的提交。
+        // 两条路径重叠的事件由对端按 (origin, seq) 幂等处理。
+        let mut local_rx = self.inner.local_op_tx.subscribe();
         let (_, receives_images) = self
             .run_catchup_handshake(&mut *session, peer, is_initiator, attempt)
             .await?;
@@ -1993,7 +2080,6 @@ impl SyncEngine {
         if receives_images {
             self.queue_missing_blobs(transport.clone(), peer, attempt.permit.clone());
         }
-        let mut local_rx = self.inner.local_op_tx.subscribe();
         let (keepalive_interval, ping_pong_timeout) = self.keepalive_timings();
         let mut ping_interval = tokio::time::interval(keepalive_interval);
         ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2725,24 +2811,38 @@ impl SyncEngine {
     ) -> Result<OpEnvelope, SyncError> {
         let _guard = self.inner.local_append_lock.lock().await;
         let origin = self.local_id();
-        let current_vv = self.inner.store.version_vector().await?;
-        let expected_seq = current_vv.get(&origin).copied().unwrap_or(0) + 1;
+        let env = self
+            .inner
+            .store
+            .append_encoded_op(
+                origin,
+                hlc,
+                Box::new(move |seq| Self::encode_local(origin, seq, hlc, op)),
+            )
+            .await?;
+        self.broadcast_committed(env.clone());
+        Ok(env)
+    }
+
+    fn encode_local(
+        origin: DeviceId,
+        seq: u64,
+        hlc: Hlc,
+        op: Op,
+    ) -> Result<(Vec<u8>, OpEnvelope), StoreError> {
         let env = OpEnvelope {
             origin,
-            seq: expected_seq,
+            seq,
             hlc,
             op,
         };
-        let encoded = env.encode()?;
-        let _actual_seq = self
-            .inner
-            .store
-            .append_local_op(origin, hlc, encoded)
-            .await?;
-        let _ = self.inner.local_op_tx.send(env.clone());
+        Ok((env.encode().map_err(|_| StoreError::EncodeOp)?, env))
+    }
+
+    fn broadcast_committed(&self, env: OpEnvelope) {
+        let _ = self.inner.local_op_tx.send(env);
         self.wake_non_live_peers_reset();
         self.notify_supervisor();
-        Ok(env)
     }
 
     async fn verify_envelope_trust(&self, env: &OpEnvelope) -> Result<(), SyncError> {

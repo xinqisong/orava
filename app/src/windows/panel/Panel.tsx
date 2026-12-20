@@ -316,10 +316,9 @@ export function Panel() {
   )
 
   const handleResumeRecording = useCallback(() => {
-    const current = useSettingsStore.getState().settings
     void useSettingsStore
       .getState()
-      .save({ ...current, paused: false })
+      .save({ paused: false })
       .catch(() => {})
   }, [])
 

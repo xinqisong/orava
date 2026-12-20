@@ -81,7 +81,7 @@ flowchart TD
 一个函数完成"这条剪贴板内容要不要入库、以什么形式入库"的全部判断：
 
 ```rust
-pub fn prepare(raw: RawClip, ctx: &CaptureContext) -> CaptureOutcome;
+pub fn prepare(raw: RawClip, ctx: &mut CaptureContext) -> CaptureOutcome;
 
 pub enum CaptureOutcome {
     Skip(SkipReason),          // 敏感标记 / 忽略的应用 / 空内容 / 超出大小上限 / 自己写入的回声
@@ -96,7 +96,7 @@ pub enum CaptureOutcome {
 | 模块 | 接口 | 说明 |
 | --- | --- | --- |
 | `EchoGuard` | `remember(hash, now)`、`is_echo(hash, now) -> bool` | 防回环：任何写入系统剪贴板的路径都先 `remember`，监听到变化时 `prepare` 用它跳过自己写入的内容。带 TTL 的小 LRU |
-| `Hlc` | `tick(now_ms) -> Hlc`、`observe(remote, now_ms)` | M0 只用 `tick` |
+| `Hlc` | `tick(now_ms) -> Hlc`、`observe(remote, now_ms)` | 捕获、截图、元数据、P2P、信箱共享进程内唯一的 `Arc<Mutex<HlcClock>>`，只在取时和观察时加锁 |
 | `retention` | `select_evictions(candidates, policy, now_ms) -> Vec<ClipId>` | 超出"保留条数 / 天数"时选出要淘汰的记录，置顶的永不淘汰 |
 
 ### 4.4 平台端口
@@ -152,6 +152,8 @@ impl Store {
 - **淘汰**：无限制时跳过写队列。SQL 排除置顶与已删除项，先按物理时间选出超期 ID，再从未过期项中按分页顺序跳过保留配额。用 `orava-core::select_evictions` 作为等价性测试基准。
 - 表结构按 sync-design.md §2.2 建好并持续演进（含 `oplog`、`clip_meta`、`devices` 本地端点缓存列迁移 `0006` 等）。
 
+同步开启时，`SyncEngine::insert_clip` 和 `change_meta` 把编码回调交给 Store。单写线程在同一 SQLite 事务内判断去重、更新业务行和 Blob 引用、按设备主键分配序号、编码并追加 oplog。提交成功后才广播、通知信箱。普通捕获和截图共用 `commit_capture`，关闭同步或无引擎时只写本地。备份恢复记录及其后续变更保持本地。事务范围不包括按哈希独立落盘的 Blob 文件和系统剪贴板。
+
 原始 HTML 随格式存储供回写，前端只显示文本摘要。`ammonia` 清洗和沙箱富文本预览尚未启用。`orava://localhost/clip-image/{id}/thumb` 提供缩略图。兼容路径 `orava://blob/{hash}` 在 `spawn_blocking` 中用 `fs::read` 读取整张图片，读前读后均校验可见性，最终返回 `Response<Vec<u8>>`。
 
 ### 5.3 "最近复制"的排序（已确认）
@@ -191,7 +193,7 @@ app/src-tauri/src/
 ├── main.rs            # 只调用 lib::run()
 ├── lib.rs             # Builder：插件、Command 注册、setup 里组装 AppState
 ├── state.rs           # AppState、AppSettings 与跨 IPC DTO 定义
-├── capture.rs         # 捕获循环：RawClip → core::prepare → store.insert → 发事件 & 写 oplog
+├── capture.rs         # 捕获循环：RawClip → core::prepare → commit_capture → 提交后发事件
 ├── sync_runtime.rs    # 同步运行时：桥接 orava-sync、orava-net、系统钥匙串与前端事件
 ├── mailbox_runtime.rs # 离线加密信箱运行时（含 mailbox_runtime/{config.rs, peers.rs}）：引擎生命周期、防抖推送、轮询退避、配置原子提交与 orava-cfg/1 收发
 ├── screenshot.rs      # Windows 截图会话、透明无闪编辑窗与提交输出
@@ -206,7 +208,7 @@ app/src-tauri/src/
 │   ├── clips.rs       # clips_page / clips_search / clips_get / clips_copy / clips_delete 等
 │   ├── mailbox.rs     # mailbox_test_connection / mailbox_save_config / mailbox_sync_now / mailbox_status
 │   ├── panel.rs       # panel_hide / 布局定位等
-│   ├── settings.rs    # settings_get / settings_set / 存储统计等
+│   ├── settings.rs    # settings_get / settings_patch / 存储统计等
 │   ├── support.rs     # 日志目录与支持信息
 │   ├── sync.rs        # 同步状态、配对邀请、加入设备、手动直连地址、路径探测、移除设备等
 │   └── updater.rs     # update_snapshot / update_check / update_download_and_install / update_open_release_page
@@ -219,6 +221,8 @@ app/src-tauri/src/
 ├── paths.rs           # 数据目录：正式版 Orava，开发版 Orava Dev
 └── logging.rs         # tracing + 按天滚动
 ```
+
+`settings_patch(patch)` 接受白名单字段，返回完整 `AppSettings`。设置页和面板只传改动项，Dock 拖动和开关继续走受限原生命令。托盘、Dock、普通设置和信箱共用异步 writer 锁，在锁内取最新快照、合并校验、持久化，再发布运行时状态和事件。缺省键保留原值，显式 null 清除可空项。两个保留上限的 null 按旧格式保存为 0（不限）。普通补丁拒绝信箱字段。[字段与验收规则](specs/2026-12-20-sync-consistency-and-settings-patch.md)。
 
 ### 7.1 线程与任务
 

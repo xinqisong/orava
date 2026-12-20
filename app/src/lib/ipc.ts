@@ -151,8 +151,8 @@ export const commands = {
   settingsGet: (options?: InvokeOptions) =>
     __TAURI_INVOKE<AppSettings_Serialize>('settings_get', undefined, options),
   /** 更新并持久化应用设置，同时同步热键与捕获策略。 */
-  settingsSet: (next: AppSettings_Deserialize, options?: InvokeOptions) =>
-    __TAURI_INVOKE<AppSettings_Serialize>('settings_set', { next }, options),
+  settingsPatch: (patch: SettingsPatch_Deserialize, options?: InvokeOptions) =>
+    __TAURI_INVOKE<AppSettings_Serialize>('settings_patch', { patch }, options),
   /** 查询当前本地存储条数、磁盘占用与数据目录位置。 */
   storageStats: (options?: InvokeOptions) =>
     __TAURI_INVOKE<StorageStatsDto>('storage_stats', undefined, options),
@@ -780,6 +780,78 @@ export type ScreenshotSession_Serialize = {
   height: number
   imageUrl: string
   initialSelection: ScreenshotSelection | null
+}
+
+export type SettingsPatch = SettingsPatch_Serialize | SettingsPatch_Deserialize
+
+export type SettingsPatch_Deserialize = {
+  autoCheckUpdates?: boolean
+  edgeDockEnabled?: boolean
+  edgeDockEdge?: EdgeDockEdge
+  edgeDockStyle?: EdgeDockStyle
+  edgeDockSize?: number
+  edgeDockHoverDelayMs?: number
+  edgeDockVerticalPct?: number
+  edgeDockHideFullscreen?: boolean
+  edgeDockFloatX?: number | null
+  edgeDockFloatY?: number | null
+  theme?: ThemeMode
+  glassMaterial?: GlassMaterial
+  liquidGlassEffect?: boolean
+  language?: string
+  density?: DensityMode
+  panelLayout?: PanelLayout
+  shortcut?: string
+  screenshotShortcut?: string | null
+  paused?: boolean
+  ignoredApps?: string[]
+  syncEnabled?: boolean
+  allowRelay?: boolean
+  relayMode?: RelayModeSetting
+  customRelayUrl?: string | null
+  lanDiscovery?: boolean
+  syncPort?: number | null
+  universalClipboard?: boolean
+  universalClipboardWindowSecs?: number
+  autoFetchImageMaxMb?: number
+  showSensitivePreviews?: boolean
+  maxItems?: number | null
+  maxAgeDays?: number | null
+}
+
+export type SettingsPatch_Serialize = {
+  autoCheckUpdates?: boolean
+  edgeDockEnabled?: boolean
+  edgeDockEdge?: EdgeDockEdge
+  edgeDockStyle?: EdgeDockStyle
+  edgeDockSize?: number
+  edgeDockHoverDelayMs?: number
+  edgeDockVerticalPct?: number
+  edgeDockHideFullscreen?: boolean
+  edgeDockFloatX?: number | null
+  edgeDockFloatY?: number | null
+  theme?: ThemeMode
+  glassMaterial?: GlassMaterial
+  liquidGlassEffect?: boolean
+  language?: string
+  density?: DensityMode
+  panelLayout?: PanelLayout
+  shortcut?: string
+  screenshotShortcut?: string | null
+  paused?: boolean
+  ignoredApps?: string[]
+  syncEnabled?: boolean
+  allowRelay?: boolean
+  relayMode?: RelayModeSetting
+  customRelayUrl?: string | null
+  lanDiscovery?: boolean
+  syncPort?: number | null
+  universalClipboard?: boolean
+  universalClipboardWindowSecs?: number
+  autoFetchImageMaxMb?: number
+  showSensitivePreviews?: boolean
+  maxItems?: number | null
+  maxAgeDays?: number | null
 }
 
 export type StorageStatsDto = {

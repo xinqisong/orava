@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { GlassButton, GlassCard, GlassSwitch, GlassTabs } from '@/components/glass'
-import type { AppSettings } from '@/lib/ipc'
+import type { AppSettings, SettingsPatch_Deserialize } from '@/lib/ipc'
 import {
   DOCK_SIZE_DEFAULT,
   DOCK_SIZE_MAX,
@@ -12,7 +12,7 @@ import {
 
 const SIZE_SAVE_INTERVAL_MS = 80
 
-type Save = (patch: Partial<AppSettings>) => Promise<boolean>
+type Save = (patch: SettingsPatch_Deserialize) => Promise<boolean>
 
 function DockSizeControl({
   value,

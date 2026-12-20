@@ -1098,3 +1098,150 @@ async fn ops_since_origin_and_count_filter_single_origin_and_respect_limits() {
             .is_empty()
     );
 }
+
+fn prepared(device: DeviceId, time: u64) -> orava_core::PreparedClip {
+    use orava_core::{CaptureContext, CaptureOutcome, Format, RawClip, prepare};
+    let CaptureOutcome::New(clip) = prepare(
+        RawClip {
+            formats: vec![Format::text("atomic fixture")],
+            source_app: None,
+            is_sensitive: false,
+            captured_at_ms: time,
+        },
+        &mut CaptureContext::new(device),
+    ) else {
+        panic!("fixture")
+    };
+    clip
+}
+
+#[tokio::test]
+async fn oplog_failure_rolls_back_business_rows_and_sequence() {
+    use orava_store::LocalMeta;
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let conn = Connection::open(dir.path().join("orava.db")).unwrap();
+    let dev = DeviceId::from_bytes([1; 32]);
+    let inject = || {
+        conn.execute_batch("CREATE TRIGGER fail_log AFTER INSERT ON oplog BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap()
+    };
+    let recover = || conn.execute_batch("DROP TRIGGER fail_log").unwrap();
+    let insert = |ms| {
+        store.insert_local(
+            prepared(dev, ms),
+            Some(Box::new(|seq, _, _| Ok((vec![1], seq)))),
+        )
+    };
+    inject();
+    assert!(matches!(insert(100).await, Err(StoreError::Sqlite(_))));
+    assert_eq!(store.count().await.unwrap(), 0);
+    assert!(store.version_vector().await.unwrap().is_empty());
+    recover();
+    let (added, seq) = insert(100).await.unwrap();
+    assert_eq!(seq, Some(1));
+    let id = added.summary.id;
+    let change = |m| {
+        store.change_local_meta(
+            id,
+            m,
+            Hlc::new(300, 0).unwrap(),
+            dev,
+            Some(Box::new(|seq| Ok((vec![2], seq)))),
+        )
+    };
+    inject();
+    assert!(insert(200).await.is_err());
+    assert!(change(LocalMeta::Pinned(true)).await.is_err());
+    assert!(change(LocalMeta::Deleted).await.is_err());
+    let saved = store.get(id).await.unwrap().summary;
+    assert_eq!(saved.sort_hlc, added.summary.sort_hlc);
+    assert!(!saved.pinned);
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM clip_meta", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(store.version_vector().await.unwrap()[&dev], 1);
+    recover();
+    assert_eq!(insert(200).await.unwrap().1, Some(2));
+    assert_eq!(
+        change(LocalMeta::Pinned(true)).await.unwrap(),
+        (true, Some(3))
+    );
+    assert_eq!(
+        change(LocalMeta::Pinned(false)).await.unwrap(),
+        (false, None)
+    );
+    assert!(store.get(id).await.unwrap().summary.pinned);
+    assert_eq!(change(LocalMeta::Deleted).await.unwrap(), (true, Some(4)));
+    assert_eq!(store.count().await.unwrap(), 0);
+    assert_eq!(store.count_ops_since_origin(dev, 0).await.unwrap(), 4);
+    let plan: String = conn
+        .query_row(
+            "EXPLAIN QUERY PLAN SELECT MAX(seq) FROM oplog WHERE origin_device=?1",
+            params![dev.as_bytes().as_slice()],
+            |row| row.get(3),
+        )
+        .unwrap();
+    assert!(
+        plan.contains("SEARCH") && plan.contains("origin_device"),
+        "{plan}"
+    );
+}
+
+#[tokio::test]
+async fn skewed_pin_and_same_millisecond_unpin_converge_in_clip_meta() {
+    use orava_core::HlcClock;
+    let (ad, bd) = (tempdir().unwrap(), tempdir().unwrap());
+    let (a, b) = (
+        Store::open(ad.path()).unwrap(),
+        Store::open(bd.path()).unwrap(),
+    );
+    let (aid, bid) = (DeviceId::from_bytes([1; 32]), DeviceId::from_bytes([2; 32]));
+    let clip = prepared(aid, 999);
+    let id = clip.id;
+    a.insert(clip.clone()).await.unwrap();
+    b.insert(clip).await.unwrap();
+    let mut clock = HlcClock::default();
+    let fast = HlcClock::default().tick(6000).unwrap();
+    b.set_pinned(id, true, fast, bid).await.unwrap();
+    let meta = |device, hlc, pinned| RemoteOpMutation::MetaSet {
+        clip_id: id,
+        field: "pinned".into(),
+        value: vec![u8::from(pinned)],
+        hlc,
+        device,
+    };
+    a.apply_remote_op(bid, 1, fast, vec![], meta(bid, fast, true))
+        .await
+        .unwrap();
+    clock.observe(fast, 1000).unwrap();
+    a.set_pinned(id, false, fast, aid).await.unwrap();
+    assert!(a.get(id).await.unwrap().summary.pinned);
+    for (seq, pin) in [(1, false), (2, true), (3, false)] {
+        let hlc = clock.tick(1000).unwrap();
+        assert!(hlc > fast);
+        a.set_pinned(id, pin, hlc, aid).await.unwrap();
+        b.apply_remote_op(aid, seq, hlc, vec![], meta(aid, hlc, pin))
+            .await
+            .unwrap();
+        assert_eq!(a.get(id).await.unwrap().summary.pinned, pin);
+        assert_eq!(b.get(id).await.unwrap().summary.pinned, pin);
+        for d in [&ad, &bd] {
+            let db = Connection::open(d.path().join("orava.db")).unwrap();
+            let row: (Vec<u8>, i64, Vec<u8>) = db
+                .query_row(
+                    "SELECT value,hlc,device FROM clip_meta WHERE clip_id=?1 AND field='pinned'",
+                    params![id.as_bytes().as_slice()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                row,
+                (vec![u8::from(pin)], hlc.to_i64(), aid.as_bytes().to_vec())
+            );
+        }
+    }
+    a.tombstone_delete(id, Hlc::MAX, bid).await.unwrap();
+    assert_eq!(a.latest_hlc_within_drift(1000).await.unwrap(), clock.last());
+}

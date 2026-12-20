@@ -85,7 +85,7 @@ fn specta_builder() -> Builder<tauri::Wry> {
         commands::backup::backup_restore,
         commands::backup::backup_cancel,
         commands::settings::settings_get,
-        commands::settings::settings_set,
+        commands::settings::settings_patch,
         commands::settings::storage_stats,
         commands::sync::sync_status,
         commands::sync::sync_probe_device,
@@ -165,7 +165,10 @@ pub fn run() -> Result<()> {
             let store = Store::open(&data_dir).context("failed to open Orava SQLite store")?;
 
             let (initial_hlc, loaded_settings) = tauri::async_runtime::block_on(async {
-                let hlc = store.latest_hlc().await.unwrap_or_default();
+                let hlc = store
+                    .latest_hlc_within_drift(state::current_unix_ms())
+                    .await
+                    .unwrap_or_default();
                 let settings = store
                     .get_setting(SETTINGS_KEY)
                     .await
@@ -185,7 +188,7 @@ pub fn run() -> Result<()> {
             let capture_ctx = Arc::new(Mutex::new(
                 CaptureContext::new(local_device_id)
                     .with_policy(loaded_settings.to_capture_policy())
-                    .with_clock(HlcClock::new(initial_hlc)),
+                    .with_clock(Arc::clone(&shared_clock)),
             ));
             let settings_lock = Arc::new(RwLock::new(loaded_settings.clone()));
 

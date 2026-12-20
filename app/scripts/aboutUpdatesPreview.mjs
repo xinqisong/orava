@@ -28,7 +28,7 @@ mockIPC(async (cmd,args)=>{
  switch(cmd){
   case 'app_info':return {name:'Orava',version:'0.1.3',isDev:false,aboutSupportAvailable:true}
   case 'settings_get':return {...settings}
-  case 'settings_set':Object.assign(settings,args.next);return {...settings}
+  case 'settings_patch':Object.assign(settings,args.patch);return {...settings}
   case 'storage_stats':return {count:0,totalBytes:0,dataDir:''}
   case 'update_snapshot':{
    const requested=mock.requested;mock.requested=false

@@ -816,7 +816,7 @@ fn clear_finish(state: &ScreenshotState, id: &str) {
 // The Windows writer suppresses OS history, cloud upload and recapture. Only the
 // final edited PNG is handed to Orava explicitly, after publication succeeds.
 #[cfg(any(windows, test))]
-fn publish_edited_png(
+pub fn publish_edited_png(
     bytes: Vec<u8>,
     capture: &Mutex<CaptureContext>,
     settings: &RwLock<AppSettings>,
@@ -849,7 +849,7 @@ fn publish_edited_png(
 
     // This is the intentional write, not the listener echo. Reuse the device,
     // policy and clock, but keep the listener's guard armed, including on retries.
-    let mut ctx = capture
+    let ctx = capture
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut intent = CaptureContext::new(ctx.device_id)
@@ -864,7 +864,6 @@ fn publish_edited_png(
         },
         &mut intent,
     );
-    ctx.clock = intent.clock;
     Ok(match outcome {
         CaptureOutcome::New(clip) => Some((clip, sync_allowed && still_syncing)),
         CaptureOutcome::Skip(_) => None,
@@ -903,8 +902,20 @@ async fn copy_clipboard(_: &WebviewWindow, _: Vec<u8>) -> Result<(), IpcError> {
 #[cfg(windows)]
 async fn save_history(app: &AppHandle, prepared: PreparedClip, sync_allowed: bool) {
     let state = app.state::<AppState>();
-    let for_sync = sync_allowed.then(|| prepared.clone());
-    let Ok(inserted) = state.store.insert(prepared).await else {
+    let allowed = {
+        let prefs = state
+            .settings
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sync_allowed && prefs.sync_enabled && !prefs.paused
+    };
+    let Ok(inserted) = crate::capture::commit_capture(
+        &state.store,
+        allowed.then_some(&state.sync.engine),
+        prepared,
+    )
+    .await
+    else {
         tracing::warn!("screenshot copied; local history unavailable");
         return;
     };
@@ -915,35 +926,9 @@ async fn save_history(app: &AppHandle, prepared: PreparedClip, sync_allowed: boo
             deduped: inserted.deduped,
         },
     );
-    let Some(prepared) = for_sync else { return };
-    let sync = state.sync.engine.clone();
-    let settings = state.settings.clone();
-    tauri::async_runtime::spawn(async move {
-        let allowed = {
-            let prefs = settings
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            prefs.sync_enabled && !prefs.paused
-        };
-        if !allowed {
-            return;
-        }
-        let result = if inserted.deduped {
-            sync.record_local_meta(
-                inserted.summary.id,
-                orava_sync::MetaField::Touched,
-                prepared.created_hlc.to_i64().to_be_bytes().to_vec(),
-                prepared.created_hlc,
-            )
-            .await
-            .map(|_| ())
-        } else {
-            sync.record_local_clip(&prepared).await.map(|_| ())
-        };
-        if result.is_err() {
-            tracing::warn!("screenshot saved locally; sync enqueue failed");
-        }
-    });
+    if allowed {
+        state.mailbox.notify_local_change();
+    }
 }
 
 async fn pin_image(
@@ -1095,7 +1080,7 @@ mod tests {
         for command in [
             "clips_get",
             "clips_copy",
-            "settings_set",
+            "settings_patch",
             "screenshot_start",
             "screenshot_pin_session",
         ] {

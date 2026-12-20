@@ -112,7 +112,19 @@ impl fmt::Debug for ClipDetail {
     }
 }
 
+pub type ClipEncoder<T> =
+    Box<dyn FnOnce(u64, &PreparedClip, &Inserted) -> Result<(Vec<u8>, T), StoreError> + Send>;
+pub type OpEncoder<T> = Box<dyn FnOnce(u64) -> Result<(Vec<u8>, T), StoreError> + Send>;
+type LocalWrite = Box<dyn FnOnce(&mut Connection, &Path) + Send>;
+
+#[derive(Clone, Copy)]
+pub enum LocalMeta {
+    Pinned(bool),
+    Deleted,
+}
+
 enum WriteCmd {
+    Local(LocalWrite),
     BackupRestore {
         entries: Vec<BackupEntry>,
         device: DeviceId,
@@ -123,19 +135,8 @@ enum WriteCmd {
         sensitive: bool,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
-    Insert {
-        clip: PreparedClip,
-        reply: oneshot::Sender<Result<Inserted, StoreError>>,
-    },
     Delete {
         id: ClipId,
-        reply: oneshot::Sender<Result<(), StoreError>>,
-    },
-    SetPinned {
-        id: ClipId,
-        pinned: bool,
-        hlc: Hlc,
-        device: DeviceId,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
     Evict {
@@ -156,12 +157,6 @@ enum WriteCmd {
         entries: [(String, String); 2],
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
-    AppendLocalOp {
-        origin: DeviceId,
-        hlc: Hlc,
-        payload: Vec<u8>,
-        reply: oneshot::Sender<Result<u64, StoreError>>,
-    },
     ApplyRemoteOp {
         apply: sync::RemoteOpApply,
         reply: oneshot::Sender<Result<AppliedRemoteOp, StoreError>>,
@@ -169,12 +164,6 @@ enum WriteCmd {
     ApplyTrustedRemoteOp {
         apply: sync::RemoteOpApply,
         reply: oneshot::Sender<Result<Option<AppliedRemoteOp>, StoreError>>,
-    },
-    TombstoneDelete {
-        id: ClipId,
-        hlc: Hlc,
-        device: DeviceId,
-        reply: oneshot::Sender<Result<(), StoreError>>,
     },
     PutBlob {
         hash: ContentHash,
@@ -325,8 +314,83 @@ impl Store {
 
     /// 插入一条预处理好的记录；若同哈希记录已存在，则刷新 `touched` 与 `sort_hlc` 使其置顶排前。
     pub async fn insert(&self, clip: PreparedClip) -> Result<Inserted, StoreError> {
-        self.send_write(|reply| WriteCmd::Insert { clip, reply })
+        self.insert_local::<()>(clip, None)
             .await
+            .map(|(inserted, _)| inserted)
+    }
+
+    // 只在单写线程中运行，确保返回值（包括编码时生成的信封）在提交前不可见。
+    async fn local_transaction<T: Send + 'static>(
+        &self,
+        write: impl FnOnce(&rusqlite::Transaction<'_>, &Path) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        self.send_write(|reply| {
+            WriteCmd::Local(Box::new(move |conn, dir| {
+                let result = (|| {
+                    let tx = conn.transaction()?;
+                    let value = write(&tx, dir)?;
+                    tx.commit()?;
+                    Ok(value)
+                })();
+                let _ = reply.send(result);
+            }))
+        })
+        .await
+    }
+
+    /// 编码器收到事务实际分配的序号与去重结果。恢复记录保持本机私有。
+    pub async fn insert_local<T: Send + 'static>(
+        &self,
+        clip: PreparedClip,
+        encode: Option<ClipEncoder<T>>,
+    ) -> Result<(Inserted, Option<T>), StoreError> {
+        self.local_transaction(move |tx, dir| {
+            let (inserted, won) = exec_insert(tx, dir, &clip)?;
+            let op = if let Some(encode) = encode
+                && won
+                && (!inserted.deduped || !backup_local(tx, inserted.summary.id)?)
+            {
+                Some(sync::append_encoded(
+                    tx,
+                    clip.origin_device,
+                    clip.created_hlc,
+                    |seq| encode(seq, &clip, &inserted),
+                )?)
+            } else {
+                None
+            };
+            Ok((inserted, op))
+        })
+        .await
+    }
+
+    /// 本地置顶与墓碑共享远端 LWW 判定。返回是否胜出及实际追加的日志。
+    pub async fn change_local_meta<T: Send + 'static>(
+        &self,
+        id: ClipId,
+        change: LocalMeta,
+        hlc: Hlc,
+        device: DeviceId,
+        encode: Option<OpEncoder<T>>,
+    ) -> Result<(bool, Option<T>), StoreError> {
+        self.local_transaction(move |tx, _| {
+            let private = backup_local(tx, id)?;
+            let (field, value) = match change {
+                LocalMeta::Pinned(p) => ("pinned", u8::from(p)),
+                LocalMeta::Deleted => ("deleted", 1),
+            };
+            let won = sync::apply_meta(tx, id, field, &[value], hlc, device, Hlc::MAX)?;
+            let op = if let Some(encode) = encode
+                && won
+                && !private
+            {
+                Some(sync::append_encoded(tx, device, hlc, encode)?)
+            } else {
+                None
+            };
+            Ok((won, op))
+        })
+        .await
     }
 
     /// 游标分页读取剪贴记录摘要（按 `sort_hlc DESC, id DESC` 倒序）。
@@ -458,14 +522,9 @@ impl Store {
         hlc: Hlc,
         device: DeviceId,
     ) -> Result<(), StoreError> {
-        self.send_write(|reply| WriteCmd::SetPinned {
-            id,
-            pinned,
-            hlc,
-            device,
-            reply,
-        })
-        .await
+        self.change_local_meta::<()>(id, LocalMeta::Pinned(pinned), hlc, device, None)
+            .await
+            .map(|_| ())
     }
 
     /// 按保留策略淘汰超期或超量的非置顶记录，返回淘汰条数。
@@ -491,7 +550,18 @@ impl Store {
     /// 读取数据库中当前最大的 HLC，用于应用重启后初始化本地时钟。
     pub async fn latest_hlc(&self) -> Result<Hlc, StoreError> {
         let pool = Arc::clone(&self.inner.read_pool);
-        spawn_read(move || pool.with_conn(query_latest_hlc)).await
+        spawn_read(move || pool.with_conn(|conn| query_latest_hlc(conn, Hlc::MAX))).await
+    }
+
+    /// 启动时忽略超前过多的远端版本，仍保留范围内的最大时间。
+    pub async fn latest_hlc_within_drift(&self, now_ms: u64) -> Result<Hlc, StoreError> {
+        let limit = Hlc::new(
+            now_ms.saturating_add(orava_core::DEFAULT_MAX_DRIFT_MS),
+            orava_core::MAX_LOGICAL,
+        )
+        .unwrap_or(Hlc::MAX);
+        let pool = Arc::clone(&self.inner.read_pool);
+        spawn_read(move || pool.with_conn(|conn| query_latest_hlc(conn, limit))).await
     }
 
     /// 返回当前未删除记录总数。
@@ -652,13 +722,18 @@ impl Store {
         hlc: Hlc,
         payload: Vec<u8>,
     ) -> Result<u64, StoreError> {
-        self.send_write(|reply| WriteCmd::AppendLocalOp {
-            origin,
-            hlc,
-            payload,
-            reply,
-        })
-        .await
+        self.append_encoded_op(origin, hlc, Box::new(move |seq| Ok((payload, seq))))
+            .await
+    }
+
+    pub async fn append_encoded_op<T: Send + 'static>(
+        &self,
+        origin: DeviceId,
+        hlc: Hlc,
+        encode: OpEncoder<T>,
+    ) -> Result<T, StoreError> {
+        self.local_transaction(move |tx, _| sync::append_encoded(tx, origin, hlc, encode))
+            .await
     }
 
     /// 在单个事务内幂等应用远端 Op（记录 `oplog` 并执行对应的数据变更）。
@@ -726,13 +801,9 @@ impl Store {
         hlc: Hlc,
         device: DeviceId,
     ) -> Result<(), StoreError> {
-        self.send_write(|reply| WriteCmd::TombstoneDelete {
-            id,
-            hlc,
-            device,
-            reply,
-        })
-        .await
+        self.change_local_meta::<()>(id, LocalMeta::Deleted, hlc, device, None)
+            .await
+            .map(|_| ())
     }
 
     /// 计算当前数据库的版本向量（每个来源设备的最大 `seq`）。
@@ -932,20 +1003,9 @@ fn run_writer_loop(mut conn: Connection, blobs_dir: PathBuf, rx: mpsc::Receiver<
             } => {
                 let _ = reply.send(exec_set_sensitive(&conn, id, sensitive));
             }
-            WriteCmd::Insert { clip, reply } => {
-                let _ = reply.send(exec_insert(&mut conn, &blobs_dir, clip));
-            }
+            WriteCmd::Local(run) => run(&mut conn, &blobs_dir),
             WriteCmd::Delete { id, reply } => {
                 let _ = reply.send(exec_delete_ids(&mut conn, &blobs_dir, &[id], true).map(|_| ()));
-            }
-            WriteCmd::SetPinned {
-                id,
-                pinned,
-                hlc,
-                device,
-                reply,
-            } => {
-                let _ = reply.send(exec_set_pinned(&mut conn, id, pinned, hlc, device));
             }
             WriteCmd::Evict {
                 policy,
@@ -970,14 +1030,6 @@ fn run_writer_loop(mut conn: Connection, blobs_dir: PathBuf, rx: mpsc::Receiver<
                     Ok(())
                 })());
             }
-            WriteCmd::AppendLocalOp {
-                origin,
-                hlc,
-                payload,
-                reply,
-            } => {
-                let _ = reply.send(sync::exec_append_local_op(&mut conn, origin, hlc, &payload));
-            }
             WriteCmd::ApplyRemoteOp { apply, reply } => {
                 let _ = reply.send(sync::exec_apply_remote_op(&mut conn, &blobs_dir, apply));
             }
@@ -989,14 +1041,6 @@ fn run_writer_loop(mut conn: Connection, blobs_dir: PathBuf, rx: mpsc::Receiver<
                     }
                     sync::exec_apply_remote_op(&mut conn, &blobs_dir, apply).map(Some)
                 }));
-            }
-            WriteCmd::TombstoneDelete {
-                id,
-                hlc,
-                device,
-                reply,
-            } => {
-                let _ = reply.send(sync::exec_tombstone_delete(&mut conn, id, hlc, device));
             }
             WriteCmd::PutBlob { hash, bytes, reply } => {
                 let _ = reply.send(sync::exec_put_blob(&mut conn, &blobs_dir, hash, &bytes));
@@ -1049,12 +1093,12 @@ struct PreparedFormatPayload {
 }
 
 fn exec_insert(
-    conn: &mut Connection,
+    tx: &rusqlite::Transaction<'_>,
     blobs_dir: &Path,
-    clip: PreparedClip,
-) -> Result<Inserted, StoreError> {
+    clip: &PreparedClip,
+) -> Result<(Inserted, bool), StoreError> {
     // 1. 先检查是否已有同 content_hash 的活跃记录（去重时保留原始内容及同步头部）
-    let existing: Option<ClipSummary> = conn
+    let existing: Option<ClipSummary> = tx
         .query_row(
             "SELECT c.id, c.kind, c.preview_text, c.source_app, c.created_hlc, c.sort_hlc, c.total_size,
                     CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned, c.sensitive
@@ -1072,24 +1116,14 @@ fn exec_insert(
     if let Some(mut summary) = existing {
         let new_sort_hlc = summary.sort_hlc.max(clip.created_hlc);
         let touched_bytes = clip.created_hlc.to_i64().to_be_bytes();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO clip_meta (clip_id, field, value, hlc, device)
-             VALUES (?1, 'touched', ?2, ?3, ?4)
-             ON CONFLICT(clip_id, field) DO UPDATE SET
-               value = excluded.value,
-               hlc = excluded.hlc,
-               device = excluded.device",
-            params![
-                summary.id.as_bytes().as_slice(),
-                touched_bytes.as_slice(),
-                clip.created_hlc.to_i64(),
-                clip.origin_device.as_bytes().as_slice(),
-            ],
-        )?;
-        tx.execute(
-            "UPDATE clips SET sort_hlc = ?1 WHERE id = ?2",
-            params![new_sort_hlc.to_i64(), summary.id.as_bytes().as_slice()],
+        let won = sync::apply_meta(
+            tx,
+            summary.id,
+            "touched",
+            &touched_bytes,
+            clip.created_hlc,
+            clip.origin_device,
+            Hlc::MAX,
         )?;
         // 旧版没有代码识别；同一富文本哈希可能附带不同的纯文本，先核对预览。
         if matches!(summary.kind, Kind::Text | Kind::RichText)
@@ -1102,13 +1136,17 @@ fn exec_insert(
             )?;
             summary.kind = clip.kind;
         }
-        tx.commit()?;
 
-        summary.sort_hlc = new_sort_hlc;
-        return Ok(Inserted {
-            summary,
-            deduped: true,
-        });
+        if won {
+            summary.sort_hlc = new_sort_hlc;
+        }
+        return Ok((
+            Inserted {
+                summary,
+                deduped: true,
+            },
+            won,
+        ));
     }
 
     // 2. 新记录：大于等于 64KB 的格式先原子落盘为 Blob
@@ -1134,7 +1172,6 @@ fn exec_insert(
         }
     }
 
-    let tx = conn.transaction()?;
     tx.execute(
         "INSERT INTO clips (
             id, content_hash, origin_device, created_hlc, kind,
@@ -1180,22 +1217,23 @@ fn exec_insert(
         )?;
     }
 
-    tx.commit()?;
-
-    Ok(Inserted {
-        summary: ClipSummary {
-            id: clip.id,
-            kind: clip.kind,
-            preview_text: clip.preview_text,
-            source_app: clip.source_app,
-            created_hlc: clip.created_hlc,
-            sort_hlc: clip.created_hlc,
-            total_size: clip.total_size,
-            pinned: false,
-            sensitive: false,
+    Ok((
+        Inserted {
+            summary: ClipSummary {
+                id: clip.id,
+                kind: clip.kind,
+                preview_text: clip.preview_text.clone(),
+                source_app: clip.source_app.clone(),
+                created_hlc: clip.created_hlc,
+                sort_hlc: clip.created_hlc,
+                total_size: clip.total_size,
+                pinned: false,
+                sensitive: false,
+            },
+            deduped: false,
         },
-        deduped: false,
-    })
+        true,
+    ))
 }
 
 fn exec_delete_ids(
@@ -1274,41 +1312,14 @@ fn exec_delete_ids(
     Ok(deleted_count)
 }
 
-fn exec_set_pinned(
-    conn: &mut Connection,
-    id: ClipId,
-    pinned: bool,
-    hlc: Hlc,
-    device: DeviceId,
-) -> Result<(), StoreError> {
-    let exists: bool = conn
-        .query_row(
-            "SELECT 1 FROM clips WHERE id = ?1",
-            params![id.as_bytes().as_slice()],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-    if !exists {
-        return Err(StoreError::NotFound);
-    }
-
-    let val: [u8; 1] = [u8::from(pinned)];
-    conn.execute(
-        "INSERT INTO clip_meta (clip_id, field, value, hlc, device)
-         VALUES (?1, 'pinned', ?2, ?3, ?4)
-         ON CONFLICT(clip_id, field) DO UPDATE SET
-           value = excluded.value,
-           hlc = excluded.hlc,
-           device = excluded.device",
-        params![
-            id.as_bytes().as_slice(),
-            val.as_slice(),
-            hlc.to_i64(),
-            device.as_bytes().as_slice(),
-        ],
-    )?;
-    Ok(())
+fn backup_local(tx: &rusqlite::Transaction<'_>, id: ClipId) -> Result<bool, StoreError> {
+    tx.query_row(
+        "SELECT backup_local FROM clips WHERE id = ?1",
+        params![id.as_bytes().as_slice()],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or(StoreError::NotFound)
 }
 
 fn exec_evict(
@@ -1639,11 +1650,17 @@ fn query_get(
     })
 }
 
-fn query_latest_hlc(conn: &Connection) -> Result<Hlc, StoreError> {
-    let max_clip: Option<i64> =
-        conn.query_row("SELECT MAX(sort_hlc) FROM clips", [], |row| row.get(0))?;
-    let max_meta: Option<i64> =
-        conn.query_row("SELECT MAX(hlc) FROM clip_meta", [], |row| row.get(0))?;
+fn query_latest_hlc(conn: &Connection, limit: Hlc) -> Result<Hlc, StoreError> {
+    let max_clip: Option<i64> = conn.query_row(
+        "SELECT MAX(sort_hlc) FROM clips WHERE sort_hlc <= ?1",
+        [limit.to_i64()],
+        |row| row.get(0),
+    )?;
+    let max_meta: Option<i64> = conn.query_row(
+        "SELECT MAX(hlc) FROM clip_meta WHERE hlc <= ?1",
+        [limit.to_i64()],
+        |row| row.get(0),
+    )?;
     let max_raw = max_clip.unwrap_or(0).max(max_meta.unwrap_or(0));
     Hlc::from_i64(max_raw).map_err(|e| StoreError::Corrupted(format!("invalid max hlc: {e}")))
 }

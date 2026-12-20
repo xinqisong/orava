@@ -28,7 +28,7 @@ const server = await createServer({
    liquidGlassEffect:params.has('glass'),
  }
  commands.settingsGet=async()=>({...currentSettings})
- commands.settingsSet=async next=>{currentSettings={...next}; return {...currentSettings}}
+ commands.settingsPatch=async next=>{currentSettings={...currentSettings,...next}; return {...currentSettings}}
  commands.appInfo=async()=>({isDev:false})
  globalThis.statusReads=0
  commands.syncStatus=async()=>{

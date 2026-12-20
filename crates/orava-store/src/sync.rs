@@ -154,32 +154,32 @@ pub enum AppliedRemoteOp {
     DeviceRemoved(DeviceId),
 }
 
-pub(crate) fn exec_append_local_op(
-    conn: &mut Connection,
+pub(crate) fn append_encoded<T>(
+    tx: &rusqlite::Transaction<'_>,
     origin: DeviceId,
     hlc: Hlc,
-    payload: &[u8],
-) -> Result<u64, StoreError> {
-    let tx = conn.transaction()?;
+    encode: impl FnOnce(u64) -> Result<(Vec<u8>, T), StoreError>,
+) -> Result<T, StoreError> {
     let max_seq: Option<i64> = tx.query_row(
         "SELECT MAX(seq) FROM oplog WHERE origin_device = ?1",
         params![origin.as_bytes().as_slice()],
         |row| row.get(0),
     )?;
-    let next_seq = u64::try_from(max_seq.unwrap_or(0))
+    let next_seq = max_seq
         .unwrap_or(0)
-        .saturating_add(1);
+        .checked_add(1)
+        .ok_or_else(|| StoreError::Corrupted("oplog sequence exhausted".into()))?;
+    let (payload, result) = encode(next_seq as u64)?;
     tx.execute(
         "INSERT INTO oplog (origin_device, seq, hlc, op) VALUES (?1, ?2, ?3, ?4)",
         params![
             origin.as_bytes().as_slice(),
-            i64::try_from(next_seq).unwrap_or(i64::MAX),
+            next_seq,
             hlc.to_i64(),
             payload,
         ],
     )?;
-    tx.commit()?;
-    Ok(next_seq)
+    Ok(result)
 }
 
 /// 缺失附件按 `(sort_hlc DESC, hash ASC)` 翻页时的键集游标。
@@ -404,50 +404,15 @@ pub(crate) fn exec_apply_remote_op(
         } => {
             // 不要求 clips 行已存在：多设备并发同步时 MetaSet 可能先于 ClipAdded 到达，
             // 先写入 LWW 寄存器才能保证任意消息到达顺序下最终收敛一致。
-            let current: Option<(i64, Vec<u8>)> = tx
-                .query_row(
-                    "SELECT hlc, device FROM clip_meta WHERE clip_id = ?1 AND field = ?2",
-                    params![clip_id.as_bytes().as_slice(), field],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-
-            let won = match current {
-                None => true,
-                Some((cur_hlc_raw, cur_dev_raw)) => {
-                    let cur_hlc = Hlc::from_i64(cur_hlc_raw)
-                        .map_err(|e| StoreError::Corrupted(format!("invalid meta hlc: {e}")))?;
-                    let cur_dev = parse_device_id(&cur_dev_raw)?;
-                    compare_lww(meta_hlc, device, cur_hlc, cur_dev) == Ordering::Greater
-                }
-            };
-
-            if won {
-                tx.execute(
-                    "INSERT INTO clip_meta (clip_id, field, value, hlc, device)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT(clip_id, field) DO UPDATE SET
-                       value = excluded.value,
-                       hlc = excluded.hlc,
-                       device = excluded.device",
-                    params![
-                        clip_id.as_bytes().as_slice(),
-                        field,
-                        value,
-                        meta_hlc.to_i64(),
-                        device.as_bytes().as_slice(),
-                    ],
-                )?;
-
-                if field == "touched" {
-                    let effective_touch = meta_hlc.min(local_sort_cap);
-                    tx.execute(
-                        "UPDATE clips SET sort_hlc = MAX(sort_hlc, ?1) WHERE id = ?2",
-                        params![effective_touch.to_i64(), clip_id.as_bytes().as_slice()],
-                    )?;
-                }
-            }
-
+            let won = apply_meta(
+                &tx,
+                clip_id,
+                &field,
+                &value,
+                meta_hlc,
+                device,
+                local_sort_cap,
+            )?;
             AppliedRemoteOp::MetaApplied {
                 clip_id,
                 field,
@@ -473,40 +438,60 @@ pub(crate) fn exec_apply_remote_op(
     Ok(outcome)
 }
 
-pub(crate) fn exec_tombstone_delete(
-    conn: &mut Connection,
-    id: ClipId,
-    hlc: Hlc,
+pub(crate) fn apply_meta(
+    tx: &rusqlite::Transaction<'_>,
+    clip_id: ClipId,
+    field: &str,
+    value: &[u8],
+    meta_hlc: Hlc,
     device: DeviceId,
-) -> Result<(), StoreError> {
-    let exists: bool = conn
+    local_sort_cap: Hlc,
+) -> Result<bool, StoreError> {
+    let current: Option<(i64, Vec<u8>)> = tx
         .query_row(
-            "SELECT 1 FROM clips WHERE id = ?1",
-            params![id.as_bytes().as_slice()],
-            |_| Ok(()),
+            "SELECT hlc, device FROM clip_meta WHERE clip_id = ?1 AND field = ?2",
+            params![clip_id.as_bytes().as_slice(), field],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .optional()?
-        .is_some();
-    if !exists {
-        return Err(StoreError::NotFound);
+        .optional()?;
+
+    let won = match current {
+        None => true,
+        Some((cur_hlc_raw, cur_dev_raw)) => {
+            let cur_hlc = Hlc::from_i64(cur_hlc_raw)
+                .map_err(|e| StoreError::Corrupted(format!("invalid meta hlc: {e}")))?;
+            let cur_dev = parse_device_id(&cur_dev_raw)?;
+            compare_lww(meta_hlc, device, cur_hlc, cur_dev) == Ordering::Greater
+        }
+    };
+
+    if won {
+        tx.execute(
+            "INSERT INTO clip_meta (clip_id, field, value, hlc, device)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(clip_id, field) DO UPDATE SET
+                       value = excluded.value,
+                       hlc = excluded.hlc,
+                       device = excluded.device",
+            params![
+                clip_id.as_bytes().as_slice(),
+                field,
+                value,
+                meta_hlc.to_i64(),
+                device.as_bytes().as_slice(),
+            ],
+        )?;
+
+        if field == "touched" {
+            let effective_touch = meta_hlc.min(local_sort_cap);
+            tx.execute(
+                "UPDATE clips SET sort_hlc = MAX(sort_hlc, ?1) WHERE id = ?2",
+                params![effective_touch.to_i64(), clip_id.as_bytes().as_slice()],
+            )?;
+        }
     }
 
-    let val: [u8; 1] = [1u8];
-    conn.execute(
-        "INSERT INTO clip_meta (clip_id, field, value, hlc, device)
-         VALUES (?1, 'deleted', ?2, ?3, ?4)
-         ON CONFLICT(clip_id, field) DO UPDATE SET
-           value = excluded.value,
-           hlc = excluded.hlc,
-           device = excluded.device",
-        params![
-            id.as_bytes().as_slice(),
-            val.as_slice(),
-            hlc.to_i64(),
-            device.as_bytes().as_slice(),
-        ],
-    )?;
-    Ok(())
+    Ok(won)
 }
 
 pub(crate) fn exec_put_blob(

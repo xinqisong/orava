@@ -18,6 +18,8 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error("corrupted database record: {0}")]
     Corrupted(String),
+    #[error("failed to encode local operation")]
+    EncodeOp,
     #[error("store writer thread closed")]
     WriterClosed,
     #[error("blocking task failed: {0}")]

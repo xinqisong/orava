@@ -93,3 +93,138 @@ async fn capture_pipeline_integrates_fake_clipboard_with_store_and_echo_guard() 
     assert_eq!(page.items[0].preview_text, "first clip");
     assert_eq!(page.items[1].preview_text, "https://orava.app/docs");
 }
+
+#[tokio::test]
+async fn committed_captures_and_metadata_share_the_engine_log() {
+    use orava_store::{BackupEntry, BackupFormat, LocalMeta};
+    use orava_sync::{DeviceIdentity, MetaField, Op, OpEnvelope, SyncConfig, SyncEngine};
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let identity = DeviceIdentity::generate();
+    let origin = identity.device_id();
+    let ctx = CaptureContext::new(origin);
+    let engine = SyncEngine::new(
+        identity,
+        "local",
+        "test",
+        store.clone(),
+        ctx.clock.clone(),
+        SyncConfig::default(),
+    );
+    let ctx = Arc::new(Mutex::new(ctx));
+    let prefs = Arc::new(RwLock::new(AppSettings::default()));
+    let capture = |text: &str, time| {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(RawClip {
+            formats: vec![Format::text(text)],
+            source_app: None,
+            is_sensitive: false,
+            captured_at_ms: time,
+        })
+        .unwrap();
+        drop(tx);
+        run_capture_pipeline(
+            store.clone(),
+            ctx.clone(),
+            prefs.clone(),
+            Some(engine.clone()),
+            rx,
+            |_| {},
+        )
+    };
+    capture("normal", 1000).await;
+    capture("normal", 1000).await;
+    let id = store
+        .page(PageQuery {
+            limit: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .items[0]
+        .id;
+    for change in [LocalMeta::Pinned(true), LocalMeta::Deleted] {
+        assert!(engine.change_meta(id, change, 1000).await.unwrap());
+    }
+
+    #[cfg(windows)]
+    {
+        let (shot, allowed) =
+            orava_lib::capture::publish_edited_png(vec![1, 2, 3], &ctx, &prefs, |_| Ok(()))
+                .unwrap()
+                .unwrap();
+        assert!(allowed);
+        let saved = orava_lib::capture::commit_capture(&store, Some(&engine), shot)
+            .await
+            .unwrap();
+        assert_eq!(saved.summary.kind, orava_core::Kind::Image);
+    }
+    let ops = store
+        .ops_since_origin(origin, 0, 20, 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(ops.len(), if cfg!(windows) { 5 } else { 4 });
+    let envs: Vec<_> = ops
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let env = OpEnvelope::decode(&row.payload).unwrap();
+            assert_eq!(row.seq, i as u64 + 1);
+            assert_eq!((env.seq, env.origin, env.hlc), (row.seq, origin, row.hlc));
+            env
+        })
+        .collect();
+    assert!(envs.windows(2).all(|p| p[0].hlc < p[1].hlc));
+    assert!(matches!(envs[0].op,Op::ClipAdded{id:added,..} if added==id));
+    for (env, expected) in
+        envs[1..4]
+            .iter()
+            .zip([MetaField::Touched, MetaField::Pinned, MetaField::Deleted])
+    {
+        assert!(matches!(env.op,Op::MetaSet{clip_id,field,..} if clip_id==id && field==expected));
+    }
+    #[cfg(windows)]
+    assert!(matches!(
+        envs[4].op,
+        Op::ClipAdded {
+            kind: orava_core::Kind::Image,
+            ..
+        }
+    ));
+
+    store
+        .backup_restore(
+            vec![BackupEntry {
+                captured_ms: 500,
+                pinned: false,
+                format: BackupFormat::Text,
+                data: b"restored".to_vec(),
+            }],
+            origin,
+        )
+        .await
+        .unwrap();
+    capture("restored", 2000).await;
+    let restored = store
+        .page(PageQuery {
+            limit: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .items[0]
+        .id;
+    assert!(store.is_local_restore(restored).await.unwrap());
+    for change in [LocalMeta::Pinned(true), LocalMeta::Deleted] {
+        assert!(engine.change_meta(restored, change, 2000).await.unwrap());
+    }
+    prefs.write().unwrap().sync_enabled = false;
+    capture("local only", 3000).await;
+    assert_eq!(
+        store
+            .ops_since_origin(origin, 0, 20, 1 << 20)
+            .await
+            .unwrap(),
+        ops
+    );
+}

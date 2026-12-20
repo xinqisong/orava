@@ -9,7 +9,7 @@ import { MailboxSettings } from '@/features/settings/MailboxSettings'
 import { cn } from '@/lib/cn'
 import { onSyncChanged } from '@/lib/events'
 import {
-  type AppSettings,
+  type SettingsPatch_Deserialize,
   commands,
   type MailboxStatusDto_Serialize,
   type RelayModeSetting,
@@ -26,7 +26,7 @@ import { useSettingsStore } from '@/stores/settings'
 interface SyncSettingsProps {
   saving: boolean
   feedback: { kind: 'ok' | 'err'; text: string } | null
-  onApplySettings: (patch: Partial<AppSettings>) => Promise<boolean>
+  onApplySettings: (patch: SettingsPatch_Deserialize) => Promise<boolean>
   onFeedback: (feedback: { kind: 'ok' | 'err'; text: string } | null) => void
 }
 

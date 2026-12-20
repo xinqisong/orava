@@ -61,21 +61,21 @@ const server = await createServer({
    circuitBroken:preset === 'broken',
  }
  commands.settingsGet=async()=>({...currentSettings})
- commands.settingsSet=async next=>{
+ commands.settingsPatch=async next=>{
    const general=Object.fromEntries(Object.entries(next).filter(([key])=>!key.startsWith('mailbox')))
    currentSettings={...currentSettings,...general}
    return {...currentSettings}
  }
  globalThis.saveDuringRemoteUpdate=async()=>{
-   const save=commands.settingsSet
-   commands.settingsSet=async next=>{
+   const save=commands.settingsPatch
+   commands.settingsPatch=async next=>{
      globalThis.receiveConfig()
      return save(next)
    }
    const store=useSettingsStore
-   await store.getState().save({...store.getState().settings,autoFetchImageMaxMb:5})
-   commands.settingsSet=save
-   await store.getState().save({...store.getState().settings,syncPort:12345})
+   await store.getState().save({autoFetchImageMaxMb:5})
+   commands.settingsPatch=save
+   await store.getState().save({syncPort:12345})
    return {limit:currentSettings.autoFetchImageMaxMb,version:store.getState().settings.mailboxConfigHlc}
  }
  commands.appInfo=async()=>({isDev:false})

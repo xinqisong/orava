@@ -6,12 +6,28 @@ use std::thread;
 
 use orava_core::{CaptureContext, CaptureOutcome, RawClip, prepare};
 use orava_store::{Inserted, Store};
-use orava_sync::{MetaField, SyncEngine};
+use orava_sync::SyncEngine;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc;
 
 use crate::mailbox_runtime::MailboxRuntime;
 use crate::state::{AppSettings, ClipsChangedEvent, current_unix_ms};
+
+#[cfg(windows)]
+pub use crate::screenshot::publish_edited_png;
+
+/// 普通捕获与截图共用提交路径。调用方必须等待历史和日志一起落库。
+pub async fn commit_capture(
+    store: &Store,
+    engine: Option<&SyncEngine>,
+    clip: orava_core::PreparedClip,
+) -> Result<Inserted, orava_store::StoreError> {
+    if let Some(engine) = engine {
+        engine.insert_clip(clip).await
+    } else {
+        store.insert(clip).await
+    }
+}
 
 /// 纯捕获管线核心：从通道接收 [`RawClip`]、过滤并入库，成功时触发回调。
 ///
@@ -29,11 +45,15 @@ pub async fn run_capture_pipeline<F>(
     let mut writes_since_evict: u32 = 0;
 
     while let Some(raw) = rx.recv().await {
-        let (paused, retention_policy) = {
+        let (paused, syncing, retention_policy) = {
             let guard = settings
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (guard.paused, guard.to_retention_policy())
+            (
+                guard.paused,
+                guard.sync_enabled,
+                guard.to_retention_policy(),
+            )
         };
         if paused {
             continue;
@@ -53,10 +73,10 @@ pub async fn run_capture_pipeline<F>(
             CaptureOutcome::New(prepared) => {
                 let kind = prepared.kind;
                 let total_size = prepared.total_size;
-                let created_hlc = prepared.created_hlc;
-                let prepared_for_sync = sync_engine.is_some().then(|| prepared.clone());
-
-                match store.insert(prepared).await {
+                let result =
+                    commit_capture(&store, sync_engine.as_ref().filter(|_| syncing), prepared)
+                        .await;
+                match result {
                     Ok(inserted) => {
                         tracing::debug!(
                             id = %inserted.summary.id,
@@ -65,27 +85,6 @@ pub async fn run_capture_pipeline<F>(
                             deduped = inserted.deduped,
                             "captured clipboard item"
                         );
-
-                        if let Some(engine) = &sync_engine {
-                            if inserted.deduped {
-                                let touched = created_hlc.to_i64().to_be_bytes().to_vec();
-                                if let Err(err) = engine
-                                    .record_local_meta(
-                                        inserted.summary.id,
-                                        MetaField::Touched,
-                                        touched,
-                                        created_hlc,
-                                    )
-                                    .await
-                                {
-                                    tracing::warn!(error = %err, "failed to append touched sync op");
-                                }
-                            } else if let Some(clip) = prepared_for_sync
-                                && let Err(err) = engine.record_local_clip(&clip).await
-                            {
-                                tracing::warn!(error = %err, "failed to append clip sync op");
-                            }
-                        }
 
                         on_inserted(inserted);
 

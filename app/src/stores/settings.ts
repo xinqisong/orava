@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 
-import { type AppSettings, commands } from '@/lib/ipc'
+import { type AppSettings, type SettingsPatch_Deserialize, commands } from '@/lib/ipc'
 import { DOCK_SIZE_DEFAULT } from '@/lib/edgeDock'
 import { applyAppearance } from '@/lib/theme'
 
@@ -55,7 +55,7 @@ interface SettingsState {
   settings: AppSettings
   loaded: boolean
   load: () => Promise<void>
-  save: (next: AppSettings) => Promise<AppSettings>
+  save: (patch: SettingsPatch_Deserialize) => Promise<AppSettings>
   applyExternal: (next: AppSettings) => void
 }
 
@@ -79,16 +79,16 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     }
   },
 
-  save: async (next) => {
+  save: async (patch) => {
     const before = revision
-    const saved = await commands.settingsSet(next)
+    const saved = await commands.settingsPatch(patch)
     if (before === revision) {
       revision += 1
       applyAppearance(saved)
       set({ settings: saved, loaded: true })
     } else if (JSON.stringify(saved) !== JSON.stringify(get().settings)) {
       // settings_changed 可能来自先提交的信箱配置，也可能晚于本次写入。
-      // 下一项排队的补丁必须基于宿主已合并的快照。
+      // 回读宿主已合并的快照，避免展示过期回执。
       await get().load()
     }
     return saved
