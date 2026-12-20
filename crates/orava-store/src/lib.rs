@@ -1749,18 +1749,25 @@ mod page_tests {
         let mut conn = Connection::open_in_memory()?;
         migrate::run_migrations(&mut conn)?;
         let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {CURSOR_PAGE_SQL}"))?;
-        let plan = stmt
-            .query_map(
-                params![None::<String>, false, 100, &[0u8; 16][..], 41, false],
-                |row| row.get::<_, String>(3),
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-        assert!(
-            plan.iter()
-                .any(|line| line.contains("SEARCH clips USING INDEX clips_sort")
-                    && line.contains("sort_hlc")),
-            "{plan:?}"
-        );
+        for (kind, pinned_only) in [
+            (None::<&str>, false),
+            (Some("text"), false),
+            (None::<&str>, true),
+            (Some("text"), true),
+        ] {
+            let plan = stmt
+                .query_map(
+                    params![kind, i64::from(pinned_only), 100, &[0u8; 16][..], 41, false],
+                    |row| row.get::<_, String>(3),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("SEARCH clips USING INDEX clips_sort")
+                        && line.contains("sort_hlc")),
+                "kind={kind:?}, pinned_only={pinned_only}: {plan:?}"
+            );
+        }
         Ok(())
     }
 }

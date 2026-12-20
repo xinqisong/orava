@@ -109,6 +109,15 @@ export function drawerRefreshTimer(reload: () => void, mask: () => void) {
         reload()
       }, 80)
     },
+    maskAndSchedule() {
+      if (disposed) return
+      mask()
+      if (timer !== undefined) return
+      timer = setTimeout(() => {
+        timer = undefined
+        reload()
+      }, 80)
+    },
     sensitive() {
       if (disposed) return
       clearTimeout(timer)
@@ -119,6 +128,7 @@ export function drawerRefreshTimer(reload: () => void, mask: () => void) {
     dispose() {
       disposed = true
       clearTimeout(timer)
+      timer = undefined
     },
   }
 }

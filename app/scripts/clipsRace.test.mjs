@@ -60,3 +60,29 @@ test('events for unseen ids invalidate pagination and allow retry from the same 
     assert.deepEqual(store.getState().ids, ['a', 'c'])
   }
 })
+
+test('initial load keeps skeleton only when a follow-up refresh is queued', async () => {
+  store.setState({
+    ids: [],
+    byId: {},
+    nextCursor: null,
+    initialized: false,
+    refreshing: false,
+    loading: true,
+    loadingMore: false,
+    error: null,
+  })
+  const pending = Promise.withResolvers()
+  commands.clipsPage = () => pending.promise
+  const request = store.getState().refresh(filter)
+  assert.equal(store.getState().loading, true)
+  store.getState().invalidateRequests(true)
+  assert.equal(store.getState().loading, true)
+  assert.equal(store.getState().refreshing, false)
+  store.getState().invalidateRequests()
+  assert.equal(store.getState().loading, false)
+  pending.resolve(page)
+  await request
+  assert.deepEqual(store.getState().ids, [])
+  assert.equal(store.getState().initialized, false)
+})

@@ -244,6 +244,7 @@ export function Dock() {
 
   useEffect(() => {
     if (surfaceMode !== 'drawer' || anchor === null) return
+    let active = true
     let requestSeq = 0
     function reload() {
       const id = ++requestSeq
@@ -264,6 +265,7 @@ export function Dock() {
       setItems(null)
     })
     function schedule() {
+      if (!active) return
       requestSeq++
       refresh.schedule()
     }
@@ -277,19 +279,23 @@ export function Dock() {
         refresh.sensitive()
       }),
       onClipBlobArrived(() => {
+        if (!active) return
         // 重新挂载此前加载失败后被隐藏的缩略图。
-        setItems(null)
-        schedule()
+        requestSeq++
+        refresh.maskAndSchedule()
       }),
     ]
     reload()
     return () => {
+      active = false
       requestSeq++
       refresh.dispose()
       for (const unlisten of unlisteners) {
-        void unlisten.then((fn) => {
-          fn()
-        })
+        void unlisten
+          .then((fn) => {
+            fn()
+          })
+          .catch(() => {})
       }
     }
   }, [anchor, filter, showSensitivePreviews, surfaceMode])

@@ -80,7 +80,7 @@ export function Panel() {
     queuedRefresh.current = null
   }, [])
   const scheduleRefresh = useCallback(() => {
-    useClipsStore.getState().invalidateRequests()
+    useClipsStore.getState().invalidateRequests(true)
     if (queuedRefresh.current !== null) return
     queuedRefresh.current = window.setTimeout(() => {
       queuedRefresh.current = null
@@ -148,10 +148,11 @@ export function Panel() {
 
   // 搜索或筛选变化时立即刷新（0 ms 防抖，Rust 端查询 < 16 ms）
   useEffect(() => {
+    cancelQueuedRefresh()
     const { kind, pinnedOnly } = filterToQueryParams(filter)
     useSelectionStore.getState().setActiveIndex(0)
     void useClipsStore.getState().refresh({ query: searchText, kind, pinnedOnly })
-  }, [filter, searchText])
+  }, [cancelQueuedRefresh, filter, searchText])
 
   // 列表长度变化时把选中索引收紧到合法范围
   useEffect(() => {
@@ -187,13 +188,14 @@ export function Panel() {
         }),
         onClipsCleared(() => {
           closeSensitive()
+          cancelQueuedRefresh()
           void refreshClips()
         }),
         onPanelShown(() => {
           closeSensitive()
           // 重开选第一条，不能在加载到新截图后又恢复到上一次选择的 ID。
           const lightweight = snapshot().startsWith('lightweight/')
-          if (lightweight) cancelQueuedRefresh()
+          cancelQueuedRefresh()
           useSelectionStore.getState().setActiveIndex(0)
           void refreshClips(!lightweight)
         }),

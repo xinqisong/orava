@@ -291,7 +291,7 @@ app/src/
 └── styles/              tokens.css、globals.css、panel.css、settings.css、screenshot.css、screenshotPin.css
 ```
 
-- **clips store** 保存 `ids: ClipId[]` 和 `byId: Map`，事件来了只插入或更新一条，不整表重拉；组件用窄 selector 订阅单条记录，新内容到达时只有新卡片重新渲染。
+- **clips store** 保存 `ids` 顺序与 `byId` 索引，置顶与删除直接修补本地状态，其余列表变更通过防抖刷新首屏；组件用窄 selector 订阅单条记录，减少无关重渲染。
 - **列表刷新**：远端 `Touched` 发出 `clips_changed`。广播积压丢事件时同时发出 `sync_changed` 和全量列表刷新通知。信箱批次应用后或拉取出错时刷新，覆盖已部分提交的情况。
 - **并发请求**：Panel 的置顶和删除操作立即使旧查询失效。Panel 和展开的 Dock 在 80 ms 内合并列表刷新，敏感内容立即隐藏。同步设置先订阅事件，再读取一次状态快照。
 - **前端不做业务判断**：类型识别、预览截断、搜索都由 Rust 端返回结果，前端只负责显示和键盘交互。

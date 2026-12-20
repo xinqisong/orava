@@ -29,7 +29,7 @@ interface ClipsState {
     keepSelection?: boolean
   }) => Promise<void>
   loadMore: (params: { kind: ClipKindDto | null; pinnedOnly: boolean }) => Promise<void>
-  invalidateRequests: () => void
+  invalidateRequests: (keepInitialLoading?: boolean) => void
   applyPreviewPolicy: (show: boolean) => void
   applyUpdated: (id: string, pinned: boolean, pinnedOnly: boolean) => void
   applyRemoved: (id: string) => void
@@ -153,11 +153,14 @@ export const useClipsStore = create<ClipsState>((set, get) => ({
     }
   },
 
-  invalidateRequests: () => {
+  invalidateRequests: (keepInitialLoading = false) => {
     // 事件可能指向正在加载的下一页，尚未出现在 byId 中。保留游标供重试。
     activeRequestSeq += 1
-    const { refreshing, loadingMore } = get()
-    if (refreshing || loadingMore) set({ refreshing: false, loading: false, loadingMore: false })
+    const { initialized, loading, refreshing, loadingMore } = get()
+    const nextLoading = keepInitialLoading && !initialized
+    if (refreshing || loadingMore || loading !== nextLoading) {
+      set({ refreshing: false, loading: nextLoading, loadingMore: false })
+    }
   },
 
   applyPreviewPolicy: (show) => {

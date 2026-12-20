@@ -183,7 +183,7 @@ orava/
 
 | 阶段 | 状态 | 架构上要落地的部分 |
 | --- | --- | --- |
-| M0 骨架 | 已落地 | workspace、端口定义、Windows / macOS / Linux X11 的监听、SQLite 入库、热键呼出、卡片列表 |
+| M0 骨架 | 已落地 | workspace、端口定义、Windows 与非 Windows fallback 的监听、SQLite 入库、热键呼出、卡片列表 |
 | M1 MVP | 已落地 | 字节预过滤 + LIKE 搜索、文本摘要、缩略图、置顶、Windows 自动回贴与原生敏感标记过滤、加密备份、Windows 截图与钉图 |
 | M2 P2P 同步 | 已落地 | `orava-sync` + `orava-net`（`iroh` 1.7）：局域网发现、跨网打洞与可控中继、`orava-blob/1` 大对象拉取、通用剪贴板与防回环 |
 | M3 生态 | 进行中 | S3 / R2 离线加密信箱（`orava-mailbox` + `orava-cfg/1` 配置同步）与 Windows x64 手动升级已落地。后续规划包含 WebDAV 后端、CLI、MCP 服务（让 AI 工具读取剪贴板历史）、移动端与三平台完善 |

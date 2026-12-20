@@ -680,9 +680,20 @@ async fn sql_evictions_match_core_with_pins_ties_and_age_boundary() {
         let dev = DeviceId::from_bytes([2; 32]);
         let mut ctx = CaptureContext::new(dev);
         let mut candidates = Vec::new();
-        for (i, ms) in [1, 49, 50, 50, 50, 101, 120].into_iter().enumerate() {
+        for (i, (ms, logical)) in [
+            (1, 7),
+            (49, orava_core::MAX_LOGICAL),
+            (50, 0),
+            (50, 7),
+            (50, 7),
+            (101, 7),
+            (120, 7),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let mut clip = make_clip(&mut ctx, &format!("age {i}"), None, 100 + i as u64);
-            clip.created_hlc = Hlc::new(ms, 7).unwrap();
+            clip.created_hlc = Hlc::new(ms, logical).unwrap();
             let item = store.insert(clip).await.unwrap().summary;
             let pinned = i == 0 || i == 6;
             store
@@ -748,4 +759,72 @@ async fn tombstones_are_neither_counted_nor_evicted() {
         .query_row("SELECT id FROM clips", [], |row| row.get(0))
         .unwrap();
     assert_eq!(remaining, deleted.summary.id.as_bytes());
+}
+
+#[tokio::test]
+async fn filtered_cursor_paging_respects_local_kind_pins_and_tombstones_on_ties() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let dev = DeviceId::from_bytes([3; 32]);
+    let mut ctx = CaptureContext::new(dev);
+    let tied = Hlc::new(500, 9).unwrap();
+
+    let mut expected_code_pinned = Vec::new();
+    let mut deleted_id = None;
+    for i in 0..9 {
+        let mut clip = make_clip(&mut ctx, &format!("item {i}"), None, 500 + i);
+        clip.created_hlc = tied;
+        let id = store.insert(clip).await.unwrap().summary.id;
+        if i % 2 == 0 {
+            store
+                .set_pinned(id, true, Hlc::new(600, i as u16).unwrap(), dev)
+                .await
+                .unwrap();
+        }
+        if i == 8 {
+            deleted_id = Some(id);
+        } else if i % 2 == 0 && i != 2 {
+            expected_code_pinned.push(id);
+        }
+    }
+    let db = rusqlite::Connection::open(dir.path().join("orava.db")).unwrap();
+    for id in &expected_code_pinned {
+        db.execute(
+            "UPDATE clips SET local_kind = 'code' WHERE id = ?1",
+            [id.as_bytes().as_slice()],
+        )
+        .unwrap();
+    }
+    let del = deleted_id.unwrap();
+    db.execute(
+        "UPDATE clips SET local_kind = 'code' WHERE id = ?1",
+        [del.as_bytes().as_slice()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO clip_meta (clip_id,field,value,hlc,device) VALUES (?1,'deleted',X'01',700,zeroblob(32))",
+        [del.as_bytes().as_slice()],
+    )
+    .unwrap();
+
+    expected_code_pinned.sort_by(|a, b| b.cmp(a));
+    let mut cursor = None;
+    let mut actual = Vec::new();
+    loop {
+        let page = store
+            .page(PageQuery {
+                cursor,
+                limit: 2,
+                kind: Some(orava_core::Kind::Code),
+                pinned_only: true,
+            })
+            .await
+            .unwrap();
+        actual.extend(page.items.iter().map(|c| c.id));
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(actual, expected_code_pinned);
 }
