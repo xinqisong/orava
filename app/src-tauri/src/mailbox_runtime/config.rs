@@ -109,8 +109,12 @@ impl MailboxRuntime {
         read_credentials(self.is_dev()).await
     }
 
-    /// 所有调用方持有配置锁。SQLite 和系统钥匙串没有共享事务，先写不含密钥的
+    /// 所有调用方持有配置锁（`cfg_apply_lock`）。SQLite 和系统钥匙串没有共享事务，先写不含密钥的
     /// 意向标记，失败时补偿回滚。若中途崩溃，旧配置不能复用或外发新凭据。
+    ///
+    /// 锁拆分约束：慢速钥匙串读写、失败回滚与引擎重建均在配置锁内、通用设置写锁（`hotkey::Runtime::writer`）
+    /// 之外执行；仅在合并最新 `AppSettings` 快照并原子落库 `set_settings_pair` 的最小临界区持有通用写锁，
+    /// 保持固定锁顺序 `cfg_apply_lock → writer`，避免阻塞并发的通用设置修改与托盘操作。
     pub(crate) async fn commit_config(
         &self,
         draft: AppSettings,
@@ -122,13 +126,6 @@ impl MailboxRuntime {
             .app
             .try_state::<hotkey::Runtime>()
             .ok_or_else(storage_error)?;
-        let _writer = writer.writer.lock().await;
-        let mut next = self.settings_snapshot();
-        let rebuild = next.mailbox_enabled != draft.mailbox_enabled
-            || next.mailbox_config_hlc != draft.mailbox_config_hlc
-            || !matches!(change, CredentialChange::Keep);
-        next.copy_mailbox_from(&draft);
-        let json = serde_json::to_string(&next).map_err(|_| storage_error())?;
         let old_sender = self.sender_raw().await?;
         if matches!(change, CredentialChange::Keep) && old_sender == PENDING && sender.is_some() {
             return Err(storage_error());
@@ -141,11 +138,13 @@ impl MailboxRuntime {
                 .unwrap_or_else(|| old_sender.clone())
         };
         let store = &self.inner.store;
+        let cred_changed = !matches!(change, CredentialChange::Keep);
         let mutation = match change {
             CredentialChange::Keep => None,
             CredentialChange::Replace(c) => Some(Some(c)),
             CredentialChange::Clear => Some(None),
         };
+        // 1. 慢速钥匙串 IO 在 cfg_apply_lock 内、全局 writer 锁外执行，不阻塞并发 settings_patch。
         let rollback = if let Some(value) = mutation {
             let old = read_credentials(self.is_dev()).await?;
             store
@@ -168,37 +167,65 @@ impl MailboxRuntime {
             None
         };
 
-        if store
-            .set_settings_pair(
-                SETTINGS_KEY,
-                &json,
-                SETTING_MAILBOX_CONFIG_SENDER,
-                &new_sender,
-            )
-            .await
-            .is_err()
-        {
-            tracing::warn!("mailbox settings transaction failed");
-            if let Some((old, _)) = rollback
-                && (write_credentials(self.is_dev(), old).await.is_err()
-                    || store
-                        .set_setting(SETTING_MAILBOX_CONFIG_SENDER, &old_sender)
+        // 2. 最小临界区持有全局设置写锁：基于最新快照合并信箱字段并原子提交 SQLite + 内存快照。
+        let commit_result = {
+            let _writer = writer.writer.lock().await;
+            let mut next = self.settings_snapshot();
+            let rebuild = next.mailbox_enabled != draft.mailbox_enabled
+                || next.mailbox_config_hlc != draft.mailbox_config_hlc
+                || cred_changed;
+            next.copy_mailbox_from(&draft);
+            let json = serde_json::to_string(&next).map_err(|_| storage_error());
+            match json {
+                Ok(json) => {
+                    match store
+                        .set_settings_pair(
+                            SETTINGS_KEY,
+                            &json,
+                            SETTING_MAILBOX_CONFIG_SENDER,
+                            &new_sender,
+                        )
                         .await
-                        .is_err())
-            {
-                tracing::warn!("mailbox credential rollback incomplete, blocking credential reuse");
-                self.set_init_error("mailbox_storage_error");
+                    {
+                        Ok(()) => {
+                            if let Some((_, present)) = &rollback {
+                                self.set_credentials_known(*present);
+                            }
+                            *self
+                                .inner
+                                .settings
+                                .write()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = next.clone();
+                            Ok((next, rebuild))
+                        }
+                        Err(_) => Err(storage_error()),
+                    }
+                }
+                Err(err) => Err(err),
             }
-            return Err(storage_error());
-        }
-        if let Some((_, present)) = rollback {
-            self.set_credentials_known(present);
-        }
-        *self
-            .inner
-            .settings
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = next.clone();
+        };
+
+        // 3. 通用写锁已释放：若 SQLite 事务失败则执行钥匙串补偿回滚；成功则重建信箱引擎并广播事件。
+        let (next, rebuild) = match commit_result {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::warn!("mailbox settings transaction failed");
+                if let Some((old, _)) = rollback
+                    && (write_credentials(self.is_dev(), old).await.is_err()
+                        || store
+                            .set_setting(SETTING_MAILBOX_CONFIG_SENDER, &old_sender)
+                            .await
+                            .is_err())
+                {
+                    tracing::warn!(
+                        "mailbox credential rollback incomplete, blocking credential reuse"
+                    );
+                    self.set_init_error("mailbox_storage_error");
+                }
+                return Err(err);
+            }
+        };
+
         if rebuild {
             self.rebuild_engine().await;
         } else {

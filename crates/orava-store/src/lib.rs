@@ -200,6 +200,9 @@ enum WriteCmd {
         manual_addrs: Vec<String>,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
+    Flush {
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
 }
 
 struct StoreInner {
@@ -310,6 +313,11 @@ impl Store {
                 writer_thread: Mutex::new(Some(writer_thread)),
             }),
         })
+    }
+
+    /// 向单写线程投递 FIFO 同步屏障并尝试非阻塞 WAL 检查点，用于应用退出前确认在途写入落盘。
+    pub async fn flush(&self) -> Result<(), StoreError> {
+        self.send_write(|reply| WriteCmd::Flush { reply }).await
     }
 
     /// 插入一条预处理好的记录；若同哈希记录已存在，则刷新 `touched` 与 `sort_hlc` 使其置顶排前。
@@ -1081,13 +1089,17 @@ fn run_writer_loop(mut conn: Connection, blobs_dir: PathBuf, rx: mpsc::Receiver<
                     &manual_addrs,
                 ));
             }
+            WriteCmd::Flush { reply } => {
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                let _ = reply.send(Ok(()));
+            }
         }
     }
 }
 
-struct PreparedFormatPayload {
-    mime: String,
-    inline: Option<Vec<u8>>,
+struct PreparedFormatPayload<'a> {
+    mime: &'a str,
+    inline: Option<&'a [u8]>,
     blob_hash: Option<ContentHash>,
     size: u64,
 }
@@ -1150,14 +1162,14 @@ fn exec_insert(
         ));
     }
 
-    // 2. 新记录：大于等于 64KB 的格式先原子落盘为 Blob
+    // 2. 新记录：大于等于 64KB 的格式先原子落盘为 Blob（全程借用不克隆原始字节）
     let mut payloads = Vec::with_capacity(clip.formats.len());
     for fmt in &clip.formats {
         let size = fmt.bytes.len() as u64;
         if fmt.bytes.len() < INLINE_THRESHOLD_BYTES {
             payloads.push(PreparedFormatPayload {
-                mime: fmt.mime.clone(),
-                inline: Some(fmt.bytes.clone()),
+                mime: fmt.mime.as_str(),
+                inline: Some(fmt.bytes.as_slice()),
                 blob_hash: None,
                 size,
             });
@@ -1165,7 +1177,7 @@ fn exec_insert(
             let blob_hash = ContentHash::compute(&fmt.bytes);
             blobs::write_blob_atomic(blobs_dir, &blob_hash, &fmt.bytes)?;
             payloads.push(PreparedFormatPayload {
-                mime: fmt.mime.clone(),
+                mime: fmt.mime.as_str(),
                 inline: None,
                 blob_hash: Some(blob_hash),
                 size,
@@ -1211,7 +1223,7 @@ fn exec_insert(
             params![
                 clip.id.as_bytes().as_slice(),
                 payload.mime,
-                payload.inline.as_deref(),
+                payload.inline,
                 payload.blob_hash.as_ref().map(|h| h.as_bytes().as_slice()),
                 i64::try_from(payload.size).unwrap_or(i64::MAX),
             ],

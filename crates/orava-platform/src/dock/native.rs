@@ -33,6 +33,17 @@ struct Watch {
     notify: std::sync::Arc<dyn Fn(bool) + Send + Sync>,
 }
 
+impl Drop for Watch {
+    fn drop(&mut self) {
+        for hook in self.hooks.drain(..) {
+            // SAFETY: WATCH 为 thread_local，Drop 仅在安装钩子的 UI 线程执行。
+            unsafe {
+                let _ = UnhookWinEvent(hook);
+            }
+        }
+    }
+}
+
 struct OwnedHandle(HANDLE);
 
 impl Drop for OwnedHandle {
@@ -399,15 +410,11 @@ unsafe extern "system" fn proc(
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE | WM_POWERBROADCAST => notify(true),
         WM_NCDESTROY => {
             let _ = DOCK_HWND.compare_exchange(hwnd.0 as isize, 0, SeqCst, SeqCst);
-            // SAFETY: 在注册线程移除自己的子类过程与事件钩子。
+            // SAFETY: 在注册线程移除自己的子类过程；Watch::drop 同步注销全部事件钩子。
             unsafe {
                 let _ = RemoveWindowSubclass(hwnd, Some(proc), id);
-                if let Some(watch) = WATCH.take() {
-                    for hook in watch.hooks {
-                        let _ = UnhookWinEvent(hook);
-                    }
-                }
             }
+            drop(WATCH.take());
         }
         _ => {}
     }

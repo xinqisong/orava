@@ -164,7 +164,7 @@ pub fn init_tray(app: &AppHandle) -> Result<()> {
             MENU_UPDATE => crate::commands::updater::from_tray(app_handle),
             MENU_SETTINGS => panel::open_settings_window(app_handle),
             MENU_SCREENSHOT if cfg!(windows) => crate::screenshot::launch_from_tray(app_handle),
-            MENU_QUIT => app_handle.exit(0),
+            MENU_QUIT => crate::lifecycle::request_exit(app_handle, 0),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {

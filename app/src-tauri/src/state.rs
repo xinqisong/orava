@@ -1033,7 +1033,7 @@ pub struct AppState {
     pub last_panel_shown_ms: AtomicU64,
     pub(crate) sensitive_previews: SensitivePreviewPolicy,
     pub(crate) image_previews: crate::image_preview::ImagePreviews,
-    _watch_handle: Mutex<Option<WatchHandle>>,
+    watch_handle: Arc<Mutex<Option<WatchHandle>>>,
 }
 
 impl AppState {
@@ -1067,8 +1067,12 @@ impl AppState {
             last_panel_shown_ms: AtomicU64::new(0),
             sensitive_previews: SensitivePreviewPolicy::new(show_sensitive_previews),
             image_previews: crate::image_preview::ImagePreviews::default(),
-            _watch_handle: Mutex::new(watch_handle),
+            watch_handle: Arc::new(Mutex::new(watch_handle)),
         }
+    }
+
+    pub(crate) fn watch_handle_slot(&self) -> Arc<Mutex<Option<WatchHandle>>> {
+        Arc::clone(&self.watch_handle)
     }
 
     /// 按需拉取缺失大图片附件：「P2P `orava-blob/1` 优先 + 离线加密信箱自动回退」。

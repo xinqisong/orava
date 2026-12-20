@@ -203,6 +203,23 @@ pub struct SyncEngine {
     inner: Arc<EngineInner>,
 }
 
+/// 单台设备的移除租约：存活期间该设备在 `removing` 集合中受保护，Drop 时自动清理。
+pub struct DeviceRemovalLease {
+    engine: SyncEngine,
+    target: DeviceId,
+}
+
+impl Drop for DeviceRemovalLease {
+    fn drop(&mut self) {
+        self.engine
+            .inner
+            .removing
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.target);
+    }
+}
+
 struct LiveSessionSlot {
     attempt_id: u64,
     is_initiator: bool,
@@ -1451,36 +1468,59 @@ impl SyncEngine {
         Ok(env)
     }
 
+    /// 判断指定对端当前是否正处于设备移除流程中（用于上层锁外移除时阻断并发配置/修改）。
+    pub fn is_removing(&self, peer: DeviceId) -> bool {
+        self.removing(peer)
+    }
+
+    /// 登记目标设备的移除租约，阻断该设备在 250ms 广播刷新窗口内收发配置或被并发操作。
+    /// 若调用方在调用 [`Self::finish_device_removal`] 前提前返回，租约 `Drop` 会自动清理标记。
+    pub fn begin_device_removal(&self, target: DeviceId) -> Result<DeviceRemovalLease, SyncError> {
+        if target == self.local_id() {
+            return Err(SyncError::Pairing("cannot remove self".into()));
+        }
+        let inserted = self
+            .inner
+            .removing
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(target);
+        if !inserted {
+            return Err(SyncError::Pairing(
+                "device removal already in progress".into(),
+            ));
+        }
+        Ok(DeviceRemovalLease {
+            engine: self.clone(),
+            target,
+        })
+    }
+
+    /// 在不持有外部配置锁与地址锁的前提下完成成员移除（含在线对端 250ms 广播刷新等待与数据库撤销）。
+    pub async fn finish_device_removal(
+        &self,
+        lease: DeviceRemovalLease,
+        now_ms: u64,
+    ) -> Result<OpEnvelope, SyncError> {
+        let engine = self.clone();
+        // Finish revocation even if the initiating IPC is cancelled during the flush.
+        tokio::spawn(async move {
+            let _lease = lease;
+            let _guard = engine.inner.membership_lock.lock().await;
+            engine.remove_member(_lease.target, now_ms).await
+        })
+        .await
+        .map_err(|_| SyncError::Pairing("removal interrupted".into()))?
+    }
+
     /// 移除设备并签名广播 `DeviceRemoved` 成员 Op。
     pub async fn record_device_removed(
         &self,
         target: DeviceId,
         now_ms: u64,
     ) -> Result<OpEnvelope, SyncError> {
-        if target == self.local_id() {
-            return Err(SyncError::Pairing("cannot remove self".into()));
-        }
-        // Finish revocation even if the initiating IPC is cancelled during the flush.
-        let engine = self.clone();
-        tokio::spawn(async move {
-            let _guard = engine.inner.membership_lock.lock().await;
-            engine
-                .inner
-                .removing
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(target);
-            let result = engine.remove_member(target, now_ms).await;
-            engine
-                .inner
-                .removing
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&target);
-            result
-        })
-        .await
-        .map_err(|_| SyncError::Pairing("removal interrupted".into()))?
+        let lease = self.begin_device_removal(target)?;
+        self.finish_device_removal(lease, now_ms).await
     }
 
     fn removing(&self, peer: DeviceId) -> bool {

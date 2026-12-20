@@ -2,11 +2,12 @@
 
 #[cfg(target_os = "windows")]
 use std::sync::Mutex;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder,
+    WebviewWindowBuilder, WindowEvent,
 };
 
 use crate::state::{AppState, PanelLayout, current_unix_ms};
@@ -18,6 +19,7 @@ const LIST_HEIGHT: f64 = 570.0;
 const PANEL_STANDARD_HEIGHT: f64 = 356.0;
 const PANEL_COMPACT_HEIGHT: f64 = 314.0;
 const BLUR_GRACE_MS: u64 = 220;
+const SETTINGS_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(target_os = "windows")]
 #[derive(Clone, Copy)]
@@ -30,6 +32,17 @@ struct BeforeParking {
 pub struct PanelWidth {
     #[cfg(target_os = "windows")]
     before_parking: Mutex<Option<BeforeParking>>,
+    settings_closing: AtomicBool,
+}
+
+impl PanelWidth {
+    pub(crate) fn mark_settings_closing(&self, closing: bool) {
+        self.settings_closing.store(closing, Ordering::SeqCst);
+    }
+
+    pub(crate) fn take_settings_closing(&self) -> bool {
+        self.settings_closing.swap(false, Ordering::SeqCst)
+    }
 }
 
 // 在物理像素下以工作区为锚点；不同 DPI 的副屏原点可以为负，不能用旧窗口的比例换算。
@@ -356,6 +369,10 @@ pub fn handle_panel_blur(app: &AppHandle) {
 pub fn open_settings_window(app: &AppHandle) {
     crate::screenshot::remember_foreground(app);
     if let Some(existing) = app.get_webview_window("settings") {
+        // 若此前因在途 settings_patch 进入隐藏排空阶段，用户再次打开则取消延迟销毁并恢复可见。
+        if let Some(state) = app.try_state::<PanelWidth>() {
+            state.mark_settings_closing(false);
+        }
         let _ = existing.show();
         let _ = existing.unminimize();
         let _ = existing.set_focus();
@@ -389,6 +406,55 @@ pub fn open_settings_window(app: &AppHandle) {
 
     match builder.build() {
         Ok(win) => {
+            if let Some(state) = app.try_state::<PanelWidth>() {
+                state.mark_settings_closing(false);
+            }
+            let app_handle = app.clone();
+            let win_handle = win.clone();
+            win.on_window_event(move |event| match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    let has_pending = app_handle
+                        .try_state::<crate::hotkey::Runtime>()
+                        .is_some_and(|rt| rt.has_in_flight_patches());
+                    if !has_pending {
+                        // 无在途 settings_patch 时不拦截，立即销毁 WebView 释放常驻内存。
+                        return;
+                    }
+                    api.prevent_close();
+                    if let Some(state) = app_handle.try_state::<PanelWidth>() {
+                        state.mark_settings_closing(true);
+                    }
+                    let _ = win_handle.hide();
+                    let drain_app = app_handle.clone();
+                    let drain_win = win_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Some(rt) = drain_app.try_state::<crate::hotkey::Runtime>()
+                            && tokio::time::timeout(
+                                SETTINGS_CLOSE_DRAIN_TIMEOUT,
+                                rt.wait_patches_drained(),
+                            )
+                            .await
+                            .is_err()
+                        {
+                            tracing::warn!(
+                                "timed out waiting for in-flight settings_patch before destroying settings window"
+                            );
+                        }
+                        let should_destroy = drain_app
+                            .try_state::<PanelWidth>()
+                            .is_none_or(|state| state.take_settings_closing());
+                        if should_destroy && let Err(err) = drain_win.destroy() {
+                            tracing::warn!(error = %err, "failed to destroy settings window after drain");
+                        }
+                    });
+                }
+                WindowEvent::Destroyed => {
+                    if let Some(state) = app_handle.try_state::<PanelWidth>() {
+                        state.mark_settings_closing(false);
+                    }
+                }
+                _ => {}
+            });
             let _ = win.set_focus();
         }
         Err(err) => {
@@ -480,5 +546,35 @@ mod tests {
         );
         assert_eq!(size, PhysicalSize::new(296, 228));
         assert_eq!(pos, PhysicalPosition::new(12, 0));
+    }
+
+    #[tokio::test]
+    async fn settings_close_drain_waits_for_in_flight_patch_and_reopen_cancels_destroy() {
+        let runtime = std::sync::Arc::new(crate::hotkey::Runtime::default());
+        assert!(!runtime.has_in_flight_patches());
+        let guard = runtime.begin_settings_patch();
+        assert!(runtime.has_in_flight_patches());
+
+        let rt = std::sync::Arc::clone(&runtime);
+        let waiter = tokio::spawn(async move {
+            rt.wait_patches_drained().await;
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        drop(guard);
+        tokio::time::timeout(Duration::from_millis(200), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!runtime.has_in_flight_patches());
+
+        let panel_state = PanelWidth::default();
+        panel_state.mark_settings_closing(true);
+        // 若在排空期间用户重新打开设置，则取消延迟销毁。
+        panel_state.mark_settings_closing(false);
+        assert!(!panel_state.take_settings_closing());
+        panel_state.mark_settings_closing(true);
+        assert!(panel_state.take_settings_closing());
+        assert!(!panel_state.take_settings_closing());
     }
 }

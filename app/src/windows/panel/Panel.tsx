@@ -29,6 +29,7 @@ import {
   onClipsRestored,
   onClipsSensitiveChanged,
   onClipsUpdated,
+  onPanelHidden,
   onPanelShown,
   onSettingsChanged,
 } from '@/lib/events'
@@ -39,6 +40,7 @@ import { filterToQueryParams, useQueryStore } from '@/stores/query'
 import { useSelectionStore } from '@/stores/selection'
 import { useSettingsStore } from '@/stores/settings'
 import { usePanelLayout } from '@/windows/panel/usePanelLayout'
+import { createPanelVisibilityController } from '@/windows/panel/visibilityRefresh'
 
 import '@/styles/panel.css'
 
@@ -108,18 +110,6 @@ export function Panel() {
   const sensitive = useSensitiveClips(refreshClips)
   const { close: closeSensitive, invalidate: invalidateSensitive } = sensitive
 
-  useEffect(
-    () =>
-      useSettingsStore.subscribe((current, previous) => {
-        const enabled = current.settings.showSensitivePreviews === true
-        if (enabled === (previous.settings.showSensitivePreviews === true)) return
-        cancelQueuedRefresh()
-        useClipsStore.getState().applyPreviewPolicy(enabled)
-        void refreshClips()
-      }),
-    [cancelQueuedRefresh, refreshClips],
-  )
-
   const { launching, start } = useScreenshotLauncher({
     disabled: !screenshotSupported,
     beforeStart: closeSensitive,
@@ -159,45 +149,83 @@ export function Panel() {
     useSelectionStore.getState().clampIndex(idsLength)
   }, [idsLength])
 
-  // 订阅后端实时推送事件：新剪贴入库、置顶变更、删除、面板呼出、设置更新
+  // 订阅后端实时推送事件：新剪贴入库、置顶变更、删除、面板隐藏/呼出、设置更新
   useEffect(() => {
     const unlisteners: (() => void)[] = []
     let active = true
-
-    const subscribe = async () => {
-      const fns = await Promise.all([
-        onClipsChanged(scheduleRefresh),
-        onClipBlobArrived(({ clipIds }) => {
+    const controller = createPanelVisibilityController(
+      {
+        scheduleRefresh,
+        cancelQueuedRefresh,
+        refreshNow: (keepSelection = true) => {
+          void refreshClips(keepSelection)
+        },
+        applyUpdated,
+        applyRemoved,
+        bumpImageRevision: (clipIds) => {
           useClipsStore.getState().bumpImageRevision(clipIds)
-        }),
-        onClipsRestored(scheduleRefresh),
-        onClipsSensitiveChanged(({ id, sensitive: hidden }) => {
-          invalidateSensitive(id)
-          cancelQueuedRefresh()
+        },
+        applySensitivity: (id, hidden) => {
           useClipsStore
             .getState()
             .applySensitivity(id, hidden, Boolean(useQueryStore.getState().searchText.trim()))
-          void refreshClips()
+        },
+        applyPreviewPolicy: (enabled) => {
+          useClipsStore.getState().applyPreviewPolicy(enabled)
+        },
+        clearAll: () => {
+          useClipsStore.getState().clearAll()
+        },
+        invalidateSensitive,
+        closeSensitive,
+        isListReady: () => {
+          const { initialized, error } = useClipsStore.getState()
+          return initialized && error === null
+        },
+      },
+      typeof document !== 'undefined' && document.hidden,
+    )
+    const onVisibilityChange = () => {
+      controller.onDocumentVisibilityChange(document.hidden)
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    const unsubscribePreviewPolicy = useSettingsStore.subscribe((current, previous) => {
+      const enabled = current.settings.showSensitivePreviews === true
+      if (enabled === (previous.settings.showSensitivePreviews === true)) return
+      controller.onSensitivePreviewPolicyChanged(enabled)
+    })
+
+    const subscribe = async () => {
+      const fns = await Promise.all([
+        onClipsChanged(() => {
+          controller.onClipsChanged()
+        }),
+        onClipBlobArrived(({ clipIds }) => {
+          controller.onClipBlobArrived(clipIds)
+        }),
+        onClipsRestored(() => {
+          controller.onClipsRestored()
+        }),
+        onClipsSensitiveChanged(({ id, sensitive: hidden }) => {
+          controller.onClipsSensitiveChanged(id, hidden)
         }),
         onClipsUpdated(({ id, pinned }) => {
-          applyUpdated(id, pinned)
+          controller.onClipsUpdated(id, pinned)
         }),
         onClipsRemoved(({ id }) => {
-          invalidateSensitive(id)
-          applyRemoved(id)
+          controller.onClipsRemoved(id)
         }),
         onClipsCleared(() => {
-          closeSensitive()
-          cancelQueuedRefresh()
-          void refreshClips()
+          controller.onClipsCleared()
+        }),
+        onPanelHidden(() => {
+          controller.onPanelHidden()
         }),
         onPanelShown(() => {
-          closeSensitive()
           // 重开选第一条，不能在加载到新截图后又恢复到上一次选择的 ID。
           const lightweight = snapshot().startsWith('lightweight/')
-          cancelQueuedRefresh()
           useSelectionStore.getState().setActiveIndex(0)
-          void refreshClips(!lightweight)
+          controller.onPanelShown(!lightweight)
         }),
         onSettingsChanged((next) => {
           useSettingsStore.getState().applyExternal(next)
@@ -223,6 +251,8 @@ export function Panel() {
     void subscribe()
     return () => {
       active = false
+      unsubscribePreviewPolicy()
+      document.removeEventListener('visibilitychange', onVisibilityChange)
       cancelQueuedRefresh()
       for (const fn of unlisteners) {
         fn()

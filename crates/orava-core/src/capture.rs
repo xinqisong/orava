@@ -97,16 +97,29 @@ pub enum CaptureOutcome {
     New(PreparedClip),
 }
 
-/// 捕获管线唯一入口：决定一条 [`RawClip`] 应被跳过还是转换为可入库的 [`PreparedClip`]。
-pub fn prepare(raw: RawClip, ctx: &mut CaptureContext) -> CaptureOutcome {
+/// 阶段一纯计算产物：已完成敏感过滤、忽略应用检查、体积检查、规范化、类型识别与主哈希计算，
+/// 不需要持有 [`CaptureContext`] 互斥锁。
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct AnalyzedClip {
+    pub content_hash: ContentHash,
+    pub kind: Kind,
+    pub formats: Vec<Format>,
+    pub preview_text: String,
+    pub source_app: Option<String>,
+    pub total_size: u64,
+    pub captured_at_ms: u64,
+}
+
+/// 捕获管线阶段一（无锁纯计算）：仅读取策略快照，执行过滤、规范化、分类与 `blake3` 主哈希计算。
+pub fn analyze_raw(raw: RawClip, policy: &CapturePolicy) -> Result<AnalyzedClip, SkipReason> {
     if raw.is_sensitive {
-        return CaptureOutcome::Skip(SkipReason::Sensitive);
+        return Err(SkipReason::Sensitive);
     }
 
     if let Some(app) = raw.source_app.as_deref()
-        && is_ignored_app(app, &ctx.policy.ignored_apps)
+        && is_ignored_app(app, &policy.ignored_apps)
     {
-        return CaptureOutcome::Skip(SkipReason::IgnoredApp);
+        return Err(SkipReason::IgnoredApp);
     }
 
     let formats: Vec<Format> = raw
@@ -115,26 +128,44 @@ pub fn prepare(raw: RawClip, ctx: &mut CaptureContext) -> CaptureOutcome {
         .filter(|f| !f.bytes.is_empty())
         .collect();
     if formats.is_empty() {
-        return CaptureOutcome::Skip(SkipReason::Empty);
+        return Err(SkipReason::Empty);
     }
 
     let total_size = formats
         .iter()
         .fold(0u64, |acc, f| acc.saturating_add(f.bytes.len() as u64));
-    if total_size > ctx.policy.max_clip_bytes {
-        return CaptureOutcome::Skip(SkipReason::TooLarge {
+    if total_size > policy.max_clip_bytes {
+        return Err(SkipReason::TooLarge {
             size: total_size,
-            limit: ctx.policy.max_clip_bytes,
+            limit: policy.max_clip_bytes,
         });
     }
 
-    let Some(analyzed) = analyze_formats(&formats, ctx.policy.max_preview_chars) else {
-        return CaptureOutcome::Skip(SkipReason::Empty);
+    let Some(analyzed) = analyze_formats(&formats, policy.max_preview_chars) else {
+        return Err(SkipReason::Empty);
     };
 
+    let source_app = raw
+        .source_app
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    Ok(AnalyzedClip {
+        content_hash: analyzed.content_hash,
+        kind: analyzed.kind,
+        formats,
+        preview_text: analyzed.preview_text,
+        source_app,
+        total_size,
+        captured_at_ms: raw.captured_at_ms,
+    })
+}
+
+/// 捕获管线阶段二（短锁提交）：校验防回环守卫、推进共享 HLC 时钟并生成 [`PreparedClip`]。
+pub fn finalize_analyzed(analyzed: AnalyzedClip, ctx: &mut CaptureContext) -> CaptureOutcome {
     if ctx
         .echo_guard
-        .is_echo(&analyzed.content_hash, raw.captured_at_ms)
+        .is_echo(&analyzed.content_hash, analyzed.captured_at_ms)
     {
         return CaptureOutcome::Skip(SkipReason::Echo);
     }
@@ -143,40 +174,39 @@ pub fn prepare(raw: RawClip, ctx: &mut CaptureContext) -> CaptureOutcome {
         .clock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .tick(raw.captured_at_ms)
+        .tick(analyzed.captured_at_ms)
     {
         Ok(hlc) => hlc,
         Err(err) => return CaptureOutcome::Skip(SkipReason::ClockError(err)),
     };
 
-    let source_app = raw
-        .source_app
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-
     CaptureOutcome::New(PreparedClip {
-        id: ClipId::new_v7(raw.captured_at_ms),
+        id: ClipId::new_v7(analyzed.captured_at_ms),
         content_hash: analyzed.content_hash,
         origin_device: ctx.device_id,
         created_hlc,
         kind: analyzed.kind,
-        formats,
+        formats: analyzed.formats,
         preview_text: analyzed.preview_text,
-        source_app,
-        total_size,
+        source_app: analyzed.source_app,
+        total_size: analyzed.total_size,
     })
+}
+
+/// 捕获管线唯一入口：决定一条 [`RawClip`] 应被跳过还是转换为可入库的 [`PreparedClip`]。
+pub fn prepare(raw: RawClip, ctx: &mut CaptureContext) -> CaptureOutcome {
+    match analyze_raw(raw, &ctx.policy) {
+        Ok(analyzed) => finalize_analyzed(analyzed, ctx),
+        Err(reason) => CaptureOutcome::Skip(reason),
+    }
 }
 
 /// 按与 [`prepare`] 完全一致的规范化规则计算格式集合的主内容哈希。
 ///
 /// 供写入系统剪贴板前登记 [`EchoGuard::remember`] 使用，确保写回与捕获侧哈希一致。
+/// 直接借用输入切片跳过空格式，不克隆大图或格式缓冲区。
 pub fn compute_primary_hash(formats: &[Format]) -> Option<ContentHash> {
-    let non_empty: Vec<Format> = formats
-        .iter()
-        .filter(|f| !f.bytes.is_empty())
-        .cloned()
-        .collect();
-    analyze_formats(&non_empty, 0).map(|a| a.content_hash)
+    analyze_formats(formats, 0).map(|a| a.content_hash)
 }
 
 struct Analyzed {
@@ -272,8 +302,8 @@ fn analyze_formats(formats: &[Format], max_preview_chars: usize) -> Option<Analy
         });
     }
 
-    // 5. 兜底：未知二进制格式按原始字节哈希
-    let first = formats.first()?;
+    // 5. 兜底：未知二进制格式按原始字节哈希（跳过空格式，与 prepare 保持一致）
+    let first = formats.iter().find(|f| !f.bytes.is_empty())?;
     Some(Analyzed {
         kind: Kind::Text,
         content_hash: ContentHash::compute(&first.bytes),
@@ -282,7 +312,9 @@ fn analyze_formats(formats: &[Format], max_preview_chars: usize) -> Option<Analy
 }
 
 fn find_format(formats: &[Format], predicate: impl Fn(&str) -> bool) -> Option<&Format> {
-    formats.iter().find(|f| predicate(&f.normalized_mime()))
+    formats
+        .iter()
+        .find(|f| !f.bytes.is_empty() && predicate(&f.normalized_mime()))
 }
 
 pub fn is_ignored_app(app_name: &str, ignored_apps: &[String]) -> bool {
@@ -512,5 +544,69 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         format!("{prefix}…")
     } else {
         prefix
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn borrowed_compute_primary_hash_matches_prepare_across_formats() {
+        let cases: Vec<Vec<Format>> = vec![
+            vec![],
+            vec![
+                Format::new("text/plain", vec![]),
+                Format::new("image/png", vec![]),
+            ],
+            vec![
+                Format::new("image/png", vec![]),
+                Format::text("  hello\r\nworld  "),
+            ],
+            vec![
+                Format::new("text/plain", b"fallback".to_vec()),
+                Format::new("image/jpeg", vec![1, 2, 3, 4]),
+                Format::new("image/png", vec![9, 8, 7, 6]),
+            ],
+            vec![
+                Format::new("text/html", vec![]),
+                Format::new("text/html", b"  <b>Hi</b>\r\n".to_vec()),
+                Format::text("fn main() { println!(\"ok\"); }"),
+            ],
+            vec![
+                Format::new(
+                    "text/uri-list",
+                    b"# comment\r\nfile:///a.txt\r\nfile:///b.txt\r\n".to_vec(),
+                ),
+                Format::text("ignored when files present"),
+            ],
+            vec![
+                Format::new("application/octet-stream", vec![]),
+                Format::new("application/octet-stream", vec![0xDE, 0xAD, 0xBE, 0xEF]),
+            ],
+        ];
+
+        for (idx, formats) in cases.into_iter().enumerate() {
+            let direct = compute_primary_hash(&formats);
+            let mut ctx = CaptureContext::new(DeviceId::from_bytes([idx as u8 + 1; 32]));
+            let outcome = prepare(
+                RawClip {
+                    formats,
+                    source_app: None,
+                    is_sensitive: false,
+                    captured_at_ms: 10_000 + idx as u64,
+                },
+                &mut ctx,
+            );
+            match outcome {
+                CaptureOutcome::New(clip) => {
+                    assert_eq!(direct, Some(clip.content_hash), "case {idx} hash mismatch");
+                }
+                CaptureOutcome::Skip(SkipReason::Empty) => {
+                    assert_eq!(direct, None, "case {idx} expected None for empty formats");
+                }
+                other => panic!("unexpected outcome for case {idx}: {other:?}"),
+            }
+        }
     }
 }

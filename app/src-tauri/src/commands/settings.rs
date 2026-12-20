@@ -28,6 +28,8 @@ pub async fn settings_patch(
     state: State<'_, AppState>,
     patch: crate::state::SettingsPatch,
 ) -> Result<AppSettings, IpcError> {
+    let runtime = app.state::<hotkey::Runtime>();
+    let _in_flight = runtime.begin_settings_patch();
     update(&app, &state, |prev| patch.merge(prev)).await
 }
 

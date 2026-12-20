@@ -24,6 +24,7 @@ use tokio::sync::{Notify, mpsc, watch};
 
 use crate::error::IpcError;
 use crate::hotkey;
+use crate::lifecycle::{Lifecycle, ShutdownToken};
 use crate::secrets;
 use crate::state::{
     ALLOWED_MAILBOX_POLL_INTERVAL_SECS, AppSettings, AppState, ClipBlobArrivedEvent,
@@ -165,6 +166,7 @@ impl MailboxRuntime {
         settings: Arc<RwLock<AppSettings>>,
         sync: SyncRuntime,
         is_dev: bool,
+        lifecycle: &Lifecycle,
     ) -> Self {
         let (push_debounce_tx, push_debounce_rx) = mpsc::unbounded_channel();
         let runtime = Self {
@@ -186,8 +188,14 @@ impl MailboxRuntime {
             }),
         };
 
-        runtime.spawn_debounce_push_loop(push_debounce_rx);
-        runtime.spawn_poll_loop();
+        let retire_runtime = runtime.clone();
+        lifecycle.register_stop_hook("mailbox_engine", move || {
+            retire_runtime.retire_engine();
+        });
+        let debounce_handle = runtime.spawn_debounce_push_loop(push_debounce_rx, lifecycle.token());
+        lifecycle.register_tauri_task("mailbox_debounce", debounce_handle);
+        let poll_handle = runtime.spawn_poll_loop(lifecycle.token());
+        lifecycle.register_tauri_task("mailbox_poll", poll_handle);
         runtime
     }
 
@@ -568,16 +576,30 @@ impl MailboxRuntime {
         !remaining
     }
 
-    fn spawn_debounce_push_loop(&self, mut rx: mpsc::UnboundedReceiver<()>) {
+    fn spawn_debounce_push_loop(
+        &self,
+        mut rx: mpsc::UnboundedReceiver<()>,
+        mut shutdown: ShutdownToken,
+    ) -> tauri::async_runtime::JoinHandle<()> {
         let runtime = self.clone();
         tauri::async_runtime::spawn(async move {
-            while rx.recv().await.is_some() {
+            loop {
+                let received = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return,
+                    msg = rx.recv() => msg,
+                };
+                if received.is_none() {
+                    return;
+                }
                 let first_at = tokio::time::Instant::now();
                 let mut deadline = first_at + PUSH_DEBOUNCE_WINDOW;
                 let max_deadline = first_at + PUSH_DEBOUNCE_MAX_WAIT;
 
                 loop {
                     tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => return,
                         maybe = rx.recv() => {
                             if maybe.is_none() {
                                 return;
@@ -599,6 +621,7 @@ impl MailboxRuntime {
                 }
                 let result = tokio::select! {
                     biased;
+                    _ = shutdown.cancelled() => return,
                     _ = generation.changed() => continue,
                     result = engine.push_auto(now_ms) => result,
                 };
@@ -626,36 +649,51 @@ impl MailboxRuntime {
                 }
                 runtime.emit_status_changed();
             }
-        });
+        })
     }
 
-    fn spawn_poll_loop(&self) {
+    fn spawn_poll_loop(&self, mut shutdown: ShutdownToken) -> tauri::async_runtime::JoinHandle<()> {
         let runtime = self.clone();
         tauri::async_runtime::spawn(async move {
             // 延迟 2 秒完成首次引擎构建与同步，避免争抢主面板首帧启动预算
-            tokio::time::sleep(STARTUP_SYNC_DELAY).await;
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(STARTUP_SYNC_DELAY) => {}
+            }
             {
                 let _guard = runtime.lock_config().await;
+                if shutdown.is_cancelled() {
+                    return;
+                }
                 if runtime.current_engine().is_none() {
                     runtime.rebuild_engine().await;
                 }
             }
             loop {
+                if shutdown.is_cancelled() {
+                    return;
+                }
                 let wait = runtime.current_engine().and_then(|engine| {
                     let poll = runtime.settings_snapshot().mailbox_poll_interval_secs;
                     poll_delay(&engine.backoff_snapshot(), current_unix_ms(), poll)
                 });
                 tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return,
                     _ = runtime.inner.retry_changed.notified() => continue,
                     _ = runtime.inner.config_notify.notified() => {}
                     _ = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => {}
                 }
-                runtime.run_auto_cycle().await;
+                if shutdown.is_cancelled() {
+                    return;
+                }
+                runtime.run_auto_cycle(&mut shutdown).await;
             }
-        });
+        })
     }
 
-    async fn run_auto_cycle(&self) {
+    async fn run_auto_cycle(&self, shutdown: &mut ShutdownToken) {
         let mut generation = self.subscribe_engine();
         let Some(engine) = self.current_engine() else {
             return;
@@ -667,6 +705,7 @@ impl MailboxRuntime {
         self.emit_status_changed();
         let result = tokio::select! {
             biased;
+            _ = shutdown.cancelled() => return,
             _ = generation.changed() => return,
             result = engine.sync_auto(now_ms) => result,
         };
@@ -677,7 +716,11 @@ impl MailboxRuntime {
             }
             Ok(None) => {
                 // 到期时另有单飞任务持锁，避免循环以零延迟抢锁。
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
             }
             Err(err) => {
                 self.refresh_after_pull();

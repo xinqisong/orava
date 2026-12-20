@@ -14,8 +14,9 @@ pub mod port;
 pub mod retention;
 
 pub use capture::{
-    CaptureContext, CaptureOutcome, CapturePolicy, DEFAULT_MAX_CLIP_BYTES,
-    DEFAULT_MAX_PREVIEW_CHARS, SkipReason, compute_primary_hash, prepare,
+    AnalyzedClip, CaptureContext, CaptureOutcome, CapturePolicy, DEFAULT_MAX_CLIP_BYTES,
+    DEFAULT_MAX_PREVIEW_CHARS, SkipReason, analyze_raw, compute_primary_hash, finalize_analyzed,
+    prepare,
 };
 pub use echo::{DEFAULT_ECHO_CAPACITY, DEFAULT_ECHO_TTL_MS, EchoGuard};
 #[cfg(any(test, feature = "fake"))]

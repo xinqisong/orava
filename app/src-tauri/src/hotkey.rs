@@ -1,6 +1,7 @@
 //! 全局呼出键。旧键保持有效直到新键已注册且设置已落盘。
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use orava_store::Store;
@@ -17,6 +18,49 @@ pub(crate) struct Runtime {
     recording_until: Mutex<Option<Instant>>,
     // 设置页和托盘都能写同一条 SQLite 记录，串行化整个读改写流程。
     pub(crate) writer: tokio::sync::Mutex<()>,
+    // 统计在途的 settings_patch 请求，确保设置窗口关闭瞬间不丢弃刚提交的保存。
+    in_flight_patches: AtomicUsize,
+    patches_drained: tokio::sync::Notify,
+}
+
+pub(crate) struct SettingsPatchGuard<'a> {
+    runtime: &'a Runtime,
+}
+
+impl Drop for SettingsPatchGuard<'_> {
+    fn drop(&mut self) {
+        if self
+            .runtime
+            .in_flight_patches
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+        {
+            self.runtime.patches_drained.notify_waiters();
+        }
+    }
+}
+
+impl Runtime {
+    pub(crate) fn begin_settings_patch(&self) -> SettingsPatchGuard<'_> {
+        self.in_flight_patches.fetch_add(1, Ordering::AcqRel);
+        SettingsPatchGuard { runtime: self }
+    }
+
+    pub(crate) fn has_in_flight_patches(&self) -> bool {
+        self.in_flight_patches.load(Ordering::Acquire) > 0
+    }
+
+    pub(crate) async fn wait_patches_drained(&self) {
+        loop {
+            let notified = self.patches_drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.has_in_flight_patches() {
+                return;
+            }
+            notified.await;
+        }
+    }
 }
 
 #[derive(Default, Clone, Copy)]

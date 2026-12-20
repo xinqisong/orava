@@ -16,6 +16,7 @@ use orava_sync::{
 };
 use tauri::{AppHandle, Emitter, Manager};
 
+use crate::lifecycle::Lifecycle;
 use crate::secrets;
 use crate::state::{
     ClipBlobArrivedEvent, ClipsChangedEvent, ClipsRemovedEvent, ClipsUpdatedEvent,
@@ -48,15 +49,71 @@ fn list_change(
 }
 
 type ActiveTransport = Option<(SyncPermit, Arc<IrohTransport>)>;
-type AddressUpdates = Arc<tokio::sync::Mutex<HashMap<DeviceId, LearnedPath>>>;
 const PATH_WRITE_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+pub(crate) struct PeerAddressSlot {
+    flushing: bool,
+    pub(crate) pending: LearnedPath,
+}
+
+/// 按设备隔离的地址更新协调器：
+/// - 不同设备的地址学习、手动直连地址设置与重连互不阻塞；
+/// - 传输端点启动快照与发布期间持 `transport_publish.write()`，保证手动更新不会在快照与发布之间丢失。
+#[derive(Default)]
+pub(crate) struct PeerAddressUpdates {
+    transport_publish: tokio::sync::RwLock<()>,
+    peers: Mutex<HashMap<DeviceId, Arc<tokio::sync::Mutex<PeerAddressSlot>>>>,
+}
+
+pub(crate) struct PeerAddressGuard<'a> {
+    _publish_read: tokio::sync::RwLockReadGuard<'a, ()>,
+    slot: tokio::sync::OwnedMutexGuard<PeerAddressSlot>,
+}
+
+impl PeerAddressGuard<'_> {
+    pub(crate) fn clear_pending(&mut self) {
+        self.slot.pending = LearnedPath::default();
+        self.slot.flushing = false;
+    }
+}
+
+impl PeerAddressUpdates {
+    fn slot_handle(&self, peer: DeviceId) -> Arc<tokio::sync::Mutex<PeerAddressSlot>> {
+        let mut map = self
+            .peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(map.entry(peer).or_default())
+    }
+
+    pub(crate) async fn lock_peer(&self, peer: DeviceId) -> PeerAddressGuard<'_> {
+        let publish_read = self.transport_publish.read().await;
+        let slot = self.slot_handle(peer).lock_owned().await;
+        PeerAddressGuard {
+            _publish_read: publish_read,
+            slot,
+        }
+    }
+
+    pub(crate) async fn lock_transport_publish(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.transport_publish.write().await
+    }
+
+    pub(crate) fn clear_all(&self) {
+        self.peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+}
 
 /// 托管同步引擎、iroh P2P 传输与组密钥的共享运行时。
 #[derive(Clone)]
 pub struct SyncRuntime {
     pub engine: SyncEngine,
     transport: Arc<RwLock<ActiveTransport>>,
-    pub(crate) address_updates: AddressUpdates,
+    pub(crate) address_updates: Arc<PeerAddressUpdates>,
     failed_start: Arc<RwLock<Option<SyncPermit>>>,
     pub group_key: Arc<RwLock<GroupKey>>,
     pub is_dev: bool,
@@ -76,6 +133,7 @@ impl SyncRuntime {
         config: SyncConfig,
         settings: Arc<RwLock<crate::state::AppSettings>>,
         is_dev: bool,
+        lifecycle: &Lifecycle,
     ) -> Self {
         let transport_config = settings
             .read()
@@ -101,11 +159,22 @@ impl SyncRuntime {
 
         let mut activity = engine.subscribe_receive_activity();
         let status_app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            while activity.changed().await.is_ok() {
-                let _ = status_app.emit("sync_changed", ());
+        let mut activity_shutdown = lifecycle.token();
+        let activity_task = tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = activity_shutdown.cancelled() => break,
+                    res = activity.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        let _ = status_app.emit("sync_changed", ());
+                    }
+                }
             }
         });
+        lifecycle.register_tauri_task("sync_activity", activity_task);
 
         // 1. 订阅同步事件：刷新前端列表、触发通用剪贴板防回环写回
         let mut events_rx = engine.subscribe_events();
@@ -113,9 +182,14 @@ impl SyncRuntime {
         let ev_store = store.clone();
         let ev_capture_ctx = Arc::clone(&capture_ctx);
         let ev_clipboard = Arc::clone(&clipboard);
-        tauri::async_runtime::spawn(async move {
+        let mut events_shutdown = lifecycle.token();
+        let events_task = tauri::async_runtime::spawn(async move {
             loop {
-                let event = events_rx.recv().await;
+                let event = tokio::select! {
+                    biased;
+                    _ = events_shutdown.cancelled() => break,
+                    event = events_rx.recv() => event,
+                };
                 if let Some(change) = list_change(&event)
                     && ev_app.emit("clips_changed", change).is_err()
                 {
@@ -218,6 +292,7 @@ impl SyncRuntime {
                 }
             }
         });
+        lifecycle.register_tauri_task("sync_events", events_task);
 
         // 2. 异步绑定 iroh QUIC 端点（不阻塞应用启动与首屏面板可见）
         let net_slot = Arc::clone(&transport_slot);
@@ -245,6 +320,9 @@ impl SyncRuntime {
         let cfg_authorizer: ProbeAuthorizer = Arc::new(move |peer| {
             let engine = cfg_auth_engine.clone();
             Box::pin(async move {
+                if engine.is_removing(peer) {
+                    return false;
+                }
                 match engine.store().get_device(peer).await {
                     Ok(Some(device)) => active_peer(&device, engine.local_id()),
                     Ok(None) => false,
@@ -274,10 +352,14 @@ impl SyncRuntime {
             })
         });
         let mut sync_switch = net_engine.subscribe_sync_switch();
-        let address_updates = AddressUpdates::default();
+        let address_updates = Arc::new(PeerAddressUpdates::default());
         let path_writer = Arc::clone(&address_updates);
-        tauri::async_runtime::spawn(async move {
+        let mut net_shutdown = lifecycle.token();
+        let net_task = tauri::async_runtime::spawn(async move {
             loop {
+                if net_shutdown.is_cancelled() {
+                    break;
+                }
                 let enabled = sync_switch.borrow_and_update().enabled;
                 if enabled && let Ok(permit) = net_engine.sync_permit() {
                     let config = permit.transport_config();
@@ -293,7 +375,7 @@ impl SyncRuntime {
                     let network_app = net_app.clone();
                     let peer_permit = permit.clone();
                     let network_permit = permit.clone();
-                    path_writer.lock().await.clear();
+                    path_writer.clear_all();
                     let learned = path_listener(
                         net_engine.store().clone(),
                         Arc::clone(&path_writer),
@@ -330,10 +412,15 @@ impl SyncRuntime {
                             on_config_envelope: Some(Arc::clone(&on_config_envelope)),
                         },
                     );
-                    match permit.run(bind).await {
+                    let bind_outcome = tokio::select! {
+                        biased;
+                        _ = net_shutdown.cancelled() => break,
+                        res = permit.run(bind) => res,
+                    };
+                    match bind_outcome {
                         Ok(Ok(transport)) => {
-                            // 从读取快照到发布端点，手动更新须在同一把锁内完成落库与刷新。
-                            let updates = path_writer.lock().await;
+                            // 从读取快照到发布端点，手动更新须在发布写锁外串行落库与刷新。
+                            let publish_guard = path_writer.lock_transport_publish().await;
                             match permit.run(net_engine.store().list_devices()).await {
                                 Ok(Ok(devices)) => {
                                     for device in devices
@@ -347,7 +434,7 @@ impl SyncRuntime {
                                     tracing::warn!("failed to load saved peer addresses")
                                 }
                                 Err(_) => {
-                                    drop(updates);
+                                    drop(publish_guard);
                                     transport.close().await;
                                     continue;
                                 }
@@ -360,9 +447,18 @@ impl SyncRuntime {
                                     *slot = Some((permit.clone(), Arc::clone(&transport)))
                                 })
                             };
-                            drop(updates);
-                            if published.is_none() {
+                            drop(publish_guard);
+                            if published.is_none() || net_shutdown.is_cancelled() {
+                                {
+                                    let mut slot = net_slot
+                                        .write()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    *slot = None;
+                                }
                                 transport.close().await;
+                                if net_shutdown.is_cancelled() {
+                                    break;
+                                }
                                 continue;
                             }
                             let dyn_transport: Arc<dyn Transport> = transport.clone();
@@ -372,7 +468,11 @@ impl SyncRuntime {
                             let _ = net_app.emit("sync_changed", ());
                             tracing::info!("iroh P2P sync transport started");
 
-                            permit.cancelled().await;
+                            let shutting_down = tokio::select! {
+                                biased;
+                                _ = net_shutdown.cancelled() => true,
+                                _ = permit.cancelled() => false,
+                            };
                             {
                                 let mut slot = net_slot
                                     .write()
@@ -382,8 +482,11 @@ impl SyncRuntime {
                             for handle in handles {
                                 handle.abort();
                             }
-                            // 同一密钥重新绑定；关闭端点会释放旧邀请、连接和传输中的数据。
+                            // 同一密钥重新绑定或退出；关闭端点会释放旧邀请、连接和传输中的数据。
                             transport.close().await;
+                            if shutting_down {
+                                break;
+                            }
                             let _ = net_app.emit("sync_changed", ());
                         }
                         Ok(Err(_)) => {
@@ -396,11 +499,18 @@ impl SyncRuntime {
                         Err(_) => {}
                     }
                 }
-                if sync_switch.changed().await.is_err() {
-                    break;
+                tokio::select! {
+                    biased;
+                    _ = net_shutdown.cancelled() => break,
+                    res = sync_switch.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         });
+        lifecycle.register_tauri_task("sync_transport", net_task);
 
         Self {
             engine,
@@ -458,6 +568,16 @@ impl SyncRuntime {
                 transport.evict_peer_connections(device.device_id);
                 transport.set_peer_known_addrs(device.device_id, &[], None);
             }
+        }
+    }
+
+    /// 设备移除落库后仅锁定该单台设备的地址槽，清理待写缓存并踢出底层连接。
+    pub(crate) async fn clear_peer_addrs_after_removal(&self, peer: DeviceId) {
+        let mut guard = self.address_updates.lock_peer(peer).await;
+        guard.clear_pending();
+        if let Some(transport) = self.current_transport() {
+            transport.evict_peer_connections(peer);
+            transport.set_peer_known_addrs(peer, &[], None);
         }
     }
 
@@ -584,7 +704,7 @@ impl LearnedPath {
 
 fn path_listener(
     store: Store,
-    writer: AddressUpdates,
+    writer: Arc<PeerAddressUpdates>,
     permit: SyncPermit,
     local_id: DeviceId,
     interval: Duration,
@@ -594,39 +714,42 @@ fn path_listener(
         let writer = writer.clone();
         let permit = permit.clone();
         Box::pin(async move {
-            let mut paths = writer.lock().await;
+            let mut guard = writer.lock_peer(peer).await;
             if !permit.is_current() || peer == local_id {
                 return;
             }
-            if let Some(pending) = paths.get_mut(&peer) {
-                pending.merge(direct, relay);
+            if guard.slot.flushing {
+                guard.slot.pending.merge(direct, relay);
                 return;
             }
-            // 首条立即写，每台设备只保留一个定时任务，窗口结束时合并写回最后的有效路径。
+            // 首条立即写，每台设备只保留一个定时任务，且仅持该设备的槽锁，不阻塞其他设备。
             if !(LearnedPath { direct, relay })
                 .persist(&store, peer, local_id)
                 .await
             {
                 return;
             }
-            paths.insert(peer, LearnedPath::default());
-            drop(paths);
+            guard.slot.flushing = true;
+            guard.slot.pending = LearnedPath::default();
+            drop(guard);
             tokio::spawn(async move {
                 let _ = permit
                     .run(async {
                         loop {
                             tokio::time::sleep(interval).await;
-                            let mut paths = writer.lock().await;
-                            let Some(pending) = paths.remove(&peer) else {
+                            let mut guard = writer.lock_peer(peer).await;
+                            if !guard.slot.flushing {
                                 break;
-                            };
+                            }
+                            let pending = std::mem::take(&mut guard.slot.pending);
                             if pending.direct.is_empty() && pending.relay.is_none() {
+                                guard.slot.flushing = false;
                                 break;
                             }
                             if !pending.persist(&store, peer, local_id).await {
+                                guard.slot.flushing = false;
                                 break;
                             }
-                            paths.insert(peer, LearnedPath::default());
                         }
                     })
                     .await;
@@ -692,7 +815,7 @@ mod path_tests {
         );
         let listener = path_listener(
             store.clone(),
-            AddressUpdates::default(),
+            Arc::new(PeerAddressUpdates::default()),
             engine.sync_permit().unwrap(),
             engine.local_id(),
             Duration::from_millis(100),
@@ -761,6 +884,28 @@ mod path_tests {
 
         replace_group_key_with(&slot, next.clone(), |_| Ok(())).unwrap();
         assert!(*slot.read().unwrap() == next);
+    }
+
+    #[tokio::test]
+    async fn per_peer_address_locks_do_not_block_other_peers_or_deadlock() {
+        let updates = Arc::new(PeerAddressUpdates::default());
+        let peer_a = DeviceId::from_bytes([1; 32]);
+        let peer_b = DeviceId::from_bytes([2; 32]);
+
+        let guard_a = updates.lock_peer(peer_a).await;
+        // 持有 peer_a 锁时，peer_b 必须可立即获取并完成操作，无跨设备阻塞与死锁。
+        let guard_b = tokio::time::timeout(Duration::from_millis(200), updates.lock_peer(peer_b))
+            .await
+            .expect("locking peer_b must not block on peer_a");
+        drop(guard_b);
+        drop(guard_a);
+
+        // 传输发布写锁可正常获取并在释放后重新允许单设备读取。
+        let pub_guard =
+            tokio::time::timeout(Duration::from_millis(200), updates.lock_transport_publish())
+                .await
+                .expect("transport publish lock must acquire after peer locks release");
+        drop(pub_guard);
     }
 }
 

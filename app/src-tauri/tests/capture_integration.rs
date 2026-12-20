@@ -3,11 +3,13 @@ use std::sync::{Arc, Mutex, RwLock};
 use orava_core::{
     CaptureContext, ClipboardSource, DeviceId, FakeClipboard, Format, RawClip, compute_primary_hash,
 };
-use orava_lib::capture::run_capture_pipeline;
+use orava_lib::capture::{
+    CaptureQueueLimits, PushOutcome, bounded_capture_queue, run_capture_pipeline,
+};
+use orava_lib::lifecycle::ShutdownToken;
 use orava_lib::state::AppSettings;
 use orava_store::{PageQuery, Store};
 use tempfile::tempdir;
-use tokio::sync::mpsc;
 
 #[tokio::test]
 async fn capture_pipeline_integrates_fake_clipboard_with_store_and_echo_guard() {
@@ -61,20 +63,28 @@ async fn capture_pipeline_integrates_fake_clipboard_with_store_and_echo_guard() 
         captured_at_ms: 4_000,
     }));
 
-    let (async_tx, async_rx) = mpsc::unbounded_channel();
+    let (queue_tx, queue_rx) = bounded_capture_queue(CaptureQueueLimits::default());
     while let Ok(raw) = std_rx.try_recv() {
-        async_tx.send(raw).unwrap();
+        assert_eq!(queue_tx.try_push(raw), PushOutcome::Enqueued);
     }
-    drop(async_tx);
+    queue_tx.close();
 
     let mut events = Vec::new();
-    run_capture_pipeline(store.clone(), ctx, settings, None, async_rx, |commit| {
-        assert!(!commit.synced);
-        events.push((
-            commit.inserted.summary.preview_text,
-            commit.inserted.deduped,
-        ));
-    })
+    run_capture_pipeline(
+        store.clone(),
+        ctx,
+        settings,
+        None,
+        queue_rx,
+        ShutdownToken::never(),
+        |commit| {
+            assert!(!commit.synced);
+            events.push((
+                commit.inserted.summary.preview_text,
+                commit.inserted.deduped,
+            ));
+        },
+    )
     .await;
 
     assert_eq!(
@@ -119,15 +129,17 @@ async fn committed_captures_and_metadata_share_the_engine_log() {
     let prefs = Arc::new(RwLock::new(AppSettings::default()));
     let synced_flags = Arc::new(Mutex::new(Vec::new()));
     let capture = |text: &str, time| {
-        let (tx, rx) = mpsc::unbounded_channel();
-        tx.send(RawClip {
-            formats: vec![Format::text(text)],
-            source_app: None,
-            is_sensitive: false,
-            captured_at_ms: time,
-        })
-        .unwrap();
-        drop(tx);
+        let (tx, rx) = bounded_capture_queue(CaptureQueueLimits::default());
+        assert_eq!(
+            tx.try_push(RawClip {
+                formats: vec![Format::text(text)],
+                source_app: None,
+                is_sensitive: false,
+                captured_at_ms: time,
+            }),
+            PushOutcome::Enqueued
+        );
+        tx.close();
         let flags = Arc::clone(&synced_flags);
         run_capture_pipeline(
             store.clone(),
@@ -135,6 +147,7 @@ async fn committed_captures_and_metadata_share_the_engine_log() {
             prefs.clone(),
             Some(engine.clone()),
             rx,
+            ShutdownToken::never(),
             move |commit| {
                 flags.lock().unwrap().push(commit.synced);
             },

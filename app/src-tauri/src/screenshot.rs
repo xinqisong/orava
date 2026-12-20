@@ -10,10 +10,7 @@ use std::time::{Duration, Instant};
 
 use orava_core::ClipId;
 #[cfg(any(windows, test))]
-use orava_core::{
-    CaptureContext, CaptureOutcome, ContentHash, Format, PreparedClip, RawClip, prepare,
-    source_is_ignored,
-};
+use orava_core::{CaptureContext, ContentHash, Format, Kind, PreparedClip, source_is_ignored};
 use orava_platform::screenshot::{
     self as platform, PNG_MAX, ScreenFrame, ScreenRect, ScreenshotError,
 };
@@ -847,30 +844,44 @@ pub fn publish_edited_png(
         return Ok(None);
     }
 
-    // This is the intentional write, not the listener echo. Reuse the device,
-    // policy and clock, but keep the listener's guard armed, including on retries.
-    // 克隆后立即释放 capture_ctx 锁，避免在大图 blake3 哈希期间阻塞剪贴板监听与回声登记。
-    let mut intent = {
+    // This is the intentional write, not the listener echo. Reuse the already-computed
+    // PNG blake3 hash without re-hashing or cloning the image buffer, and only briefly
+    // lock capture_ctx to check policy and tick the shared clock.
+    let total_size = bytes.len() as u64;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let (origin_device, created_hlc) = {
         let ctx = capture
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        CaptureContext::new(ctx.device_id)
-            .with_policy(ctx.policy.clone())
-            .with_clock(ctx.clock.clone())
+        if source_is_ignored(SOURCE, &ctx.policy.ignored_apps)
+            || total_size > ctx.policy.max_clip_bytes
+        {
+            return Ok(None);
+        }
+        let Ok(hlc) = ctx
+            .clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tick(captured_at_ms)
+        else {
+            return Ok(None);
+        };
+        (ctx.device_id, hlc)
     };
-    let outcome = prepare(
-        RawClip {
-            formats: vec![Format::new("image/png", bytes)],
-            source_app: Some(SOURCE.to_owned()),
-            is_sensitive: false,
-            captured_at_ms,
-        },
-        &mut intent,
-    );
-    Ok(match outcome {
-        CaptureOutcome::New(clip) => Some((clip, sync_allowed && still_syncing)),
-        CaptureOutcome::Skip(_) => None,
-    })
+    let clip = PreparedClip {
+        id: ClipId::new_v7(captured_at_ms),
+        content_hash: hash,
+        origin_device,
+        created_hlc,
+        kind: Kind::Image,
+        formats: vec![Format::new("image/png", bytes)],
+        preview_text: String::new(),
+        source_app: Some(SOURCE.to_owned()),
+        total_size,
+    };
+    Ok(Some((clip, sync_allowed && still_syncing)))
 }
 
 #[cfg(windows)]
@@ -1117,6 +1128,7 @@ mod tests {
 
     #[test]
     fn copy_publishes_once_and_blocks_listener_echo() {
+        use orava_core::{CaptureOutcome, RawClip, prepare};
         let capture = context();
         let settings = RwLock::new(AppSettings {
             sync_enabled: false,

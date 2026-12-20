@@ -78,10 +78,13 @@ flowchart TD
 
 ### 4.2 捕获管线（核心深模块）
 
-一个函数完成"这条剪贴板内容要不要入库、以什么形式入库"的全部判断：
+一个入口函数 `prepare`（内部拆分为无锁纯计算 `analyze_raw` 与短锁提交 `finalize_analyzed`）完成"这条剪贴板内容要不要入库、以什么形式入库"的全部判断：
 
 ```rust
+pub fn analyze_raw(raw: RawClip, policy: &CapturePolicy) -> Result<AnalyzedClip, SkipReason>;
+pub fn finalize_analyzed(analyzed: AnalyzedClip, ctx: &mut CaptureContext) -> CaptureOutcome;
 pub fn prepare(raw: RawClip, ctx: &mut CaptureContext) -> CaptureOutcome;
+pub fn compute_primary_hash(formats: &[Format]) -> Option<ContentHash>; // 直接借用切片跳过空格式，零克隆
 
 pub enum CaptureOutcome {
     Skip(SkipReason),          // 敏感标记 / 忽略的应用 / 空内容 / 超出大小上限 / 自己写入的回声
@@ -89,7 +92,7 @@ pub enum CaptureOutcome {
 }
 ```
 
-内部依次做：敏感标记检查 → 忽略应用检查 → 选主格式 → 规范化（换行统一为 LF、去掉首尾空白用于哈希、HTML 先保留原文）→ 计算哈希 → 查回声守卫 → 识别类型（链接 / 颜色等）→ 截断生成预览文本。调用方只需要知道输入和两种结果。
+内部依次做：敏感标记检查 → 忽略应用检查 → 选主格式 → 规范化（换行统一为 LF、去掉首尾空白用于哈希、HTML 先保留原文）→ 计算哈希 → 查回声守卫 → 识别类型（链接 / 颜色等）→ 截断生成预览文本。应用层捕获任务在 `capture_ctx` 锁外执行 `analyze_raw`（`>= 256 KiB` 卸载到 `spawn_blocking`），仅短暂加锁检查 `EchoGuard` 与推进共享 `HlcClock`。
 
 ### 4.3 其他纯逻辑模块
 
@@ -119,7 +122,7 @@ core 里同时提供一个 `FakeClipboard`（`#[cfg(any(test, feature = "fake"))
 
 ### Windows 桌面悬浮条
 
-`orava-platform::dock` 负责屏幕选择、缩放、窗口样式、收起态与展开抽屉的无焦点拖动几何计算（含 `window_rect`、`drawer_drag_preview`、`drawer_drag_drop`）及事件钩子。`app/src-tauri/src/edge_dock.rs` 管理窗口和 IPC，并按当前模式分流收起松鼠拖动与展开抽屉整窗平移。设置、托盘与抽屉通过同一设置写锁保存并广播。直贴复用剪贴板回写、附件下载与防回环登记，等待期间目标改变就只复制，不恢复旧窗口焦点。
+`orava-platform::dock` 负责屏幕选择、缩放、窗口样式、收起态与展开抽屉的无焦点拖动几何计算（含 `window_rect`、`drawer_drag_preview`、`drawer_drag_drop`）及事件钩子（`Watch::drop` 自动注销 WinEvent 钩子）。`app/src-tauri/src/edge_dock.rs` 管理窗口和 IPC，并按当前模式分流收起松鼠拖动与展开抽屉整窗平移：当 `edgeDockEnabled` 变为 `false` 时，在 2 秒鼠标穿透找回提示结束后真正销毁 `edge-dock` 窗口释放 WebView 资源（仅启用态下的临时隐藏或全屏自动隐藏保持 `hide()` 以维持退出全屏监听）；重新启用时按保存的停靠/悬浮坐标与尺寸重建窗口。设置、托盘与抽屉通过同一设置写锁保存并广播。直贴复用剪贴板回写、附件下载与防回环登记，等待期间目标改变就只复制，不恢复旧窗口焦点。
 
 ## 5. orava-store：存储与搜索
 
@@ -193,9 +196,10 @@ app/src-tauri/src/
 ├── main.rs            # 只调用 lib::run()
 ├── lib.rs             # Builder：插件、Command 注册、setup 里组装 AppState
 ├── state.rs           # AppState、AppSettings 与跨 IPC DTO 定义
-├── capture.rs         # 捕获循环：RawClip → core::prepare → commit_capture → 提交后发事件
-├── sync_runtime.rs    # 同步运行时：桥接 orava-sync、orava-net、系统钥匙串与前端事件
-├── mailbox_runtime.rs # 离线加密信箱运行时（含 mailbox_runtime/{config.rs, peers.rs}）：引擎生命周期、防抖推送、轮询退避、配置原子提交与 orava-cfg/1 收发
+├── capture.rs         # 捕获循环：有界背压队列（32 条 / 128 MiB，小文本优先）→ 锁外 analyze_raw → commit_capture → 提交后发事件
+├── lifecycle.rs       # 统一后台任务注册与优雅退出协调器（2 s 总预算 + Store::flush 落盘）
+├── sync_runtime.rs    # 同步运行时：桥接 orava-sync、orava-net、系统钥匙串与前端事件；按设备隔离地址更新锁
+├── mailbox_runtime.rs # 离线加密信箱运行时（含 mailbox_runtime/{config.rs, peers.rs}）：引擎生命周期、防抖推送、轮询退避、缩短写锁临界区的配置原子提交与 orava-cfg/1 收发
 ├── screenshot.rs      # Windows 截图会话、透明无闪编辑窗与提交输出
 ├── screenshot/pin.rs  # 独立钉图置顶窗管理
 ├── backup_crypto.rs   # 加密备份口令派生与加解密
@@ -214,7 +218,7 @@ app/src-tauri/src/
 │   └── updater.rs     # update_snapshot / update_check / update_download_and_install / update_open_release_page
 ├── updater/           # 稳定版比较、GitHub HTTPS 白名单与重定向校验、流式 SHA-256 下载与磁盘复核
 ├── error.rs           # 带类型的 IPC 错误枚举（specta 导出），不返回 String
-├── panel.rs           # 面板窗口：启动时创建并隐藏、定位到鼠标所在显示器的工作区、失焦关闭
+├── panel.rs           # 面板与设置窗口：Panel 预创建永不销毁；Settings 关闭即销毁（在途 settings_patch 隐藏排空后再销毁）
 ├── tray.rs            # 托盘菜单（含 tray/brand.rs 图标配色适配）
 ├── hotkey.rs          # 全局快捷键注册与冲突反馈
 ├── protocol.rs        # 图片、缩略图和截图资源，校验窗口及参数，不提供 HTML
@@ -224,15 +228,18 @@ app/src-tauri/src/
 
 `settings_patch(patch)` 接受白名单字段，返回完整 `AppSettings`。设置页和面板只传改动项，Dock 拖动和开关继续走受限原生命令。托盘、Dock、普通设置和信箱共用异步 writer 锁，在锁内取最新快照、合并校验、持久化，再发布运行时状态和事件。缺省键保留原值，显式 null 清除可空项。两个保留上限的 null 按旧格式保存为 0（不限）。普通补丁拒绝信箱字段。[字段与验收规则](specs/2026-12-20-sync-consistency-and-settings-patch.md)。
 
-### 7.1 线程与任务
+### 7.1 线程、任务与优雅退出
 
 | 执行者 | 做什么 |
 | --- | --- |
 | Tauri 主线程 | 只处理窗口、托盘、热键事件 |
 | 平台监听线程 | 每个平台一个，只负责把 `RawClip` 送进通道 |
-| 捕获任务（tokio） | 从通道取 `RawClip`，调用 `prepare` 和 `commit_capture`，提交后发事件 |
-| Store 写线程 | 唯一写连接，顺序执行写命令 |
-| `spawn_blocking` | 读查询、大内容哈希、写 blob |
+| 捕获桥接与消费任务 | `orava-capture-bridge` 非阻塞投递到有界 `CaptureQueue`（上限 32 条 / 128 MiB，过载优先保 `<= 256 KiB` 非图片文本并记录脱敏告警）；消费任务锁外执行 `analyze_raw`，短锁执行 `finalize_analyzed`，移交所有权给 `commit_capture` |
+| Store 写线程 | 唯一写连接，顺序执行写命令；提供 FIFO `Store::flush()`（含非阻塞 `PRAGMA wal_checkpoint(PASSIVE)`） |
+| `spawn_blocking` | 读查询、大内容（`>= 256 KiB`）分析哈希、钥匙串读写、写 blob |
+| 优雅退出协调器（`lifecycle.rs`） | 托盘退出、自动更新安装退出与 `RunEvent::ExitRequested`/`Exit` 统一收敛：先停剪贴板监听与新触发 → 广播取消信号 → 2 秒总预算内等待捕获桥接/消费、同步、信箱任务结束并冲洗 `Store::flush()` → 超时仅记录脱敏任务类别告警后继续退出 |
+
+跨 IO 锁约束：设备移除通过 `SyncEngine::begin_device_removal` 租约在锁外完成 250 ms 在线踢出等待；设备地址学习与手动直连地址按 `DeviceId` 隔离槽锁；信箱 `commit_config` 仅在快照合并与 `set_settings_pair` 的最小临界区持有全局设置写锁，钥匙串 IO 与引擎重建均在该锁外执行。详见 [2026-12-20-memory-and-lifecycle.md](specs/2026-12-20-memory-and-lifecycle.md)。
 
 ### 7.2 两条主链路
 
@@ -297,7 +304,7 @@ app/src/
 
 - **clips store** 保存 `ids` 顺序与 `byId` 索引，置顶与删除直接修补本地状态，其余列表变更通过防抖刷新首屏；组件用窄 selector 订阅单条记录，减少无关重渲染。
 - **列表刷新**：远端 `Touched` 发出 `clips_changed`。广播积压丢事件时同时发出 `sync_changed` 和全量列表刷新通知。信箱批次应用后或拉取出错时刷新，覆盖已部分提交的情况。
-- **并发请求**：Panel 的置顶和删除操作立即使旧查询失效。Panel 和展开的 Dock 在 80 ms 内合并列表刷新，敏感内容立即隐藏。同步设置先订阅事件，再读取一次状态快照。
+- **并发请求与窗口节流**：Panel 的置顶和删除操作立即使旧查询失效；Panel 隐藏期间收到普通 `clips_changed` / `clips_updated` / `clips_removed` / `clip_blob_arrived` 仅置脏不触发 IPC 与重绘，待下次 `panel_shown` 时统一刷新，而敏感隐藏/清空与敏感预览关闭仍零延迟即时擦除前端缓存。Settings 非首屏重面板（同步、隐私/备份、实验室、关于更新）采用 `React.lazy` + `Suspense` 按标签页懒加载，关闭前有界排空保存链。同步设置先订阅事件，再读取一次状态快照。
 - **前端不做业务判断**：类型识别、预览截断、搜索都由 Rust 端返回结果，前端只负责显示和键盘交互。
 
 ## 9. 错误处理

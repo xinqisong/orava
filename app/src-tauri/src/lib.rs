@@ -8,6 +8,7 @@ mod edge_dock;
 pub mod error;
 mod hotkey;
 mod image_preview;
+pub mod lifecycle;
 mod logging;
 pub mod mailbox_runtime;
 mod panel;
@@ -205,6 +206,7 @@ pub fn run() -> Result<()> {
 
             let clipboard_sink: Arc<dyn orava_core::ClipboardSink> = Arc::new(sys_clipboard);
             let paster = Arc::new(orava_platform::paster());
+            let lifecycle = lifecycle::Lifecycle::new();
 
             let sync_runtime = SyncRuntime::start(
                 app.handle().clone(),
@@ -217,6 +219,7 @@ pub fn run() -> Result<()> {
                 loaded_settings.to_sync_config(),
                 Arc::clone(&settings_lock),
                 is_dev,
+                &lifecycle,
             );
 
             let mailbox_runtime = MailboxRuntime::start(
@@ -226,6 +229,7 @@ pub fn run() -> Result<()> {
                 Arc::clone(&settings_lock),
                 sync_runtime.clone(),
                 is_dev,
+                &lifecycle,
             );
 
             let sync_engine = sync_runtime.engine.clone();
@@ -241,6 +245,16 @@ pub fn run() -> Result<()> {
                 data_dir.clone(),
                 watch_handle,
             );
+            let watch_slot = app_state.watch_handle_slot();
+            lifecycle.register_stop_hook("capture_watcher", move || {
+                if let Some(handle) = watch_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    handle.stop();
+                }
+            });
             app.manage(app_state);
 
             capture::spawn_capture_loop(
@@ -251,7 +265,9 @@ pub fn run() -> Result<()> {
                 sync_engine,
                 mailbox_for_capture,
                 raw_rx,
+                &lifecycle,
             );
+            app.manage(lifecycle);
 
             hotkey::install(
                 app.handle(),
@@ -293,12 +309,21 @@ pub fn run() -> Result<()> {
         })
         .build(tauri::generate_context!())
         .context("error while building Orava Tauri application")?
-        .run(|app, event| {
-            if matches!(event, tauri::RunEvent::Resumed)
-                && let Some(state) = app.try_state::<AppState>()
-            {
-                state.mailbox.network_restored();
+        .run(|app, event| match event {
+            tauri::RunEvent::Resumed => {
+                if let Some(state) = app.try_state::<AppState>() {
+                    state.mailbox.network_restored();
+                }
             }
+            tauri::RunEvent::ExitRequested { api, code, .. } => {
+                lifecycle::handle_exit_requested(app, &api, code);
+            }
+            tauri::RunEvent::Exit => {
+                if let Some(lc) = app.try_state::<lifecycle::Lifecycle>() {
+                    lc.trigger_stop_and_cancel();
+                }
+            }
+            _ => {}
         });
     Ok(())
 }

@@ -1,16 +1,17 @@
 import { Cancel01Icon, Copy01Icon, MinusSignIcon, SquareIcon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import appIconUrl from '@/assets/app-icon-128.png'
 
 // 此栏仅由无系统装饰的 Windows 设置宿主启用。所有操作只针对当前窗口。
-export function SettingsTitleBar() {
+export function SettingsTitleBar({ onBeforeClose }: { onBeforeClose?: () => Promise<void> }) {
   const { t } = useTranslation()
   const [maximized, setMaximized] = useState(false)
   const [failed, setFailed] = useState(false)
+  const closingRef = useRef(false)
 
   useEffect(() => {
     const win = getCurrentWindow()
@@ -40,12 +41,20 @@ export function SettingsTitleBar() {
   }, [])
 
   async function act(action: 'minimize' | 'toggleMaximize' | 'close') {
+    if (action === 'close') {
+      if (closingRef.current) return
+      closingRef.current = true
+    }
     const win = getCurrentWindow()
     setFailed(false)
     try {
+      if (action === 'close' && onBeforeClose) {
+        await onBeforeClose()
+      }
       await win[action]()
       if (action === 'toggleMaximize') setMaximized(await win.isMaximized())
     } catch {
+      if (action === 'close') closingRef.current = false
       setFailed(true)
     }
   }

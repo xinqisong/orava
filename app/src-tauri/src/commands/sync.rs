@@ -209,7 +209,7 @@ async fn paired_device(
     peer: DeviceId,
 ) -> Result<DeviceRecord, IpcError> {
     let invalid = || IpcError::InvalidArgument("invalid paired device".into());
-    if peer == engine.local_id() {
+    if peer == engine.local_id() || engine.is_removing(peer) {
         return Err(invalid());
     }
     engine
@@ -468,7 +468,7 @@ pub async fn sync_set_device_mode(
     let peer = DeviceId::from_hex(&device_id)
         .ok_or_else(|| IpcError::InvalidArgument("invalid deviceId".to_owned()))?;
     let _guard = state.mailbox.lock_config().await;
-    let mut updates = state.sync.address_updates.lock().await;
+    let mut peer_guard = state.sync.address_updates.lock_peer(peer).await;
     let mut device = paired_device(&state.sync.engine, peer).await?;
     device.sync_mode = mode.into();
     state
@@ -476,13 +476,12 @@ pub async fn sync_set_device_mode(
         .set_device_sync_mode(peer, device.sync_mode)
         .await
         .map_err(sync_storage_error)?;
-    if device.sync_mode == SyncMode::Off
-        && let Some(pending) = updates.get_mut(&peer)
-    {
-        *pending = Default::default();
+    if device.sync_mode == SyncMode::Off {
+        peer_guard.clear_pending();
     }
     state.sync.refresh_peer_addrs(&device);
-    drop(updates);
+    drop(peer_guard);
+    drop(_guard);
     if device.sync_mode == SyncMode::Off {
         state.sync.engine.disconnect_peer(peer);
     }
@@ -500,32 +499,45 @@ pub async fn sync_remove_device(
 ) -> Result<(), IpcError> {
     let peer = DeviceId::from_hex(&device_id)
         .ok_or_else(|| IpcError::InvalidArgument("invalid deviceId".to_owned()))?;
-    let _guard = state.mailbox.lock_config().await;
-    let mut updates = state.sync.address_updates.lock().await;
-    let mut device = paired_device(&state.sync.engine, peer).await?;
-    // 轮换失败时不宣称已移除。退役旧引擎后才发布成员变更。
-    let sync = state.sync.clone();
-    tokio::task::spawn_blocking(move || sync.replace_group_key(GroupKey::generate()))
-        .await
-        .map_err(|_| IpcError::Storage("mailbox_storage_error".into()))??;
-    state.mailbox.retire_engine();
+    // 1. 仅在轮换组密钥与退役旧信箱引擎期间持有配置锁，不跨 250ms 网络踢出等待，也不持有其他设备地址锁。
+    let removal_lease = {
+        let _guard = state.mailbox.lock_config().await;
+        let _device = paired_device(&state.sync.engine, peer).await?;
+        let lease = state
+            .sync
+            .engine
+            .begin_device_removal(peer)
+            .map_err(|_| IpcError::InvalidArgument("invalid paired device".into()))?;
+        // 轮换失败时不宣称已移除；lease Drop 会自动清理 removing 标记。
+        let sync = state.sync.clone();
+        tokio::task::spawn_blocking(move || sync.replace_group_key(GroupKey::generate()))
+            .await
+            .map_err(|_| IpcError::Storage("mailbox_storage_error".into()))??;
+        state.mailbox.retire_engine();
+        lease
+    };
+    // 2. 锁外执行成员撤销（含面向在线对端的 250ms 广播刷新等待）；期间 removing 租约阻断配置收发与并发修改。
     if let Err(err) = state
         .sync
         .engine
-        .record_device_removed(peer, current_unix_ms())
+        .finish_device_removal(removal_lease, current_unix_ms())
         .await
     {
-        drop(updates);
-        state.mailbox.rebuild_engine().await;
+        let _guard = state.mailbox.lock_config().await;
+        if state.mailbox.current_engine().is_none() {
+            state.mailbox.rebuild_engine().await;
+        }
         return Err(sync_storage_error(err));
     }
-    device.trusted = false;
-    if let Some(pending) = updates.get_mut(&peer) {
-        *pending = Default::default();
+    // 3. 仅短暂锁定该目标设备地址槽，清理待落盘地址并立即踢出底层连接。
+    state.sync.clear_peer_addrs_after_removal(peer).await;
+    // 4. 短暂重获配置锁按最新组密钥重建信箱引擎（若并发配置保存已重建则不重复构建）。
+    {
+        let _guard = state.mailbox.lock_config().await;
+        if state.mailbox.current_engine().is_none() {
+            state.mailbox.rebuild_engine().await;
+        }
     }
-    state.sync.refresh_peer_addrs(&device);
-    drop(updates);
-    state.mailbox.rebuild_engine().await;
     let _ = app.emit("sync_changed", ());
     Ok(())
 }
@@ -621,7 +633,7 @@ pub async fn sync_set_device_manual_addrs(
     let peer = DeviceId::from_hex(&device_id)
         .ok_or_else(|| IpcError::InvalidArgument("invalid deviceId".to_owned()))?;
     let normalized = normalize_manual_direct_addrs(&addrs)?;
-    let updates = state.sync.address_updates.lock().await;
+    let _peer_guard = state.sync.address_updates.lock_peer(peer).await;
     let mut device = paired_device(&state.sync.engine, peer).await?;
     state
         .store
@@ -630,7 +642,7 @@ pub async fn sync_set_device_manual_addrs(
         .map_err(sync_storage_error)?;
     device.manual_direct_addrs.clone_from(&normalized);
     state.sync.refresh_peer_addrs(&device);
-    drop(updates);
+    drop(_peer_guard);
     let _ = app.emit("sync_changed", ());
     Ok(normalized)
 }
@@ -647,7 +659,7 @@ pub async fn sync_reconnect_device(
         Some(hex) => {
             let peer = DeviceId::from_hex(&hex)
                 .ok_or_else(|| IpcError::InvalidArgument("invalid deviceId".to_owned()))?;
-            let _updates = state.sync.address_updates.lock().await;
+            let _peer_guard = state.sync.address_updates.lock_peer(peer).await;
             let device = paired_device(&state.sync.engine, peer).await?;
             if device.sync_mode == SyncMode::Off {
                 return Err(IpcError::InvalidArgument("device sync is off".into()));
@@ -769,5 +781,58 @@ mod tests {
                 Err(IpcError::InvalidArgument(_))
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn device_removal_lease_isolates_target_without_blocking_other_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = orava_store::Store::open(dir.path()).unwrap();
+        let peer_a = orava_sync::DeviceIdentity::generate().device_id();
+        let peer_b = orava_sync::DeviceIdentity::generate().device_id();
+        for (id, name) in [(peer_a, "peer-a"), (peer_b, "peer-b")] {
+            store
+                .upsert_device(DeviceRecord {
+                    device_id: id,
+                    name: name.into(),
+                    platform: "test".into(),
+                    trusted: true,
+                    sync_mode: SyncMode::Both,
+                    added_by: None,
+                    added_hlc: None,
+                    last_seen_ms: None,
+                    last_direct_addrs: vec![],
+                    last_relay_url: None,
+                    manual_direct_addrs: vec![],
+                })
+                .await
+                .unwrap();
+        }
+        let engine = orava_sync::SyncEngine::new(
+            orava_sync::DeviceIdentity::generate(),
+            "self",
+            "test",
+            store.clone(),
+            Arc::default(),
+            orava_sync::SyncConfig::default(),
+        );
+
+        let lease = engine.begin_device_removal(peer_a).unwrap();
+        assert!(engine.is_removing(peer_a));
+        // 同一设备在租约期间拒绝并发移除与配置/地址修改，而另一台设备不受影响。
+        assert!(engine.begin_device_removal(peer_a).is_err());
+        assert!(paired_device(&engine, peer_a).await.is_err());
+        assert!(paired_device(&engine, peer_b).await.is_ok());
+
+        // 租约异常丢弃（如密钥轮换失败）后自动清理状态，避免残留脏标记。
+        drop(lease);
+        assert!(!engine.is_removing(peer_a));
+        assert!(paired_device(&engine, peer_a).await.is_ok());
+
+        // 正常完成移除后数据库信任被撤销，且 peer_b 仍保持可信。
+        let lease = engine.begin_device_removal(peer_a).unwrap();
+        engine.finish_device_removal(lease, 10_000).await.unwrap();
+        assert!(!engine.is_removing(peer_a));
+        assert!(paired_device(&engine, peer_a).await.is_err());
+        assert!(paired_device(&engine, peer_b).await.is_ok());
     }
 }

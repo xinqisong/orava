@@ -3,7 +3,7 @@ use super::*;
 
 impl MailboxRuntime {
     async fn accepts_peer(&self, peer: DeviceId) -> Result<bool, MailboxError> {
-        if peer == self.local_id() {
+        if peer == self.local_id() || self.inner.sync.engine.is_removing(peer) {
             return Ok(false);
         }
         let device = self.inner.store.get_device(peer).await?;
