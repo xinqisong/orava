@@ -34,6 +34,10 @@ fn platform_error(error: std::io::Error) -> IpcError {
     IpcError::Platform(error.to_string())
 }
 
+fn task_error(error: tokio::task::JoinError) -> IpcError {
+    IpcError::Internal(error.to_string())
+}
+
 #[tauri::command]
 pub async fn autostart_status() -> Result<AutostartStatusDto, IpcError> {
     if is_dev_build() {
@@ -42,7 +46,11 @@ pub async fn autostart_status() -> Result<AutostartStatusDto, IpcError> {
             ..AutostartState::default().into()
         });
     }
-    autostart::status().map(Into::into).map_err(platform_error)
+    tokio::task::spawn_blocking(autostart::status)
+        .await
+        .map_err(task_error)?
+        .map(Into::into)
+        .map_err(platform_error)
 }
 
 #[tauri::command]
@@ -52,9 +60,15 @@ pub async fn autostart_set_enabled(enabled: bool) -> Result<AutostartStatusDto, 
             "Autostart is unavailable in development builds".into(),
         ));
     }
-    let exe = std::env::current_exe().map_err(platform_error)?;
-    autostart::set_enabled(&exe, enabled).map_err(platform_error)?;
-    autostart_status().await
+    tokio::task::spawn_blocking(move || {
+        let exe = std::env::current_exe()?;
+        autostart::set_enabled(&exe, enabled)?;
+        autostart::status()
+    })
+    .await
+    .map_err(task_error)?
+    .map(Into::into)
+    .map_err(platform_error)
 }
 
 #[cfg(test)]

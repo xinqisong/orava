@@ -10,7 +10,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import appIconUrl from '@/assets/app-icon-128.png'
-import { GlassCard, GlassSwitch, GlassTabs } from '@/components/glass'
+import { GlassButton, GlassCard, GlassSwitch, GlassTabs } from '@/components/glass'
 import { authorizeGlassTuning, glassTuningAvailable } from '@/components/glass/tuning'
 import { Skeleton } from '@/components/ui/Skeleton'
 import { EdgeDockSettings } from '@/features/settings/EdgeDockSettings'
@@ -456,44 +456,75 @@ function AutostartSetting() {
   const [status, setStatus] = useState<AutostartStatusDto | null>(null)
   const [saving, setSaving] = useState(false)
   const [failed, setFailed] = useState(false)
+  const mounted = useRef(true)
   const revision = useRef(0)
   const writing = useRef(false)
+  const pendingRefresh = useRef(false)
+
+  const isCurrent = (request: number) => mounted.current && revision.current === request
+  const takePendingRefresh = () => {
+    const had = pendingRefresh.current
+    pendingRefresh.current = false
+    return had
+  }
+
+  const refresh = useCallback(async () => {
+    // 写命令会回读系统状态；写入期间收到聚焦事件时标记延后刷新，避免丢失外部变更。
+    if (writing.current) {
+      pendingRefresh.current = true
+      return
+    }
+    const request = ++revision.current
+    try {
+      const next = await commands.autostartStatus()
+      if (!isCurrent(request)) return
+      setStatus(next)
+      setFailed(false)
+    } catch {
+      if (isCurrent(request)) setFailed(true)
+    }
+  }, [])
 
   useEffect(() => {
-    async function refresh() {
-      // 写命令会回读系统状态，较早发出的查询不能覆盖写入回执。
-      if (writing.current) return
-      const request = ++revision.current
-      try {
-        const next = await commands.autostartStatus()
-        if (revision.current !== request) return
-        setStatus(next)
-        setFailed(false)
-      } catch {
-        if (revision.current === request) setFailed(true)
-      }
-    }
+    mounted.current = true
     const onFocus = () => void refresh()
     onFocus()
     window.addEventListener('focus', onFocus)
     return () => {
+      mounted.current = false
       window.removeEventListener('focus', onFocus)
     }
-  }, [])
+  }, [refresh])
+
+  const canToggle = Boolean(status?.supported && !status.devBuild)
 
   async function toggle(enabled: boolean) {
-    if (writing.current || !status?.supported || status.devBuild) return
+    if (writing.current || !canToggle) return
     writing.current = true
-    revision.current++
+    pendingRefresh.current = false
+    const request = ++revision.current
     setSaving(true)
     setFailed(false)
     try {
-      setStatus(await commands.autostartSetEnabled(enabled))
+      const next = await commands.autostartSetEnabled(enabled)
+      if (!isCurrent(request)) return
+      setStatus(next)
     } catch {
+      if (!isCurrent(request)) return
       setFailed(true)
+      // 写入部分生效后异常时尽量回读系统真实状态，同时保留错误提示。
+      try {
+        const current = await commands.autostartStatus()
+        if (isCurrent(request)) setStatus(current)
+      } catch {
+        // 保持上次状态与错误提示，等待用户重试或聚焦刷新。
+      }
     } finally {
       writing.current = false
-      setSaving(false)
+      if (mounted.current) {
+        setSaving(false)
+        if (takePendingRefresh()) void refresh()
+      }
     }
   }
 
@@ -510,12 +541,19 @@ function AutostartSetting() {
       desc={desc}
       error={failed ? t('settings.general.autostartError') : undefined}
     >
-      <GlassSwitch
-        label={title}
-        checked={!!status?.enabled && !status.blockedBySystem}
-        disabled={saving || !status?.supported || status.devBuild}
-        onChange={(enabled) => void toggle(enabled)}
-      />
+      <div className="settings-actions">
+        {!status && failed ? (
+          <GlassButton size="sm" onClick={() => void refresh()}>
+            {t('app.retry')}
+          </GlassButton>
+        ) : null}
+        <GlassSwitch
+          label={title}
+          checked={Boolean(status?.enabled && !status.blockedBySystem)}
+          disabled={saving || !canToggle}
+          onChange={(enabled) => void toggle(enabled)}
+        />
+      </div>
     </SettingRow>
   )
 }

@@ -186,9 +186,9 @@ pub fn clipboard() -> Result<SystemClipboard, PlatformError>;  // 实现 Clipboa
 
 ### 登录自启
 
-仅 settings 窗口可调用 `autostart_status()` 和 `autostart_set_enabled(enabled)`，返回 `{ supported, enabled, blockedBySystem, devBuild }`。宿主提供当前可执行路径，写后回读，开发构建提前返回。通用页挂载及窗口聚焦时刷新，写入期间屏蔽重复操作和过期查询。
+仅 settings 窗口可调用 `autostart_status()` 和 `autostart_set_enabled(enabled)`，返回 `{ supported, enabled, blockedBySystem, devBuild }`。宿主通过 `spawn_blocking` 执行注册表读写与启动路径自愈，提供当前可执行路径，写后回读，开发构建提前返回。通用页挂载及窗口聚焦时刷新，写入期间屏蔽重复操作和过期查询，并将写入中收到的聚焦刷新延后补发。
 
-`nsis/hooks.nsh` 在模板删除 Run 值前，按 `$EXEPATH` 识别升级向导通过 `_?=` 原地调用的卸载器，并设置 `$UpdateMode = 1`。静默安装 `/S` 覆盖文件，独立卸载器从临时目录执行，正式包后置钩子仅在非升级时清理两值。更新 Tauri CLI 时需复核生成的 installer.nsi 和 pages/reinstall.nsh。
+`nsis/hooks.nsh` 在模板删除 Run 值前，仅对正式包按非静默且 `$EXEPATH == "$INSTDIR\uninstall.exe"` 识别升级向导通过 `_?=` 原地调用的卸载器，并设置 `$UpdateMode = 1`。静默安装 `/S` 覆盖文件，独立卸载（含 `/S` 与 `/S _?=`）仍按真卸载清理两值。更新 Tauri CLI 时需复核生成的 installer.nsi 和 pages/reinstall.nsh。
 
 ### 客户端更新
 
@@ -216,6 +216,7 @@ app/src-tauri/src/
 ├── secrets.rs         # 系统钥匙串读写（设备私钥、设备组密钥、离线信箱 S3/R2 凭据）
 ├── commands/
 │   ├── app.rs         # app_info 等应用级命令
+│   ├── autostart.rs   # autostart_status / autostart_set_enabled（仅 settings 窗口，开发版隔离）
 │   ├── backup.rs      # 加密备份导出、预览与恢复命令
 │   ├── clips.rs       # clips_page / clips_search / clips_get / clips_copy / clips_delete 等
 │   ├── mailbox.rs     # mailbox_test_connection / mailbox_save_config / mailbox_sync_now / mailbox_status
@@ -327,7 +328,7 @@ app/src/
 | --- | --- | --- |
 | `orava-core` | `prepare` 的每种跳过原因、规范化与去重、类型识别、`EchoGuard` 的 TTL、HLC 单调性、淘汰策略 | 单元测试 + proptest（HLC、去重） |
 | `orava-store` | 迁移、插入去重、分页游标、字节预过滤 + LIKE 搜索、删除与 blob 引用计数、淘汰 | 临时目录里的真实 SQLite |
-| `orava-platform` | 敏感标记识别、主格式选择、窗口几何边界等纯函数 | 单元测试 |
+| `orava-platform` | 敏感标记识别、主格式选择、窗口几何边界等纯函数，以及登录自启隔离注册表生命周期测试（`HKCU\Software\OravaTest\<UUID>`，`Drop` 清理） | 单元测试 |
 | `orava-sync` | 同步收敛、乱序缓冲、防回环、成员变更 LWW 与重配对保护、退避与大对象拉取策略 | 内存 `Transport` + 单元测试 / proptest |
 | `orava-net` | 分帧限额、配对挑战应答与失败次数限制、`orava-blob/1` 复用与断连恢复、`orava-cfg/1` 授权与确认 | 本地回环 QUIC 集成测试 |
 | `orava-mailbox` | HKDF 域隔离与 AES-256-GCM 封装、AWS SigV4 测试向量与 ListObjectsV2 分页、公网 HTTPS/DNS 校验、双设备离线互通、3 步原子性、大图解耦、断点续拉、熔断/退避与过期清理 | 单元测试 + 内存 `FakeObjectStore` 故障注入集成测试 |

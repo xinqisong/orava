@@ -140,7 +140,10 @@ pub fn run() -> Result<()> {
             }
         })
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            if !args.iter().any(|arg| arg == "--autostart") {
+            if !args
+                .iter()
+                .any(|arg| arg == orava_platform::autostart::AUTOSTART_ARG)
+            {
                 panel::show_panel(app);
             }
         }))
@@ -168,13 +171,14 @@ pub fn run() -> Result<()> {
             let log_guard = logging::init(&logs_dir, is_dev)?;
             app.manage(log_guard);
 
-            if !is_dev
-                && cfg!(windows)
-                && let Err(error) = std::env::current_exe().and_then(|exe| {
-                    orava_platform::autostart::sync_registered_path_if_enabled(&exe)
-                })
-            {
-                tracing::warn!(%error, "could not refresh autostart path");
+            if !is_dev {
+                tauri::async_runtime::spawn_blocking(|| {
+                    if let Err(error) = std::env::current_exe().and_then(|exe| {
+                        orava_platform::autostart::sync_registered_path_if_enabled(&exe)
+                    }) {
+                        tracing::warn!(%error, "could not refresh autostart path");
+                    }
+                });
             }
 
             let store = Store::open(&data_dir).context("failed to open Orava SQLite store")?;
@@ -305,7 +309,7 @@ pub fn run() -> Result<()> {
                         panel::handle_panel_blur(&app_handle);
                     }
                 });
-                if !std::env::args_os().any(|arg| arg == "--autostart") {
+                if !std::env::args_os().any(|arg| arg == orava_platform::autostart::AUTOSTART_ARG) {
                     panel::show_panel(app.handle());
                 }
             }
