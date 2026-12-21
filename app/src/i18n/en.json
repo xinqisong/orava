@@ -170,6 +170,12 @@
       "failed": "Local appearance settings could not be saved."
     },
     "general": {
+      "autostart": "Start at sign-in",
+      "autostartDesc": "Start Orava in the background when you sign in to Windows. This setting applies only to this device and won’t sync.",
+      "autostartBlocked": "Disabled in Windows Task Manager or Startup settings. Turn this on to restore automatic startup.",
+      "autostartDev": "Automatic startup is unavailable in development builds. Use the release version to set it up.",
+      "autostartUnsupported": "Automatic startup is unavailable on this platform.",
+      "autostartError": "Couldn’t read or change the startup setting. Please try again.",
       "panelLayout": "Panel layout",
       "layoutCards": "Bottom cards",
       "layoutList": "Centered list",

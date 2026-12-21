@@ -130,6 +130,7 @@ FTS5 trigram + `nucleo` 模糊打分属于后续规划，当前未启用。
 | | Windows | macOS | Linux |
 | --- | --- | --- | --- |
 | 监听 | AddClipboardFormatListener | clipboard-rs fallback | clipboard-rs fallback |
+| 登录自启 | 当前用户 Run 项，保留系统禁用状态 | 暂不支持 | 暂不支持 |
 | 记住目标窗口 | GetForegroundWindow | fallback 空操作 | fallback 空操作 |
 | 回贴 | SendInput | 手动粘贴 | 手动粘贴 |
 | 默认热键 | `Alt+V`（RegisterHotKey） | `⌘⇧V` | `Alt+V`；Wayland：GlobalShortcuts portal（M1） |
@@ -139,6 +140,12 @@ FTS5 trigram + `nucleo` 模糊打分属于后续规划，当前未启用。
 | 打包 | MSI / NSIS + 代码签名 | DMG + 公证 | AppImage / deb / rpm / Flatpak |
 
 Wayland 下"记住目标窗口并自动回贴"受合成器限制。兜底方案是只写入剪贴板，提示用户自己按 Ctrl+V。
+
+### Windows 登录自启
+
+设置 → 通用中的开关以当前用户注册表为准，独立于 AppSettings、SQLite 和设备同步。正式版启动时仅修正已有 Orava.exe 自启项的旧路径。登录启动参数 `--autostart` 使首次和重复启动均不呼出面板。开发版和非 Windows 平台禁用此开关。
+
+NSIS 覆盖升级保留用户选择，真正卸载清理注册和系统禁用标记。详见[冻结规格](./specs/2026-12-21-windows-autostart.md)。
 
 ## 8. 横切关注点
 

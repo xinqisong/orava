@@ -170,6 +170,12 @@
       "failed": "无法写入本机外观偏好，未应用。"
     },
     "general": {
+      "autostart": "开机自动启动",
+      "autostartDesc": "登录 Windows 后自动在后台启动 Orava。仅本机生效，不同步到其他设备。",
+      "autostartBlocked": "已在 Windows 任务管理器或系统启动项中被禁用，重新开启将恢复开机自启。",
+      "autostartDev": "开发版不支持开机自启。请在正式版中设置。",
+      "autostartUnsupported": "当前平台不支持开机自启。",
+      "autostartError": "无法读取或更改开机自启设置，请重试。",
       "panelLayout": "面板布局",
       "layoutCards": "底部卡片",
       "layoutList": "居中列表",

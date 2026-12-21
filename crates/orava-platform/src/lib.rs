@@ -5,6 +5,7 @@
 //! - 所有 `#[cfg(target_os = ...)]` 平台差异和必要的 `unsafe` 代码均收口于本 crate；
 //!   任何 `unsafe` 块都必须在所在模块显式放行并写明 `// SAFETY:` 注释。
 
+pub mod autostart;
 #[cfg(target_os = "windows")]
 pub mod capture_placement;
 mod codec;

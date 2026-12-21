@@ -165,6 +165,8 @@ impl Store {
 
 ## 6. orava-platform：平台适配
 
+`autostart.rs` 封装 `status`、`set_enabled`、`sync_registered_path_if_enabled`。Windows 使用 HKCU 下的 `Run` 和 `Explorer\StartupApproved\Run` 的 Orava 值。仅 Run 存在且二进制标记首字节为奇数时报告系统阻止。用户明确开启可清除阻止标记，路径修正只写 Run。真实读写测试限定到独立的 `Software\OravaTest\<UUID>`，由 Drop 清理。
+
 剪贴板入口按平台返回实现了 core 端口的对象：
 
 ```rust
@@ -181,6 +183,12 @@ pub fn clipboard() -> Result<SystemClipboard, PlatformError>;  // 实现 Clipboa
 解析剪贴板格式的部分（例如识别敏感标记、选主格式）写成纯函数并测试；调用系统 API 的部分不测（AGENTS.md 第四节）。
 
 ## 7. app/src-tauri：组装层
+
+### 登录自启
+
+仅 settings 窗口可调用 `autostart_status()` 和 `autostart_set_enabled(enabled)`，返回 `{ supported, enabled, blockedBySystem, devBuild }`。宿主提供当前可执行路径，写后回读，开发构建提前返回。通用页挂载及窗口聚焦时刷新，写入期间屏蔽重复操作和过期查询。
+
+`nsis/hooks.nsh` 在模板删除 Run 值前，按 `$EXEPATH` 识别升级向导通过 `_?=` 原地调用的卸载器，并设置 `$UpdateMode = 1`。静默安装 `/S` 覆盖文件，独立卸载器从临时目录执行，正式包后置钩子仅在非升级时清理两值。更新 Tauri CLI 时需复核生成的 installer.nsi 和 pages/reinstall.nsh。
 
 ### 客户端更新
 

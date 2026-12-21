@@ -18,6 +18,10 @@ export const commands = {
   /** 返回当前应用名称、版本号、开发态标识、数据目录与热键冲突状态。 */
   appInfo: (options?: InvokeOptions) =>
     __TAURI_INVOKE<AppInfo_Serialize>('app_info', undefined, options),
+  autostartStatus: (options?: InvokeOptions) =>
+    __TAURI_INVOKE<AutostartStatusDto>('autostart_status', undefined, options),
+  autostartSetEnabled: (enabled: boolean, options?: InvokeOptions) =>
+    __TAURI_INVOKE<AutostartStatusDto>('autostart_set_enabled', { enabled }, options),
   updateSnapshot: (options?: InvokeOptions) =>
     __TAURI_INVOKE<UpdateSnapshot_Serialize>('update_snapshot', undefined, options),
   updateCheck: (options?: InvokeOptions) =>
@@ -371,6 +375,13 @@ export type AppSettings_Serialize = {
   mailboxSyncConfig: boolean
   mailboxConfigHlc: string | null
   mailboxEverSyncedConfig: boolean
+}
+
+export type AutostartStatusDto = {
+  supported: boolean
+  enabled: boolean
+  blockedBySystem: boolean
+  devBuild: boolean
 }
 
 export type BackupExportDto = {

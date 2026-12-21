@@ -10,7 +10,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import appIconUrl from '@/assets/app-icon-128.png'
-import { GlassCard, GlassTabs } from '@/components/glass'
+import { GlassCard, GlassSwitch, GlassTabs } from '@/components/glass'
 import { authorizeGlassTuning, glassTuningAvailable } from '@/components/glass/tuning'
 import { Skeleton } from '@/components/ui/Skeleton'
 import { EdgeDockSettings } from '@/features/settings/EdgeDockSettings'
@@ -24,6 +24,7 @@ import { cn } from '@/lib/cn'
 import { onSettingsChanged } from '@/lib/events'
 import {
   type AppInfo_Serialize,
+  type AutostartStatusDto,
   type SettingsPatch_Deserialize,
   commands,
   type DensityMode,
@@ -258,6 +259,7 @@ export function Settings() {
           {tab === 'general' ? (
             <>
               <GlassCard surface="group" className="settings-surface">
+                <AutostartSetting />
                 <SettingRow
                   title={t('settings.general.theme')}
                   desc={t('settings.general.themeDesc')}
@@ -449,20 +451,96 @@ export function Settings() {
   )
 }
 
+function AutostartSetting() {
+  const { t } = useTranslation()
+  const [status, setStatus] = useState<AutostartStatusDto | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const revision = useRef(0)
+  const writing = useRef(false)
+
+  useEffect(() => {
+    async function refresh() {
+      // 写命令会回读系统状态，较早发出的查询不能覆盖写入回执。
+      if (writing.current) return
+      const request = ++revision.current
+      try {
+        const next = await commands.autostartStatus()
+        if (revision.current !== request) return
+        setStatus(next)
+        setFailed(false)
+      } catch {
+        if (revision.current === request) setFailed(true)
+      }
+    }
+    const onFocus = () => void refresh()
+    onFocus()
+    window.addEventListener('focus', onFocus)
+    return () => {
+      window.removeEventListener('focus', onFocus)
+    }
+  }, [])
+
+  async function toggle(enabled: boolean) {
+    if (writing.current || !status?.supported || status.devBuild) return
+    writing.current = true
+    revision.current++
+    setSaving(true)
+    setFailed(false)
+    try {
+      setStatus(await commands.autostartSetEnabled(enabled))
+    } catch {
+      setFailed(true)
+    } finally {
+      writing.current = false
+      setSaving(false)
+    }
+  }
+
+  const title = t('settings.general.autostart')
+  let desc = t('settings.general.autostartDesc')
+  if (!status) desc = failed ? '' : t('app.loading')
+  else if (status.devBuild) desc = t('settings.general.autostartDev')
+  else if (!status.supported) desc = t('settings.general.autostartUnsupported')
+  else if (status.blockedBySystem) desc = t('settings.general.autostartBlocked')
+
+  return (
+    <SettingRow
+      title={title}
+      desc={desc}
+      error={failed ? t('settings.general.autostartError') : undefined}
+    >
+      <GlassSwitch
+        label={title}
+        checked={!!status?.enabled && !status.blockedBySystem}
+        disabled={saving || !status?.supported || status.devBuild}
+        onChange={(enabled) => void toggle(enabled)}
+      />
+    </SettingRow>
+  )
+}
+
 function SettingRow({
   title,
   desc,
+  error,
   children,
 }: {
   title: string
   desc: string
+  error?: string
   children: React.ReactNode
 }) {
   return (
     <div className="settings-row">
       <div className="settings-label">
         <p>{title}</p>
-        <p className="settings-note">{desc}</p>
+        {desc && <p className="settings-note">{desc}</p>}
+        {error && (
+          <p role="alert" className="settings-note settings-error">
+            {error}
+          </p>
+        )}
       </div>
       {children}
     </div>

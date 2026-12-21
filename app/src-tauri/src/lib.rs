@@ -49,6 +49,8 @@ fn specta_builder() -> Builder<tauri::Wry> {
         edge_dock::edge_dock_paste,
         edge_dock::edge_dock_drag_start,
         commands::app::app_info,
+        commands::autostart::autostart_status,
+        commands::autostart::autostart_set_enabled,
         commands::updater::update_snapshot,
         commands::updater::update_check,
         commands::updater::update_download_and_install,
@@ -137,14 +139,17 @@ pub fn run() -> Result<()> {
                 window.state::<commands::backup::BackupBroker>().clear();
             }
         })
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            panel::show_panel(app);
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !args.iter().any(|arg| arg == "--autostart") {
+                panel::show_panel(app);
+            }
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .register_asynchronous_uri_scheme_protocol("orava", protocol::handle_request)
         .invoke_handler(move |invoke| {
             let label = invoke.message.webview();
             if !commands::updater::allows_ipc(label.label(), invoke.message.command())
+                || !commands::autostart::allows_ipc(label.label(), invoke.message.command())
                 || !edge_dock::allows(label.label(), invoke.message.command())
                 || !screenshot::allows_app_ipc(label.label(), invoke.message.command())
             {
@@ -162,6 +167,15 @@ pub fn run() -> Result<()> {
             let logs_dir = paths::logs_dir(&data_dir);
             let log_guard = logging::init(&logs_dir, is_dev)?;
             app.manage(log_guard);
+
+            if !is_dev
+                && cfg!(windows)
+                && let Err(error) = std::env::current_exe().and_then(|exe| {
+                    orava_platform::autostart::sync_registered_path_if_enabled(&exe)
+                })
+            {
+                tracing::warn!(%error, "could not refresh autostart path");
+            }
 
             let store = Store::open(&data_dir).context("failed to open Orava SQLite store")?;
 
@@ -291,7 +305,9 @@ pub fn run() -> Result<()> {
                         panel::handle_panel_blur(&app_handle);
                     }
                 });
-                panel::show_panel(app.handle());
+                if !std::env::args_os().any(|arg| arg == "--autostart") {
+                    panel::show_panel(app.handle());
+                }
             }
 
             tracing::info!(
