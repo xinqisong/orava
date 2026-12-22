@@ -347,10 +347,19 @@ pub(super) fn draw(hwnd: HWND, n: i32, buf: &[u8]) -> windows::core::Result<()> 
 
 pub(super) fn tray_icon() -> anyhow::Result<HICON> {
     let bytes = include_bytes!("../../../../app/src-tauri/icons/tray/tray-mascot-32.png");
-    let bmp = bitmap(32, &pixels(bytes, 32)?)?;
-    // SAFETY: CreateIconIndirect 复制两个位图，图标本身留给托盘退出时释放。
+    icon_from_png(bytes, 32)
+}
+
+fn icon_from_png(bytes: &[u8], size: i32) -> anyhow::Result<HICON> {
+    let n = size.max(1);
+    let bmp = bitmap(n, &pixels(bytes, n)?)?;
+    // SAFETY: CreateIconIndirect 复制两个位图，返回的新 HICON 由调用方在不再使用时 DestroyIcon。
     unsafe {
-        let mask = CreateBitmap(32, 32, 1, 1, Some([0u8; 128].as_ptr().cast()));
+        // CreateBitmap 要求每行按 WORD（2 字节）对齐。
+        let row_bytes = (n as usize).div_ceil(16) * 2;
+        let mask_len = (row_bytes * (n as usize)).max(2);
+        let mask_bits = vec![0u8; mask_len];
+        let mask = CreateBitmap(n, n, 1, 1, Some(mask_bits.as_ptr().cast()));
         let icon = CreateIconIndirect(&ICONINFO {
             fIcon: true.into(),
             hbmMask: mask,
@@ -361,6 +370,64 @@ pub(super) fn tray_icon() -> anyhow::Result<HICON> {
         let _ = DeleteObject(bmp.into());
         Ok(icon?)
     }
+}
+
+/// 从标准 `.ico` 容器中选择最接近目标像素尺寸的内嵌 PNG 帧（平局优先更大尺寸以保证清晰下采样）。
+pub(super) fn select_ico_png(ico: &[u8], target: i32) -> Option<&[u8]> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if ico.len() < 6 {
+        return None;
+    }
+    let reserved = u16::from_le_bytes([ico[0], ico[1]]);
+    let img_type = u16::from_le_bytes([ico[2], ico[3]]);
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    if reserved != 0 || img_type != 1 || count == 0 {
+        return None;
+    }
+    let dir_end = 6usize.checked_add(count.checked_mul(16)?)?;
+    if ico.len() < dir_end {
+        return None;
+    }
+    let want = target.max(1);
+    let mut best: Option<(i32, i32, &[u8])> = None;
+    for i in 0..count {
+        let off = 6 + i * 16;
+        let w = match ico[off] {
+            0 => 256,
+            v => v as i32,
+        };
+        let size =
+            u32::from_le_bytes([ico[off + 8], ico[off + 9], ico[off + 10], ico[off + 11]]) as usize;
+        let img_off =
+            u32::from_le_bytes([ico[off + 12], ico[off + 13], ico[off + 14], ico[off + 15]])
+                as usize;
+        let Some(img_end) = img_off.checked_add(size) else {
+            continue;
+        };
+        if img_end > ico.len() || size < PNG_SIG.len() {
+            continue;
+        }
+        let slice = &ico[img_off..img_end];
+        if !slice.starts_with(PNG_SIG) {
+            continue;
+        }
+        let diff = (w - want).abs();
+        let better = match best {
+            None => true,
+            Some((best_diff, best_w, _)) => diff < best_diff || (diff == best_diff && w > best_w),
+        };
+        if better {
+            best = Some((diff, w, slice));
+        }
+    }
+    best.map(|(_, _, slice)| slice)
+}
+
+/// 从内嵌 `icon.ico` 解析并创建指定尺寸的 `HICON`（调用方负责 `DestroyIcon`）。
+pub(super) fn icon_from_ico(ico: &[u8], size: i32) -> anyhow::Result<HICON> {
+    let png = select_ico_png(ico, size)
+        .ok_or_else(|| anyhow::anyhow!("icon.ico does not contain a valid PNG frame"))?;
+    icon_from_png(png, size)
 }
 
 #[cfg(test)]
@@ -542,6 +609,32 @@ mod tests {
             // 右贴边耳片在右侧（x=55, y=30）不透明，左侧远端（x=4, y=30）透明
             assert!(alpha_at(&right, 55, 30) > 180);
             assert_eq!(alpha_at(&right, 4, 30), 0);
+        }
+    }
+
+    #[test]
+    fn app_icon_ico_selects_frames_and_creates_releasable_hicons() {
+        let ico = include_bytes!("../../../../app/src-tauri/icons/icon.ico");
+        for target in [16, 20, 24, 32, 48, 64, 256] {
+            let png = select_ico_png(ico, target)
+                .unwrap_or_else(|| panic!("expected PNG frame for {target}px"));
+            assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+            let decoded = image::load_from_memory(png)
+                .unwrap_or_else(|e| panic!("failed to decode {target}px frame: {e}"));
+            assert_eq!(decoded.width() as i32, target);
+            assert_eq!(decoded.height() as i32, target);
+        }
+        assert!(select_ico_png(&[], 32).is_none());
+        assert!(select_ico_png(&[0, 0, 2, 0, 1, 0], 32).is_none());
+
+        let big = icon_from_ico(ico, 32).unwrap_or_else(|e| panic!("big icon failed: {e}"));
+        let small = icon_from_ico(ico, 16).unwrap_or_else(|e| panic!("small icon failed: {e}"));
+        assert!(!big.is_invalid());
+        assert!(!small.is_invalid());
+        // SAFETY: 仅销毁本测试刚刚创建的自有 HICON。
+        unsafe {
+            assert!(DestroyIcon(big).is_ok());
+            assert!(DestroyIcon(small).is_ok());
         }
     }
 }

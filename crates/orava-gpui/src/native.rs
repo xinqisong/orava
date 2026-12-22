@@ -20,6 +20,7 @@ use windows::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
         System::{
+            LibraryLoader::GetModuleHandleW,
             Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
             SystemServices::SS_NOTIFY,
             Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId},
@@ -39,7 +40,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{BOOL, HSTRING, PWSTR, w},
+    core::{BOOL, HSTRING, PCWSTR, PWSTR, w},
 };
 pub(crate) mod bitmap;
 
@@ -91,6 +92,9 @@ const HOTKEY_PANEL: i32 = 0x4f56;
 const HOTKEY_SCREENSHOT: i32 = 0x4f57;
 const SETTINGS_SUBCLASS_ID: usize = 0x4f58;
 const PIN_SUBCLASS_ID: usize = 0x4f59;
+/// 主应用图标资源 ID，与 `build.rs` 中 `tauri_winres::WindowsResource::set_icon` 默认写入的 ID 一致。
+const APP_ICON_RES_ID: u16 = 32512;
+const APP_ICON_ICO: &[u8] = include_bytes!("../../../app/src-tauri/icons/icon.ico");
 
 thread_local! {static PIN_KEY:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 pub fn consume_pin_key() {
@@ -107,6 +111,92 @@ thread_local! {
     static SETTINGS_MODAL_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PIN_BOUNDS: RefCell<std::collections::HashMap<isize, (ScreenRect, bool)>> =
         RefCell::new(std::collections::HashMap::new());
+    /// 仅在 EXE 未嵌入图标资源而走 `icon.ico` 回退创建时记录自有 HICON，确保窗口销毁时 DestroyIcon 零泄漏。
+    static OWNED_WINDOW_ICONS: RefCell<std::collections::HashMap<isize, Vec<HICON>>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+/// 加载指定像素尺寸的应用图标：
+/// 优先从当前 EXE 资源（ID 32512）以 `LR_SHARED` 加载（系统托管生命周期，不得 `DestroyIcon`，零泄漏）；
+/// 若资源缺失（如测试二进制环境），回退到内嵌 `icon.ico` 创建自有 `HICON`（调用方负责销毁）。
+fn load_app_icon_for_size(cx: i32, cy: i32) -> Option<(HICON, bool)> {
+    let w = cx.max(16);
+    let h = cy.max(16);
+    // SAFETY: GetModuleHandleW(None) 返回当前 EXE 模块句柄（无需释放）；
+    // LoadImageW 使用 LR_SHARED 从模块资源加载图标，返回句柄由系统托管生命周期，不会泄漏。
+    unsafe {
+        if let Ok(module) = GetModuleHandleW(None)
+            && let Ok(handle) = LoadImageW(
+                Some(module.into()),
+                PCWSTR(APP_ICON_RES_ID as usize as *const u16),
+                IMAGE_ICON,
+                w,
+                h,
+                LR_DEFAULTCOLOR | LR_SHARED,
+            )
+            && !handle.is_invalid()
+        {
+            return Some((HICON(handle.0), false));
+        }
+    }
+    bitmap::icon_from_ico(APP_ICON_ICO, w.max(h))
+        .ok()
+        .map(|icon| (icon, true))
+}
+
+fn destroy_owned_window_icons(hwnd: HWND) {
+    let icons = OWNED_WINDOW_ICONS.with(|m| m.borrow_mut().remove(&(hwnd.0 as isize)));
+    if let Some(icons) = icons {
+        // SAFETY: 仅对回退路径创建的非 LR_SHARED 自有 HICON 调用 DestroyIcon。
+        unsafe {
+            for icon in icons {
+                let _ = DestroyIcon(icon);
+            }
+        }
+    }
+}
+
+/// 为指定窗口绑定系统 DPI 匹配的 `ICON_BIG` 与 `ICON_SMALL` 应用图标。
+/// 正常打包的 `orava-gpui.exe` 走 `LR_SHARED` 共享资源，无额外句柄分配；回退图标将在 `WM_NCDESTROY` 时释放。
+fn apply_window_icons(hwnd: HWND) {
+    // SAFETY: 查询系统 DPI 对应的大/小图标尺寸并向自有窗口投递 WM_SETICON。
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let big_w = GetSystemMetricsForDpi(SM_CXICON, dpi);
+        let big_h = GetSystemMetricsForDpi(SM_CYICON, dpi);
+        let small_w = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+        let small_h = GetSystemMetricsForDpi(SM_CYSMICON, dpi);
+
+        let mut owned = Vec::new();
+        if let Some((icon, is_owned)) = load_app_icon_for_size(big_w, big_h) {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(icon.0 as isize)),
+            );
+            if is_owned {
+                owned.push(icon);
+            }
+        }
+        if let Some((icon, is_owned)) = load_app_icon_for_size(small_w, small_h) {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(icon.0 as isize)),
+            );
+            if is_owned {
+                owned.push(icon);
+            }
+        }
+        if !owned.is_empty() {
+            destroy_owned_window_icons(hwnd);
+            OWNED_WINDOW_ICONS.with(|m| {
+                m.borrow_mut().insert(hwnd.0 as isize, owned);
+            });
+        }
+    }
 }
 
 pub fn set_settings_modal_open(open: bool) {
@@ -382,6 +472,7 @@ pub fn register(
     let panel = handle(window)?;
     orava_platform::disable_window_transitions(panel.0 as isize);
     configure_transparent_popup(panel);
+    apply_window_icons(panel);
     let (area, scale) = screen(cursor());
     let logical = std::env::args()
         .find_map(|a| a.strip_prefix("--size=")?.parse::<u16>().ok())
@@ -586,6 +677,7 @@ pub fn configure_settings_window(window: &gpui::Window) {
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
         }
         let _ = SetWindowSubclass(hwnd, Some(settings_wndproc), SETTINGS_SUBCLASS_ID, 0);
+        apply_window_icons(hwnd);
         disable_dwm_frame_artifacts(hwnd);
         // 触发一次框架重算，立即去掉原生标题栏非客户区。
         let _ = SetWindowPos(
@@ -1166,6 +1258,7 @@ unsafe extern "system" fn settings_wndproc(
                 return LRESULT(0);
             }
             WM_NCDESTROY => {
+                destroy_owned_window_icons(hwnd);
                 let _ = RemoveWindowSubclass(hwnd, Some(settings_wndproc), id);
             }
             _ => {}
@@ -1285,6 +1378,7 @@ unsafe extern "system" fn messages(
 }
 
 fn cleanup(panel: HWND) {
+    destroy_owned_window_icons(panel);
     if let Some(d) = DOCK.with(|d| d.take()) {
         // SAFETY: 先移出线程局部状态，确保每个自有句柄和钩子只销毁一次。
         unsafe {
@@ -2356,4 +2450,25 @@ fn native_shell_has_no_legacy_region_clipping() {
         !src.contains(&set_rgn),
         "native.rs must not apply 1-bit Win32 window region clipping"
     );
+}
+
+#[test]
+fn app_icon_loader_returns_valid_handle_and_respects_ownership() {
+    let (big, big_owned) = load_app_icon_for_size(32, 32).unwrap_or_else(|| {
+        panic!("expected non-null big app icon");
+    });
+    let (small, small_owned) = load_app_icon_for_size(16, 16).unwrap_or_else(|| {
+        panic!("expected non-null small app icon");
+    });
+    assert!(!big.is_invalid());
+    assert!(!small.is_invalid());
+    // SAFETY: 仅销毁回退路径创建的非 LR_SHARED 图标；LR_SHARED 句柄由系统托管，不可销毁。
+    unsafe {
+        if big_owned {
+            assert!(DestroyIcon(big).is_ok());
+        }
+        if small_owned {
+            assert!(DestroyIcon(small).is_ok());
+        }
+    }
 }
