@@ -15,6 +15,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 /// 应用优雅退出的默认总超时预算。
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// 任务超时退出后，为最终 Store 刷盘保留的最小独立宽限时间。
+const MIN_STORE_FLUSH_GRACE: Duration = Duration::from_millis(250);
 
 const STATE_RUNNING: u8 = 0;
 const STATE_SHUTTING_DOWN: u8 = 1;
@@ -384,7 +386,10 @@ impl Lifecycle {
         }
 
         if let Some(store) = store {
-            match tokio::time::timeout_at(final_deadline, store.flush()).await {
+            // 慢任务超时后可能已耗尽原定总预算，为最终落盘保留独立的最小宽限窗口。
+            let flush_deadline =
+                final_deadline.max(tokio::time::Instant::now() + MIN_STORE_FLUSH_GRACE);
+            match tokio::time::timeout_at(flush_deadline, store.flush()).await {
                 Ok(Ok(())) => {
                     report.store_flushed = true;
                 }
