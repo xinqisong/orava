@@ -4,6 +4,12 @@ use gpui::{BoxShadow, Font, FontFallbacks, Rgba, point, px, rgb, rgba};
 use orava_core::Kind;
 
 pub const RADIUS: f32 = 20.;
+pub const SHELL_SHADOW_INSET: f32 = 16.;
+pub const MENU_SHADOW_INSET: f32 = 12.;
+pub const SETTINGS_SHADOW_INSET: f32 = 12.;
+pub const SETTINGS_RADIUS: f32 = 16.;
+pub const PIN_SHADOW_INSET: f32 = 8.;
+pub const PIN_RADIUS: f32 = 12.;
 pub const PAD: f32 = 14.;
 pub const CARD_RADIUS: f32 = 14.;
 pub const CONTROL: f32 = 8.;
@@ -284,6 +290,58 @@ impl Palette {
             spread_radius: px(0.),
             inset: false,
         }
+    }
+
+    /// 透明壳体 1px 外描边（对齐 tokens.css `--glass-lab-*-line`）。
+    pub fn shell_border(self) -> Rgba {
+        rgba(if self.dark { 0xf4f0ed29 } else { 0x2d282424 })
+    }
+
+    /// 透明壳体柔和外阴影 + 顶部 1px 玻璃高光描边（在预留透明边距内平滑衰减，绝无直角截断）。
+    pub fn shell_shadows(self) -> Vec<BoxShadow> {
+        vec![
+            BoxShadow {
+                color: rgba(if self.dark { 0xffffff24 } else { 0xffffffc8 }).into(),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+                inset: true,
+            },
+            BoxShadow {
+                color: rgba(if self.dark { 0x00000048 } else { 0x191f251a }).into(),
+                offset: point(px(0.), px(2.)),
+                blur_radius: px(5.),
+                spread_radius: px(0.),
+                inset: false,
+            },
+            BoxShadow {
+                color: rgba(if self.dark { 0x0000005c } else { 0x191f2524 }).into(),
+                offset: point(px(0.), px(6.)),
+                blur_radius: px(12.),
+                spread_radius: px(0.),
+                inset: false,
+            },
+        ]
+    }
+
+    /// 轻量菜单/钉图壳体阴影（适配较小的透明边距）。
+    pub fn compact_shell_shadows(self) -> Vec<BoxShadow> {
+        vec![
+            BoxShadow {
+                color: rgba(if self.dark { 0xffffff24 } else { 0xffffffc8 }).into(),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+                inset: true,
+            },
+            BoxShadow {
+                color: rgba(if self.dark { 0x00000052 } else { 0x191f2522 }).into(),
+                offset: point(px(0.), px(3.)),
+                blur_radius: px(8.),
+                spread_radius: px(0.),
+                inset: false,
+            },
+        ]
     }
 }
 

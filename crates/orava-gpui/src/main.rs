@@ -114,7 +114,7 @@ fn main() -> anyhow::Result<()> {
                 is_movable: false,
                 show: false,
                 focus: false,
-                window_background: WindowBackgroundAppearance::Blurred,
+                window_background: WindowBackgroundAppearance::Transparent,
                 ..Default::default()
             },
             move |window, cx| {

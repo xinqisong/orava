@@ -8,7 +8,7 @@ use crate::{
     cards::Action,
     icons::*,
     native,
-    theme::{BASE, CONTROL, Palette, SMALL, code_font, ui_font},
+    theme::{BASE, CONTROL, PIN_RADIUS, PIN_SHADOW_INSET, Palette, SMALL, code_font, ui_font},
 };
 use gpui::{prelude::*, *};
 use gpui_component::Root;
@@ -310,7 +310,7 @@ pub fn open_pin(
             is_movable: false,
             show: false,
             focus: true,
-            window_background: WindowBackgroundAppearance::Opaque,
+            window_background: WindowBackgroundAppearance::Transparent,
             ..Default::default()
         },
         move |window, cx| {
@@ -897,14 +897,17 @@ impl Render for ScreenshotPinView {
                 )
         });
 
-        div()
+        let frame = div()
             .id("pin-frame")
             .relative()
             .size_full()
             .overflow_hidden()
+            .rounded(px(PIN_RADIUS))
             .bg(rgb(0x171719))
             .border_1()
-            .border_color(p.line)
+            .border_color(p.shell_border())
+            .shadow(p.compact_shell_shadows())
+            .opacity(self.opacity)
             .font(ui_font())
             .text_size(px(BASE))
             .track_focus(&self.focus)
@@ -1020,7 +1023,9 @@ impl Render for ScreenshotPinView {
                         .child(msg),
                 )
             })
-            .when_some(context_menu_el, |v, menu| v.child(menu))
+            .when_some(context_menu_el, |v, menu| v.child(menu));
+
+        div().size_full().p(px(PIN_SHADOW_INSET)).child(frame)
     }
 }
 

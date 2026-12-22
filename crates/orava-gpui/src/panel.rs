@@ -16,8 +16,103 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 use orava_core::{Kind, Paster};
-use std::sync::{Arc, mpsc::Sender};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::{Arc, mpsc::Sender},
+    time::Instant,
+};
 use tokio::sync::{broadcast, mpsc::UnboundedReceiver};
+
+pub(crate) const DEACTIVATE_GRACE_MS: u64 = 180;
+const KIND_POPOVER_W: f32 = 138.;
+
+/// 纯函数：判定窗口失焦时是否应自动关闭悬浮面板/抽屉（保护刚呼出瞬间、IME 组合态、抽屉拖动中与截图流程中绝不误关）。
+pub(crate) fn should_dismiss_on_deactivate(
+    elapsed_since_open_ms: Option<u64>,
+    is_composing: bool,
+    dragging_drawer: bool,
+    screenshot_busy: bool,
+) -> bool {
+    if is_composing || dragging_drawer || screenshot_busy {
+        return false;
+    }
+    if elapsed_since_open_ms.is_some_and(|ms| ms < DEACTIVATE_GRACE_MS) {
+        return false;
+    }
+    true
+}
+
+/// 纯函数：从任何悬浮视图打开设置窗口前，必须隐藏当前置顶悬浮窗口，防止遮盖设置窗。
+pub(crate) const fn should_hide_floating_on_open_settings(_view: View) -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BottomToolbarGeometry {
+    pub search_w: f32,
+    pub tab_px: f32,
+    pub tab_gap: f32,
+    pub collapsed: bool,
+    pub btn_size: f32,
+}
+
+/// 纯函数：底部卡片模式三栏居中工具栏在不同壳宽下的自适应尺寸（保证 3 卡窄宽与满屏宽均不重叠、不裁切）。
+pub(crate) fn bottom_toolbar_geometry(
+    shell_w: f32,
+    compact: bool,
+    en: bool,
+) -> BottomToolbarGeometry {
+    let inner_w = (shell_w - 2. * (PAD + 1.)).max(320.);
+    let collapsed = compact || shell_w <= 924.;
+    let tight = compact || shell_w <= 700.;
+    let search_w = if tight {
+        let min_w = if shell_w <= 580. { 104. } else { 116. };
+        (inner_w * 0.22 - SEARCH * 0.5).clamp(min_w, 140.)
+    } else {
+        (inner_w * 0.24 - SEARCH).clamp(128., 160.)
+    };
+    let tab_px = if tight {
+        if en { 4. } else { 5. }
+    } else if en {
+        6.
+    } else {
+        8.
+    };
+    let tab_gap = if tight { 1. } else { 3. };
+    let btn_size = if compact || shell_w <= 600. {
+        34.
+    } else {
+        FIELD
+    };
+    BottomToolbarGeometry {
+        search_w,
+        tab_px,
+        tab_gap,
+        collapsed,
+        btn_size,
+    }
+}
+
+/// 纯函数：计算 CenteredList 分类下拉弹层相对面板壳体左上角的锚点坐标（紧贴分类按钮正下方左对齐，并在窄宽下避免右侧溢出）。
+pub(crate) fn kind_popover_anchor(
+    trigger: Option<Bounds<Pixels>>,
+    shell: Option<Bounds<Pixels>>,
+    popover_w: f32,
+    fallback_shell_w: f32,
+) -> (f32, f32) {
+    if let (Some(trigger), Some(shell)) = (trigger, shell) {
+        let shell_w = f32::from(shell.size.width).max(fallback_shell_w);
+        let max_left = (shell_w - PAD - popover_w).max(PAD);
+        let left = f32::from(trigger.origin.x - shell.origin.x).clamp(PAD, max_left);
+        let top = f32::from(trigger.bottom() - shell.origin.y) + 4.0;
+        return (left, top);
+    }
+    let max_left = (fallback_shell_w - PAD - popover_w).max(PAD);
+    let fallback_left = (fallback_shell_w - PAD - 128.0 - 8.0 - 116.0).clamp(PAD, max_left);
+    let fallback_top = 12.0 + (SEARCH + FIELD) * 0.5 + 4.0;
+    (fallback_left, fallback_top)
+}
 
 pub struct Panel {
     input: Entity<InputState>,
@@ -31,6 +126,9 @@ pub struct Panel {
     seeking: bool,
     timeline_hover: bool,
     kind_menu_open: bool,
+    kind_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    shell_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    opened_at: Option<Instant>,
     toast: Option<(u64, SharedString)>,
     toast_seq: u64,
     tab: usize,
@@ -46,7 +144,7 @@ pub struct Panel {
     ready: bool,
     failed: bool,
     width: f32,
-    transition: Option<(std::time::Instant, f32, f32)>,
+    transition: Option<(Instant, f32, f32)>,
     images: [Arc<Image>; 3],
     focus: FocusHandle,
 }
@@ -145,8 +243,17 @@ impl Panel {
         cx.observe_window_activation(window, |this, w, cx| {
             if w.is_window_active() {
                 this.focus(w, cx)
-            } else if this.view != View::Panel {
-                native::hide(w)
+            } else if native::visible(w) {
+                let elapsed = this.opened_at.map(|t| t.elapsed().as_millis() as u64);
+                let composing = this.view == View::Panel && this.input.read(cx).is_composing();
+                if should_dismiss_on_deactivate(
+                    elapsed,
+                    composing,
+                    native::is_dragging_drawer(),
+                    crate::screenshot::is_busy(),
+                ) {
+                    this.dismiss_window(w, cx);
+                }
             }
         })
         .detach();
@@ -174,6 +281,9 @@ impl Panel {
             seeking: false,
             timeline_hover: false,
             kind_menu_open: false,
+            kind_trigger_bounds: Rc::new(Cell::new(None)),
+            shell_bounds: Rc::new(Cell::new(None)),
+            opened_at: None,
             toast: None,
             toast_seq: 0,
             tab: 0,
@@ -195,9 +305,19 @@ impl Panel {
         }
     }
 
-    fn open_settings_window(&self, tab: SettingsTab, w: &mut Window, cx: &mut Context<Self>) {
-        if self.view != View::Panel {
-            native::hide(w);
+    fn dismiss_window(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.kind_menu_open = false;
+        self.opened_at = None;
+        self.drag = None;
+        self.seeking = false;
+        native::hide(w);
+        native::set_drawer_open(false);
+        cx.notify();
+    }
+
+    fn open_settings_window(&mut self, tab: SettingsTab, w: &mut Window, cx: &mut Context<Self>) {
+        if should_hide_floating_on_open_settings(self.view) {
+            self.dismiss_window(w, cx);
         }
         settings_window::open_or_focus(
             self.actions.clone(),
@@ -237,6 +357,8 @@ impl Panel {
 
     fn launch_screenshot(&mut self, from_tray: bool, cx: &mut Context<Self>) {
         self.kind_menu_open = false;
+        self.opened_at = None;
+        native::set_drawer_open(false);
         crate::screenshot::start_capture(
             self.actions.clone(),
             self.events.clone(),
@@ -288,7 +410,7 @@ impl Panel {
             Event::DockHidden => self.change_dock(false),
             Event::Toggle | Event::Show(_) if crate::screenshot::is_busy() => return,
             Event::Toggle if self.view == View::Panel && native::visible(w) => {
-                native::hide(w);
+                self.dismiss_window(w, cx);
             }
             Event::Toggle => self.open(View::Panel, w, cx),
             Event::Show(view) => self.open(view, w, cx),
@@ -396,7 +518,7 @@ impl Panel {
                 }
             }
             Event::Copied => {
-                native::hide(w);
+                self.dismiss_window(w, cx);
                 let target = self.paster.clone();
                 cx.background_spawn(async move {
                     if target.paste_into_target().is_err() {
@@ -421,7 +543,9 @@ impl Panel {
         }
         self.view = view;
         self.kind_menu_open = false;
+        self.opened_at = Some(Instant::now());
         self.anchor = Anchor::new(view);
+        native::set_drawer_open(view == View::Drawer);
         self.transition = None;
         self.width = self
             .anchor
@@ -497,10 +621,42 @@ impl Panel {
         timeline::build_timeline(&times, Local::now().date_naive())
     }
 
+    fn shell_width(&self, w: &Window) -> f32 {
+        let vp_w = f32::from(w.viewport_size().width);
+        let max_shell_w = (vp_w - 2. * SHELL_SHADOW_INSET).max(320.);
+        if self.view == View::Panel && !self.is_list() {
+            let target = if self.width > 0. {
+                self.width
+            } else {
+                self.metrics().panel(0)
+            };
+            target.min(max_shell_w)
+        } else if self.view == View::Panel {
+            max_shell_w
+        } else {
+            vp_w
+        }
+    }
+
+    fn shell_height(&self, w: &Window) -> f32 {
+        let vp_h = f32::from(w.viewport_size().height);
+        if self.view == View::Panel {
+            (vp_h - 2. * SHELL_SHADOW_INSET).max(120.)
+        } else {
+            vp_h
+        }
+    }
+
+    fn horizontal_track_origin_x(&self, w: &Window) -> f32 {
+        let vp_w = f32::from(w.viewport_size().width);
+        let shell_left = ((vp_w - self.shell_width(w)) * 0.5).max(0.0);
+        shell_left + TRACK_OFFSET_X
+    }
+
     fn max_scroll_for(&self, count: usize, w: &Window) -> f32 {
         let m = self.metrics();
         if self.is_list() {
-            let list_h = (f32::from(w.viewport_size().height) - 24. - SEARCH - 8. - 12.).max(0.);
+            let list_h = (self.shell_height(w) - 24. - SEARCH - 8. - 12.).max(0.);
             let content_h = if count == 0 {
                 0.
             } else {
@@ -508,7 +664,7 @@ impl Panel {
             };
             (content_h - list_h).max(0.)
         } else {
-            let inner_w = (f32::from(w.viewport_size().width) - 2. * (PAD + 1.)).max(0.);
+            let inner_w = (self.shell_width(w) - 2. * (PAD + 1.)).max(0.);
             let content_w = if count == 0 {
                 0.
             } else {
@@ -520,14 +676,14 @@ impl Panel {
 
     fn rail_length(&self, w: &Window) -> f32 {
         if self.is_list() {
-            (f32::from(w.viewport_size().height) - 24. - SEARCH - 8. - 24.).max(1.)
+            (self.shell_height(w) - 24. - SEARCH - 8. - 24.).max(1.)
         } else {
-            (f32::from(w.viewport_size().width) - 2. * TRACK_OFFSET_X).max(1.)
+            (self.shell_width(w) - 2. * TRACK_OFFSET_X).max(1.)
         }
     }
 
     fn vertical_track_origin_y(&self) -> f32 {
-        12. + 1. + SEARCH + 8. + 12.
+        SHELL_SHADOW_INSET + 12. + 1. + SEARCH + 8. + 12.
     }
 
     fn set_timeline_position(
@@ -591,7 +747,7 @@ impl Panel {
         let max_s = px(self.max_scroll_for(count, w));
         if self.is_list() {
             let start = px((m.list_row + ROW_GAP) * self.selected as f32);
-            let list_h = (f32::from(w.viewport_size().height) - 24. - SEARCH - 8. - 12.).max(0.);
+            let list_h = (self.shell_height(w) - 24. - SEARCH - 8. - 12.).max(0.);
             let room = px((list_h - m.list_row).max(0.));
             self.shift_y_with_max(
                 self.scroll.offset().y.clamp(-start, room - start),
@@ -620,7 +776,7 @@ impl Panel {
                 self.kind_menu_open = false;
                 cx.notify();
             } else {
-                native::hide(w);
+                self.dismiss_window(w, cx);
             }
             cx.stop_propagation();
             return;
@@ -716,10 +872,9 @@ impl Panel {
         cx.notify();
     }
 
-    fn tabs(&self, p: Palette, cx: &Context<Self>) -> Div {
+    fn tabs(&self, tab_px: f32, tab_gap: f32, p: Palette, cx: &Context<Self>) -> Div {
         let dock = self.view == View::Drawer;
         let en = self.en();
-        let compact = self.anchor.compact;
         let dock_labels: [&str; 3] = if en {
             ["Recent", "Pinned", "Images"]
         } else {
@@ -732,7 +887,7 @@ impl Panel {
             .when(dock, |v| v.w_full())
             .flex_none()
             .p(px(4.))
-            .gap(px(if compact && !dock { 1. } else { 4. }))
+            .gap(px(if dock { 4. } else { tab_gap }))
             .rounded_full()
             .bg(p.track)
             .children(labels.iter().enumerate().map(|(i, &label)| {
@@ -741,10 +896,11 @@ impl Panel {
                     .id(("tab", i))
                     .justify_center()
                     .h(px(TAB))
-                    .px(px(if compact && !dock { 4. } else { 8. }))
+                    .px(px(if dock { 8. } else { tab_px }))
                     .when(dock, |v| v.flex_1())
                     .cursor_pointer()
                     .rounded_full()
+                    .whitespace_nowrap()
                     .text_size(px(if dock { 12. } else { BASE }))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(if active { p.brand } else { p.muted })
@@ -768,8 +924,10 @@ impl Panel {
         let labels = tab_labels(en);
         let current = labels[self.tab.min(labels.len() - 1)];
         let filtered = self.tab != 0;
+        let trigger_slot = self.kind_trigger_bounds.clone();
         row()
             .id("panel-kind-select")
+            .relative()
             .flex_none()
             .h(px(FIELD))
             .w(px(116.))
@@ -788,6 +946,17 @@ impl Panel {
             .cursor_pointer()
             .hover(move |s| s.bg(p.hover))
             .child(
+                canvas(
+                    move |bounds, _, _| {
+                        trigger_slot.set(Some(bounds));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
+            .child(
                 div()
                     .truncate()
                     .text_size(px(BASE))
@@ -800,21 +969,28 @@ impl Panel {
                     .child(current),
             )
             .child(icon(CHEVRON_DOWN, 14.).text_color(p.muted))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.kind_menu_open = !this.kind_menu_open;
                 cx.notify();
             }))
     }
 
-    fn kind_dropdown_popover(&self, p: Palette, cx: &Context<Self>) -> Stateful<Div> {
+    fn kind_dropdown_popover(&self, shell_w: f32, p: Palette, cx: &Context<Self>) -> Stateful<Div> {
         let en = self.en();
         let labels = tab_labels(en);
+        let (left, top) = kind_popover_anchor(
+            self.kind_trigger_bounds.get(),
+            self.shell_bounds.get(),
+            KIND_POPOVER_W,
+            shell_w,
+        );
         col()
             .id("panel-kind-popover")
             .absolute()
-            .top(px(12. + SEARCH + 6.))
-            .left(px(PAD + 240.))
-            .w(px(138.))
+            .top(px(top))
+            .left(px(left))
+            .w(px(KIND_POPOVER_W))
             .p(px(6.))
             .gap(px(2.))
             .rounded(px(14.))
@@ -852,21 +1028,22 @@ impl Panel {
             }))
     }
 
-    /// 严格对齐 app/src/windows/panel/Panel.tsx (407-498)：横卡模式 SearchBox + KindFilter；居中列表模式 SearchBox + KindSelect。
+    /// 严格对齐 app/src/windows/panel/Panel.tsx & panel.css (84-97)：
+    /// 横卡模式采用三栏等权居中（左 flex-1 占位 | 中间 SearchBox + 7 类 KindFilter | 右 flex-1 靠右状态区）；
+    /// 居中列表模式采用 SearchBox(flex-1) + KindSelect + 右状态区。
     fn header(&self, count: usize, p: Palette, w: &Window, cx: &Context<Self>) -> Div {
         let en = self.en();
         let is_list = self.is_list();
         let compact = self.anchor.compact;
-        let viewport_w = f32::from(w.viewport_size().width);
-        let collapsed = compact || viewport_w <= 924.;
-        let inner_w = viewport_w - 2. * (PAD + 1.);
-        let search_w = (inner_w * 0.24 - SEARCH).clamp(128., 160.);
+        let shell_w = self.shell_width(w);
+        let geom = bottom_toolbar_geometry(shell_w, compact, en);
+        let collapsed = geom.collapsed;
         let filled = !self.input.read(cx).value().is_empty();
 
         let search_box = row()
             .h(px(SEARCH))
             .when(is_list, |v| v.flex_1().min_w(px(160.)))
-            .when(!is_list, |v| v.w(px(search_w)).min_w(px(128.)).flex_none())
+            .when(!is_list, |v| v.w(px(geom.search_w)).flex_none())
             .px(px(12.))
             .gap(px(6.))
             .rounded_full()
@@ -900,12 +1077,15 @@ impl Panel {
         let primary = row()
             .min_w_0()
             .when(is_list, |v| v.flex_1())
+            .when(!is_list, |v| v.flex_none())
             .gap(px(8.))
             .child(search_box)
-            .when(!is_list, |v| v.child(self.tabs(p, cx)))
+            .when(!is_list, |v| {
+                v.child(self.tabs(geom.tab_px, geom.tab_gap, p, cx))
+            })
             .when(is_list, |v| v.child(self.kind_select(p, cx)));
 
-        let btn_size = if compact { 34. } else { FIELD };
+        let btn_size = geom.btn_size;
         let count_text = if en {
             format!("{count} items")
         } else {
@@ -967,15 +1147,25 @@ impl Panel {
                     })),
             );
 
-        row()
-            .w_full()
-            .h(px(SEARCH))
-            .gap(px(8.))
-            .flex_none()
-            .justify_between()
-            .child(primary)
-            .when(!is_list, |v| v.child(div().flex_1()))
-            .child(status)
+        if is_list {
+            row()
+                .w_full()
+                .h(px(SEARCH))
+                .gap(px(8.))
+                .flex_none()
+                .justify_between()
+                .child(primary)
+                .child(status)
+        } else {
+            row()
+                .w_full()
+                .h(px(SEARCH))
+                .gap(px(8.))
+                .flex_none()
+                .child(div().flex_1().min_w_0())
+                .child(primary)
+                .child(row().flex_1().justify_end().child(status))
+        }
     }
 
     fn menu(&self, p: Palette, cx: &Context<Self>) -> Div {
@@ -1023,7 +1213,7 @@ impl Panel {
                                 return;
                             }
                             if i == 1 {
-                                native::hide(w);
+                                this.dismiss_window(w, cx);
                                 this.launch_screenshot(tray, cx);
                                 return;
                             }
@@ -1031,7 +1221,7 @@ impl Panel {
                                 this.open_settings_window(SettingsTab::General, w, cx);
                                 return;
                             }
-                            native::hide(w);
+                            this.dismiss_window(w, cx);
                             match i {
                                 3 => this.set_paused(!this.paused, cx),
                                 4 => {
@@ -1064,28 +1254,40 @@ impl Panel {
         let bar = row()
             .flex_none()
             .gap(px(4.))
-            .child(img(self.images[0].clone()).size(px(24.)))
             .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(15.))
-                    .child("Orava"),
+                row()
+                    .id("drawer-drag-bar")
+                    .flex_1()
+                    .h(px(TAB))
+                    .gap(px(6.))
+                    .cursor_grab()
+                    .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                        cx.stop_propagation();
+                        native::start_window_drag(w);
+                    })
+                    .child(img(self.images[0].clone()).size(px(24.)))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(15.))
+                            .child("Orava"),
+                    )
+                    .child(div().flex_1()),
             )
-            .child(div().flex_1())
             .child(
                 icon_button("expand", ARROWEXPAND01, TAB, 15., false, false, p)
                     .on_click(cx.listener(|this, _, w, cx| this.open(View::Panel, w, cx))),
             )
             .child(
                 icon_button("collapse", CANCEL01, TAB, 15., false, false, p)
-                    .on_click(|_, w, _| native::hide(w)),
+                    .on_click(cx.listener(|this, _, w, cx| this.dismiss_window(w, cx))),
             );
         col()
             .size_full()
             .p(px(12.))
             .gap(px(8.))
             .child(bar)
-            .child(self.tabs(p, cx))
+            .child(self.tabs(8., 4., p, cx))
             .child(
                 col()
                     .id("drawer")
@@ -1842,7 +2044,7 @@ impl Panel {
     fn visible_range(&self, count: usize, w: &Window) -> std::ops::Range<usize> {
         let m = self.metrics();
         if self.is_list() {
-            let list_h = (f32::from(w.viewport_size().height) - 24. - SEARCH - 8. - 12.).max(1.);
+            let list_h = (self.shell_height(w) - 24. - SEARCH - 8. - 12.).max(1.);
             vertical_visible_range(
                 count,
                 m.list_row + ROW_GAP,
@@ -1855,7 +2057,7 @@ impl Panel {
             let start = ((left / step).floor() as usize)
                 .saturating_sub(2)
                 .min(count);
-            let end = (((left + w.viewport_size().width) / step).ceil() as usize + 2).min(count);
+            let end = (((left + px(self.shell_width(w))) / step).ceil() as usize + 2).min(count);
             start..end
         }
     }
@@ -2143,6 +2345,7 @@ impl Panel {
     ) -> Div {
         let enabled = model.count > 1 && max_scroll > 1.0;
         let rail = self.rail_length(w);
+        let track_origin_x = self.horizontal_track_origin_x(w);
         let offset = (-f32::from(self.scroll.offset().x)).clamp(0., max_scroll);
         let position = if enabled {
             model.position_for_index((offset / max_scroll) * (model.count - 1) as f32)
@@ -2284,7 +2487,7 @@ impl Panel {
                             cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
                                 this.seeking = true;
-                                let raw = ((f32::from(e.position.x) - TRACK_OFFSET_X) / rail)
+                                let raw = ((f32::from(e.position.x) - track_origin_x) / rail)
                                     .clamp(0.0, 1.0);
                                 this.set_timeline_position(&model_click, raw, max_scroll, cx);
                             }),
@@ -2336,7 +2539,7 @@ impl Render for Panel {
         let target = self.anchor.limit(self.metrics().panel(ids.len()));
         if self.view == View::Panel && self.ready && !is_list {
             if self.transition.map_or(self.width, |t| t.2) != target {
-                self.transition = Some((std::time::Instant::now(), self.width, target));
+                self.transition = Some((Instant::now(), self.width, target));
             }
             if let Some((start, from, to)) = self.transition {
                 let t = start.elapsed().as_secs_f32() / 0.220;
@@ -2347,18 +2550,11 @@ impl Render for Panel {
                     self.width = from + (to - from) * ease_width(t);
                     w.request_animation_frame();
                 }
-                self.anchor.fit(
-                    w,
-                    self.view,
-                    self.settings.panel_layout,
-                    self.settings.density,
-                    self.width,
-                    false,
-                );
             }
         }
         let max_scroll = self.max_scroll_for(ids.len(), w);
         let rail = self.rail_length(w);
+        let h_origin_x = self.horizontal_track_origin_x(w);
         let v_origin_y = self.vertical_track_origin_y();
         let timeline_model = if self.view == View::Panel {
             Some(self.timeline_model(&ids))
@@ -2367,26 +2563,23 @@ impl Render for Panel {
         };
         let move_model = timeline_model.clone();
         let up_model = timeline_model.clone();
+        let shell_w = self.shell_width(w);
+        let shell_h = height_for(self.settings.density, self.anchor.compact);
+        let shell_bounds_slot = self.shell_bounds.clone();
 
-        let root = col()
+        let backdrop = div()
             .relative()
             .size_full()
-            .overflow_hidden()
-            .rounded(px(RADIUS))
-            .border_1()
-            .border_color(p.line)
-            .bg(p.frost)
+            .flex()
+            .flex_col()
             .font(ui_font())
             .text_size(px(BASE))
             .text_color(p.ink)
             .track_focus(&self.focus)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if this.kind_menu_open {
-                        this.kind_menu_open = false;
-                        cx.notify();
-                    }
+                cx.listener(|this, _, w, cx| {
+                    this.dismiss_window(w, cx);
                 }),
             )
             .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
@@ -2403,7 +2596,7 @@ impl Render for Panel {
                     let raw = if is_list {
                         ((f32::from(e.position.y) - v_origin_y) / rail).clamp(0.0, 1.0)
                     } else {
-                        ((f32::from(e.position.x) - TRACK_OFFSET_X) / rail).clamp(0.0, 1.0)
+                        ((f32::from(e.position.x) - h_origin_x) / rail).clamp(0.0, 1.0)
                     };
                     this.set_timeline_position(model, raw, max_scroll, cx);
                 }
@@ -2425,7 +2618,7 @@ impl Render for Panel {
                             let raw = if is_list {
                                 ((f32::from(e.position.y) - v_origin_y) / rail).clamp(0.0, 1.0)
                             } else {
-                                ((f32::from(e.position.x) - TRACK_OFFSET_X) / rail).clamp(0.0, 1.0)
+                                ((f32::from(e.position.x) - h_origin_x) / rail).clamp(0.0, 1.0)
                             };
                             let settled = model.settled_position(raw, SNAP_RADIUS / rail);
                             this.set_timeline_position(model, settled, max_scroll, cx);
@@ -2439,6 +2632,31 @@ impl Render for Panel {
                 }),
             );
 
+        let is_menu = matches!(self.view, View::Menu | View::Tray);
+        let shell_radius = if is_menu { 16. } else { RADIUS };
+        let shell_base = col()
+            .relative()
+            .overflow_hidden()
+            .rounded(px(shell_radius))
+            .border_1()
+            .border_color(p.shell_border())
+            .bg(p.frost)
+            .shadow(if is_menu {
+                p.compact_shell_shadows()
+            } else {
+                p.shell_shadows()
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    if this.kind_menu_open {
+                        this.kind_menu_open = false;
+                        cx.notify();
+                    }
+                }),
+            );
+
         match self.view {
             View::Panel => {
                 let model = timeline_model.unwrap_or(TimelineModel {
@@ -2446,9 +2664,22 @@ impl Render for Panel {
                     today: Local::now().date_naive(),
                     buckets: Vec::new(),
                 });
-                let shell = root
+                let shell = shell_base
+                    .when(is_list, |v| v.size_full())
+                    .when(!is_list, |v| v.w(px(shell_w)).h(px(shell_h)).flex_none())
                     .px(px(PAD))
                     .py(px(12.))
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                shell_bounds_slot.set(Some(bounds));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    )
                     .child(self.header(ids.len(), p, w, cx))
                     .child(div().h(px(8.)).flex_none());
                 let shell = if is_list {
@@ -2469,9 +2700,9 @@ impl Render for Panel {
                         .child(self.strip(&ids, range, max_scroll, p, cx))
                         .child(self.timeline(&model, max_scroll, p, w, cx))
                 };
-                shell
+                let shell = shell
                     .when(is_list && self.kind_menu_open, |v| {
-                        v.child(self.kind_dropdown_popover(p, cx))
+                        v.child(self.kind_dropdown_popover(shell_w, p, cx))
                     })
                     .when_some(self.toast.as_ref().map(|(_, t)| t.clone()), |v, msg| {
                         v.child(
@@ -2491,10 +2722,23 @@ impl Render for Panel {
                                 .text_color(p.ink)
                                 .child(msg),
                         )
-                    })
+                    });
+                if is_list {
+                    backdrop.p(px(SHELL_SHADOW_INSET)).child(shell)
+                } else {
+                    backdrop
+                        .justify_end()
+                        .items_center()
+                        .py(px(SHELL_SHADOW_INSET))
+                        .child(shell)
+                }
             }
-            View::Drawer => root.child(self.drawer(&ids, p, cx)),
-            _ => root.child(self.menu(p, cx)),
+            View::Drawer => backdrop
+                .p(px(SHELL_SHADOW_INSET))
+                .child(shell_base.size_full().child(self.drawer(&ids, p, cx))),
+            _ => backdrop
+                .p(px(MENU_SHADOW_INSET))
+                .child(shell_base.size_full().child(self.menu(p, cx))),
         }
     }
 }
@@ -2519,12 +2763,17 @@ pub(crate) fn vertical_visible_range(
 
 #[cfg(test)]
 mod tests {
-    use super::{format_relative_time, vertical_visible_range};
-    use crate::{
-        cards::{self, tab_labels},
-        settings_model::DensityMode,
-        theme::{Metrics, ROW_GAP},
+    use super::{
+        DEACTIVATE_GRACE_MS, KIND_POPOVER_W, bottom_toolbar_geometry, format_relative_time,
+        kind_popover_anchor, should_dismiss_on_deactivate, should_hide_floating_on_open_settings,
+        vertical_visible_range,
     };
+    use crate::{
+        cards::{self, View, tab_labels},
+        settings_model::DensityMode,
+        theme::{Metrics, PAD, ROW_GAP},
+    };
+    use gpui::{Bounds, point, px, size};
 
     #[test]
     fn centered_list_virtualization_and_density_stride() {
@@ -2554,5 +2803,68 @@ mod tests {
         assert_eq!(format_relative_time(now_ms - 180_000, true), "3m ago");
         assert_eq!(tab_labels(false)[0], "全部");
         assert_eq!(tab_labels(true)[0], "All");
+    }
+
+    #[test]
+    fn centered_list_kind_popover_aligns_below_trigger_and_clamps_right_edge() {
+        let shell = Bounds::new(point(px(16.), px(16.)), size(px(640.), px(580.)));
+        let trigger = Bounds::new(point(px(386.), px(32.)), size(px(116.), px(40.)));
+        let (left, top) = kind_popover_anchor(Some(trigger), Some(shell), KIND_POPOVER_W, 640.);
+        // 相对壳体左上角：386 - 16 = 370，正下方 4px：(32 + 40 - 16) + 4 = 60
+        assert!((left - 370.0).abs() < 0.01, "expected left=370, got {left}");
+        assert!((top - 60.0).abs() < 0.01, "expected top=60, got {top}");
+
+        // 触发按钮靠近右边界时，弹层右边界绝不超出壳体内边距
+        let right_trigger = Bounds::new(point(px(560.), px(32.)), size(px(116.), px(40.)));
+        let (clamped_left, _) =
+            kind_popover_anchor(Some(right_trigger), Some(shell), KIND_POPOVER_W, 640.);
+        assert!((clamped_left - (640.0 - PAD - KIND_POPOVER_W)).abs() < 0.01);
+    }
+
+    #[test]
+    fn opening_settings_always_hides_floating_panel_drawer_and_menus() {
+        assert!(should_hide_floating_on_open_settings(View::Panel));
+        assert!(should_hide_floating_on_open_settings(View::Drawer));
+        assert!(should_hide_floating_on_open_settings(View::Menu));
+        assert!(should_hide_floating_on_open_settings(View::Tray));
+    }
+
+    #[test]
+    fn deactivate_dismiss_respects_grace_ime_drag_and_screenshot_guards() {
+        assert!(!should_dismiss_on_deactivate(
+            Some(DEACTIVATE_GRACE_MS.saturating_sub(1)),
+            false,
+            false,
+            false
+        ));
+        assert!(should_dismiss_on_deactivate(
+            Some(DEACTIVATE_GRACE_MS),
+            false,
+            false,
+            false
+        ));
+        assert!(!should_dismiss_on_deactivate(Some(500), true, false, false));
+        assert!(!should_dismiss_on_deactivate(Some(500), false, true, false));
+        assert!(!should_dismiss_on_deactivate(Some(500), false, false, true));
+        assert!(should_dismiss_on_deactivate(None, false, false, false));
+    }
+
+    #[test]
+    fn bottom_toolbar_geometry_adapts_from_narrow_three_cards_to_wide() {
+        let narrow = bottom_toolbar_geometry(682., false, false);
+        assert!(narrow.collapsed);
+        assert!(narrow.search_w >= 116. && narrow.search_w <= 140.);
+        assert!(narrow.tab_px <= 5.);
+
+        let compact3 = bottom_toolbar_geometry(550., true, true);
+        assert!(compact3.collapsed);
+        assert!(compact3.search_w >= 104. && compact3.search_w <= 140.);
+        assert_eq!(compact3.btn_size, 34.);
+
+        let wide = bottom_toolbar_geometry(1600., false, false);
+        assert!(!wide.collapsed);
+        assert_eq!(wide.search_w, 160.);
+        assert_eq!(wide.tab_px, 8.);
+        assert_eq!(wide.btn_size, 40.);
     }
 }

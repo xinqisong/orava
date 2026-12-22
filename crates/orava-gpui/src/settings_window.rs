@@ -47,6 +47,7 @@ pub fn clear_if_settings_window(id: WindowId) -> bool {
         if slot.as_ref().is_some_and(|h| h.window_id() == id) {
             *slot = None;
             SETTINGS_HWND.with(|h| h.set(0));
+            native::set_settings_modal_open(false);
             true
         } else {
             false
@@ -90,9 +91,10 @@ pub fn open_or_focus(
         return;
     };
     let work = display.visible_bounds();
+    let pad = 2. * SETTINGS_SHADOW_INSET;
     let win_size = size(
-        px(SETTINGS_WIN_W).min(work.size.width),
-        px(SETTINGS_WIN_H).min(work.size.height),
+        px(SETTINGS_WIN_W + pad).min(work.size.width),
+        px(SETTINGS_WIN_H + pad).min(work.size.height),
     );
     let bounds = Bounds::new(
         point(
@@ -105,7 +107,7 @@ pub fn open_or_focus(
     let task = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(SETTINGS_MIN_W), px(SETTINGS_MIN_H))),
+            window_min_size: Some(size(px(SETTINGS_MIN_W + pad), px(SETTINGS_MIN_H + pad))),
             display_id: Some(display.id()),
             titlebar: None,
             kind: WindowKind::Normal,
@@ -114,7 +116,7 @@ pub fn open_or_focus(
             is_movable: true,
             show: true,
             focus: true,
-            window_background: WindowBackgroundAppearance::Blurred,
+            window_background: WindowBackgroundAppearance::Transparent,
             ..Default::default()
         },
         move |window, cx| {
@@ -128,12 +130,16 @@ pub fn open_or_focus(
         },
     );
 
-    cx.spawn(async move |_| {
+    cx.spawn(async move |cx| {
         let opened = task.await;
         SETTINGS_OPENING.with(|f| f.set(false));
         if let Ok(handle) = opened {
             SETTINGS_HANDLE.with(|cell| {
                 *cell.borrow_mut() = Some(handle);
+            });
+            let _ = cx.update_window(handle.into(), |_, window, _| {
+                native::bring_to_front(window);
+                window.activate_window();
             });
         }
     })
@@ -1231,9 +1237,7 @@ impl SettingsWindow {
                     .flex_1()
                     .h_full()
                     .gap(px(8.))
-                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                        window.start_window_move();
-                    })
+                    .window_control_area(WindowControlArea::Drag)
                     .child(img(self.brand_icon.clone()).size(px(20.)).rounded(px(4.)))
                     .child(
                         div()
@@ -1255,7 +1259,7 @@ impl SettingsWindow {
                     .child(
                         cap_btn("win-max", if maximized { COPY01 } else { SQUARE }, false)
                             .on_click(|_, window, _| {
-                                window.zoom_window();
+                                native::toggle_maximize(window);
                             }),
                     )
                     .child(cap_btn("win-close", CANCEL01, true).on_click(cx.listener(
@@ -1733,6 +1737,7 @@ pub fn resolve_dark(mode: ThemeMode) -> bool {
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        native::set_settings_modal_open(self.confirm_clear_modal || self.backup_modal.is_some());
         let dark = resolve_dark(self.settings.theme);
         let p = Palette::new(dark);
         let en = self.settings.is_english();
@@ -1782,10 +1787,17 @@ impl Render for SettingsWindow {
             .pb(px(24.))
             .child(content);
 
-        col()
+        let maximized = window.is_maximized();
+        let shell = col()
             .relative()
             .size_full()
             .overflow_hidden()
+            .when(!maximized, |v| {
+                v.rounded(px(SETTINGS_RADIUS))
+                    .border_1()
+                    .border_color(p.shell_border())
+                    .shadow(p.shell_shadows())
+            })
             .bg(p.frost)
             .font(ui_font())
             .text_size(px(BASE))
@@ -1824,6 +1836,11 @@ impl Render for SettingsWindow {
             })
             .when_some(self.backup_modal.clone(), |v, modal| {
                 v.child(self.render_backup_modal(&modal, p, cx))
-            })
+            });
+
+        div()
+            .size_full()
+            .when(!maximized, |v| v.p(px(SETTINGS_SHADOW_INSET)))
+            .child(shell)
     }
 }
