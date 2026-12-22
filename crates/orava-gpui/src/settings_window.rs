@@ -23,7 +23,7 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Root, Theme, ThemeMode as CompThemeMode,
+    Root,
     input::{Input, InputState},
 };
 use orava_store::BackupScope;
@@ -254,15 +254,7 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let dark = resolve_dark(settings.theme);
-        Theme::change(
-            if dark {
-                CompThemeMode::Dark
-            } else {
-                CompThemeMode::Light
-            },
-            Some(window),
-            cx,
-        );
+        sync_component_theme(dark, Some(window), cx);
 
         let autostart = AutostartSnapshot::default();
         cx.spawn_in(window, async move |weak, cx| {
@@ -498,15 +490,7 @@ impl SettingsWindow {
     ) {
         let dark = resolve_dark(next.theme);
         native::dark(dark);
-        Theme::change(
-            if dark {
-                CompThemeMode::Dark
-            } else {
-                CompThemeMode::Light
-            },
-            Some(window),
-            cx,
-        );
+        sync_component_theme(dark, Some(window), cx);
         if next.edge_dock_enabled != self.settings.edge_dock_enabled {
             native::set_dock_enabled(next.edge_dock_enabled);
         }
@@ -545,12 +529,24 @@ impl SettingsWindow {
         let en = self.settings.is_english();
         if self.saving {
             div()
+                .px(px(10.))
+                .py(px(3.))
+                .rounded_full()
+                .bg(p.paper)
+                .border_1()
+                .border_color(p.line)
                 .text_size(px(12.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.brand)
                 .child(tr(en, "保存中…", "Saving…"))
         } else if let Some((is_err, text)) = &self.feedback {
             div()
+                .px(px(10.))
+                .py(px(3.))
+                .rounded_full()
+                .bg(p.paper)
+                .border_1()
+                .border_color(if *is_err { p.danger } else { p.line })
                 .text_size(px(12.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if *is_err { p.danger } else { p.brand })
@@ -1207,22 +1203,38 @@ impl SettingsWindow {
     fn render_titlebar(&self, p: Palette, window: &Window, cx: &mut Context<Self>) -> Div {
         let en = self.settings.is_english();
         let maximized = window.is_maximized();
+        // §5.2.1：非最大化态关闭按钮右上角紧贴外壳 1px 描边内侧（R=20, B=0, d=1 => 同心弧 19px），最大化态直角
+        let close_tr = if maximized {
+            0.0
+        } else {
+            nested_corner_radius(
+                SETTINGS_RADIUS,
+                0.0,
+                1.0,
+                SETTINGS_CAPTION_W.min(SETTINGS_TITLE_H),
+            )
+        };
+        let close_hover_fg = if p.dark { p.switch_fg } else { rgb(0xffffff) };
         let cap_btn = |id: &'static str, glyph: &'static [u8], is_close: bool| {
             row()
                 .id(id)
+                .when(is_close, |v| v.group("win-close"))
                 .w(px(SETTINGS_CAPTION_W))
                 .h_full()
                 .justify_center()
                 .cursor_pointer()
                 .text_color(p.ink)
+                .when(is_close && close_tr > 0.0, |v| v.rounded_tr(px(close_tr)))
                 .hover(move |s| {
                     if is_close {
-                        s.bg(p.danger).text_color(rgb(0xffffff))
+                        s.bg(p.danger).text_color(close_hover_fg)
                     } else {
                         s.bg(p.caption_hover)
                     }
                 })
-                .child(svg_icon(glyph, 14.).text_color(p.ink))
+                .child(svg_icon(glyph, 14.).text_color(p.ink).when(is_close, |v| {
+                    v.group_hover("win-close", move |s| s.text_color(close_hover_fg))
+                }))
         };
 
         row()
@@ -1341,12 +1353,24 @@ impl SettingsWindow {
             )
     }
 
-    fn render_clear_modal(&self, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_clear_modal(
+        &self,
+        maximized: bool,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let en = self.settings.is_english();
+        // §5.2.1：非最大化态弹窗遮罩贴合外壳 1px 描边内侧（R=20, B=0, d=1 => 19px）
+        let scrim_r = if maximized {
+            0.0
+        } else {
+            nested_corner_radius(SETTINGS_RADIUS, 0.0, 1.0, SETTINGS_MIN_H)
+        };
         row()
             .id("clear-modal-scrim")
             .absolute()
             .inset_0()
+            .when(scrim_r > 0.0, |v| v.rounded(px(scrim_r)))
             .justify_center()
             .bg(rgba(0x00000073))
             .on_mouse_down(
@@ -1427,6 +1451,7 @@ impl SettingsWindow {
     fn render_backup_modal(
         &self,
         modal: &BackupModal,
+        maximized: bool,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -1695,10 +1720,16 @@ impl SettingsWindow {
                 ),
         };
 
+        let scrim_r = if maximized {
+            0.0
+        } else {
+            nested_corner_radius(SETTINGS_RADIUS, 0.0, 1.0, SETTINGS_MIN_H)
+        };
         row()
             .id("backup-modal-scrim")
             .absolute()
             .inset_0()
+            .when(scrim_r > 0.0, |v| v.rounded(px(scrim_r)))
             .justify_center()
             .bg(rgba(0x00000073))
             .child(
@@ -1783,7 +1814,7 @@ impl Render for SettingsWindow {
             .track_scroll(&self.scroll)
             .pl(px(20.))
             .pr(px(16.))
-            .pt(px(6.))
+            .pt(px(14.))
             .pb(px(24.))
             .child(content);
 
@@ -1832,10 +1863,10 @@ impl Render for SettingsWindow {
                     .child(main_scroll),
             )
             .when(self.confirm_clear_modal, |v| {
-                v.child(self.render_clear_modal(p, cx))
+                v.child(self.render_clear_modal(maximized, p, cx))
             })
             .when_some(self.backup_modal.clone(), |v, modal| {
-                v.child(self.render_backup_modal(&modal, p, cx))
+                v.child(self.render_backup_modal(&modal, maximized, p, cx))
             });
 
         div()

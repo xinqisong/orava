@@ -7,7 +7,8 @@ pub const RADIUS: f32 = 20.;
 pub const SHELL_SHADOW_INSET: f32 = 16.;
 pub const MENU_SHADOW_INSET: f32 = 12.;
 pub const SETTINGS_SHADOW_INSET: f32 = 12.;
-pub const SETTINGS_RADIUS: f32 = 16.;
+/// 设置窗复用 `--radius-panel`（20 px，对齐 `docs/ui-design.md` §5.2 与 `settings.css`）。
+pub const SETTINGS_RADIUS: f32 = RADIUS;
 pub const PIN_SHADOW_INSET: f32 = 8.;
 pub const PIN_RADIUS: f32 = 12.;
 pub const PAD: f32 = 14.;
@@ -37,6 +38,83 @@ pub const SETTINGS_TITLE_H: f32 = 44.;
 pub const SETTINGS_CAPTION_W: f32 = 46.;
 pub const SETTINGS_NAV_H: f32 = 36.;
 pub const SETTINGS_MAX_W: f32 = 650.;
+
+/// 严格按 `docs/ui-design.md` §5.2.1 四段公式计算嵌套圆角（输入输出均为逻辑 px）。
+pub fn nested_corner_radius(parent_r: f32, child_b: f32, d: f32, short_side: f32) -> f32 {
+    let cap = (short_side * 0.5).max(0.0);
+    if parent_r <= 0.0 {
+        return child_b.max(0.0).min(cap);
+    }
+    let d = d.max(0.0);
+    let r0 = if d <= 0.5 * parent_r {
+        (parent_r - d).max(0.0)
+    } else if d <= 1.25 * parent_r {
+        0.5 * parent_r
+    } else if d < 2.0 * parent_r {
+        let t = (d - 1.25 * parent_r) / (0.75 * parent_r);
+        0.5 * parent_r + t * (child_b - 0.5 * parent_r)
+    } else {
+        child_b
+    };
+    r0.min(cap).max(0.0)
+}
+
+/// 切换 `gpui-component` 全局亮暗模式，并将组件库默认蓝色系色板统一覆写为 Orava 暖灰 + 栗红橙。
+pub fn sync_component_theme(dark: bool, window: Option<&mut gpui::Window>, cx: &mut gpui::App) {
+    gpui_component::Theme::change(
+        if dark {
+            gpui_component::ThemeMode::Dark
+        } else {
+            gpui_component::ThemeMode::Light
+        },
+        window,
+        cx,
+    );
+    let p = Palette::new(dark);
+    let colors = &mut gpui_component::Theme::global_mut(cx).colors;
+    let selection = rgba(if dark { 0xf28c6940 } else { 0x8b302833 });
+    let thumb = rgba(if dark { 0xc8c5bd40 } else { 0x60595340 });
+    let thumb_hover = rgba(if dark { 0xc8c5bd70 } else { 0x60595370 });
+
+    colors.background = p.solid.into();
+    colors.foreground = p.ink.into();
+    colors.muted = p.track.into();
+    colors.muted_foreground = p.muted.into();
+    colors.border = p.line.into();
+    colors.input = p.line.into();
+    colors.ring = p.brand.into();
+    colors.caret = p.brand.into();
+    colors.selection = selection.into();
+    colors.accent = p.hover.into();
+    colors.accent_foreground = p.ink.into();
+    colors.primary = p.brand.into();
+    colors.primary_hover = p.brand.into();
+    colors.primary_active = p.brand.into();
+    colors.primary_foreground = p.switch_fg.into();
+    colors.secondary = p.card.into();
+    colors.secondary_hover = p.hover.into();
+    colors.secondary_active = p.pressed.into();
+    colors.secondary_foreground = p.ink.into();
+    colors.popover = p.card.into();
+    colors.popover_foreground = p.ink.into();
+    colors.list = p.solid.into();
+    colors.list_hover = p.hover.into();
+    colors.list_active = p.nav_active.into();
+    colors.list_active_border = p.brand.into();
+    colors.scrollbar = rgba(0x00000000).into();
+    colors.scrollbar_thumb = thumb.into();
+    colors.scrollbar_thumb_hover = thumb_hover.into();
+    colors.drag_border = p.brand.into();
+    colors.drop_target = selection.into();
+    colors.link = p.brand.into();
+    colors.link_hover = p.brand.into();
+    colors.link_active = p.brand.into();
+    colors.slider_bar = p.brand.into();
+    colors.slider_thumb = p.card.into();
+    colors.switch = p.brand.into();
+    colors.switch_thumb = p.switch_fg.into();
+    colors.window_border = p.line.into();
+}
 
 pub const fn height_for(density: DensityMode, auto_compact: bool) -> f32 {
     let card_h = match density {
@@ -184,25 +262,27 @@ impl Palette {
             border_strong,
             switch_fg,
         ] = if dark {
+            // 严格对齐 docs/ui-design.md §3.1 暖灰 + 栗红橙（中性表面一律 R >= B，绝不偏蓝）
             [
-                0xeeedea, 0xc8c5bd, 0x4a4f57, 0xf28c69, 0x292d34, 0x2b2d31, 0x292e35, 0x343c45,
-                0x2e3b4b, 0xa1acbb, 0x9dc8ff, 0x62c47d, 0xffcc82, 0xff8793, 0xb1d0f2, 0x3b3336,
-                0x1d2025, 0x766668, 0x1d2025,
+                0xeeedea, 0xc8c5bd, 0x4b4644, 0xf28c69, 0x353432, 0x292827, 0x302e2c, 0x423a37,
+                0x4c403b, 0x9e9890, 0xf28c69, 0x62c47d, 0xffcc82, 0xff8793, 0xc8c0b8, 0x3b3336,
+                0x242221, 0x766668, 0x241b18,
             ]
         } else {
+            // 亮色同步去除冷蓝灰，对齐 --glass-lab-light-base(#f5f4f2) / --glass-lab-light-card(#fffefa)
             [
-                0x262521, 0x54575b, 0xd4d6d9, 0x8b3028, 0xffffff, 0xf2f1ef, 0xe6e6e7, 0xf6f8fa,
-                0xedf0f4, 0x6a7582, 0x235aa3, 0x2c7a43, 0x865109, 0xad2e3e, 0x385576, 0xf5f0ec,
-                0xf2f1ef, 0xac998c, 0xffffff,
+                0x262521, 0x605953, 0xdbd6d0, 0x8b3028, 0xfffefa, 0xf5f4f2, 0xeae8e4, 0xf3efec,
+                0xebe4df, 0x7c746c, 0x8b3028, 0x2c7a43, 0x865109, 0xad2e3e, 0x5b4d45, 0xf5f0ec,
+                0xf2efeb, 0xac998c, 0xffffff,
             ]
         }
         .map(rgb);
-        let frost = rgba(if dark { 0x2b2d31eb } else { 0xf2f1eff2 });
-        let divider = rgba(if dark { 0x4a4f57ad } else { 0xd4d6d9ad });
+        let frost = rgba(if dark { 0x292827eb } else { 0xf5f4f2f2 });
+        let divider = rgba(if dark { 0x4b4644ad } else { 0xdbd6d0ad });
         let sidebar_bg = rgba(if dark { 0x35343288 } else { 0xfffefa99 });
-        let group_bg = rgba(if dark { 0x353432e8 } else { 0xfffefaf0 });
+        let group_bg = rgba(if dark { 0x353432eb } else { 0xfffefaf0 });
         let nav_track = rgba(if dark { 0xeeedea0d } else { 0x2625210a });
-        let nav_active = rgba(if dark { 0x463a39ff } else { 0xf5e5e1ff });
+        let nav_active = rgba(if dark { 0x4b3b36ff } else { 0xf5e5e1ff });
         let caption_hover = rgba(if dark { 0xeeedea17 } else { 0x26252117 });
         Self {
             dark,
@@ -254,7 +334,7 @@ impl Palette {
 
     pub fn shadow(self) -> BoxShadow {
         BoxShadow {
-            color: rgba(if self.dark { 0x0000003d } else { 0x191f2524 }).into(),
+            color: rgba(if self.dark { 0x0000003d } else { 0x1e161224 }).into(),
             offset: point(px(0.), px(1.)),
             blur_radius: px(3.),
             spread_radius: px(0.),
@@ -308,14 +388,14 @@ impl Palette {
                 inset: true,
             },
             BoxShadow {
-                color: rgba(if self.dark { 0x00000048 } else { 0x191f251a }).into(),
+                color: rgba(if self.dark { 0x00000048 } else { 0x1e16121a }).into(),
                 offset: point(px(0.), px(2.)),
                 blur_radius: px(5.),
                 spread_radius: px(0.),
                 inset: false,
             },
             BoxShadow {
-                color: rgba(if self.dark { 0x0000005c } else { 0x191f2524 }).into(),
+                color: rgba(if self.dark { 0x0000005c } else { 0x1e161224 }).into(),
                 offset: point(px(0.), px(6.)),
                 blur_radius: px(12.),
                 spread_radius: px(0.),
@@ -335,7 +415,7 @@ impl Palette {
                 inset: true,
             },
             BoxShadow {
-                color: rgba(if self.dark { 0x00000052 } else { 0x191f2522 }).into(),
+                color: rgba(if self.dark { 0x00000052 } else { 0x1e161222 }).into(),
                 offset: point(px(0.), px(3.)),
                 blur_radius: px(8.),
                 spread_radius: px(0.),
@@ -406,4 +486,88 @@ fn slots_include_shell_and_gaps() {
     assert!(compact.width < regular.width && regular.width < comfortable.width);
     assert!(compact.list_row < regular.list_row && regular.list_row < comfortable.list_row);
     assert!(height_for(DensityMode::Compact, false) < height_for(DensityMode::Comfortable, false));
+}
+
+#[test]
+fn dark_and_light_neutral_surfaces_are_warm_without_blue_cast() {
+    let rgb_u8 = |c: Rgba| -> (u8, u8, u8) {
+        (
+            (c.r * 255.0).round() as u8,
+            (c.g * 255.0).round() as u8,
+            (c.b * 255.0).round() as u8,
+        )
+    };
+
+    for dark in [true, false] {
+        let p = Palette::new(dark);
+        let surfaces = [
+            ("frost", p.frost),
+            ("solid", p.solid),
+            ("card", p.card),
+            ("track", p.track),
+            ("hover", p.hover),
+            ("pressed", p.pressed),
+            ("line", p.line),
+            ("divider", p.divider),
+            ("paper", p.paper),
+            ("edge", p.edge),
+            ("inset", p.inset),
+            ("sidebar_bg", p.sidebar_bg),
+            ("group_bg", p.group_bg),
+            ("nav_active", p.nav_active),
+            ("code", p.code),
+            ("ink", p.ink),
+            ("muted", p.muted),
+        ];
+        for (name, color) in surfaces {
+            let (r, g, b) = rgb_u8(color);
+            assert!(
+                r >= b,
+                "theme dark={dark} token `{name}` has blue cast: rgb({r}, {g}, {b})"
+            );
+        }
+        // 主面板卡片与设置页侧栏/分组卡片基底 RGB 完全一致
+        assert_eq!(rgb_u8(p.card), rgb_u8(p.group_bg));
+        assert_eq!(rgb_u8(p.card), rgb_u8(p.sidebar_bg));
+        assert_eq!(rgb_u8(p.frost), rgb_u8(p.solid));
+    }
+
+    let dark = Palette::new(true);
+    assert_eq!(rgb_u8(dark.frost), (0x29, 0x28, 0x27));
+    assert_eq!(rgb_u8(dark.card), (0x35, 0x34, 0x32));
+}
+
+#[test]
+fn nested_corner_radius_matches_ui_design_spec_section_5_2_1() {
+    // §5.2.1 精确分段算例：R=8, B=6, d=3/4/10/13/16 => 5/4/4/5/6
+    let expected = [
+        (3.0, 5.0),
+        (4.0, 4.0),
+        (10.0, 4.0),
+        (13.0, 5.0),
+        (16.0, 6.0),
+    ];
+    for (d, want) in expected {
+        let got = nested_corner_radius(8.0, 6.0, d, 28.0);
+        assert!(
+            (got - want).abs() < 1e-4,
+            "d={d}: expected {want}, got {got}"
+        );
+    }
+
+    // 短边封顶：R=8, B=6, d=3 -> r0=5，短边=8 -> 封顶为 4
+    assert!((nested_corner_radius(8.0, 6.0, 3.0, 8.0) - 4.0).abs() < 1e-4);
+
+    // 同步配对输入框左下 & 快捷键末行键帽右下：R=14, B=8, d=17 -> 7
+    assert!((nested_corner_radius(CARD_RADIUS, CONTROL, 17.0, 35.0) - 7.0).abs() < 1e-4);
+
+    // 设置窗右上角关闭按钮（同心弧）：R=20, B=0, d=1 -> 19
+    assert_eq!(SETTINGS_RADIUS, 20.0);
+    assert!((nested_corner_radius(SETTINGS_RADIUS, 0.0, 1.0, 44.0) - 19.0).abs() < 1e-4);
+
+    // 钉图内图（同心弧）：R=12, B=0, d=1 -> 11
+    assert!((nested_corner_radius(PIN_RADIUS, 0.0, 1.0, 100.0) - 11.0).abs() < 1e-4);
+
+    // 父角为直角时保留子组件独立形状
+    assert!((nested_corner_radius(0.0, 6.0, 3.0, 28.0) - 6.0).abs() < 1e-4);
 }

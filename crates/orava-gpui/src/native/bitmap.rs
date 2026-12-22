@@ -1,6 +1,116 @@
 //! 分层窗要求从上到下排列的预乘 BGRA。
 use super::*;
-use crate::settings_model::EdgeDockEdge;
+use crate::settings_model::{EdgeDockEdge, EdgeDockStyle};
+
+pub(crate) const DOCKED_IDLE_OPACITY: f32 = 0.68;
+
+/// 贴边半藏态单侧裁切像素数：
+/// - 常态藏入约 45%（外露 ~55%，对齐 `dock.css` `--dock-tab / --dock-ear = 32 / 56 ≈ 57%` 与 4px 内缩）
+/// - 悬停向屏幕内侧多探出约 9%（外露 ~64%，灵动探头）
+pub(crate) fn docked_squirrel_hide_px(n: i32, hover: bool) -> i32 {
+    if n <= 0 {
+        return 0;
+    }
+    let ratio = if hover { 0.36 } else { 0.45 };
+    ((n as f32) * ratio)
+        .round()
+        .clamp(1.0, (n - 4).max(1) as f32) as i32
+}
+
+/// 根据贴边/悬浮状态、停靠方向与悬停态合成松鼠分层位图（预乘 BGRA）：
+/// - 贴边态：窗内半藏裁切 + 水平镜像面向屏幕内侧（贴右朝左、贴左朝右）+ 常态 0.68 半透明 / 悬停 1.0 探出
+/// - 自由悬浮态：100% 完整绘制，不半藏裁切，不透明度 1.0
+pub(crate) fn compose_squirrel_frame(
+    base: &[u8],
+    n: i32,
+    edge: EdgeDockEdge,
+    docked: bool,
+    hover: bool,
+) -> Vec<u8> {
+    if !docked || n <= 0 {
+        return base.to_vec();
+    }
+    let mut dst = vec![0u8; (n * n * 4) as usize];
+    let hide = docked_squirrel_hide_px(n, hover);
+    let opacity = if hover { 1.0 } else { DOCKED_IDLE_OPACITY };
+    let flip_x = edge == EdgeDockEdge::Right;
+    for y in 0..n {
+        for x in 0..n {
+            // 贴左：尾巴在左裁入左边界、头朝右露向屏内；贴右：水平镜像后尾巴在右裁入右边界、头朝左露向屏内
+            let src_unflipped_x = match edge {
+                EdgeDockEdge::Left => x + hide,
+                EdgeDockEdge::Right => x - hide,
+            };
+            if src_unflipped_x < 0 || src_unflipped_x >= n {
+                continue;
+            }
+            let sx = if flip_x {
+                n - 1 - src_unflipped_x
+            } else {
+                src_unflipped_x
+            };
+            let si = ((y * n + sx) * 4) as usize;
+            let di = ((y * n + x) * 4) as usize;
+            let a = ((base[si + 3] as f32) * opacity).round().clamp(0.0, 255.0) as u8;
+            if a == 0 {
+                continue;
+            }
+            dst[di] = ((base[si] as f32) * opacity).round().min(a as f32) as u8;
+            dst[di + 1] = ((base[si + 1] as f32) * opacity).round().min(a as f32) as u8;
+            dst[di + 2] = ((base[si + 2] as f32) * opacity).round().min(a as f32) as u8;
+            dst[di + 3] = a;
+        }
+    }
+    dst
+}
+
+/// 计算悬停小 `×` 关闭徽标圆心（绘制与点击命中共用唯一真源）：
+/// - 自由悬浮态：右上角
+/// - 贴左边态：外露松鼠/边条右侧上角（面向屏幕内侧，不被左屏边切掉）
+/// - 贴右边态：外露松鼠/边条左侧上角（面向屏幕内侧，不被右屏边切掉）
+pub(crate) fn close_badge_center(
+    n: i32,
+    scale: f32,
+    style: EdgeDockStyle,
+    edge: EdgeDockEdge,
+    docked: bool,
+) -> (f32, f32) {
+    let nf = n as f32;
+    let pad = (9.0 * scale).min(nf * 0.5);
+    let max_pos = (nf - pad).max(pad);
+    let cy = (12.0 * scale).clamp(pad, max_pos);
+    let cx = if !docked {
+        (nf - 12.0 * scale).clamp(pad, max_pos)
+    } else if style == EdgeDockStyle::Minimal {
+        let tab_w = (nf * 0.24).clamp(10.0, 22.0);
+        match edge {
+            EdgeDockEdge::Left => (tab_w + 4.0 * scale).clamp(pad, max_pos),
+            EdgeDockEdge::Right => (nf - tab_w - 4.0 * scale).clamp(pad, max_pos),
+        }
+    } else {
+        let hide_px = docked_squirrel_hide_px(n, true) as f32;
+        match edge {
+            EdgeDockEdge::Left => ((nf - hide_px) - 4.0 * scale).clamp(pad, max_pos),
+            EdgeDockEdge::Right => (hide_px + 4.0 * scale).clamp(pad, max_pos),
+        }
+    };
+    (cx, cy)
+}
+
+/// 判断窗口局部坐标是否命中小 `×` 关闭徽标热区（与 `close_badge_center` 严格同步）。
+pub(crate) fn hit_close_badge(
+    local_x: f32,
+    local_y: f32,
+    n: i32,
+    scale: f32,
+    style: EdgeDockStyle,
+    edge: EdgeDockEdge,
+    docked: bool,
+) -> bool {
+    let (cx, cy) = close_badge_center(n, scale, style, edge, docked);
+    let hit_r = 11.0 * scale;
+    (local_x - cx).hypot(local_y - cy) <= hit_r
+}
 
 pub(super) fn pixels(bytes: &[u8], n: i32) -> anyhow::Result<Vec<u8>> {
     let src = image::load_from_memory(bytes)?.into_rgba8();
@@ -59,7 +169,7 @@ pub(crate) fn minimal_edge_pixels(n: i32, edge: EdgeDockEdge, dark: bool) -> Vec
     let bar_cy = nf * 0.5;
 
     let surface: [u8; 4] = if dark {
-        [0x2b, 0x2d, 0x31, 224]
+        [0x29, 0x28, 0x27, 224]
     } else {
         [0xff, 0xfe, 0xfa, 232]
     };
@@ -158,11 +268,11 @@ pub(crate) fn minimal_edge_pixels(n: i32, edge: EdgeDockEdge, dark: bool) -> Vec
     dst
 }
 
-pub(super) fn badge(buf: &mut [u8], n: i32, scale: f32, dark: bool, hot: bool) {
+pub(super) fn badge(buf: &mut [u8], n: i32, scale: f32, dark: bool, hot: bool, cx: f32, cy: f32) {
     let (bg, fg, rim) = theme::badge(dark, hot);
     for (i, p) in buf.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let x = (i as i32 % n) as f32 + 0.5 - n as f32 + 12. * scale;
-        let y = (i as i32 / n) as f32 + 0.5 - 12. * scale;
+        let x = (i as i32 % n) as f32 + 0.5 - cx;
+        let y = (i as i32 / n) as f32 + 0.5 - cy;
         let radius = x.hypot(y);
         if radius > 8. * scale + 0.5 {
             continue;
@@ -206,12 +316,8 @@ fn bitmap(n: i32, bytes: &[u8]) -> windows::core::Result<HBITMAP> {
 }
 
 pub(super) fn draw(hwnd: HWND, n: i32, buf: &[u8]) -> windows::core::Result<()> {
-    let mut frame = buf.to_vec();
-    // WS_EX_LAYERED 的全透明像素会直接穿透，保留最小非零覆盖保证整个热区可点击。
-    for p in frame.as_chunks_mut::<4>().0 {
-        p[3] = p[3].max(1);
-    }
-    let bmp = bitmap(n, &frame)?;
+    // 保持全透明（alpha == 0）区域鼠标穿透，仅非透明松鼠/耳片/关闭按钮区域响应点击与悬停。
+    let bmp = bitmap(n, buf)?;
     let blend = BLENDFUNCTION {
         SourceConstantAlpha: 255,
         AlphaFormat: AC_SRC_ALPHA as _,
@@ -273,7 +379,9 @@ mod tests {
                     .all(|p| p[..3].iter().all(|c| *c <= p[3]))
             );
             let mut dots = vec![0; buf.len()];
-            badge(&mut dots, n, 1., false, false);
+            let (cx, cy) =
+                close_badge_center(n, 1., EdgeDockStyle::Squirrel, EdgeDockEdge::Right, false);
+            badge(&mut dots, n, 1., false, false, cx, cy);
             let sample = |x: i32, y: i32| dots[((y * n + x) * 4) as usize];
             for y in 4..20 {
                 for x in n - 20..n - 4 {
@@ -281,6 +389,130 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn docked_squirrel_half_hides_peeks_on_hover_and_restores_full_when_floating() {
+        let n = 64;
+        let base = pixels(MASCOT, n).unwrap_or_default();
+        let alpha_at = |buf: &[u8], x: i32, y: i32| buf[((y * n + x) * 4 + 3) as usize];
+        let max_alpha = |buf: &[u8]| {
+            buf.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[3])
+                .max()
+                .unwrap_or(0)
+        };
+        let col_has_ink = |buf: &[u8], x: i32| (0..n).any(|y| alpha_at(buf, x, y) > 0);
+        let first_ink_col = |buf: &[u8]| (0..n).find(|&x| col_has_ink(buf, x)).unwrap_or(n);
+        let last_ink_col = |buf: &[u8]| (0..n).rev().find(|&x| col_has_ink(buf, x)).unwrap_or(0);
+
+        let base_peak = max_alpha(&base);
+        assert!(
+            base_peak >= 250,
+            "expected opaque mascot core, got {base_peak}"
+        );
+
+        // 1. 贴右半藏态：最左侧大块全透明（click-through），最右侧贴边非空且常态 alpha ≈ 0.68
+        let right_idle = compose_squirrel_frame(&base, n, EdgeDockEdge::Right, true, false);
+        let right_hide = docked_squirrel_hide_px(n, false);
+        for x in 0..right_hide {
+            assert!(
+                !col_has_ink(&right_idle, x),
+                "right idle col {x} must be transparent"
+            );
+        }
+        assert!(
+            col_has_ink(&right_idle, n - 1),
+            "right docked edge must touch right border"
+        );
+        let idle_peak = max_alpha(&right_idle);
+        let expected_idle = (base_peak as f32 * DOCKED_IDLE_OPACITY).round() as u8;
+        assert!(
+            idle_peak.abs_diff(expected_idle) <= 2,
+            "expected idle alpha ~{expected_idle}, got {idle_peak}"
+        );
+
+        // 2. 贴左半藏态对称：最右侧大块全透明，最左侧贴边非空且常态 alpha ≈ 0.68
+        let left_idle = compose_squirrel_frame(&base, n, EdgeDockEdge::Left, true, false);
+        for x in (n - right_hide)..n {
+            assert!(
+                !col_has_ink(&left_idle, x),
+                "left idle col {x} must be transparent"
+            );
+        }
+        assert!(
+            col_has_ink(&left_idle, 0),
+            "left docked edge must touch left border"
+        );
+        assert!(max_alpha(&left_idle).abs_diff(expected_idle) <= 2);
+
+        // 3. 悬停态：alpha 恢复 1.0（与原图峰值一致），且向屏幕内侧多探出一截
+        let right_hover = compose_squirrel_frame(&base, n, EdgeDockEdge::Right, true, true);
+        let left_hover = compose_squirrel_frame(&base, n, EdgeDockEdge::Left, true, true);
+        assert_eq!(max_alpha(&right_hover), base_peak);
+        assert_eq!(max_alpha(&left_hover), base_peak);
+        assert!(
+            first_ink_col(&right_hover) < first_ink_col(&right_idle),
+            "right hover must peek further left into screen"
+        );
+        assert!(
+            last_ink_col(&left_hover) > last_ink_col(&left_idle),
+            "left hover must peek further right into screen"
+        );
+
+        // 4. 自由悬浮态：100% 完整绘制，无半藏裁切且不透明度 1.0
+        let floating = compose_squirrel_frame(&base, n, EdgeDockEdge::Right, false, false);
+        assert_eq!(floating, base);
+        assert_eq!(max_alpha(&floating), base_peak);
+        assert!(first_ink_col(&floating) < first_ink_col(&right_hover));
+
+        // 5. 贴左 / 贴右 / 悬浮三种状态下小 × 关闭徽标绘制圆心与命中区域完全一致，且朝向屏幕内侧
+        for (edge, docked) in [
+            (EdgeDockEdge::Right, true),
+            (EdgeDockEdge::Left, true),
+            (EdgeDockEdge::Right, false),
+        ] {
+            let (cx, cy) = close_badge_center(n, 1.0, EdgeDockStyle::Squirrel, edge, docked);
+            assert!(hit_close_badge(
+                cx,
+                cy,
+                n,
+                1.0,
+                EdgeDockStyle::Squirrel,
+                edge,
+                docked
+            ));
+            assert!(!hit_close_badge(
+                cx + 24.0,
+                cy + 24.0,
+                n,
+                1.0,
+                EdgeDockStyle::Squirrel,
+                edge,
+                docked
+            ));
+            let mut layer = vec![0u8; (n * n * 4) as usize];
+            badge(&mut layer, n, 1.0, true, true, cx, cy);
+            assert!(
+                alpha_at(&layer, cx.round() as i32, cy.round() as i32) > 200,
+                "badge center must be opaque at ({cx}, {cy})"
+            );
+        }
+        let (rx, _) =
+            close_badge_center(n, 1.0, EdgeDockStyle::Squirrel, EdgeDockEdge::Right, true);
+        let (lx, _) = close_badge_center(n, 1.0, EdgeDockStyle::Squirrel, EdgeDockEdge::Left, true);
+        let (fx, _) =
+            close_badge_center(n, 1.0, EdgeDockStyle::Squirrel, EdgeDockEdge::Right, false);
+        assert!(
+            rx < fx,
+            "right-docked close badge should sit inward (left of floating corner)"
+        );
+        assert!(
+            lx > n as f32 * 0.4 && lx < n as f32 - 8.0,
+            "left-docked close badge should sit on inward upper-right"
+        );
     }
 
     #[test]

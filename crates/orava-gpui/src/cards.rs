@@ -60,6 +60,7 @@ pub enum BackupFeedback {
 pub enum Event {
     Show(View),
     Toggle,
+    DismissOutside,
     DockHidden,
     SystemThemeChanged,
     RestoreWindows {

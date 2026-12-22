@@ -8,7 +8,10 @@ use crate::{
     cards::Action,
     icons::*,
     native,
-    theme::{BASE, CONTROL, PIN_RADIUS, PIN_SHADOW_INSET, Palette, SMALL, code_font, ui_font},
+    theme::{
+        BASE, CONTROL, PIN_RADIUS, PIN_SHADOW_INSET, Palette, SMALL, code_font,
+        nested_corner_radius, ui_font,
+    },
 };
 use gpui::{prelude::*, *};
 use gpui_component::Root;
@@ -125,17 +128,25 @@ pub fn clear_if_pin_window(id: WindowId) -> bool {
     PIN_REGISTRY.with(|r| r.borrow_mut().release_by_window(id))
 }
 
-/// 钉图缩放与边界几何计算（纯函数，不依赖原生窗口，便于单元测试全覆盖）。
+/// 钉图缩放与边界几何计算（纯函数，含外圈透明阴影物理边距，不依赖原生窗口，便于单元测试全覆盖）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PinWorkArea {
     pub rect: ScreenRect,
     pub minimum: u32,
+    pub inset_px: u32,
 }
 
 impl PinWorkArea {
     pub fn from_scale(rect: ScreenRect, scale_factor: f32) -> Self {
         let minimum = (46.0 * f64::from(scale_factor)).ceil().clamp(46.0, 368.0) as u32;
-        Self { rect, minimum }
+        let inset_px = (f64::from(PIN_SHADOW_INSET) * f64::from(scale_factor))
+            .round()
+            .max(0.0) as u32;
+        Self {
+            rect,
+            minimum,
+            inset_px,
+        }
     }
 
     pub fn clamp_scale(scale: f64) -> f64 {
@@ -149,18 +160,42 @@ impl PinWorkArea {
             / 100.0
     }
 
-    pub fn size_for_scale(self, src_w: u32, src_h: u32, scale: f64) -> (u32, u32) {
+    /// 计算目标缩放倍率对应的内层图片物理像素尺寸（扣除双侧阴影边距并在工作区内等比夹紧）。
+    pub fn content_size_for_scale(self, src_w: u32, src_h: u32, scale: f64) -> (u32, u32) {
+        let pad = self.inset_px.saturating_mul(2);
+        let avail_w = self.rect.width.saturating_sub(pad).max(1);
+        let avail_h = self.rect.height.saturating_sub(pad).max(1);
+        let max_w = avail_w.min(PIN_MAX_EDGE);
+        let max_h = avail_h.min(PIN_MAX_EDGE);
         let clamped = Self::clamp_scale(scale);
         let fit = clamped
-            .min(f64::from(self.rect.width.min(PIN_MAX_EDGE)) / f64::from(src_w.max(1)))
-            .min(f64::from(self.rect.height.min(PIN_MAX_EDGE)) / f64::from(src_h.max(1)))
+            .min(f64::from(max_w) / f64::from(src_w.max(1)))
+            .min(f64::from(max_h) / f64::from(src_h.max(1)))
             .max(0.0);
         let side = |length: u32, edge: u32| -> u32 {
             ((f64::from(length) * fit).round() as u32)
                 .max(self.minimum.min(edge))
                 .min(edge)
         };
-        (side(src_w, self.rect.width), side(src_h, self.rect.height))
+        (side(src_w, avail_w), side(src_h, avail_h))
+    }
+
+    /// 返回包含双侧透明阴影边距的钉图窗口总物理像素尺寸。
+    pub fn size_for_scale(self, src_w: u32, src_h: u32, scale: f64) -> (u32, u32) {
+        let pad = self.inset_px.saturating_mul(2);
+        let (img_w, img_h) = self.content_size_for_scale(src_w, src_h, scale);
+        (
+            img_w.saturating_add(pad).min(self.rect.width),
+            img_h.saturating_add(pad).min(self.rect.height),
+        )
+    }
+
+    /// 根据当前窗口总物理矩形反推内层图片实际缩放倍率（先扣除双侧阴影边距）。
+    pub fn scale_for_frame(self, src_w: u32, src_h: u32, frame: ScreenRect) -> f64 {
+        let pad = self.inset_px.saturating_mul(2);
+        let img_w = frame.width.saturating_sub(pad).max(1);
+        let img_h = frame.height.saturating_sub(pad).max(1);
+        (f64::from(img_w) / f64::from(src_w.max(1))).min(f64::from(img_h) / f64::from(src_h.max(1)))
     }
 
     pub fn initial_frame(self, source: ScreenRect) -> ScreenRect {
@@ -168,9 +203,10 @@ impl PinWorkArea {
             .min(640.0 / f64::from(source.height.max(1)))
             .min(1.0);
         let (w, h) = self.size_for_scale(source.width, source.height, initial_scale);
+        let inset = i32::try_from(self.inset_px).unwrap_or(0);
         self.inside(ScreenRect {
-            x: source.x.saturating_add(48),
-            y: source.y.saturating_add(48),
+            x: source.x.saturating_add(48).saturating_sub(inset),
+            y: source.y.saturating_add(48).saturating_sub(inset),
             width: w,
             height: h,
         })
@@ -184,11 +220,16 @@ impl PinWorkArea {
         target_scale: f64,
         anchor: (f64, f64),
     ) -> ScreenRect {
+        let pad = self.inset_px.saturating_mul(2);
         let (width, height) = self.size_for_scale(src_w, src_h, target_scale);
+        let cur_img_w = current.width.saturating_sub(pad);
+        let cur_img_h = current.height.saturating_sub(pad);
+        let new_img_w = width.saturating_sub(pad);
+        let new_img_h = height.saturating_sub(pad);
         let ax = anchor.0.clamp(0.0, 1.0);
         let ay = anchor.1.clamp(0.0, 1.0);
-        let dx = ((f64::from(current.width) - f64::from(width)) * ax).round() as i32;
-        let dy = ((f64::from(current.height) - f64::from(height)) * ay).round() as i32;
+        let dx = ((f64::from(cur_img_w) - f64::from(new_img_w)) * ax).round() as i32;
+        let dy = ((f64::from(cur_img_h) - f64::from(new_img_h)) * ay).round() as i32;
         self.inside(ScreenRect {
             x: current.x.saturating_add(dx),
             y: current.y.saturating_add(dy),
@@ -330,6 +371,7 @@ pub fn open_pin(
                     src_w,
                     src_h,
                     initial_rect,
+                    area,
                     png_arc,
                     render_image,
                     dark,
@@ -362,6 +404,7 @@ struct ScreenshotPinView {
     src_w: u32,
     src_h: u32,
     frame_rect: ScreenRect,
+    area: PinWorkArea,
     png_bytes: Option<Arc<[u8]>>,
     image: Option<Arc<RenderImage>>,
     opacity: f32,
@@ -382,6 +425,7 @@ impl ScreenshotPinView {
         src_w: u32,
         src_h: u32,
         initial_rect: ScreenRect,
+        area: PinWorkArea,
         png_bytes: Arc<[u8]>,
         image: Arc<RenderImage>,
         dark: bool,
@@ -408,6 +452,7 @@ impl ScreenshotPinView {
             src_w,
             src_h,
             frame_rect: initial_rect,
+            area,
             png_bytes: Some(png_bytes),
             image: Some(image),
             opacity: 1.0,
@@ -423,8 +468,8 @@ impl ScreenshotPinView {
     }
 
     fn current_scale(&self) -> f64 {
-        (f64::from(self.frame_rect.width) / f64::from(self.src_w.max(1)))
-            .min(f64::from(self.frame_rect.height) / f64::from(self.src_h.max(1)))
+        self.area
+            .scale_for_frame(self.src_w, self.src_h, self.frame_rect)
     }
 
     fn zoom_percent(&self) -> u32 {
@@ -470,10 +515,14 @@ impl ScreenshotPinView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(actual) = native::window_physical_rect(w) {
+        // 仅在没有待执行的异步 PIN_FIT 时回读原生窗口物理矩形，避免连续滚轮吞掉尚未生效的缩放。
+        if !native::has_pending_pin_bounds(w)
+            && let Some(actual) = native::window_physical_rect(w)
+        {
             self.frame_rect = actual;
         }
         let area = self.work_area();
+        self.area = area;
         let next = area.zoomed(
             self.src_w,
             self.src_h,
@@ -482,7 +531,7 @@ impl ScreenshotPinView {
             anchor,
         );
         self.frame_rect = next;
-        native::set_pin_bounds(w, next);
+        native::schedule_pin_bounds(w, next);
         let pct = self.zoom_percent();
         self.flash_hud(format!("{pct}%"), w, cx);
     }
@@ -501,12 +550,14 @@ impl ScreenshotPinView {
     }
 
     fn nudge(&mut self, dx: i32, dy: i32, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(actual) = native::window_physical_rect(w) {
+        if !native::has_pending_pin_bounds(w)
+            && let Some(actual) = native::window_physical_rect(w)
+        {
             self.frame_rect = actual;
         }
         let next = self.work_area().nudged(self.frame_rect, dx, dy);
         self.frame_rect = next;
-        native::set_pin_bounds(w, next);
+        native::move_pin_pos(w, next.x, next.y);
         cx.notify();
     }
 
@@ -649,13 +700,15 @@ impl Render for ScreenshotPinView {
         let vp = w.viewport_size();
         let vp_w = f32::from(vp.width).max(1.0);
         let vp_h = f32::from(vp.height).max(1.0);
+        let frame_w = (vp_w - 2.0 * PIN_SHADOW_INSET).max(1.0);
+        let frame_h = (vp_h - 2.0 * PIN_SHADOW_INSET).max(1.0);
         let pct = self.zoom_percent();
 
         let dock_bar = div()
             .id("pin-dock")
             .absolute()
             .bottom(px(8.))
-            .left(px(((vp_w - 252.0) * 0.5).max(4.0)))
+            .left(px(((frame_w - 252.0) * 0.5).max(4.0)))
             .flex()
             .items_center()
             .gap(px(2.))
@@ -667,7 +720,7 @@ impl Render for ScreenshotPinView {
             .shadow(vec![p.popover_shadow()])
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .when(vp_w >= 195.0, |v| {
+            .when(frame_w >= 195.0, |v| {
                 v.child(
                     div()
                         .id("pin-zoom-out")
@@ -689,7 +742,7 @@ impl Render for ScreenshotPinView {
                         })),
                 )
             })
-            .when(vp_w >= 116.0, |v| {
+            .when(frame_w >= 116.0, |v| {
                 v.child(
                     div()
                         .id("pin-zoom-reset")
@@ -711,7 +764,7 @@ impl Render for ScreenshotPinView {
                         })),
                 )
             })
-            .when(vp_w >= 195.0, |v| {
+            .when(frame_w >= 195.0, |v| {
                 v.child(
                     div()
                         .id("pin-zoom-in")
@@ -778,16 +831,30 @@ impl Render for ScreenshotPinView {
         let context_menu_el = self.context_menu.map(|pos| {
             let menu_w = 164.0f32;
             let menu_h = 188.0f32;
-            let mx = f32::from(pos.x).clamp(6.0, (vp_w - menu_w - 6.0).max(6.0));
-            let my = f32::from(pos.y).clamp(6.0, (vp_h - menu_h - 6.0).max(6.0));
-            let menu_item = |id: &'static str, label: &'static str, danger: bool| {
+            let mx =
+                (f32::from(pos.x) - PIN_SHADOW_INSET).clamp(6.0, (frame_w - menu_w - 6.0).max(6.0));
+            let my =
+                (f32::from(pos.y) - PIN_SHADOW_INSET).clamp(6.0, (frame_h - menu_h - 6.0).max(6.0));
+            // §5.2.1：钉图右键菜单父圆角 R=10、s=1、p=6 => d=7，仅首项上两角与末项下两角匹配内圆角
+            let item_b = 6.0f32;
+            let end_r = nested_corner_radius(10.0, item_b, 7.0, 28.0);
+            let menu_item = |id: &'static str,
+                             label: &'static str,
+                             danger: bool,
+                             is_first: bool,
+                             is_last: bool| {
+                let top_r = if is_first { end_r } else { item_b };
+                let bot_r = if is_last { end_r } else { item_b };
                 div()
                     .id(id)
                     .h(px(28.))
                     .px(px(10.))
                     .flex()
                     .items_center()
-                    .rounded(px(6.))
+                    .rounded_tl(px(top_r))
+                    .rounded_tr(px(top_r))
+                    .rounded_bl(px(bot_r))
+                    .rounded_br(px(bot_r))
                     .text_size(px(12.))
                     .text_color(if danger { p.danger } else { p.ink })
                     .cursor_pointer()
@@ -821,6 +888,8 @@ impl Render for ScreenshotPinView {
                         "pin-ctx-copy",
                         if en { "Copy image" } else { "复制图片" },
                         false,
+                        true,
+                        false,
                     )
                     .on_click(cx.listener(|this, _, w, cx| this.copy_to_clipboard(w, cx))),
                 )
@@ -833,6 +902,8 @@ impl Render for ScreenshotPinView {
                             "另存为 PNG…"
                         },
                         false,
+                        false,
+                        false,
                     )
                     .on_click(cx.listener(|this, _, w, cx| this.save_as_png(w, cx))),
                 )
@@ -844,6 +915,8 @@ impl Render for ScreenshotPinView {
                         } else {
                             "重置 100% 尺寸"
                         },
+                        false,
+                        false,
                         false,
                     )
                     .on_click(cx.listener(|this, _, w, cx| {
@@ -892,18 +965,22 @@ impl Render for ScreenshotPinView {
                         "pin-ctx-close",
                         if en { "Close pin" } else { "关闭钉图" },
                         true,
+                        false,
+                        true,
                     )
                     .on_click(cx.listener(|this, _, w, cx| this.close_pin(w, cx))),
                 )
         });
 
+        // §5.2.1：钉图内图与 12px 外框之间隔 1px 边框（d=1），同心弧半径 11px
+        let img_radius = nested_corner_radius(PIN_RADIUS, 0.0, 1.0, frame_w.min(frame_h));
         let frame = div()
             .id("pin-frame")
             .relative()
             .size_full()
             .overflow_hidden()
             .rounded(px(PIN_RADIUS))
-            .bg(rgb(0x171719))
+            .bg(rgb(0x1c1b1a))
             .border_1()
             .border_color(p.shell_border())
             .shadow(p.compact_shell_shadows())
@@ -927,7 +1004,9 @@ impl Render for ScreenshotPinView {
                         this.close_pin(w, cx);
                         return;
                     }
-                    if let Some(actual) = native::window_physical_rect(w) {
+                    if !native::has_pending_pin_bounds(w)
+                        && let Some(actual) = native::window_physical_rect(w)
+                    {
                         this.frame_rect = actual;
                     }
                     this.drag = Some(DragOrigin {
@@ -969,7 +1048,7 @@ impl Render for ScreenshotPinView {
                     ..origin.win_start
                 };
                 this.frame_rect = next;
-                native::set_pin_bounds(w, next);
+                native::move_pin_pos(w, next.x, next.y);
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -989,8 +1068,12 @@ impl Render for ScreenshotPinView {
                     this.apply_opacity(this.opacity + dir as f32 * PIN_OPACITY_STEP, w, cx);
                     return;
                 }
-                let ax = (f64::from(f32::from(e.position.x)) / f64::from(vp_w)).clamp(0.0, 1.0);
-                let ay = (f64::from(f32::from(e.position.y)) / f64::from(vp_h)).clamp(0.0, 1.0);
+                let ax = (f64::from(f32::from(e.position.x) - PIN_SHADOW_INSET)
+                    / f64::from(frame_w))
+                .clamp(0.0, 1.0);
+                let ay = (f64::from(f32::from(e.position.y) - PIN_SHADOW_INSET)
+                    / f64::from(frame_h))
+                .clamp(0.0, 1.0);
                 let next_scale = this.current_scale() + dir * PIN_ZOOM_STEP;
                 this.apply_zoom(next_scale, (ax, ay), w, cx);
             }))
@@ -1000,6 +1083,7 @@ impl Render for ScreenshotPinView {
                         .absolute()
                         .inset_0()
                         .size_full()
+                        .rounded(px(img_radius))
                         .object_fit(ObjectFit::Contain),
                 )
             })
@@ -1011,11 +1095,11 @@ impl Render for ScreenshotPinView {
                     div()
                         .absolute()
                         .top(px(10.))
-                        .left(px(((vp_w - 86.0) * 0.5).max(4.0)))
+                        .left(px(((frame_w - 86.0) * 0.5).max(4.0)))
                         .px(px(10.))
                         .py(px(4.))
                         .rounded_full()
-                        .bg(rgba(0x1e1e20eb))
+                        .bg(rgba(0x242221eb))
                         .font(code_font())
                         .text_size(px(SMALL))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -1096,15 +1180,14 @@ mod tests {
 
     #[test]
     fn pin_zoom_clamps_25_to_400_percent_and_stays_in_work_area() {
-        let area = PinWorkArea {
-            rect: ScreenRect {
-                x: 0,
-                y: 0,
-                width: 1920,
-                height: 1040,
-            },
-            minimum: 46,
+        let work = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1040,
         };
+        let area = PinWorkArea::from_scale(work, 1.0);
+        assert_eq!(area.inset_px, 8);
         assert_eq!(PinWorkArea::clamp_scale(0.05), PIN_ZOOM_MIN);
         assert_eq!(PinWorkArea::clamp_scale(8.5), PIN_ZOOM_MAX);
         assert_eq!(PinWorkArea::clamp_opacity(0.05), PIN_OPACITY_MIN);
@@ -1116,27 +1199,48 @@ mod tests {
             width: 400,
             height: 200,
         };
+        // 100% 含双侧 8px 阴影边距 -> 416×216，反推倍率精确为 1.0
         let init = area.initial_frame(src);
-        assert_eq!((init.width, init.height), (400, 200));
+        assert_eq!((init.width, init.height), (416, 216));
+        assert!((area.scale_for_frame(400, 200, init) - 1.0).abs() < 1e-6);
 
-        // 缩放到 25% -> 100×50
+        // 50% / 150% / 200% 尺寸、比例精度与 current_scale 往返一致性
+        for (target, want_img) in [(0.5, (200, 100)), (1.5, (600, 300)), (2.0, (800, 400))] {
+            let r = area.zoomed(400, 200, init, target, (0.5, 0.5));
+            assert_eq!((r.width, r.height), (want_img.0 + 16, want_img.1 + 16));
+            let back = area.scale_for_frame(400, 200, r);
+            assert!(
+                (back - target).abs() < 1e-6,
+                "target={target}, roundtrip={back}"
+            );
+        }
+
+        // 25% -> 内图 100×50，总窗 116×66
         let small = area.zoomed(400, 200, init, 0.25, (0.5, 0.5));
-        assert_eq!((small.width, small.height), (100, 50));
+        assert_eq!((small.width, small.height), (116, 66));
+        assert!((area.scale_for_frame(400, 200, small) - 0.25).abs() < 1e-6);
 
-        // 缩放到 400% -> 1600×800（在 1920×1040 工作区内）
+        // 400% -> 内图 1600×800，总窗 1616×816（在 1920×1040 工作区内）
         let large = area.zoomed(400, 200, init, 4.0, (0.5, 0.5));
-        assert_eq!((large.width, large.height), (1600, 800));
+        assert_eq!((large.width, large.height), (1616, 816));
         assert!(large.x >= 0 && large.y >= 0);
         assert!(large.x + large.width as i32 <= 1920);
         assert!(large.y + large.height as i32 <= 1040);
+
+        // 150% DPI（inset_px = 12，pad = 24）下同样严格 1:1 往返与边界夹紧
+        let hidpi = PinWorkArea::from_scale(work, 1.5);
+        assert_eq!(hidpi.inset_px, 12);
+        let hi_init = hidpi.initial_frame(src);
+        assert_eq!((hi_init.width, hi_init.height), (424, 224));
+        assert!((hidpi.scale_for_frame(400, 200, hi_init) - 1.0).abs() < 1e-6);
 
         // 1px 方向键微调越界自动夹紧
         let nudged = area.nudged(
             ScreenRect {
                 x: 0,
                 y: 0,
-                width: 400,
-                height: 200,
+                width: 416,
+                height: 216,
             },
             -10,
             -10,

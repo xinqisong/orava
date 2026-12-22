@@ -11,7 +11,6 @@ use crate::{
 use chrono::{Datelike, Local, TimeZone, Timelike};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Theme, ThemeMode,
     input::{Input, InputEvent, InputState},
     tooltip::Tooltip,
 };
@@ -27,14 +26,14 @@ use tokio::sync::{broadcast, mpsc::UnboundedReceiver};
 pub(crate) const DEACTIVATE_GRACE_MS: u64 = 180;
 const KIND_POPOVER_W: f32 = 138.;
 
-/// 纯函数：判定窗口失焦时是否应自动关闭悬浮面板/抽屉（保护刚呼出瞬间、IME 组合态、抽屉拖动中与截图流程中绝不误关）。
+/// 纯函数：判定窗口失焦或窗外点击时是否应自动关闭悬浮面板/抽屉（保护刚呼出瞬间、IME 组合态、窗口拖动中与截图流程中绝不误关）。
 pub(crate) fn should_dismiss_on_deactivate(
     elapsed_since_open_ms: Option<u64>,
     is_composing: bool,
-    dragging_drawer: bool,
+    dragging_window: bool,
     screenshot_busy: bool,
 ) -> bool {
-    if is_composing || dragging_drawer || screenshot_busy {
+    if is_composing || dragging_window || screenshot_busy {
         return false;
     }
     if elapsed_since_open_ms.is_some_and(|ms| ms < DEACTIVATE_GRACE_MS) {
@@ -209,15 +208,7 @@ impl Panel {
         if let Err(err) = native::register(window, events.clone(), &initial_settings, dark) {
             eprintln!("Windows integration: {err}");
         }
-        Theme::change(
-            if dark {
-                ThemeMode::Dark
-            } else {
-                ThemeMode::Light
-            },
-            Some(window),
-            cx,
-        );
+        sync_component_theme(dark, Some(window), cx);
         let en = initial_settings.is_english();
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(en, "搜索剪贴历史", "Search clipboard"))
@@ -249,7 +240,7 @@ impl Panel {
                 if should_dismiss_on_deactivate(
                     elapsed,
                     composing,
-                    native::is_dragging_drawer(),
+                    native::is_dragging_window(),
                     crate::screenshot::is_busy(),
                 ) {
                     this.dismiss_window(w, cx);
@@ -310,6 +301,7 @@ impl Panel {
         self.opened_at = None;
         self.drag = None;
         self.seeking = false;
+        native::set_outside_click_watch(false);
         native::hide(w);
         native::set_drawer_open(false);
         cx.notify();
@@ -408,6 +400,20 @@ impl Panel {
                 .detach();
             }
             Event::DockHidden => self.change_dock(false),
+            Event::DismissOutside => {
+                if native::visible(w) {
+                    let elapsed = self.opened_at.map(|t| t.elapsed().as_millis() as u64);
+                    let composing = self.view == View::Panel && self.input.read(cx).is_composing();
+                    if should_dismiss_on_deactivate(
+                        elapsed,
+                        composing,
+                        native::is_dragging_window(),
+                        crate::screenshot::is_busy(),
+                    ) {
+                        self.dismiss_window(w, cx);
+                    }
+                }
+            }
             Event::Toggle | Event::Show(_) if crate::screenshot::is_busy() => return,
             Event::Toggle if self.view == View::Panel && native::visible(w) => {
                 self.dismiss_window(w, cx);
@@ -546,6 +552,7 @@ impl Panel {
         self.opened_at = Some(Instant::now());
         self.anchor = Anchor::new(view);
         native::set_drawer_open(view == View::Drawer);
+        native::set_outside_click_watch(true);
         self.transition = None;
         self.width = self
             .anchor
@@ -730,15 +737,7 @@ impl Panel {
         }
         self.dark = dark;
         native::dark(self.dark);
-        Theme::change(
-            if self.dark {
-                ThemeMode::Dark
-            } else {
-                ThemeMode::Light
-            },
-            Some(w),
-            cx,
-        );
+        sync_component_theme(self.dark, Some(w), cx);
         cx.notify();
     }
 
@@ -890,6 +889,7 @@ impl Panel {
             .gap(px(if dock { 4. } else { tab_gap }))
             .rounded_full()
             .bg(p.track)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(labels.iter().enumerate().map(|(i, &label)| {
                 let active = i == if dock { self.dock_tab } else { self.tab };
                 row()
@@ -985,6 +985,10 @@ impl Panel {
             KIND_POPOVER_W,
             shell_w,
         );
+        let item_h = 30.0;
+        let last_idx = labels.len().saturating_sub(1);
+        // §5.2.1：父容器 R=14、s=1、p=6 => d=7，仅首项上两角与末项下两角按公式匹配
+        let end_r = nested_corner_radius(CARD_RADIUS, CONTROL, 7.0, item_h);
         col()
             .id("panel-kind-popover")
             .absolute()
@@ -993,7 +997,7 @@ impl Panel {
             .w(px(KIND_POPOVER_W))
             .p(px(6.))
             .gap(px(2.))
-            .rounded(px(14.))
+            .rounded(px(CARD_RADIUS))
             .bg(p.card)
             .border_1()
             .border_color(p.line)
@@ -1001,12 +1005,17 @@ impl Panel {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(labels.iter().enumerate().map(|(i, &label)| {
                 let active = self.tab == i;
+                let top_r = if i == 0 { end_r } else { CONTROL };
+                let bot_r = if i == last_idx { end_r } else { CONTROL };
                 row()
                     .id(("kind-opt", i))
-                    .h(px(30.))
+                    .h(px(item_h))
                     .px(px(10.))
                     .justify_between()
-                    .rounded(px(CONTROL))
+                    .rounded_tl(px(top_r))
+                    .rounded_tr(px(top_r))
+                    .rounded_bl(px(bot_r))
+                    .rounded_br(px(bot_r))
                     .cursor_pointer()
                     .text_size(px(12.))
                     .font_weight(if active {
@@ -1030,8 +1039,9 @@ impl Panel {
 
     /// 严格对齐 app/src/windows/panel/Panel.tsx & panel.css (84-97)：
     /// 横卡模式采用三栏等权居中（左 flex-1 占位 | 中间 SearchBox + 7 类 KindFilter | 右 flex-1 靠右状态区）；
-    /// 居中列表模式采用 SearchBox(flex-1) + KindSelect + 右状态区。
-    fn header(&self, count: usize, p: Palette, w: &Window, cx: &Context<Self>) -> Div {
+    /// 居中列表模式采用 SearchBox(flex-1) + KindSelect + 右状态区；
+    /// 顶栏空白区域（含顶部留白、控件间隙、左右留白与计数标签）支持原生拖动，所有交互控件独立阻断冒泡不误拖。
+    fn header(&self, count: usize, p: Palette, w: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let en = self.en();
         let is_list = self.is_list();
         let compact = self.anchor.compact;
@@ -1052,6 +1062,8 @@ impl Panel {
             .border_color(p.line)
             .shadow(vec![p.shadow()])
             .text_color(p.muted)
+            .cursor_text()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(icon(SEARCH01, 16.).text_color(p.muted))
             .child(
                 div().min_w_0().flex_1().child(
@@ -1063,14 +1075,14 @@ impl Panel {
             )
             .when(filled, |v| {
                 v.child(
-                    icon_button("clear", CANCEL01, ACTION, 13., false, false, p).on_click(
-                        cx.listener(|this, _, w, cx| {
+                    icon_button("clear", CANCEL01, ACTION, 13., false, false, p)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, w, cx| {
                             this.input.update(cx, |input, cx| {
                                 input.set_value("", w, cx);
                                 input.focus(w, cx)
                             })
-                        }),
-                    ),
+                        })),
                 )
             });
 
@@ -1129,12 +1141,14 @@ impl Panel {
                         .tooltip(move |w, cx| Tooltip::new(resume_tip).build(w, cx))
                         .child(icon(PAUSE, 12.).text_color(p.warning))
                         .when(!collapsed, |s| s.child(paused_text))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, _, cx| this.set_paused(false, cx))),
                 )
             })
             .child(
                 icon_button("panel-screenshot", CROP, btn_size, 17., false, false, p)
                     .tooltip(move |w, cx| Tooltip::new(shot_tip).build(w, cx))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.launch_screenshot(false, cx);
                     })),
@@ -1142,29 +1156,38 @@ impl Panel {
             .child(
                 icon_button("panel-settings", SETTINGS01, btn_size, 17., false, false, p)
                     .tooltip(move |w, cx| Tooltip::new(settings_tip).build(w, cx))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, w, cx| {
                         this.open_settings_window(SettingsTab::General, w, cx);
                     })),
             );
 
+        let bar = row()
+            .id("panel-header-drag")
+            .w_full()
+            .pt(px(12.))
+            .pb(px(8.))
+            .gap(px(8.))
+            .flex_none()
+            .cursor_grab()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, w, cx| {
+                    cx.stop_propagation();
+                    if this.kind_menu_open {
+                        this.kind_menu_open = false;
+                        cx.notify();
+                    }
+                    native::start_window_drag(w);
+                }),
+            );
+
         if is_list {
-            row()
-                .w_full()
-                .h(px(SEARCH))
-                .gap(px(8.))
-                .flex_none()
-                .justify_between()
-                .child(primary)
-                .child(status)
+            bar.justify_between().child(primary).child(status)
         } else {
-            row()
-                .w_full()
-                .h(px(SEARCH))
-                .gap(px(8.))
-                .flex_none()
-                .child(div().flex_1().min_w_0())
+            bar.child(div().flex_1().min_w_0().h(px(SEARCH)))
                 .child(primary)
-                .child(row().flex_1().justify_end().child(status))
+                .child(row().flex_1().h(px(SEARCH)).justify_end().child(status))
         }
     }
 
@@ -1192,65 +1215,78 @@ impl Panel {
             },
             tr(en, "退出", "Quit"),
         ];
-        col().p(px(8.)).gap(px(4.)).children(
-            labels
-                .into_iter()
-                .enumerate()
-                .filter(|(i, _)| !tray || !matches!(i, 3 | 4))
-                .map(|(i, label)| {
-                    row()
-                        .id(("menu", i))
-                        .h(px(TAB))
-                        .px(px(12.))
-                        .rounded(px(CONTROL))
-                        .text_size(px(12.))
-                        .cursor_pointer()
-                        .hover(move |v| v.bg(p.card).text_color(p.brand))
-                        .child(label)
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            if i == 0 {
-                                this.open(View::Panel, w, cx);
-                                return;
-                            }
-                            if i == 1 {
-                                this.dismiss_window(w, cx);
-                                this.launch_screenshot(tray, cx);
-                                return;
-                            }
-                            if i == 2 {
-                                this.open_settings_window(SettingsTab::General, w, cx);
-                                return;
-                            }
+        let items: Vec<(usize, &str)> = labels
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| !tray || !matches!(i, 3 | 4))
+            .collect();
+        let last_pos = items.len().saturating_sub(1);
+        // §5.2.1：父菜单壳体 R=16、s=1、p=8 => d=9，首项上两角与末项下两角按公式匹配
+        let end_r = nested_corner_radius(16.0, CONTROL, 9.0, TAB);
+        col()
+            .p(px(8.))
+            .gap(px(4.))
+            .children(items.into_iter().enumerate().map(|(pos, (i, label))| {
+                let top_r = if pos == 0 { end_r } else { CONTROL };
+                let bot_r = if pos == last_pos { end_r } else { CONTROL };
+                row()
+                    .id(("menu", i))
+                    .h(px(TAB))
+                    .px(px(12.))
+                    .rounded_tl(px(top_r))
+                    .rounded_tr(px(top_r))
+                    .rounded_bl(px(bot_r))
+                    .rounded_br(px(bot_r))
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .hover(move |v| v.bg(p.card).text_color(p.brand))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        if i == 0 {
+                            this.open(View::Panel, w, cx);
+                            return;
+                        }
+                        if i == 1 {
                             this.dismiss_window(w, cx);
-                            match i {
-                                3 => this.set_paused(!this.paused, cx),
-                                4 => {
-                                    let next_dark = !this.dark;
-                                    this.set_dark(next_dark, w, cx);
-                                    let mut next = this.settings.clone();
-                                    next.theme = if next_dark {
-                                        crate::settings_model::ThemeMode::Dark
-                                    } else {
-                                        crate::settings_model::ThemeMode::Light
-                                    };
-                                    let _ = this.actions.send(Action::SaveSettings(
-                                        Box::new((this.settings.clone(), next)),
-                                        0,
-                                    ));
-                                }
-                                5 => this.change_dock(!native::dock_visible()),
-                                _ => {
-                                    native::quit(w);
-                                    cx.quit();
-                                }
+                            this.launch_screenshot(tray, cx);
+                            return;
+                        }
+                        if i == 2 {
+                            this.open_settings_window(SettingsTab::General, w, cx);
+                            return;
+                        }
+                        this.dismiss_window(w, cx);
+                        match i {
+                            3 => this.set_paused(!this.paused, cx),
+                            4 => {
+                                let next_dark = !this.dark;
+                                this.set_dark(next_dark, w, cx);
+                                let mut next = this.settings.clone();
+                                next.theme = if next_dark {
+                                    crate::settings_model::ThemeMode::Dark
+                                } else {
+                                    crate::settings_model::ThemeMode::Light
+                                };
+                                let _ = this.actions.send(Action::SaveSettings(
+                                    Box::new((this.settings.clone(), next)),
+                                    0,
+                                ));
                             }
-                        }))
-                }),
-        )
+                            5 => this.change_dock(!native::dock_visible()),
+                            _ => {
+                                native::quit(w);
+                                cx.quit();
+                            }
+                        }
+                    }))
+            }))
     }
 
     fn drawer(&self, ids: &[usize], p: Palette, cx: &Context<Self>) -> Div {
         let en = self.en();
+        let expand_tip = tr(en, "打开完整面板", "Open full panel");
+        let settings_tip = tr(en, "Orava 设置", "Orava Settings");
+        let collapse_tip = tr(en, "收起抽屉", "Collapse drawer");
         let bar = row()
             .flex_none()
             .gap(px(4.))
@@ -1276,10 +1312,22 @@ impl Panel {
             )
             .child(
                 icon_button("expand", ARROWEXPAND01, TAB, 15., false, false, p)
+                    .tooltip(move |w, cx| Tooltip::new(expand_tip).build(w, cx))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, w, cx| this.open(View::Panel, w, cx))),
             )
             .child(
+                icon_button("drawer-settings", SETTINGS01, TAB, 15., false, false, p)
+                    .tooltip(move |w, cx| Tooltip::new(settings_tip).build(w, cx))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.open_settings_window(SettingsTab::General, w, cx);
+                    })),
+            )
+            .child(
                 icon_button("collapse", CANCEL01, TAB, 15., false, false, p)
+                    .tooltip(move |w, cx| Tooltip::new(collapse_tip).build(w, cx))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, w, cx| this.dismiss_window(w, cx))),
             );
         col()
@@ -1477,6 +1525,17 @@ fn body(card: &Card, dock: bool, p: Palette, m: Metrics) -> Div {
     match c.kind {
         Kind::Image => {
             let size = format_bytes(c.total_size);
+            let preview_w = if dock {
+                40.
+            } else {
+                m.width - 2. * (m.pad + 1.)
+            };
+            let preview_h = if dock {
+                40.
+            } else {
+                m.height - HEAD - m.foot - 38.
+            };
+            let img_r = nested_corner_radius(CONTROL, 0., 0., preview_w.min(preview_h));
             let preview = row()
                 .justify_center()
                 .rounded(px(CONTROL))
@@ -1488,21 +1547,10 @@ fn body(card: &Card, dock: bool, p: Palette, m: Metrics) -> Div {
                     v.child(
                         img(image)
                             .flex_none()
-                            .w(px(if dock {
-                                40.
-                            } else {
-                                m.width - 2. * (m.pad + 1.)
-                            }))
-                            .aspect_ratio(if dock {
-                                1.
-                            } else {
-                                (m.width - 2. * (m.pad + 1.)) / (m.height - HEAD - m.foot - 38.)
-                            })
-                            .h(px(if dock {
-                                40.
-                            } else {
-                                m.height - HEAD - m.foot - 38.
-                            }))
+                            .w(px(preview_w))
+                            .aspect_ratio(if dock { 1. } else { preview_w / preview_h })
+                            .h(px(preview_h))
+                            .rounded(px(img_r))
                             .object_fit(ObjectFit::Contain),
                     )
                 });
@@ -1633,17 +1681,59 @@ impl Panel {
             .child(source_initial(&app));
 
         let head = if dock {
+            let copy_tip = tr(en, "复制", "Copy");
+            let pin_tip = if pinned {
+                tr(en, "取消置顶", "Unpin")
+            } else {
+                tr(en, "置顶", "Pin")
+            };
             row()
+                .relative()
+                .h(px(ACTION))
                 .flex_none()
                 .gap(px(6.))
                 .text_color(p.muted)
                 .text_size(px(SMALL))
                 .line_height(px(14.))
                 .child(icon(glyph, 14.).text_color(color))
-                .child(div().min_w_0().truncate().child(app.clone()))
-                .child(div().flex_1())
-                .when(pinned, |v| v.child(icon(PIN, 13.).text_color(p.brand)))
-                .child(div().whitespace_nowrap().child(rel_time.clone()))
+                .child(div().min_w_0().flex_1().truncate().child(app.clone()))
+                .child(
+                    row()
+                        .flex_none()
+                        .gap(px(4.))
+                        .group_hover("clip", |v| v.opacity(0.))
+                        .when(pinned, |v| v.child(icon(PIN, 13.).text_color(p.brand)))
+                        .child(div().whitespace_nowrap().child(rel_time.clone())),
+                )
+                .child(
+                    row()
+                        .absolute()
+                        .right_0()
+                        .top_0()
+                        .gap(px(2.))
+                        .bg(p.card)
+                        .rounded_full()
+                        .opacity(0.)
+                        .group_hover("clip", |v| v.opacity(1.))
+                        .child(
+                            icon_button(("dock-copy", i), COPY01, ACTION, 14., false, false, p)
+                                .tooltip(move |w, cx| Tooltip::new(copy_tip).build(w, cx))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = this.actions.send(Action::CopyOnly(id));
+                                })),
+                        )
+                        .child(
+                            icon_button(("dock-pin", i), PIN, ACTION, 14., pinned, false, p)
+                                .tooltip(move |w, cx| Tooltip::new(pin_tip).build(w, cx))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = this.actions.send(Action::Pin(id, !pinned));
+                                })),
+                        ),
+                )
         } else {
             row()
                 .relative()
@@ -1817,7 +1907,13 @@ impl Panel {
                 .overflow_hidden()
                 .bg(p.paper)
                 .when_some(card.preview.clone(), |v, image| {
-                    v.child(img(image).size(px(32.)).object_fit(ObjectFit::Cover))
+                    let thumb_r = nested_corner_radius(CONTROL, 0., 0., 32.);
+                    v.child(
+                        img(image)
+                            .size(px(32.))
+                            .rounded(px(thumb_r))
+                            .object_fit(ObjectFit::Cover),
+                    )
                 })
                 .when(card.preview.is_none(), |v| {
                     v.child(icon(glyph, 16.).text_color(color))
@@ -2582,6 +2678,12 @@ impl Render for Panel {
                     this.dismiss_window(w, cx);
                 }),
             )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, w, cx| {
+                    this.dismiss_window(w, cx);
+                }),
+            )
             .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
                 if e.pressed_button != Some(MouseButton::Left) {
                     this.drag = None;
@@ -2655,7 +2757,8 @@ impl Render for Panel {
                         cx.notify();
                     }
                 }),
-            );
+            )
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
 
         match self.view {
             View::Panel => {
@@ -2668,7 +2771,7 @@ impl Render for Panel {
                     .when(is_list, |v| v.size_full())
                     .when(!is_list, |v| v.w(px(shell_w)).h(px(shell_h)).flex_none())
                     .px(px(PAD))
-                    .py(px(12.))
+                    .pb(px(12.))
                     .child(
                         canvas(
                             move |bounds, _, _| {
@@ -2680,8 +2783,7 @@ impl Render for Panel {
                         .inset_0()
                         .size_full(),
                     )
-                    .child(self.header(ids.len(), p, w, cx))
-                    .child(div().h(px(8.)).flex_none());
+                    .child(self.header(ids.len(), p, w, cx));
                 let shell = if is_list {
                     shell.child(
                         row()
@@ -2733,9 +2835,30 @@ impl Render for Panel {
                         .child(shell)
                 }
             }
-            View::Drawer => backdrop
-                .p(px(SHELL_SHADOW_INSET))
-                .child(shell_base.size_full().child(self.drawer(&ids, p, cx))),
+            View::Drawer => backdrop.p(px(SHELL_SHADOW_INSET)).child(
+                shell_base
+                    .size_full()
+                    .child(self.drawer(&ids, p, cx))
+                    .when_some(self.toast.as_ref().map(|(_, t)| t.clone()), |v, msg| {
+                        v.child(
+                            div()
+                                .absolute()
+                                .right(px(12.))
+                                .bottom(px(12.))
+                                .px(px(12.))
+                                .py(px(4.))
+                                .rounded_full()
+                                .bg(p.card)
+                                .border_1()
+                                .border_color(p.line)
+                                .shadow(vec![p.popover_shadow()])
+                                .text_size(px(SMALL))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.ink)
+                                .child(msg),
+                        )
+                    }),
+            ),
             _ => backdrop
                 .p(px(MENU_SHADOW_INSET))
                 .child(shell_base.size_full().child(self.menu(p, cx))),

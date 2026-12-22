@@ -4,7 +4,7 @@ use crate::{
     settings::{ButtonVariant, col, glass_button, glass_card, glass_icon_button, row, tr},
     settings_model::{DEFAULT_GPUI_SHORTCUT, PanelLayout},
     settings_window::{RecorderTarget, SettingsWindow},
-    theme::{BASE, CONTROL, Palette, SMALL, code_font},
+    theme::{BASE, CARD_RADIUS, CONTROL, Palette, SMALL, code_font, nested_corner_radius},
 };
 use gpui::{prelude::*, *};
 
@@ -326,6 +326,9 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
         (tr(en, "关闭面板", "Hide panel"), "Esc"),
     ];
 
+    let last_row = rows_data.len().saturating_sub(1);
+    // §5.2.1：父卡片 R=14、s=1、p=16 => d=17，末行右下键帽按公式匹配内角（7px）
+    let last_keycap_br = nested_corner_radius(CARD_RADIUS, CONTROL, 17.0, 22.0);
     let panel_keys_card = glass_card(p).child(
         col()
             .w_full()
@@ -338,25 +341,31 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
                     .text_color(p.ink)
                     .child(tr(en, "面板内常用快捷键", "Panel keyboard shortcuts")),
             )
-            .children(rows_data.into_iter().map(|(label, keys)| {
-                row()
-                    .w_full()
-                    .justify_between()
-                    .child(div().text_size(px(12.)).text_color(p.muted).child(label))
-                    .child(
-                        div()
-                            .px(px(8.))
-                            .py(px(3.))
-                            .rounded(px(CONTROL))
-                            .bg(p.paper)
-                            .border_1()
-                            .border_color(p.line)
-                            .font(code_font())
-                            .text_size(px(SMALL))
-                            .text_color(p.ink)
-                            .child(keys),
-                    )
-            })),
+            .children(
+                rows_data
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (label, keys))| {
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .child(div().text_size(px(12.)).text_color(p.muted).child(label))
+                            .child(
+                                div()
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(CONTROL))
+                                    .when(idx == last_row, |v| v.rounded_br(px(last_keycap_br)))
+                                    .bg(p.paper)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .font(code_font())
+                                    .text_size(px(SMALL))
+                                    .text_color(p.ink)
+                                    .child(keys),
+                            )
+                    }),
+            ),
     );
 
     col()

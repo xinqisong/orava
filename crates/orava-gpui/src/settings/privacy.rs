@@ -7,7 +7,7 @@ use crate::{
     },
     settings_model::format_bytes,
     settings_window::SettingsWindow,
-    theme::{BASE, Palette, SMALL, code_font},
+    theme::{BASE, CARD_RADIUS, CONTROL, Palette, SMALL, code_font, nested_corner_radius},
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::Input;
@@ -239,14 +239,19 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
                 .w_full()
                 .gap(px(8.))
                 .child(
-                    field_box(p).flex_1().min_w_0().child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&this.ignored_app_input)
-                                .appearance(false)
-                                .bordered(false)
-                                .text_size(px(12.)),
+                    // §5.2.1：父卡片 R=14、s=1、p=16 => d=17，末行左下输入框匹配内角（7px）
+                    field_box(p)
+                        .rounded_bl(px(nested_corner_radius(CARD_RADIUS, CONTROL, 17.0, 32.0)))
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&this.ignored_app_input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .text_size(px(12.)),
+                            ),
                         ),
-                    ),
                 )
                 .child(
                     glass_button(

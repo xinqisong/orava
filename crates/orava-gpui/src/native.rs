@@ -90,6 +90,7 @@ fn occupied_shortcut_leaves_old_registration_intact() {
 const HOTKEY_PANEL: i32 = 0x4f56;
 const HOTKEY_SCREENSHOT: i32 = 0x4f57;
 const SETTINGS_SUBCLASS_ID: usize = 0x4f58;
+const PIN_SUBCLASS_ID: usize = 0x4f59;
 
 thread_local! {static PIN_KEY:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 pub fn consume_pin_key() {
@@ -98,10 +99,14 @@ pub fn consume_pin_key() {
 const TRAY: u32 = WM_APP + 8;
 const FIT: u32 = WM_APP + 9;
 const START_DRAG: u32 = WM_APP + 10;
+const DISMISS_OUTSIDE: u32 = WM_APP + 11;
+const PIN_FIT: u32 = WM_APP + 12;
 thread_local! {
     static DOCK: RefCell<Option<Dock>> = const { RefCell::new(None) };
     static FOCUS_HISTORY: RefCell<FocusHistory> = RefCell::new(FocusHistory::default());
     static SETTINGS_MODAL_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PIN_BOUNDS: RefCell<std::collections::HashMap<isize, (ScreenRect, bool)>> =
+        RefCell::new(std::collections::HashMap::new());
 }
 
 pub fn set_settings_modal_open(open: bool) {
@@ -130,10 +135,11 @@ struct Dock {
     scale: f32,
     style: EdgeDockStyle,
     edge: EdgeDockEdge,
+    docked: bool,
     enabled: bool,
     hide_fullscreen: bool,
     drawer_open: bool,
-    dragging_drawer: bool,
+    dragging_window: bool,
     drag: Option<(POINT, RECT)>,
     moved: bool,
     hover: bool,
@@ -142,7 +148,68 @@ struct Dock {
     panel_hotkey: (i32, Option<ParsedHotkey>),
     screenshot_hotkey: (i32, Option<ParsedHotkey>),
     dock_hooks: [HWINEVENTHOOK; 2],
+    outside_hook: HHOOK,
+    outside_opened_at: Option<std::time::Instant>,
     fit: Option<(RECT, bool)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HookTransition {
+    Install,
+    Uninstall,
+    Noop,
+}
+
+/// 纯函数：根据当前钩子安装态与目标监听态，决定安装、卸载还是保持不变。
+pub(crate) const fn outside_hook_transition(has_hook: bool, want_watch: bool) -> HookTransition {
+    match (has_hook, want_watch) {
+        (false, true) => HookTransition::Install,
+        (true, false) => HookTransition::Uninstall,
+        _ => HookTransition::Noop,
+    }
+}
+
+/// 纯函数：判断物理坐标点是否落在指定屏幕矩形内（左闭右开、上闭下开）。
+pub(crate) const fn point_in_rect(pt: POINT, rect: RECT) -> bool {
+    pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom
+}
+
+/// 纯函数：过滤全局低级鼠标钩子消息，仅响应鼠标按下事件。
+pub(crate) const fn is_outside_dismiss_button(msg: u32) -> bool {
+    matches!(
+        msg,
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+    )
+}
+
+/// 纯函数：判定全局鼠标按下事件是否应关闭当前可见悬浮窗（含拖动、截图、保护期与悬浮红松鼠豁免）。
+pub(crate) fn should_dismiss_for_outside_click(
+    pt: POINT,
+    panel_rect: RECT,
+    dock_rect: Option<RECT>,
+    panel_visible: bool,
+    dragging_window: bool,
+    screenshot_busy: bool,
+    elapsed_since_open_ms: Option<u64>,
+) -> bool {
+    if !panel_visible || dragging_window || screenshot_busy {
+        return false;
+    }
+    if elapsed_since_open_ms.is_some_and(|ms| ms < crate::panel::DEACTIVATE_GRACE_MS) {
+        return false;
+    }
+    if point_in_rect(pt, panel_rect) {
+        return false;
+    }
+    if dock_rect.is_some_and(|r| point_in_rect(pt, r)) {
+        return false;
+    }
+    true
+}
+
+/// 纯函数：仅抽屉模式拖动结束时同步红松鼠停靠坐标，主面板拖动结束不动红松鼠。
+pub(crate) const fn should_sync_dock_after_drag(drawer_open: bool) -> bool {
+    drawer_open
 }
 
 fn with_dock(f: impl FnOnce(&mut Dock)) {
@@ -277,10 +344,11 @@ fn configure_transparent_popup(hwnd: HWND) {
     }
 }
 
-/// 可靠地将自有窗口置前并激活焦点（必要时短暂附加前台线程输入队列以突破后台进程前景锁）。
+/// 可靠地将自有窗口置前并激活焦点（必要时短暂附加前台线程输入队列以突破后台进程前景锁，绝不模拟按键）。
 fn bring_hwnd_to_foreground(hwnd: HWND) {
     // SAFETY: 仅激活本进程自有窗口；AttachThreadInput 仅在线程不同时成对附加与分离。
     unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         } else {
@@ -380,10 +448,11 @@ pub fn register(
             scale,
             style: settings.edge_dock_style,
             edge: settings.edge_dock_edge,
+            docked: true,
             enabled: settings.edge_dock_enabled,
             hide_fullscreen: settings.edge_dock_hide_fullscreen,
             drawer_open: false,
-            dragging_drawer: false,
+            dragging_window: false,
             drag: None,
             moved: false,
             hover: false,
@@ -406,6 +475,8 @@ pub fn register(
                 }
                 hook
             }),
+            outside_hook: HHOOK::default(),
+            outside_opened_at: None,
             fit: None,
         };
         dock.paint();
@@ -567,11 +638,22 @@ pub fn open_url(url: &str) -> bool {
 
 pub fn hide(window: &gpui::Window) {
     if let Ok(hwnd) = handle(window) {
+        with_dock(|d| {
+            if d.panel_hwnd == hwnd {
+                d.fit = None;
+                d.dragging_window = false;
+                d.set_outside_watch(false);
+            }
+        });
         // SAFETY: GPUI 窗口存活期间使用借用句柄。
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
+}
+
+pub fn set_outside_click_watch(enable: bool) {
+    with_dock(|d| d.set_outside_watch(enable));
 }
 
 pub fn visible(window: &gpui::Window) -> bool {
@@ -643,24 +725,24 @@ pub fn set_drawer_open(open: bool) {
     with_dock(|d| {
         d.drawer_open = open;
         if !open {
-            d.dragging_drawer = false;
+            d.dragging_window = false;
         }
     });
     refresh_dock();
 }
 
-pub fn is_dragging_drawer() -> bool {
+pub fn is_dragging_window() -> bool {
     let mut dragging = false;
-    with_dock(|d| dragging = d.dragging_drawer);
+    with_dock(|d| dragging = d.dragging_window);
     dragging
 }
 
-/// 异步触发当前窗口的原生 Windows 拖动（通过 PostMessage 避免重入 GPUI 绘制借用）。
+/// 异步触发当前窗口的原生 Windows 拖动（通过 PostMessage 避免重入 GPUI 绘制借用，覆盖主面板、抽屉与设置窗）。
 pub fn start_window_drag(window: &gpui::Window) {
     let Ok(hwnd) = handle(window) else { return };
     with_dock(|d| {
-        if d.panel_hwnd == hwnd && d.drawer_open {
-            d.dragging_drawer = true;
+        if d.panel_hwnd == hwnd {
+            d.dragging_window = true;
         }
     });
     // SAFETY: 投递本进程自定义消息到自有窗口消息队列，不阻塞当前回调。
@@ -708,10 +790,11 @@ pub fn set_dock_style(style: EdgeDockStyle) {
 pub fn set_dock_edge(edge: EdgeDockEdge) {
     with_dock(|d| {
         d.edge = edge;
+        d.docked = true;
         if d.style == EdgeDockStyle::Minimal {
             d.base = bitmap::minimal_edge_pixels(d.size, d.edge, d.dark);
-            d.paint();
         }
+        d.paint();
         let mut r = RECT::default();
         // SAFETY: 贴边吸附仅读取并移动自有分层窗。
         unsafe {
@@ -768,9 +851,18 @@ pub fn set_dock_size(logical: i32) {
                 y: (r.top + r.bottom) / 2,
             };
             let (area, _) = screen(center);
-            let x = if r.right == area.right {
+            let x = if d.docked {
+                match d.edge {
+                    EdgeDockEdge::Left => area.left,
+                    EdgeDockEdge::Right => area.right - size,
+                }
+            } else if r.right == area.right {
+                d.docked = true;
+                d.edge = EdgeDockEdge::Right;
                 area.right - size
             } else if r.left == area.left {
+                d.docked = true;
+                d.edge = EdgeDockEdge::Left;
                 area.left
             } else {
                 center.x - size / 2
@@ -971,31 +1063,31 @@ pub(crate) fn settings_titlebar_hit_test(
     }
 }
 
-/// 抽屉拖动结束后，根据抽屉可见外壳坐标计算悬浮红松鼠的新停靠坐标与贴边方向。
+/// 抽屉拖动结束后，根据抽屉可见外壳坐标计算悬浮红松鼠的新停靠坐标、贴边方向与是否处于贴边半藏态。
 pub(crate) fn dock_pos_for_drawer_rect(
     visual: RECT,
     area: RECT,
     dock_size: i32,
     scale: f32,
     current_edge: EdgeDockEdge,
-) -> (i32, i32, EdgeDockEdge) {
+) -> (i32, i32, EdgeDockEdge, bool) {
     let snap = (orava_platform::dock::EDGE_SNAP_DISTANCE_LOGICAL_PX * scale as f64).round() as i32;
     let max_x = (area.right - dock_size).max(area.left);
     let max_y = (area.bottom - dock_size).max(area.top);
-    let (x, edge) = if visual.left <= area.left + snap {
-        (area.left, EdgeDockEdge::Left)
+    let (x, edge, docked) = if visual.left <= area.left + snap {
+        (area.left, EdgeDockEdge::Left, true)
     } else if visual.right >= area.right - snap {
-        (max_x, EdgeDockEdge::Right)
+        (max_x, EdgeDockEdge::Right, true)
     } else {
         let edge = if (visual.left + visual.right) / 2 >= (area.left + area.right) / 2 {
             EdgeDockEdge::Right
         } else {
             current_edge
         };
-        (visual.left.clamp(area.left, max_x), edge)
+        (visual.left.clamp(area.left, max_x), edge, false)
     };
     let y = visual.top.clamp(area.top, max_y);
-    (x, y, edge)
+    (x, y, edge, docked)
 }
 
 unsafe extern "system" fn settings_wndproc(
@@ -1101,15 +1193,13 @@ unsafe extern "system" fn messages(
             WM_NCCALCSIZE => return LRESULT(0),
             WM_ENTERSIZEMOVE => {
                 with_dock(|d| {
-                    if d.drawer_open {
-                        d.dragging_drawer = true;
-                    }
+                    d.dragging_window = true;
                 });
             }
             WM_EXITSIZEMOVE => {
                 with_dock(|d| {
-                    d.dragging_drawer = false;
-                    if d.drawer_open {
+                    d.dragging_window = false;
+                    if should_sync_dock_after_drag(d.drawer_open) {
                         d.sync_dock_to_drawer_hwnd();
                     }
                 });
@@ -1125,9 +1215,17 @@ unsafe extern "system" fn messages(
                     );
                 }
                 with_dock(|d| {
-                    d.dragging_drawer = false;
-                    if d.drawer_open {
+                    d.dragging_window = false;
+                    if should_sync_dock_after_drag(d.drawer_open) {
                         d.sync_dock_to_drawer_hwnd();
+                    }
+                });
+                return LRESULT(0);
+            }
+            DISMISS_OUTSIDE => {
+                with_dock(|d| {
+                    if !d.dragging_window && !crate::screenshot::is_busy() {
+                        let _ = d.events.send(Event::DismissOutside);
                     }
                 });
                 return LRESULT(0);
@@ -1143,12 +1241,14 @@ unsafe extern "system" fn messages(
                     let (w, h) = (r.right - r.left, r.bottom - r.top);
                     orava_platform::set_borderless_bounds(hwnd.0 as isize, r.left, r.top, w, h);
                     if show {
+                        with_dock(|d| d.set_outside_watch(true));
                         bring_hwnd_to_foreground(hwnd);
                     }
                 }
                 return LRESULT(0);
             }
             WM_HOTKEY => {
+                let _ = AllowSetForegroundWindow(GetCurrentProcessId());
                 with_dock(|d| {
                     if wp.0 == d.panel_hotkey.0 as usize && d.panel_hotkey.1.is_some() {
                         let _ = d.events.send(Event::Toggle);
@@ -1161,6 +1261,7 @@ unsafe extern "system" fn messages(
                 return LRESULT(0);
             }
             TRAY => {
+                let _ = AllowSetForegroundWindow(GetCurrentProcessId());
                 with_dock(|d| match lp.0 as u32 {
                     WM_LBUTTONUP => {
                         let _ = d.events.send(Event::Show(View::Panel));
@@ -1185,8 +1286,11 @@ unsafe extern "system" fn messages(
 
 fn cleanup(panel: HWND) {
     if let Some(d) = DOCK.with(|d| d.take()) {
-        // SAFETY: 先移出线程局部状态，确保每个自有句柄只销毁一次。
+        // SAFETY: 先移出线程局部状态，确保每个自有句柄和钩子只销毁一次。
         unsafe {
+            if !d.outside_hook.is_invalid() {
+                let _ = UnhookWindowsHookEx(d.outside_hook);
+            }
             for hook in d.dock_hooks {
                 if !hook.is_invalid() {
                     let _ = UnhookWinEvent(hook);
@@ -1201,6 +1305,53 @@ fn cleanup(panel: HWND) {
             let _ = DestroyIcon(d.icon);
             let _ = DestroyWindow(d.hwnd);
         }
+    }
+}
+
+unsafe extern "system" fn outside_mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: 仅在 HC_ACTION 且按下鼠标按键时读取只读 MSLLHOOKSTRUCT，绝不阻塞、不吞点击，始终转发 CallNextHookEx。
+    unsafe {
+        if code == HC_ACTION as i32 && is_outside_dismiss_button(wp.0 as u32) && lp.0 != 0 {
+            let pt = (*(lp.0 as *const MSLLHOOKSTRUCT)).pt;
+            let snapshot = DOCK.with(|cell| {
+                let Ok(guard) = cell.try_borrow() else {
+                    return None;
+                };
+                let d = guard.as_ref()?;
+                Some((
+                    d.panel_hwnd,
+                    d.hwnd,
+                    d.dragging_window,
+                    d.outside_opened_at.map(|t| t.elapsed().as_millis() as u64),
+                ))
+            });
+            if let Some((panel_hwnd, dock_hwnd, dragging_window, elapsed_ms)) = snapshot {
+                let _dpi = PhysicalDpiGuard::enter();
+                let visible = IsWindowVisible(panel_hwnd).as_bool();
+                let mut panel_rect = RECT::default();
+                if visible && GetWindowRect(panel_hwnd, &mut panel_rect).is_ok() {
+                    let dock_rect = if IsWindowVisible(dock_hwnd).as_bool() {
+                        let mut r = RECT::default();
+                        GetWindowRect(dock_hwnd, &mut r).ok().map(|()| r)
+                    } else {
+                        None
+                    };
+                    if should_dismiss_for_outside_click(
+                        pt,
+                        panel_rect,
+                        dock_rect,
+                        visible,
+                        dragging_window,
+                        crate::screenshot::is_busy(),
+                        elapsed_ms,
+                    ) {
+                        let _ =
+                            PostMessageW(Some(panel_hwnd), DISMISS_OUTSIDE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        }
+        CallNextHookEx(None, code, wp, lp)
     }
 }
 
@@ -1255,6 +1406,33 @@ unsafe extern "system" fn squirrel(
 }
 
 impl Dock {
+    fn set_outside_watch(&mut self, enable: bool) {
+        if enable {
+            self.outside_opened_at = Some(std::time::Instant::now());
+        } else {
+            self.outside_opened_at = None;
+        }
+        match outside_hook_transition(!self.outside_hook.is_invalid(), enable) {
+            HookTransition::Install => {
+                // SAFETY: 仅在悬浮窗可见期间安装轻量低级鼠标钩子，隐藏/退出时立刻卸载。
+                match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(outside_mouse_hook), None, 0) } {
+                    Ok(hook) => self.outside_hook = hook,
+                    Err(err) => tracing::warn!(?err, "outside-click mouse hook unavailable"),
+                }
+            }
+            HookTransition::Uninstall => {
+                let hook = std::mem::take(&mut self.outside_hook);
+                if !hook.is_invalid() {
+                    // SAFETY: 卸载本线程此前安装的 WH_MOUSE_LL 钩子。
+                    unsafe {
+                        let _ = UnhookWindowsHookEx(hook);
+                    }
+                }
+            }
+            HookTransition::Noop => {}
+        }
+    }
+
     fn sync_dock_to_drawer_hwnd(&mut self) {
         let mut rect = RECT::default();
         // SAFETY: 读取自有抽屉窗口当前屏幕坐标并同步更新隐藏中的红松鼠停靠坐标。
@@ -1274,14 +1452,16 @@ impl Dock {
                 right: (rect.right - inset).max(rect.left + inset + 1),
                 bottom: (rect.bottom - inset).max(rect.top + inset + 1),
             };
-            let (x, y, new_edge) =
+            let (x, y, new_edge, new_docked) =
                 dock_pos_for_drawer_rect(visual, area, self.size, scale, self.edge);
-            if new_edge != self.edge {
-                self.edge = new_edge;
+            let visual_changed = new_edge != self.edge || new_docked != self.docked;
+            self.edge = new_edge;
+            self.docked = new_docked;
+            if visual_changed {
                 if self.style == EdgeDockStyle::Minimal {
                     self.base = bitmap::minimal_edge_pixels(self.size, self.edge, self.dark);
-                    self.paint();
                 }
+                self.paint();
             }
             let _ = SetWindowPos(
                 self.hwnd,
@@ -1296,9 +1476,27 @@ impl Dock {
     }
 
     fn paint(&self) {
-        let mut frame = self.base.clone();
+        let mut frame = match self.style {
+            EdgeDockStyle::Squirrel => bitmap::compose_squirrel_frame(
+                &self.base,
+                self.size,
+                self.edge,
+                self.docked,
+                self.hover,
+            ),
+            EdgeDockStyle::Minimal => self.base.clone(),
+        };
         if self.hover {
-            bitmap::badge(&mut frame, self.size, self.scale, self.dark, self.close);
+            let (cx, cy) = bitmap::close_badge_center(
+                self.size,
+                self.scale,
+                self.style,
+                self.edge,
+                self.docked,
+            );
+            bitmap::badge(
+                &mut frame, self.size, self.scale, self.dark, self.close, cx, cy,
+            );
         }
         if bitmap::draw(self.hwnd, self.size, &frame).is_err() {
             eprintln!("Dock render failed")
@@ -1317,10 +1515,15 @@ impl Dock {
         // SAFETY: 仅在分层窗口的事件线程跟踪鼠标，坐标和句柄按值传入。
         unsafe {
             let _ = GetWindowRect(self.hwnd, &mut rect);
-            let close = (pt.x - rect.right) as f32 >= -22. * self.scale
-                && pt.x < rect.right
-                && pt.y >= rect.top
-                && ((pt.y - rect.top) as f32) < 22. * self.scale;
+            let close = bitmap::hit_close_badge(
+                (pt.x - rect.left) as f32,
+                (pt.y - rect.top) as f32,
+                self.size,
+                self.scale,
+                self.style,
+                self.edge,
+                self.docked,
+            );
             match msg {
                 WM_MOUSEMOVE => {
                     if let Some((start, r)) = self.drag {
@@ -1334,28 +1537,26 @@ impl Dock {
                             let distance = (orava_platform::dock::EDGE_SNAP_DISTANCE_LOGICAL_PX
                                 * s as f64)
                                 .round() as i32;
+                            let prev_edge = self.edge;
+                            let prev_docked = self.docked;
                             if x <= a.left + distance {
                                 x = a.left;
-                                if self.edge != EdgeDockEdge::Left {
-                                    self.edge = EdgeDockEdge::Left;
-                                    if self.style == EdgeDockStyle::Minimal {
-                                        self.base = bitmap::minimal_edge_pixels(
-                                            self.size, self.edge, self.dark,
-                                        );
-                                        self.paint();
-                                    }
-                                }
+                                self.edge = EdgeDockEdge::Left;
+                                self.docked = true;
                             } else if x + self.size >= a.right - distance {
                                 x = a.right - self.size;
-                                if self.edge != EdgeDockEdge::Right {
-                                    self.edge = EdgeDockEdge::Right;
-                                    if self.style == EdgeDockStyle::Minimal {
-                                        self.base = bitmap::minimal_edge_pixels(
-                                            self.size, self.edge, self.dark,
-                                        );
-                                        self.paint();
-                                    }
+                                self.edge = EdgeDockEdge::Right;
+                                self.docked = true;
+                            } else {
+                                self.docked = false;
+                            }
+                            if self.edge != prev_edge || self.docked != prev_docked {
+                                if self.style == EdgeDockStyle::Minimal && self.edge != prev_edge {
+                                    self.base = bitmap::minimal_edge_pixels(
+                                        self.size, self.edge, self.dark,
+                                    );
                                 }
+                                self.paint();
                             }
                             let _ = SetWindowPos(
                                 self.hwnd,
@@ -1396,6 +1597,7 @@ impl Dock {
                         } else {
                             self.hover(false, false);
                             self.drawer_open = true;
+                            let _ = AllowSetForegroundWindow(GetCurrentProcessId());
                             let _ = ShowWindow(self.hwnd, SW_HIDE);
                             let _ = self.events.send(Event::Show(View::Drawer));
                         }
@@ -1403,6 +1605,7 @@ impl Dock {
                     let _ = ReleaseCapture();
                 }
                 WM_RBUTTONUP => {
+                    let _ = AllowSetForegroundWindow(GetCurrentProcessId());
                     entering_tray();
                     let _ = self.events.send(Event::Show(View::Menu));
                 }
@@ -1442,6 +1645,13 @@ pub fn hide_hwnd(raw: isize) {
     if raw == 0 {
         return;
     }
+    with_dock(|d| {
+        if d.panel_hwnd.0 as isize == raw {
+            d.fit = None;
+            d.dragging_window = false;
+            d.set_outside_watch(false);
+        }
+    });
     // SAFETY: 仅作用于本进程的自有窗口句柄。
     unsafe {
         let _ = ShowWindow(HWND(raw as *mut _), SW_HIDE);
@@ -1613,15 +1823,66 @@ pub fn configure_screenshot_overlay(window: &gpui::Window, rect: ScreenRect) {
     }
 }
 
-/// 配置桌面钉图窗口：无边框、置顶、不进任务栏、纯 DirectComposition 透明圆角（禁用 DWM 矩形边框与阴影）。
+unsafe extern "system" fn pin_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    // SAFETY: 在独立消息循环帧内执行钉图尺寸变更，绝不重入 GPUI 的 App 借用。
+    unsafe {
+        match msg {
+            WM_NCCALCSIZE => return LRESULT(0),
+            PIN_FIT => {
+                let pending = PIN_BOUNDS.with(|m| m.borrow_mut().remove(&(hwnd.0 as isize)));
+                if let Some((rect, show_and_focus)) = pending
+                    && let (Ok(w), Ok(h)) = (i32::try_from(rect.width), i32::try_from(rect.height))
+                {
+                    let _dpi = PhysicalDpiGuard::enter();
+                    let flags = if show_and_focus {
+                        SWP_FRAMECHANGED | SWP_SHOWWINDOW
+                    } else {
+                        SWP_NOACTIVATE | SWP_NOOWNERZORDER
+                    };
+                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), rect.x, rect.y, w, h, flags);
+                    if show_and_focus {
+                        bring_hwnd_to_foreground(hwnd);
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_NCDESTROY => {
+                PIN_BOUNDS.with(|m| {
+                    m.borrow_mut().remove(&(hwnd.0 as isize));
+                });
+                let _ = RemoveWindowSubclass(hwnd, Some(pin_wndproc), id);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
+
+fn schedule_pin_bounds_inner(hwnd: HWND, rect: ScreenRect, show_and_focus: bool) {
+    let key = hwnd.0 as isize;
+    PIN_BOUNDS.with(|m| {
+        let mut map = m.borrow_mut();
+        let prev_show = map.get(&key).is_some_and(|(_, s)| *s);
+        map.insert(key, (rect, show_and_focus || prev_show));
+    });
+    // SAFETY: 异步投递自定义消息到自有钉图窗口消息队列，脱离 GPUI 回调借用栈。
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), PIN_FIT, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// 配置桌面钉图窗口：无边框、置顶、不进任务栏、纯 DirectComposition 透明圆角（延后到消息循环对齐物理尺寸避免重入 WM_SIZE）。
 pub fn configure_pin_window(window: &gpui::Window, rect: ScreenRect, _opacity: f32) {
     let Ok(hwnd) = handle(window) else { return };
-    let (Ok(w), Ok(h)) = (i32::try_from(rect.width), i32::try_from(rect.height)) else {
-        return;
-    };
-    let _dpi = PhysicalDpiGuard::enter();
     orava_platform::disable_window_transitions(hwnd.0 as isize);
-    // SAFETY: 仅设置本进程自建钉图窗口的样式、层级与物理位置（透明度改由 GPUI DirectComposition 渲染层控制）。
+    // SAFETY: 仅设置本进程自建钉图窗口的样式与子类，改尺寸延后到 PIN_FIT 执行。
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let strip = (WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME).0 as isize;
@@ -1632,38 +1893,43 @@ pub fn configure_pin_window(window: &gpui::Window, rect: ScreenRect, _opacity: f
         let remove = (WS_EX_APPWINDOW | WS_EX_LAYERED).0 as isize;
         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !remove) | add);
 
+        let _ = SetWindowSubclass(hwnd, Some(pin_wndproc), PIN_SUBCLASS_ID, 0);
         disable_dwm_frame_artifacts(hwnd);
-
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            rect.x,
-            rect.y,
-            w,
-            h,
-            SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-        );
-        bring_hwnd_to_foreground(hwnd);
     }
+    schedule_pin_bounds_inner(hwnd, rect, true);
 }
 
-/// 调整桌面钉图窗口的物理像素位置与尺寸。
-pub fn set_pin_bounds(window: &gpui::Window, rect: ScreenRect) {
+/// 异步调整桌面钉图窗口的物理像素位置与尺寸（经 `PIN_FIT` 脱离 GPUI 借用，保证 `WM_SIZE` 正常刷新视口）。
+pub fn schedule_pin_bounds(window: &gpui::Window, rect: ScreenRect) {
     let Ok(hwnd) = handle(window) else { return };
-    let (Ok(w), Ok(h)) = (i32::try_from(rect.width), i32::try_from(rect.height)) else {
-        return;
-    };
+    schedule_pin_bounds_inner(hwnd, rect, false);
+}
+
+pub fn has_pending_pin_bounds(window: &gpui::Window) -> bool {
+    handle(window)
+        .is_ok_and(|hwnd| PIN_BOUNDS.with(|m| m.borrow().contains_key(&(hwnd.0 as isize))))
+}
+
+/// 纯移动桌面钉图窗口位置（带 `SWP_NOSIZE`，不触发 `WM_SIZE`，拖动跟手无重入）。
+pub fn move_pin_pos(window: &gpui::Window, x: i32, y: i32) {
+    let Ok(hwnd) = handle(window) else { return };
+    PIN_BOUNDS.with(|m| {
+        if let Some((rect, _)) = m.borrow_mut().get_mut(&(hwnd.0 as isize)) {
+            rect.x = x;
+            rect.y = y;
+        }
+    });
     let _dpi = PhysicalDpiGuard::enter();
-    // SAFETY: 仅移动与缩放本进程自建的置顶钉图窗口。
+    // SAFETY: 仅移动本进程自建的置顶钉图窗口（SWP_NOSIZE 不触发 WM_SIZE）。
     unsafe {
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
-            rect.x,
-            rect.y,
-            w,
-            h,
-            SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
         );
     }
 }
@@ -1864,10 +2130,10 @@ fn drawer_drag_syncs_dock_position_and_edge_snapping() {
     };
     assert_eq!(
         dock_pos_for_drawer_rect(near_left, area, size, 1.0, EdgeDockEdge::Right),
-        (0, 240, EdgeDockEdge::Left)
+        (0, 240, EdgeDockEdge::Left, true)
     );
 
-    // 拖到右边缘吸附区：贴右边并切换为 Right
+    // 拖到右边缘吸附区：贴右边并切换为 Right 贴边半藏态
     let near_right = RECT {
         left: 1524,
         top: 300,
@@ -1876,10 +2142,10 @@ fn drawer_drag_syncs_dock_position_and_edge_snapping() {
     };
     assert_eq!(
         dock_pos_for_drawer_rect(near_right, area, size, 1.0, EdgeDockEdge::Left),
-        (1920 - size, 300, EdgeDockEdge::Right)
+        (1920 - size, 300, EdgeDockEdge::Right, true)
     );
 
-    // 拖到屏幕中间自由坐标：跟随抽屉新坐标并约束在工作区内
+    // 拖到屏幕中间自由坐标：跟随抽屉新坐标并进入自由悬浮完整态（docked = false）
     let middle = RECT {
         left: 620,
         top: 180,
@@ -1888,7 +2154,7 @@ fn drawer_drag_syncs_dock_position_and_edge_snapping() {
     };
     assert_eq!(
         dock_pos_for_drawer_rect(middle, area, size, 1.0, EdgeDockEdge::Left),
-        (620, 180, EdgeDockEdge::Left)
+        (620, 180, EdgeDockEdge::Left, false)
     );
 }
 
@@ -1961,6 +2227,120 @@ fn settings_titlebar_hit_test_returns_htcaption_and_excludes_buttons_and_modals(
         settings_titlebar_hit_test(300, 130, rect, inset, title_h, caption_w, true),
         None
     );
+}
+
+#[test]
+fn outside_click_hook_decision_and_lifecycle_guards() {
+    let panel = RECT {
+        left: 200,
+        top: 700,
+        right: 1700,
+        bottom: 1020,
+    };
+    let dock = RECT {
+        left: 1850,
+        top: 400,
+        right: 1920,
+        bottom: 470,
+    };
+
+    // 钩子生命周期状态流转：隐藏期间零钩子，显示装、隐藏卸、重复幂等
+    assert_eq!(
+        outside_hook_transition(false, true),
+        HookTransition::Install
+    );
+    assert_eq!(outside_hook_transition(true, true), HookTransition::Noop);
+    assert_eq!(
+        outside_hook_transition(true, false),
+        HookTransition::Uninstall
+    );
+    assert_eq!(outside_hook_transition(false, false), HookTransition::Noop);
+
+    // 仅鼠标按下事件触发判断，移动/抬起直接忽略
+    assert!(is_outside_dismiss_button(WM_LBUTTONDOWN));
+    assert!(is_outside_dismiss_button(WM_RBUTTONDOWN));
+    assert!(is_outside_dismiss_button(WM_MBUTTONDOWN));
+    assert!(is_outside_dismiss_button(WM_XBUTTONDOWN));
+    assert!(!is_outside_dismiss_button(WM_MOUSEMOVE));
+    assert!(!is_outside_dismiss_button(WM_LBUTTONUP));
+
+    // 窗外空白区点击：正常触发关闭
+    let outside_pt = POINT { x: 100, y: 100 };
+    assert!(should_dismiss_for_outside_click(
+        outside_pt,
+        panel,
+        Some(dock),
+        true,
+        false,
+        false,
+        Some(500)
+    ));
+
+    // 窗内点击：由 GPUI 处理，不经钩子关闭
+    let inside_pt = POINT { x: 500, y: 800 };
+    assert!(!should_dismiss_for_outside_click(
+        inside_pt,
+        panel,
+        Some(dock),
+        true,
+        false,
+        false,
+        Some(500)
+    ));
+
+    // 点击落在红松鼠悬浮窗上：不误关再重开
+    let dock_pt = POINT { x: 1880, y: 430 };
+    assert!(!should_dismiss_for_outside_click(
+        dock_pt,
+        panel,
+        Some(dock),
+        true,
+        false,
+        false,
+        Some(500)
+    ));
+
+    // 保护条件：窗口不可见 / 正在拖动 / 正在截图 / 刚打开保护期内，一律不误关
+    assert!(!should_dismiss_for_outside_click(
+        outside_pt,
+        panel,
+        Some(dock),
+        false,
+        false,
+        false,
+        Some(500)
+    ));
+    assert!(!should_dismiss_for_outside_click(
+        outside_pt,
+        panel,
+        Some(dock),
+        true,
+        true,
+        false,
+        Some(500)
+    ));
+    assert!(!should_dismiss_for_outside_click(
+        outside_pt,
+        panel,
+        Some(dock),
+        true,
+        false,
+        true,
+        Some(500)
+    ));
+    assert!(!should_dismiss_for_outside_click(
+        outside_pt,
+        panel,
+        Some(dock),
+        true,
+        false,
+        false,
+        Some(crate::panel::DEACTIVATE_GRACE_MS.saturating_sub(1))
+    ));
+
+    // 主面板拖动结束不动红松鼠，仅抽屉拖动结束同步红松鼠
+    assert!(!should_sync_dock_after_drag(false));
+    assert!(should_sync_dock_after_drag(true));
 }
 
 #[test]
