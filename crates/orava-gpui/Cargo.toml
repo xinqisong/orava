@@ -1,0 +1,58 @@
+[package]
+name = "orava-gpui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+anyhow.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+keyring.workspace = true
+orava-core.workspace = true
+orava-mailbox.workspace = true
+orava-net.workspace = true
+orava-platform.workspace = true
+orava-store.workspace = true
+orava-sync.workspace = true
+reqwest.workspace = true
+ring = "=0.17.14"
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tempfile.workspace = true
+url.workspace = true
+zeroize = "=1.9.2"
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+gpui-component = "=1.1.0"
+image = { version = "0.25", default-features = false, features = ["png"] }
+raw-window-handle = "0.6"
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_UI_Accessibility",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Registry",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_System_SystemServices",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+] }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

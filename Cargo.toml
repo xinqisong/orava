@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/orava-core",
+    "crates/orava-gpui",
     "crates/orava-store",
     "crates/orava-platform",
     "crates/orava-sync",

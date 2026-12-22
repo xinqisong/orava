@@ -1,0 +1,138 @@
+name: Release GPUI Preview Windows x64
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+-gpui.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-gpui:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    outputs:
+      tag: ${{ steps.build.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - run: rustup show active-toolchain
+
+      - name: Build portable Orava GPUI preview
+        id: build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $env:GITHUB_REF_NAME
+          } else {
+            'v0.1.5-gpui.manual'
+          }
+          $commit = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or !$commit) {
+            throw 'Cannot resolve the source commit.'
+          }
+          $rustcVersion = (rustc --version).Trim()
+          if ($LASTEXITCODE -ne 0 -or !$rustcVersion) {
+            throw 'Cannot resolve rustc version.'
+          }
+          $buildTimeUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+
+          $targetDir = Join-Path $env:RUNNER_TEMP 'orava-gpui-target'
+          $artifactDir = Join-Path $env:RUNNER_TEMP 'orava-gpui-artifact'
+          if (Test-Path -LiteralPath $artifactDir) {
+            Remove-Item -LiteralPath $artifactDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $artifactDir | Out-Null
+
+          $env:CARGO_TARGET_DIR = $targetDir
+          cargo build --release --locked -p orava-gpui
+          if ($LASTEXITCODE -ne 0) {
+            throw 'cargo build --release --locked -p orava-gpui failed.'
+          }
+
+          $sourceExe = Join-Path $targetDir 'release/orava-gpui.exe'
+          if (!(Test-Path -LiteralPath $sourceExe -PathType Leaf)) {
+            throw "Expected binary not found: $sourceExe"
+          }
+
+          $exeName = "Orava-GPUI_${tag}_x64.exe"
+          $outExe = Join-Path $artifactDir $exeName
+          Copy-Item -LiteralPath $sourceExe -Destination $outExe
+
+          $sha256 = (Get-FileHash -LiteralPath $outExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+          $checksumContent = "$sha256  $exeName`n"
+          [System.IO.File]::WriteAllText(
+            (Join-Path $artifactDir 'SHA256SUMS.txt'),
+            $checksumContent,
+            $utf8NoBom
+          )
+
+          $buildInfoLines = @(
+            "tag=$tag"
+            "commit=$commit"
+            "rustc=$rustcVersion"
+            "built_at_utc=$buildTimeUtc"
+            "sha256=$sha256"
+            'channel=gpui-preview'
+          )
+          $buildInfoContent = ($buildInfoLines -join "`n") + "`n"
+          [System.IO.File]::WriteAllText(
+            (Join-Path $artifactDir 'build-info.txt'),
+            $buildInfoContent,
+            $utf8NoBom
+          )
+
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "artifact_dir=$artifactDir" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Orava-GPUI-${{ steps.build.outputs.tag }}-Windows-x64
+          path: ${{ steps.build.outputs.artifact_dir }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  publish-prerelease:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build-gpui
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: Orava-GPUI-${{ needs.build-gpui.outputs.tag }}-Windows-x64
+
+      - name: Publish GPUI Windows prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build-gpui.outputs.tag }}
+        run: |
+          set -euo pipefail
+          exe_name="Orava-GPUI_${TAG}_x64.exe"
+          assets=("$exe_name" SHA256SUMS.txt build-info.txt)
+          notes="$(cat <<'EOF'
+          ## Orava GPUI 实验预览版（Windows x64）
+
+          - 独立便携版单文件 EXE，下载后直接双击运行，无需安装，不会覆盖正式版 `v0.1.5`。
+          - 默认使用隔离数据目录、隔离钥匙串、独立同步端口 `41843` 与独立测试热键 `Ctrl+Alt+Shift+V`。
+          - 本版本以 GitHub **Pre-release** 发布，不影响正式版 `/releases/latest`。
+          EOF
+          )"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
+              --prerelease \
+              --verify-tag \
+              --title "Orava GPUI Preview $GITHUB_REF_NAME" \
+              --notes "$notes"
+          fi

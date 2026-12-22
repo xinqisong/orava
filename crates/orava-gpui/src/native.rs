@@ -1,0 +1,1529 @@
+//! Windows 实验壳。原生回调仅投递事件，不在窗口过程内借用 GPUI。
+#![allow(unsafe_code)]
+use crate::{
+    cards::{Event, Events, MASCOT, View},
+    screenshot::geometry::{PixelRect, clip_window_bounds},
+    settings_model::{
+        DensityMode, EdgeDockEdge, EdgeDockStyle, GpuiSettings, PanelLayout, ParsedHotkey,
+        parse_hotkey,
+    },
+    theme,
+};
+use orava_platform::{
+    screenshot::ScreenRect,
+    window_selection::{FocusHistory, WindowTarget},
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::{cell::RefCell, ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::{Dwm::*, Gdi::*},
+        System::{
+            Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
+            SystemServices::SS_NOTIFY,
+            Threading::GetCurrentProcessId,
+        },
+        UI::{
+            Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
+            Controls::{
+                Dialogs::{
+                    GetSaveFileNameW, OFN_DONTADDTORECENT, OFN_EXPLORER, OFN_NOCHANGEDIR,
+                    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+                },
+                WM_MOUSELEAVE,
+            },
+            HiDpi::*,
+            Input::KeyboardAndMouse::*,
+            Shell::*,
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{BOOL, HSTRING, PWSTR, w},
+};
+pub(crate) mod bitmap;
+
+pub fn system_english() -> bool {
+    // SAFETY: 只查询当前用户的界面语言，低 10 位为主语言 ID。
+    unsafe { (windows::Win32::Globalization::GetUserDefaultUILanguage() & 0x3ff) != 4 }
+}
+
+pub fn local_data_root() -> anyhow::Result<PathBuf> {
+    // SAFETY: 系统返回以 NUL 结尾的已知文件夹路径，复制后用配套分配器释放。
+    unsafe {
+        let ptr = SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None)?;
+        let path = PathBuf::from(OsString::from_wide(ptr.as_wide()));
+        windows::Win32::System::Com::CoTaskMemFree(Some(ptr.0.cast()));
+        Ok(path)
+    }
+}
+
+pub fn single_link(path: &std::path::Path) -> std::io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let file = std::fs::File::open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: 文件持有有效句柄，输出缓冲在调用期间独占。
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }?;
+    Ok(info.nNumberOfLinks == 1)
+}
+
+#[cfg(test)]
+#[test]
+fn occupied_shortcut_leaves_old_registration_intact() {
+    let old = parse_hotkey("Ctrl+Alt+Shift+V");
+    let mut slot = (1, old);
+    let mut calls = vec![];
+    assert!(
+        replace_hotkey(&mut slot, parse_hotkey("Ctrl+Alt+G"), |id, key| {
+            calls.push((id, key));
+            false
+        })
+        .is_err()
+    );
+    assert_eq!(slot, (1, old));
+    assert_eq!(calls, vec![(1 ^ 2, parse_hotkey("Ctrl+Alt+G"))]);
+}
+
+const HOTKEY_PANEL: i32 = 0x4f56;
+const HOTKEY_SCREENSHOT: i32 = 0x4f57;
+const SETTINGS_SUBCLASS_ID: usize = 0x4f58;
+
+thread_local! {static PIN_KEY:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+pub fn consume_pin_key() {
+    PIN_KEY.set(true);
+}
+const TRAY: u32 = WM_APP + 8;
+const FIT: u32 = WM_APP + 9;
+thread_local! {
+    static DOCK: RefCell<Option<Dock>> = const { RefCell::new(None) };
+    static FOCUS_HISTORY: RefCell<FocusHistory> = RefCell::new(FocusHistory::default());
+}
+
+pub fn remember_foreground() {
+    FOCUS_HISTORY.with(|h| h.borrow_mut().remember());
+}
+
+pub fn entering_tray() {
+    FOCUS_HISTORY.with(|h| h.borrow_mut().entering_tray());
+}
+
+pub fn resolve_foreground_target(from_tray: bool) -> Option<WindowTarget> {
+    FOCUS_HISTORY.with(|h| h.borrow_mut().target(from_tray))
+}
+
+struct Dock {
+    panel_hwnd: HWND,
+    hwnd: HWND,
+    events: Events,
+    icon: HICON,
+    base: Vec<u8>,
+    size: i32,
+    scale: f32,
+    style: EdgeDockStyle,
+    edge: EdgeDockEdge,
+    enabled: bool,
+    hide_fullscreen: bool,
+    drag: Option<(POINT, RECT)>,
+    moved: bool,
+    hover: bool,
+    close: bool,
+    dark: bool,
+    panel_hotkey: (i32, Option<ParsedHotkey>),
+    screenshot_hotkey: (i32, Option<ParsedHotkey>),
+    dock_hooks: [HWINEVENTHOOK; 2],
+    fit: Option<(RECT, i32, bool)>,
+}
+
+fn with_dock(f: impl FnOnce(&mut Dock)) {
+    DOCK.with(|cell| {
+        if let Ok(mut d) = cell.try_borrow_mut()
+            && let Some(d) = d.as_mut()
+        {
+            f(d)
+        }
+    })
+}
+
+fn cursor() -> POINT {
+    let (x, y) = orava_platform::dock::cursor_pos().unwrap_or_default();
+    POINT { x, y }
+}
+
+fn screen(pt: POINT) -> (RECT, f32) {
+    // SAFETY: 使用距离物理光标最近的有效监视器和定长输出结构。
+    unsafe {
+        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as _,
+            ..Default::default()
+        };
+        let _ = GetMonitorInfoW(monitor, &mut info);
+        let (mut x, mut y) = (96, 96);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+        (info.rcWork, x.max(96) as f32 / 96.)
+    }
+}
+
+fn handle(window: &gpui::Window) -> anyhow::Result<HWND> {
+    let RawWindowHandle::Win32(raw) = HasWindowHandle::window_handle(window)
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .as_raw()
+    else {
+        anyhow::bail!("Win32 window required")
+    };
+    Ok(HWND(raw.hwnd.get() as *mut _))
+}
+
+pub fn hwnd_of(window: &gpui::Window) -> isize {
+    handle(window).map(|h| h.0 as isize).unwrap_or(0)
+}
+
+fn style() -> WINDOW_STYLE {
+    WS_POPUP | WINDOW_STYLE(SS_NOTIFY.0)
+}
+
+fn tray(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
+    let mut data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as _,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: TRAY,
+        hIcon: icon,
+        ..Default::default()
+    };
+    for (dst, src) in data.szTip.iter_mut().zip("Orava GPUI".encode_utf16()) {
+        *dst = src
+    }
+    data
+}
+
+fn hotkey_mods(hk: ParsedHotkey) -> HOT_KEY_MODIFIERS {
+    let mut m = MOD_NOREPEAT;
+    if hk.ctrl {
+        m |= MOD_CONTROL;
+    }
+    if hk.alt {
+        m |= MOD_ALT;
+    }
+    if hk.shift {
+        m |= MOD_SHIFT;
+    }
+    if hk.win {
+        m |= MOD_WIN;
+    }
+    m
+}
+
+pub fn register(
+    window: &gpui::Window,
+    events: Events,
+    settings: &GpuiSettings,
+    dark: bool,
+) -> anyhow::Result<()> {
+    let panel = handle(window)?;
+    orava_platform::disable_window_transitions(panel.0 as isize);
+    let (area, scale) = screen(cursor());
+    let logical = std::env::args()
+        .find_map(|a| a.strip_prefix("--size=")?.parse::<u16>().ok())
+        .unwrap_or(settings.edge_dock_size)
+        .clamp(40, 96);
+    let size = (logical as f32 * scale).round() as i32;
+    let base = match settings.edge_dock_style {
+        EdgeDockStyle::Squirrel => bitmap::pixels(MASCOT, size)?,
+        EdgeDockStyle::Minimal => bitmap::minimal_edge_pixels(size, settings.edge_dock_edge, dark),
+    };
+
+    let x = match settings.edge_dock_edge {
+        EdgeDockEdge::Left => area.left,
+        EdgeDockEdge::Right => area.right - size,
+    };
+    // SAFETY: STATIC 属于系统，窗口、子类、图标和线程局部状态均由当前 UI 线程独占。
+    unsafe {
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!("Orava Squirrel"),
+            style(),
+            x,
+            (area.bottom + area.top - size) / 2,
+            size,
+            size,
+            None,
+            None,
+            None,
+            None,
+        )?;
+        let icon = match bitmap::tray_icon() {
+            Ok(icon) => icon,
+            Err(err) => {
+                let _ = DestroyWindow(hwnd);
+                return Err(err);
+            }
+        };
+        if !SetWindowSubclass(hwnd, Some(squirrel), 1, 0).as_bool()
+            || !SetWindowSubclass(panel, Some(messages), HOTKEY_PANEL as usize, 0).as_bool()
+        {
+            let _ = DestroyWindow(hwnd);
+            let _ = DestroyIcon(icon);
+            anyhow::bail!("failed to install window subclass");
+        }
+        let parsed_panel = parse_hotkey(&settings.shortcut);
+        let registered_panel = parsed_panel.filter(|hk| {
+            RegisterHotKey(Some(panel), HOTKEY_PANEL, hotkey_mods(*hk), hk.vk).is_ok()
+        });
+        let registered_shot = settings
+            .screenshot_shortcut
+            .as_deref()
+            .and_then(parse_hotkey)
+            .filter(|hk| {
+                RegisterHotKey(Some(panel), HOTKEY_SCREENSHOT, hotkey_mods(*hk), hk.vk).is_ok()
+            });
+        let dock = Dock {
+            panel_hwnd: panel,
+            hwnd,
+            events,
+            icon,
+            base,
+            size,
+            scale,
+            style: settings.edge_dock_style,
+            edge: settings.edge_dock_edge,
+            enabled: settings.edge_dock_enabled,
+            hide_fullscreen: settings.edge_dock_hide_fullscreen,
+            drag: None,
+            moved: false,
+            hover: false,
+            close: false,
+            dark,
+            panel_hotkey: (HOTKEY_PANEL, registered_panel),
+            screenshot_hotkey: (HOTKEY_SCREENSHOT, registered_shot),
+            dock_hooks: [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_LOCATIONCHANGE].map(|event| {
+                let hook = SetWinEventHook(
+                    event,
+                    event,
+                    None,
+                    Some(foreground_changed),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                );
+                if hook.is_invalid() {
+                    tracing::warn!(event, "dock event hook unavailable");
+                }
+                hook
+            }),
+            fit: None,
+        };
+        dock.paint();
+        DOCK.with(|d| d.replace(Some(dock)));
+        refresh_dock();
+        Shell_NotifyIconW(NIM_ADD, &tray(panel, icon)).ok()?;
+    }
+    Ok(())
+}
+
+// 两个 ID 交替使用，先申请新组合键再交还原来的，避免冲突时丢失旧热键。
+fn replace_hotkey(
+    slot: &mut (i32, Option<ParsedHotkey>),
+    next: Option<ParsedHotkey>,
+    mut change: impl FnMut(i32, Option<ParsedHotkey>) -> bool,
+) -> Result<(), String> {
+    if slot.1 == next {
+        return Ok(());
+    }
+    let other = slot.0 ^ 2;
+    if next.is_some() && !change(other, next) {
+        return Err("注册失败，该组合键可能已被其他应用占用".into());
+    }
+    if slot.1.is_some() && !change(slot.0, None) {
+        if next.is_some() {
+            change(other, None);
+        }
+        return Err("无法注销已绑定的快捷键".into());
+    }
+    *slot = (other, next);
+    Ok(())
+}
+
+fn bind_shortcut(panel: bool, chord: Option<&str>) -> Result<(), String> {
+    let next = chord
+        .map(|s| parse_hotkey(s).ok_or_else(|| "快捷键格式无效".to_owned()))
+        .transpose()?;
+    let mut result = Err("主窗口尚未初始化".into());
+    with_dock(|d| {
+        let slot = if panel {
+            &mut d.panel_hotkey
+        } else {
+            &mut d.screenshot_hotkey
+        };
+        // SAFETY: HWND 由本 UI 线程持有，ID 只使用两组互不重叠的固定值。
+        result = replace_hotkey(slot, next, |id, key| unsafe {
+            match key {
+                Some(hk) => RegisterHotKey(Some(d.panel_hwnd), id, hotkey_mods(hk), hk.vk).is_ok(),
+                None => UnregisterHotKey(Some(d.panel_hwnd), id).is_ok(),
+            }
+        });
+    });
+    result
+}
+pub fn update_panel_hotkey(chord: &str) -> Result<(), String> {
+    bind_shortcut(true, Some(chord))
+}
+pub fn update_screenshot_hotkey(chord: Option<&str>) -> Result<(), String> {
+    bind_shortcut(false, chord)
+}
+
+/// 读取 Windows 系统浅/深色应用主题（`AppsUseLightTheme == 0` 表示深色）。
+pub fn system_prefers_dark() -> bool {
+    SYSTEM_DARK.load(std::sync::atomic::Ordering::Acquire)
+}
+static SYSTEM_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn refresh_system_theme() {
+    let mut val: u32 = 1;
+    let mut len: u32 = std::mem::size_of::<u32>() as u32;
+    // SAFETY: HKCU 为预定义句柄，读取只读 DWORD 主题键。
+    let err = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut val as *mut u32).cast()),
+            Some(&mut len),
+        )
+    };
+    SYSTEM_DARK.store(
+        err == ERROR_SUCCESS && val == 0,
+        std::sync::atomic::Ordering::Release,
+    );
+}
+
+/// 配置独立设置窗口的无边框一体化外壳（保留原生四周缩放、Windows 11 圆角与阴影）。
+pub fn configure_settings_window(window: &gpui::Window) {
+    let Ok(hwnd) = handle(window) else { return };
+    // SAFETY: 仅作用于本进程自建的 GPUI 设置窗句柄。
+    unsafe {
+        let _ = SetWindowSubclass(hwnd, Some(settings_wndproc), SETTINGS_SUBCLASS_ID, 0);
+        let pref: u32 = DWMWCP_ROUND.0 as u32;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&pref as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        // 触发一次框架重算，立即去掉原生标题栏非客户区。
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+pub fn bring_to_front(window: &gpui::Window) {
+    let Ok(hwnd) = handle(window) else { return };
+    // SAFETY: 恢复最小化并前置自有设置窗。
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+pub fn open_url(url: &str) -> bool {
+    if !url::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.host_str() == Some("github.com")
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.port().is_none()
+            && (u.path() == "/xinqisong/orava"
+                || u.path().starts_with("/xinqisong/orava/releases/"))
+    }) {
+        return false;
+    }
+    let wide = HSTRING::from(url);
+    // SAFETY: 仅用 ShellExecuteW 打开经校验的 GitHub 项目链接。
+    let res = unsafe { ShellExecuteW(None, w!("open"), &wide, None, None, SW_SHOWNORMAL) };
+    (res.0 as isize) > 32
+}
+
+pub fn hide(window: &gpui::Window) {
+    if let Ok(hwnd) = handle(window) {
+        // SAFETY: GPUI 窗口存活期间使用借用句柄。
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+pub fn visible(window: &gpui::Window) -> bool {
+    // SAFETY: 只查询借用窗口的可见性。
+    handle(window).is_ok_and(|h| unsafe { IsWindowVisible(h).as_bool() })
+}
+
+fn needs_dock_refresh(event: u32, object: i32, is_foreground: impl FnOnce() -> bool) -> bool {
+    event == EVENT_SYSTEM_FOREGROUND
+        || (event == EVENT_OBJECT_LOCATIONCHANGE && object == 0 && is_foreground())
+}
+
+#[test]
+fn dock_tracks_fullscreen_without_a_focus_change() {
+    assert!(needs_dock_refresh(EVENT_SYSTEM_FOREGROUND, 0, || false));
+    assert!(needs_dock_refresh(EVENT_OBJECT_LOCATIONCHANGE, 0, || true));
+    assert!(!needs_dock_refresh(EVENT_OBJECT_LOCATIONCHANGE, 0, || {
+        false
+    }));
+    assert!(!needs_dock_refresh(
+        EVENT_OBJECT_LOCATIONCHANGE,
+        -8,
+        || unreachable!()
+    ));
+}
+
+unsafe extern "system" fn foreground_changed(
+    _: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    object: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    // SAFETY: 仅比较前台窗口句柄，忽略光标、控件和非前台窗口的位置变化。
+    if needs_dock_refresh(event, object, || unsafe { hwnd == GetForegroundWindow() }) {
+        refresh_dock();
+    }
+}
+
+pub fn refresh_dock() {
+    with_dock(|d| {
+        let show = d.enabled
+            && !crate::screenshot::is_busy()
+            && !(d.hide_fullscreen && orava_platform::dock::foreground_fullscreen());
+        // SAFETY: 前台事件在注册线程派发，更新自有悬浮窗且不抢焦点。
+        unsafe {
+            if IsWindowVisible(d.hwnd).as_bool() != show {
+                let _ = ShowWindow(d.hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+        }
+    });
+}
+
+pub fn set_dock_enabled(enabled: bool) {
+    with_dock(|d| d.enabled = enabled);
+    refresh_dock();
+}
+
+pub fn dock_visible() -> bool {
+    let mut shown = false;
+    // SAFETY: 仅查询当前线程拥有的分层窗。
+    with_dock(|d| shown = unsafe { IsWindowVisible(d.hwnd).as_bool() });
+    shown
+}
+
+pub fn set_dock_hide_fullscreen(hide: bool) {
+    with_dock(|d| {
+        d.hide_fullscreen = hide;
+    });
+    refresh_dock();
+}
+
+pub fn set_dock_style(style: EdgeDockStyle) {
+    with_dock(|d| {
+        if d.style == style {
+            return;
+        }
+        d.style = style;
+        let next_base = match style {
+            EdgeDockStyle::Squirrel => bitmap::pixels(MASCOT, d.size).ok(),
+            EdgeDockStyle::Minimal => Some(bitmap::minimal_edge_pixels(d.size, d.edge, d.dark)),
+        };
+        if let Some(pixels) = next_base {
+            d.base = pixels;
+            d.paint();
+        }
+    });
+}
+
+pub fn set_dock_edge(edge: EdgeDockEdge) {
+    with_dock(|d| {
+        d.edge = edge;
+        if d.style == EdgeDockStyle::Minimal {
+            d.base = bitmap::minimal_edge_pixels(d.size, d.edge, d.dark);
+            d.paint();
+        }
+        let mut r = RECT::default();
+        // SAFETY: 贴边吸附仅读取并移动自有分层窗。
+        unsafe {
+            if GetWindowRect(d.hwnd, &mut r).is_err() {
+                return;
+            }
+            let center = POINT {
+                x: (r.left + r.right) / 2,
+                y: (r.top + r.bottom) / 2,
+            };
+            let (area, _) = screen(center);
+            let x = match edge {
+                EdgeDockEdge::Left => area.left,
+                EdgeDockEdge::Right => area.right - d.size,
+            };
+            let y = r.top.clamp(area.top, (area.bottom - d.size).max(area.top));
+            let _ = SetWindowPos(
+                d.hwnd,
+                None,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    });
+}
+
+pub fn set_dock_size(logical: i32) {
+    let logical = logical.clamp(40, 96);
+    with_dock(|d| {
+        let size = (logical as f32 * d.scale).round() as i32;
+        if size == d.size {
+            return;
+        }
+        let pixels = match d.style {
+            EdgeDockStyle::Squirrel => {
+                let Ok(p) = bitmap::pixels(MASCOT, size) else {
+                    return;
+                };
+                p
+            }
+            EdgeDockStyle::Minimal => bitmap::minimal_edge_pixels(size, d.edge, d.dark),
+        };
+        let mut r = RECT::default();
+        // SAFETY: 仅调整自有分层窗的位置，UpdateLayeredWindow 负责同步位图和客户区尺寸。
+        unsafe {
+            if GetWindowRect(d.hwnd, &mut r).is_err() {
+                return;
+            }
+            let center = POINT {
+                x: (r.left + r.right) / 2,
+                y: (r.top + r.bottom) / 2,
+            };
+            let (area, _) = screen(center);
+            let x = if r.right == area.right {
+                area.right - size
+            } else if r.left == area.left {
+                area.left
+            } else {
+                center.x - size / 2
+            };
+            let y = (center.y - size / 2).clamp(area.top, (area.bottom - size).max(area.top));
+            d.size = size;
+            d.base = pixels;
+            d.paint();
+            let _ = SetWindowPos(
+                d.hwnd,
+                None,
+                x.clamp(area.left, (area.right - size).max(area.left)),
+                y,
+                0,
+                0,
+                SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    });
+}
+
+pub fn dark(value: bool) {
+    with_dock(|d| {
+        d.dark = value;
+        if d.style == EdgeDockStyle::Minimal {
+            d.base = bitmap::minimal_edge_pixels(d.size, d.edge, value);
+        }
+        d.paint()
+    })
+}
+
+#[derive(Clone, Copy)]
+pub struct Anchor {
+    area: RECT,
+    at: RECT,
+    scale: f32,
+    pub compact: bool,
+}
+impl Anchor {
+    pub fn new(view: View) -> Self {
+        let pt = cursor();
+        let mut at = RECT {
+            left: pt.x,
+            top: pt.y,
+            right: pt.x,
+            bottom: pt.y,
+        };
+        if matches!(view, View::Drawer | View::Menu) {
+            with_dock(|d| {
+                // SAFETY: 输出指向栈上 RECT。
+                unsafe {
+                    let _ = GetWindowRect(d.hwnd, &mut at);
+                }
+            });
+        }
+        let (area, scale) = screen(POINT {
+            x: (at.left + at.right) / 2,
+            y: (at.top + at.bottom) / 2,
+        });
+        Self {
+            area,
+            at,
+            scale,
+            compact: (area.bottom - area.top) as f32 / scale < 800.
+                || (area.right - area.left) as f32 / scale <= 924.,
+        }
+    }
+    pub fn limit(self, width: f32) -> f32 {
+        width.min((self.area.right - self.area.left) as f32 / self.scale - 24.)
+    }
+    pub fn fit(
+        self,
+        window: &gpui::Window,
+        view: View,
+        layout: PanelLayout,
+        density: DensityMode,
+        width: f32,
+        show: bool,
+    ) {
+        let Ok(hwnd) = handle(window) else { return };
+        let Self {
+            area: a,
+            scale: s,
+            at,
+            compact,
+        } = self;
+        let px = |x: f32| (x * s).round() as i32;
+        let work_w_logical = (a.right - a.left) as f32 / s;
+        let work_h_logical = (a.bottom - a.top) as f32 / s;
+        let (w, h) = match view {
+            View::Panel => match layout {
+                PanelLayout::BottomCards => (width, theme::height_for(density, compact)),
+                PanelLayout::CenteredList => (
+                    theme::LIST_WINDOW_WIDTH.min((work_w_logical - 24.).max(320.)),
+                    580.0_f32.min((work_h_logical * 0.72).max(360.)),
+                ),
+            },
+            View::Drawer => (384., 510.),
+            View::Menu => (252., 264.),
+            View::Tray => (252., 192.),
+        };
+        let w = px(w).min((a.right - a.left - 2 * px(12.)).max(1));
+        let h = px(h).min((a.bottom - a.top - px(12.)).max(1));
+        let (x, y) = if view == View::Panel {
+            match layout {
+                PanelLayout::BottomCards => ((a.left + a.right - w) / 2, a.bottom - h - px(12.)),
+                PanelLayout::CenteredList => {
+                    ((a.left + a.right - w) / 2, (a.top + a.bottom - h) / 2)
+                }
+            }
+        } else {
+            let x = if at.right + px(8.) + w <= a.right {
+                at.right + px(8.)
+            } else {
+                at.left - w - px(8.)
+            };
+            (
+                x.clamp(a.left, a.right - w),
+                ((at.top + at.bottom - h) / 2).clamp(a.top, a.bottom - h),
+            )
+        };
+        with_dock(|d| {
+            d.fit = Some((
+                RECT {
+                    left: x,
+                    top: y,
+                    right: x + w,
+                    bottom: y + h,
+                },
+                px(theme::RADIUS * 2.),
+                show || d.fit.is_some_and(|f| f.2),
+            ))
+        });
+        // SAFETY: 延后到消息循环调整尺寸，避免重入 GPUI 的更新。
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), FIT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+unsafe extern "system" fn settings_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    // SAFETY: 仅处理自有设置窗的无边框客户区计算与四周缩放命中。
+    unsafe {
+        match msg {
+            WM_NCCALCSIZE => {
+                if wp.0 != 0 && IsZoomed(hwnd).as_bool() {
+                    let params = &mut *(lp.0 as *mut NCCALCSIZE_PARAMS);
+                    let border = GetSystemMetrics(SM_CXFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+                    params.rgrc[0].left += border;
+                    params.rgrc[0].top += border;
+                    params.rgrc[0].right -= border;
+                    params.rgrc[0].bottom -= border;
+                }
+                return LRESULT(0);
+            }
+            WM_NCHITTEST if !IsZoomed(hwnd).as_bool() => {
+                let mut rect = RECT::default();
+                if GetWindowRect(hwnd, &mut rect).is_ok() {
+                    let x = (lp.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let edge = 6;
+                    let left = x < rect.left + edge;
+                    let right = x >= rect.right - edge;
+                    let top = y < rect.top + edge;
+                    let bottom = y >= rect.bottom - edge;
+                    let hit = match (left, right, top, bottom) {
+                        (true, _, true, _) => Some(HTTOPLEFT),
+                        (_, true, true, _) => Some(HTTOPRIGHT),
+                        (true, _, _, true) => Some(HTBOTTOMLEFT),
+                        (_, true, _, true) => Some(HTBOTTOMRIGHT),
+                        (true, _, _, _) => Some(HTLEFT),
+                        (_, true, _, _) => Some(HTRIGHT),
+                        (_, _, true, _) => Some(HTTOP),
+                        (_, _, _, true) => Some(HTBOTTOM),
+                        _ => None,
+                    };
+                    if let Some(code) = hit {
+                        return LRESULT(code as isize);
+                    }
+                }
+            }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(hwnd, Some(settings_wndproc), id);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
+
+unsafe extern "system" fn messages(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    // SAFETY: 系统在窗口所属线程回调，区域成功交给系统后不再自行释放。
+    unsafe {
+        match msg {
+            WM_SETTINGCHANGE | WM_THEMECHANGED => with_dock(|d| {
+                let _ = d.events.send(Event::SystemThemeChanged);
+            }),
+            WM_KEYDOWN => PIN_KEY.set(false),
+            WM_CHAR if matches!(wp.0, 80 | 112) && PIN_KEY.replace(false) => return LRESULT(0),
+            WM_NCCALCSIZE => return LRESULT(0),
+            FIT => {
+                if crate::screenshot::is_busy() {
+                    with_dock(|d| d.fit = None);
+                    return LRESULT(0);
+                }
+                let mut fit = None;
+                with_dock(|d| fit = d.fit.take());
+                if let Some((r, diam, show)) = fit {
+                    let (w, h) = (r.right - r.left, r.bottom - r.top);
+                    orava_platform::set_borderless_bounds(hwnd.0 as isize, r.left, r.top, w, h);
+                    let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, diam, diam);
+                    if SetWindowRgn(hwnd, Some(region), true) == 0 {
+                        let _ = DeleteObject(region.into());
+                    }
+                    if show {
+                        let _ = ShowWindow(hwnd, SW_SHOW);
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_HOTKEY => {
+                with_dock(|d| {
+                    if wp.0 == d.panel_hotkey.0 as usize && d.panel_hotkey.1.is_some() {
+                        let _ = d.events.send(Event::Toggle);
+                    } else if wp.0 == d.screenshot_hotkey.0 as usize
+                        && d.screenshot_hotkey.1.is_some()
+                    {
+                        let _ = d.events.send(Event::ScreenshotHotkey);
+                    }
+                });
+                return LRESULT(0);
+            }
+            TRAY => {
+                with_dock(|d| match lp.0 as u32 {
+                    WM_LBUTTONUP => {
+                        let _ = d.events.send(Event::Show(View::Panel));
+                    }
+                    WM_RBUTTONUP => {
+                        entering_tray();
+                        let _ = d.events.send(Event::Show(View::Tray));
+                    }
+                    _ => {}
+                });
+                return LRESULT(0);
+            }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(hwnd, Some(messages), id);
+                cleanup(hwnd);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
+
+fn cleanup(panel: HWND) {
+    if let Some(d) = DOCK.with(|d| d.take()) {
+        // SAFETY: 先移出线程局部状态，确保每个自有句柄只销毁一次。
+        unsafe {
+            for hook in d.dock_hooks {
+                if !hook.is_invalid() {
+                    let _ = UnhookWinEvent(hook);
+                }
+            }
+            for (id, key) in [d.panel_hotkey, d.screenshot_hotkey] {
+                if key.is_some() {
+                    let _ = UnregisterHotKey(Some(panel), id);
+                }
+            }
+            let _ = Shell_NotifyIconW(NIM_DELETE, &tray(panel, d.icon));
+            let _ = DestroyIcon(d.icon);
+            let _ = DestroyWindow(d.hwnd);
+        }
+    }
+}
+
+pub fn quit(window: &gpui::Window) {
+    if let Ok(panel) = handle(window) {
+        cleanup(panel)
+    }
+}
+
+fn hit(msg: u32) -> Option<isize> {
+    match msg {
+        WM_NCHITTEST => Some(HTCLIENT as _),
+        WM_MOUSEACTIVATE => Some(MA_NOACTIVATE as _),
+        WM_RBUTTONDOWN => Some(0),
+        WM_SETCURSOR => Some(1),
+        _ => None,
+    }
+}
+
+unsafe extern "system" fn squirrel(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    // SAFETY: 手形光标由系统所有，未处理消息按原参数转发。
+    unsafe {
+        if let Some(result) = hit(msg) {
+            if msg == WM_SETCURSOR
+                && let Ok(hand) = LoadCursorW(None, IDC_HAND)
+            {
+                SetCursor(Some(hand));
+            }
+            return LRESULT(result);
+        }
+        if matches!(
+            msg,
+            WM_LBUTTONDOWN
+                | WM_LBUTTONUP
+                | WM_MOUSEMOVE
+                | WM_MOUSELEAVE
+                | WM_RBUTTONUP
+                | WM_CAPTURECHANGED
+        ) {
+            with_dock(|d| d.mouse(msg));
+            return LRESULT(0);
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
+
+impl Dock {
+    fn paint(&self) {
+        let mut frame = self.base.clone();
+        if self.hover {
+            bitmap::badge(&mut frame, self.size, self.scale, self.dark, self.close);
+        }
+        if bitmap::draw(self.hwnd, self.size, &frame).is_err() {
+            eprintln!("Dock render failed")
+        }
+    }
+    fn hover(&mut self, hover: bool, close: bool) {
+        if (self.hover, self.close) != (hover, close) {
+            self.hover = hover;
+            self.close = close;
+            self.paint();
+        }
+    }
+    fn mouse(&mut self, msg: u32) {
+        let pt = cursor();
+        let mut rect = RECT::default();
+        // SAFETY: 仅在分层窗口的事件线程跟踪鼠标，坐标和句柄按值传入。
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut rect);
+            let close = (pt.x - rect.right) as f32 >= -22. * self.scale
+                && pt.x < rect.right
+                && pt.y >= rect.top
+                && ((pt.y - rect.top) as f32) < 22. * self.scale;
+            match msg {
+                WM_MOUSEMOVE => {
+                    if let Some((start, r)) = self.drag {
+                        let (dx, dy) = (pt.x - start.x, pt.y - start.y);
+                        if self.moved || dx.abs().max(dy.abs()) > 3 {
+                            self.moved = true;
+                            self.hover(false, false);
+                            let (a, s) = screen(pt);
+                            let mut x = r.left + dx;
+                            let y = (r.top + dy).clamp(a.top, (a.bottom - self.size).max(a.top));
+                            let distance = (orava_platform::dock::EDGE_SNAP_DISTANCE_LOGICAL_PX
+                                * s as f64)
+                                .round() as i32;
+                            if x <= a.left + distance {
+                                x = a.left;
+                                if self.edge != EdgeDockEdge::Left {
+                                    self.edge = EdgeDockEdge::Left;
+                                    if self.style == EdgeDockStyle::Minimal {
+                                        self.base = bitmap::minimal_edge_pixels(
+                                            self.size, self.edge, self.dark,
+                                        );
+                                        self.paint();
+                                    }
+                                }
+                            } else if x + self.size >= a.right - distance {
+                                x = a.right - self.size;
+                                if self.edge != EdgeDockEdge::Right {
+                                    self.edge = EdgeDockEdge::Right;
+                                    if self.style == EdgeDockStyle::Minimal {
+                                        self.base = bitmap::minimal_edge_pixels(
+                                            self.size, self.edge, self.dark,
+                                        );
+                                        self.paint();
+                                    }
+                                }
+                            }
+                            let _ = SetWindowPos(
+                                self.hwnd,
+                                None,
+                                x,
+                                y,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                            );
+                        }
+                    } else {
+                        if !self.hover {
+                            let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as _,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: self.hwnd,
+                                ..Default::default()
+                            });
+                        }
+                        self.hover(true, close);
+                    }
+                }
+                WM_MOUSELEAVE => self.hover(false, false),
+                WM_LBUTTONDOWN => {
+                    self.moved = false;
+                    self.drag = Some((pt, rect));
+                    SetCapture(self.hwnd);
+                }
+                WM_CAPTURECHANGED => self.drag = None,
+                WM_LBUTTONUP => {
+                    if self.drag.take().is_some() && !self.moved {
+                        if self.close && close {
+                            self.hover(false, false);
+                            self.enabled = false;
+                            let _ = ShowWindow(self.hwnd, SW_HIDE);
+                            let _ = self.events.send(Event::DockHidden);
+                        } else {
+                            let _ = self.events.send(Event::Show(View::Drawer));
+                        }
+                    }
+                    let _ = ReleaseCapture();
+                }
+                WM_RBUTTONUP => {
+                    entering_tray();
+                    let _ = self.events.send(Event::Show(View::Menu));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+struct PhysicalDpiGuard(DPI_AWARENESS_CONTEXT);
+
+impl PhysicalDpiGuard {
+    fn enter() -> Option<Self> {
+        // SAFETY: 线程局部 DPI 感知切换，Drop 恢复原值。
+        let prev =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        (!prev.0.is_null()).then_some(Self(prev))
+    }
+}
+
+impl Drop for PhysicalDpiGuard {
+    fn drop(&mut self) {
+        // SAFETY: 恢复同一线程此前返回的 DPI 感知上下文。
+        unsafe {
+            SetThreadDpiAwarenessContext(self.0);
+        }
+    }
+}
+
+pub fn panel_hwnd() -> isize {
+    let mut raw = 0isize;
+    with_dock(|d| raw = d.panel_hwnd.0 as isize);
+    raw
+}
+
+pub fn hide_hwnd(raw: isize) {
+    if raw == 0 {
+        return;
+    }
+    // SAFETY: 仅作用于本进程的自有窗口句柄。
+    unsafe {
+        let _ = ShowWindow(HWND(raw as *mut _), SW_HIDE);
+    }
+}
+
+pub fn show_hwnd(raw: isize) {
+    if raw == 0 {
+        return;
+    }
+    // SAFETY: 仅恢复本进程自有窗口显示。
+    unsafe {
+        let _ = ShowWindow(HWND(raw as *mut _), SW_SHOW);
+        let _ = SetForegroundWindow(HWND(raw as *mut _));
+    }
+}
+
+pub fn is_hwnd_visible(raw: isize) -> bool {
+    if raw == 0 {
+        return false;
+    }
+    // SAFETY: 只读查询本进程窗口可见性。
+    unsafe { IsWindowVisible(HWND(raw as *mut _)).as_bool() }
+}
+
+pub fn cursor_physical_pos() -> (i32, i32) {
+    let _dpi = PhysicalDpiGuard::enter();
+    let mut pt = POINT::default();
+    // SAFETY: GetPhysicalCursorPos 仅写入栈上 POINT。
+    if unsafe { GetPhysicalCursorPos(&mut pt) }.is_ok() {
+        (pt.x, pt.y)
+    } else {
+        orava_platform::dock::cursor_pos().unwrap_or_default()
+    }
+}
+
+pub fn monitor_work_area_for_point(x: i32, y: i32) -> (ScreenRect, f32) {
+    let _dpi = PhysicalDpiGuard::enter();
+    let (rc, scale) = screen(POINT { x, y });
+    let rect = ScreenRect::from_edges(rc.left, rc.top, rc.right, rc.bottom).unwrap_or(ScreenRect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    });
+    (rect, scale)
+}
+
+pub fn window_physical_rect(window: &gpui::Window) -> Option<ScreenRect> {
+    let _dpi = PhysicalDpiGuard::enter();
+    let hwnd = handle(window).ok()?;
+    let mut rc = RECT::default();
+    // SAFETY: 只读查询自有窗口的物理外接矩形。
+    unsafe { GetWindowRect(hwnd, &mut rc) }.ok()?;
+    ScreenRect::from_edges(rc.left, rc.top, rc.right, rc.bottom).ok()
+}
+
+/// 枚举当前冻结显示器上按 Z 序自前向后排列的可见外部窗口候选矩形（跳过 Orava 自身、隐身/最小化与系统壳窗）。
+pub fn enumerate_window_candidates(frame: ScreenRect) -> Vec<PixelRect> {
+    struct EnumCtx {
+        frame: ScreenRect,
+        own_pid: u32,
+        desktop: HWND,
+        shell: HWND,
+        out: Vec<PixelRect>,
+    }
+
+    unsafe extern "system" fn callback(hwnd: HWND, lp: LPARAM) -> BOOL {
+        if lp.0 == 0 {
+            return BOOL(0);
+        }
+        // SAFETY: 同步枚举回调期间 `EnumCtx` 位于调用栈且独占可变引用。
+        let ctx = unsafe { &mut *(lp.0 as *mut EnumCtx) };
+        unsafe {
+            if hwnd == ctx.desktop
+                || hwnd == ctx.shell
+                || !IsWindowVisible(hwnd).as_bool()
+                || IsIconic(hwnd).as_bool()
+            {
+                return BOOL(1);
+            }
+            let mut pid = 0u32;
+            let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if tid == 0 || pid == 0 || pid == ctx.own_pid {
+                return BOOL(1);
+            }
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if ex_style & WS_EX_NOACTIVATE.0 != 0 {
+                return BOOL(1);
+            }
+            let mut class_buf = [0u16; 128];
+            let n = GetClassNameW(hwnd, &mut class_buf);
+            if n <= 0 {
+                return BOOL(1);
+            }
+            let class = String::from_utf16_lossy(&class_buf[..n as usize]);
+            if matches!(
+                class.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "NotifyIconOverflowWindow"
+                    | "TopLevelWindowForOverflowXamlIsland"
+                    | "Windows.UI.Core.CoreWindow"
+                    | "#32768"
+            ) {
+                return BOOL(1);
+            }
+            let mut cloaked = 0u32;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
+                return BOOL(1);
+            }
+            let mut rc = RECT::default();
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&raw mut rc).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_err()
+                && GetWindowRect(hwnd, &mut rc).is_err()
+            {
+                return BOOL(1);
+            }
+            if let Some(local) = clip_window_bounds(rc.left, rc.top, rc.right, rc.bottom, ctx.frame)
+                && !ctx.out.contains(&local)
+            {
+                ctx.out.push(local);
+            }
+        }
+        BOOL(1)
+    }
+
+    let _dpi = PhysicalDpiGuard::enter();
+    // SAFETY: 仅查询桌面/壳句柄与当前进程 PID，EnumWindows 同步执行完才返回。
+    let mut ctx = unsafe {
+        EnumCtx {
+            frame,
+            own_pid: GetCurrentProcessId(),
+            desktop: GetDesktopWindow(),
+            shell: GetShellWindow(),
+            out: Vec::with_capacity(24),
+        }
+    };
+    unsafe {
+        let _ = EnumWindows(Some(callback), LPARAM((&raw mut ctx) as isize));
+    }
+    ctx.out
+}
+
+/// 准备并精确置顶对齐全屏截图覆盖窗（复用 `orava-platform` 的防闪烁覆盖窗原语）。
+pub fn configure_screenshot_overlay(window: &gpui::Window, rect: ScreenRect) {
+    let Ok(hwnd) = handle(window) else { return };
+    let (Ok(w), Ok(h)) = (i32::try_from(rect.width), i32::try_from(rect.height)) else {
+        return;
+    };
+    let owner = hwnd.0 as isize;
+    let _ = orava_platform::prepare_screenshot_overlay(owner, rect.x, rect.y, w, h);
+    let _ = orava_platform::reveal_screenshot_overlay(owner, rect.x, rect.y, w, h);
+    // SAFETY: 将本进程刚创建的截图覆盖窗前置并获取键盘焦点。
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// 配置桌面钉图窗口：无边框、置顶、不进任务栏、支持分层透明度与圆角阴影。
+pub fn configure_pin_window(window: &gpui::Window, rect: ScreenRect, opacity: f32) {
+    let Ok(hwnd) = handle(window) else { return };
+    let (Ok(w), Ok(h)) = (i32::try_from(rect.width), i32::try_from(rect.height)) else {
+        return;
+    };
+    let _dpi = PhysicalDpiGuard::enter();
+    orava_platform::disable_window_transitions(hwnd.0 as isize);
+    // SAFETY: 仅设置本进程自建钉图窗口的样式、层级、透明度与物理位置。
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let strip = (WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME).0 as isize;
+        let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !strip) | (WS_POPUP.0 as isize));
+
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let add = (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED).0 as isize;
+        let remove = WS_EX_APPWINDOW.0 as isize;
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !remove) | add);
+
+        let pref: u32 = DWMWCP_ROUND.0 as u32;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&pref as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+
+        let alpha = (opacity.clamp(0.2, 1.0) * 255.0).round() as u8;
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            rect.x,
+            rect.y,
+            w,
+            h,
+            SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        );
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// 调整桌面钉图窗口的物理像素位置与尺寸。
+pub fn set_pin_bounds(window: &gpui::Window, rect: ScreenRect) {
+    let Ok(hwnd) = handle(window) else { return };
+    let (Ok(w), Ok(h)) = (i32::try_from(rect.width), i32::try_from(rect.height)) else {
+        return;
+    };
+    let _dpi = PhysicalDpiGuard::enter();
+    // SAFETY: 仅移动与缩放本进程自建的置顶钉图窗口。
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            rect.x,
+            rect.y,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+    }
+}
+
+/// 调整窗口全局不透明度（0.20 – 1.00）。
+pub fn set_window_opacity(window: &gpui::Window, opacity: f32) {
+    let Ok(hwnd) = handle(window) else { return };
+    // SAFETY: 仅修改自有钉图窗口的 WS_EX_LAYERED 透明度。
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if (ex & WS_EX_LAYERED.0 as isize) == 0 {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED.0 as isize));
+        }
+        let alpha = (opacity.clamp(0.2, 1.0) * 255.0).round() as u8;
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+    }
+}
+
+/// 打开 Windows 原生「另存为 PNG」文件保存对话框。
+pub fn pick_png_save_path(owner: isize, default_name: &str) -> Option<PathBuf> {
+    let mut buffer = vec![0u16; 32_768];
+    for (dst, src) in buffer.iter_mut().zip(default_name.encode_utf16()) {
+        *dst = src;
+    }
+    let mut input = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: HWND(owner as *mut core::ffi::c_void),
+        lpstrFilter: w!("PNG Image (*.png)\0*.png\0\0"),
+        lpstrFile: PWSTR(buffer.as_mut_ptr()),
+        nMaxFile: buffer.len() as u32,
+        lpstrDefExt: w!("png"),
+        Flags: OFN_DONTADDTORECENT
+            | OFN_EXPLORER
+            | OFN_NOCHANGEDIR
+            | OFN_OVERWRITEPROMPT
+            | OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+    // SAFETY: `buffer` 在同步对话框返回前保持有效，owner 为自有窗口句柄或 0。
+    let ok = unsafe { GetSaveFileNameW(&mut input) }.as_bool();
+    if !ok {
+        return None;
+    }
+    let end = buffer.iter().position(|&c| c == 0)?;
+    let path = PathBuf::from(OsString::from_wide(&buffer[..end]));
+    if path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_none_or(|ext| !ext.eq_ignore_ascii_case("png"))
+    {
+        return None;
+    }
+    if !crate::runtime::safe_user_file(&path) {
+        return None;
+    }
+    Some(path)
+}
+
+/// 离屏 GDI 抗锯齿文字栅格化：返回 `(width, height, alpha_mask)`，支持中英文及多行，不依赖桌面会话或解锁状态。
+pub fn rasterize_text_alpha(text: &str, font_size: u32) -> Option<(u32, u32, Vec<u8>)> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    if wide.is_empty() {
+        return None;
+    }
+    let height_px = -(font_size.clamp(12, 72) as i32);
+
+    // SAFETY: 全部 GDI 句柄（内存 DC、字体、DIB）均在当前线程创建并在返回前完整释放。
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        if dc.0.is_null() {
+            return None;
+        }
+        let font = CreateFontW(
+            height_px,
+            0,
+            0,
+            0,
+            FW_SEMIBOLD.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            (FF_DONTCARE.0 | DEFAULT_PITCH.0) as u32,
+            w!("Microsoft YaHei UI"),
+        );
+        let old_font = SelectObject(dc, font.into());
+
+        let mut measure = RECT {
+            left: 0,
+            top: 0,
+            right: 2048,
+            bottom: 0,
+        };
+        let _ = DrawTextW(
+            dc,
+            &mut wide,
+            &mut measure,
+            DT_CALCRECT | DT_LEFT | DT_NOPREFIX | DT_WORDBREAK,
+        );
+        let w = (measure.right - measure.left + 8).clamp(1, 2048);
+        let h = (measure.bottom - measure.top + 8).clamp(1, 1024);
+
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let result = (|| {
+            let bmp = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            if bits.is_null() {
+                let _ = DeleteObject(bmp.into());
+                return None;
+            }
+            let old_bmp = SelectObject(dc, bmp.into());
+            let byte_len = (w as usize) * (h as usize) * 4;
+            std::ptr::write_bytes(bits.cast::<u8>(), 0, byte_len);
+
+            let _ = SetBkMode(dc, TRANSPARENT);
+            let _ = SetTextColor(dc, COLORREF(0x00FF_FFFF));
+            let mut draw_rect = RECT {
+                left: 4,
+                top: 4,
+                right: w,
+                bottom: h,
+            };
+            let _ = DrawTextW(
+                dc,
+                &mut wide,
+                &mut draw_rect,
+                DT_LEFT | DT_NOPREFIX | DT_WORDBREAK,
+            );
+            let _ = GdiFlush();
+
+            let raw = std::slice::from_raw_parts(bits.cast::<u8>(), byte_len);
+            let mut alpha = Vec::with_capacity((w as usize) * (h as usize));
+            for px in raw.as_chunks::<4>().0 {
+                alpha.push(px[0].max(px[1]).max(px[2]));
+            }
+            SelectObject(dc, old_bmp);
+            let _ = DeleteObject(bmp.into());
+            Some((w as u32, h as u32, alpha))
+        })();
+
+        SelectObject(dc, old_font);
+        let _ = DeleteObject(font.into());
+        let _ = DeleteDC(dc);
+        result
+    }
+}
+
+#[test]
+fn layered_static_routes_clicks_without_activation() {
+    assert!(style().contains(WS_POPUP | WINDOW_STYLE(SS_NOTIFY.0)));
+    assert_eq!(hit(WM_NCHITTEST), Some(HTCLIENT as _));
+    assert_eq!(hit(WM_MOUSEACTIVATE), Some(MA_NOACTIVATE as _));
+    assert_eq!(hit(WM_RBUTTONDOWN), Some(0));
+    assert_eq!(hit(WM_SETCURSOR), Some(1));
+}
+
+#[test]
+fn offscreen_gdi_text_rasterizes_cjk_and_latin() {
+    let (w, h, alpha) = rasterize_text_alpha("Orava 截图标注", 22).unwrap_or_else(|| {
+        panic!("expected non-empty rasterized text mask");
+    });
+    assert!(w > 40 && h >= 20);
+    let lit = alpha.iter().filter(|&&a| a > 32).count();
+    assert!(lit > 50, "expected lit glyph pixels, got {lit}");
+}
