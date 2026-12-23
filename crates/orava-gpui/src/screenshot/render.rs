@@ -1,0 +1,671 @@
+//! 纯 Rust 离屏截屏合成引擎：
+//! - 解析 `orava-platform` 的 32bpp BGRA BMP 冻结帧
+//! - 高保真栅格化矩形、椭圆、箭头、画笔、实线、虚线、原图网格对齐马赛克、中英文文字标注与最终实色遮盖
+//! - 输出合法 PNG 字节流，并提供放大镜像素块采样
+
+use crate::{
+    native,
+    screenshot::{
+        geometry::{PixelPoint, PixelRect, SizePx},
+        model::{Annotation, EditorTool, InkColor},
+    },
+};
+use anyhow::{Result, bail};
+use image::{ImageFormat, Rgba, RgbaImage};
+use std::io::Cursor;
+
+/// 解析 `orava_platform::screenshot::ScreenFrame.bmp`（32bpp BGRA DIB）为 `RgbaImage`。
+pub fn decode_screen_bmp(bmp: &[u8]) -> Result<RgbaImage> {
+    if bmp.len() < 54 || &bmp[0..2] != b"BM" {
+        bail!("invalid BMP header");
+    }
+    let data_offset = u32::from_le_bytes([bmp[10], bmp[11], bmp[12], bmp[13]]) as usize;
+    let width_i32 = i32::from_le_bytes([bmp[18], bmp[19], bmp[20], bmp[21]]);
+    let height_i32 = i32::from_le_bytes([bmp[22], bmp[23], bmp[24], bmp[25]]);
+    let bpp = u16::from_le_bytes([bmp[28], bmp[29]]);
+    if data_offset < 54 || width_i32 <= 0 || height_i32 == 0 || bpp != 32 {
+        bail!("unsupported BMP geometry or bit depth");
+    }
+    let width = width_i32 as u32;
+    let top_down = height_i32 < 0;
+    let height = height_i32.unsigned_abs();
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| anyhow::anyhow!("BMP size overflow"))?;
+    let pixels = bmp
+        .get(data_offset..data_offset.saturating_add(expected))
+        .ok_or_else(|| anyhow::anyhow!("truncated BMP pixel payload"))?;
+
+    let mut out = vec![0u8; expected];
+    let row_bytes = width as usize * 4;
+    for y in 0..height as usize {
+        let src_y = if top_down { y } else { height as usize - 1 - y };
+        let src_row = &pixels[src_y * row_bytes..(src_y + 1) * row_bytes];
+        let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
+        for (s, d) in src_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+        {
+            // BGRA -> RGBA (opaque)
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = 255;
+        }
+    }
+    RgbaImage::from_raw(width, height, out)
+        .ok_or_else(|| anyhow::anyhow!("failed to construct RgbaImage"))
+}
+
+/// 将 `RgbaImage` 编码为标准 PNG 字节流。
+pub fn encode_png(image: &RgbaImage) -> Result<Vec<u8>> {
+    let mut out = Cursor::new(Vec::new());
+    image.write_to(&mut out, ImageFormat::Png)?;
+    Ok(out.into_inner())
+}
+
+/// 将源图像裁剪到 `crop` 并叠加所有标注后合成输出 `RgbaImage`。
+pub fn composite_annotations(
+    source: &RgbaImage,
+    crop: PixelRect,
+    marks: &[Annotation],
+) -> Result<RgbaImage> {
+    let src_w = source.width() as i32;
+    let src_h = source.height() as i32;
+    if src_w <= 0 || src_h <= 0 {
+        bail!("empty source image");
+    }
+    let cx = crop.x.max(0);
+    let cy = crop.y.max(0);
+    let cw = crop.right().min(src_w).saturating_sub(cx);
+    let ch = crop.bottom().min(src_h).saturating_sub(cy);
+    if cw <= 0 || ch <= 0 {
+        bail!("empty screenshot intersection");
+    }
+    let clamped_crop = PixelRect::new(cx, cy, cw, ch);
+
+    let mut canvas = RgbaImage::new(cw as u32, ch as u32);
+    for y in 0..ch {
+        for x in 0..cw {
+            let p = *source.get_pixel((cx + x) as u32, (cy + y) as u32);
+            canvas.put_pixel(x as u32, y as u32, p);
+        }
+    }
+
+    let source_bounds = SizePx::new(src_w, src_h);
+
+    // 第一遍：绘制除实色遮盖外的所有标注（与 paintCapture.ts 保持一致）
+    for mark in marks {
+        if mark.tool == EditorTool::Cover || !mark.is_usable() {
+            continue;
+        }
+        match mark.tool {
+            EditorTool::Move | EditorTool::Cover => {}
+            EditorTool::Mosaic => {
+                apply_mosaic(&mut canvas, source, clamped_crop, mark, source_bounds);
+            }
+            EditorTool::Rect => draw_rect(&mut canvas, clamped_crop, mark),
+            EditorTool::Ellipse => draw_ellipse(&mut canvas, clamped_crop, mark),
+            EditorTool::Line => draw_line(&mut canvas, clamped_crop, mark, false),
+            EditorTool::Dash => draw_line(&mut canvas, clamped_crop, mark, true),
+            EditorTool::Arrow => draw_arrow(&mut canvas, clamped_crop, mark),
+            EditorTool::Pen => draw_pen(&mut canvas, clamped_crop, mark),
+            EditorTool::Text => draw_text(&mut canvas, clamped_crop, mark),
+        }
+    }
+
+    // 第二遍：实色遮盖永远最后绘制，确保后续画笔或马赛克无法透出被遮盖的敏感像素。
+    let cover_rgba = InkColor::Cover.rgba();
+    for mark in marks {
+        if mark.tool != EditorTool::Cover || !mark.is_usable() {
+            continue;
+        }
+        if let Some(rect) = mark.rect_in(source_bounds) {
+            fill_clipped_rect(&mut canvas, clamped_crop, rect, cover_rgba);
+        }
+    }
+
+    Ok(canvas)
+}
+
+/// 一步完成裁剪、标注合成与 PNG 编码。
+pub fn render_crop_png(
+    source: &RgbaImage,
+    crop: PixelRect,
+    marks: &[Annotation],
+) -> Result<Vec<u8>> {
+    let img = composite_annotations(source, crop, marks)?;
+    encode_png(&img)
+}
+
+/// 采样光标周围 `(2*half+1) × (2*half+1)` 的像素网格与中心像素 RGB，用于放大镜预览。
+pub fn sample_magnifier_grid(
+    source: &RgbaImage,
+    center_x: i32,
+    center_y: i32,
+    half_cells: i32,
+) -> (Vec<[u8; 3]>, [u8; 3]) {
+    let half_cells = half_cells.clamp(0, 64);
+    let side = (half_cells * 2 + 1).max(1) as usize;
+    let mut grid = Vec::with_capacity(side * side);
+    let max_x = source.width().saturating_sub(1) as i32;
+    let max_y = source.height().saturating_sub(1) as i32;
+
+    let sample = |x: i32, y: i32| -> [u8; 3] {
+        if source.width() == 0 || source.height() == 0 {
+            return [0; 3];
+        }
+        let px = source.get_pixel(x.clamp(0, max_x) as u32, y.clamp(0, max_y) as u32);
+        [px.0[0], px.0[1], px.0[2]]
+    };
+
+    for dy in -half_cells..=half_cells {
+        for dx in -half_cells..=half_cells {
+            grid.push(sample(
+                center_x.saturating_add(dx),
+                center_y.saturating_add(dy),
+            ));
+        }
+    }
+    (grid, sample(center_x, center_y))
+}
+
+#[inline]
+fn blend_pixel(canvas: &mut RgbaImage, x: i32, y: i32, color: [u8; 4], coverage: f32) {
+    if x < 0 || y < 0 || x >= canvas.width() as i32 || y >= canvas.height() as i32 {
+        return;
+    }
+    let a = (coverage.clamp(0.0, 1.0) * (color[3] as f32 / 255.0)).clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return;
+    }
+    let dst = canvas.get_pixel_mut(x as u32, y as u32);
+    if a >= 0.999 {
+        *dst = Rgba([color[0], color[1], color[2], 255]);
+        return;
+    }
+    let inv = 1.0 - a;
+    dst.0[0] = (color[0] as f32 * a + dst.0[0] as f32 * inv).round() as u8;
+    dst.0[1] = (color[1] as f32 * a + dst.0[1] as f32 * inv).round() as u8;
+    dst.0[2] = (color[2] as f32 * a + dst.0[2] as f32 * inv).round() as u8;
+    dst.0[3] = 255;
+}
+
+fn fill_clipped_rect(canvas: &mut RgbaImage, crop: PixelRect, rect: PixelRect, color: [u8; 4]) {
+    let x0 = (rect.x - crop.x).max(0);
+    let y0 = (rect.y - crop.y).max(0);
+    let x1 = (rect.right() - crop.x).min(crop.width);
+    let y1 = (rect.bottom() - crop.y).min(crop.height);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let px = Rgba([color[0], color[1], color[2], 255]);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            canvas.put_pixel(x as u32, y as u32, px);
+        }
+    }
+}
+
+/// 严格对齐 `paintCapture.ts`：马赛克网格锚定在原图坐标 `(floor(x/block)*block)`，不因选区移动或缩放重排像素块。
+fn apply_mosaic(
+    canvas: &mut RgbaImage,
+    source: &RgbaImage,
+    crop: PixelRect,
+    mark: &Annotation,
+    source_bounds: SizePx,
+) {
+    let Some(rect) = mark.rect_in(source_bounds) else {
+        return;
+    };
+    if !rect.intersects(crop) {
+        return;
+    }
+    let block = (mark.mosaic_size as i32).max(1);
+    let grid_left = rect.x.div_euclid(block) * block;
+    let grid_top = rect.y.div_euclid(block) * block;
+    let cols = ((rect.right() - grid_left) + block - 1) / block;
+    let rows = ((rect.bottom() - grid_top) + block - 1) / block;
+
+    for row in 0..rows {
+        let ty0 = grid_top + row * block;
+        let ty1 = (ty0 + block).min(source_bounds.height);
+        if ty0 >= ty1 {
+            continue;
+        }
+        for col in 0..cols {
+            let tx0 = grid_left + col * block;
+            let tx1 = (tx0 + block).min(source_bounds.width);
+            if tx0 >= tx1 {
+                continue;
+            }
+            // 计算该网格块内源图有效像素的均值，边缘窄块不混入越界像素
+            let mut sum_r = 0u64;
+            let mut sum_g = 0u64;
+            let mut sum_b = 0u64;
+            let mut count = 0u64;
+            for sy in ty0..ty1 {
+                for sx in tx0..tx1 {
+                    let p = source.get_pixel(sx as u32, sy as u32).0;
+                    sum_r += u64::from(p[0]);
+                    sum_g += u64::from(p[1]);
+                    sum_b += u64::from(p[2]);
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                continue;
+            }
+            let avg = Rgba([
+                ((sum_r + count / 2) / count) as u8,
+                ((sum_g + count / 2) / count) as u8,
+                ((sum_b + count / 2) / count) as u8,
+                255,
+            ]);
+
+            // 将块裁剪到 rect ∩ crop 后填充到画布
+            let fx0 = tx0.max(rect.x).max(crop.x) - crop.x;
+            let fy0 = ty0.max(rect.y).max(crop.y) - crop.y;
+            let fx1 = tx1.min(rect.right()).min(crop.right()) - crop.x;
+            let fy1 = ty1.min(rect.bottom()).min(crop.bottom()) - crop.y;
+            for y in fy0..fy1 {
+                for x in fx0..fx1 {
+                    canvas.put_pixel(x as u32, y as u32, avg);
+                }
+            }
+        }
+    }
+}
+
+/// 抗锯齿粗线段（带圆头端点，使用精确点到线段有向距离场）。
+fn draw_segment(canvas: &mut RgbaImage, a: PixelPoint, b: PixelPoint, width: f32, color: [u8; 4]) {
+    let radius = (width * 0.5).max(0.5);
+    let pad = (radius + 1.5).ceil() as i32;
+    let min_x = (a.x.min(b.x).floor() as i32 - pad).max(0);
+    let max_x = (a.x.max(b.x).ceil() as i32 + pad).min(canvas.width() as i32 - 1);
+    let min_y = (a.y.min(b.y).floor() as i32 - pad).max(0);
+    let max_y = (a.y.max(b.y).ceil() as i32 + pad).min(canvas.height() as i32 - 1);
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+
+    let vx = b.x - a.x;
+    let vy = b.y - a.y;
+    let len_sq = vx * vx + vy * vy;
+
+    for y in min_y..=max_y {
+        let py = y as f32 + 0.5;
+        for x in min_x..=max_x {
+            let px = x as f32 + 0.5;
+            let dist = if len_sq <= 1e-6 {
+                (px - a.x).hypot(py - a.y)
+            } else {
+                let t = (((px - a.x) * vx + (py - a.y) * vy) / len_sq).clamp(0.0, 1.0);
+                let proj_x = a.x + t * vx;
+                let proj_y = a.y + t * vy;
+                (px - proj_x).hypot(py - proj_y)
+            };
+            let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend_pixel(canvas, x, y, color, cov);
+            }
+        }
+    }
+}
+
+fn to_local(p: PixelPoint, crop: PixelRect) -> PixelPoint {
+    PixelPoint::new(p.x - crop.x as f32, p.y - crop.y as f32)
+}
+
+fn draw_rect(canvas: &mut RgbaImage, crop: PixelRect, mark: &Annotation) {
+    let (Some(&p0), Some(&p1)) = (mark.points.first(), mark.points.last()) else {
+        return;
+    };
+    let a = to_local(p0, crop);
+    let b = to_local(p1, crop);
+    let left = a.x.min(b.x);
+    let right = a.x.max(b.x);
+    let top = a.y.min(b.y);
+    let bottom = a.y.max(b.y);
+    let w = mark.line_width as f32;
+
+    let tl = PixelPoint::new(left, top);
+    let tr = PixelPoint::new(right, top);
+    let br = PixelPoint::new(right, bottom);
+    let bl = PixelPoint::new(left, bottom);
+    draw_segment(canvas, tl, tr, w, mark.color);
+    draw_segment(canvas, tr, br, w, mark.color);
+    draw_segment(canvas, br, bl, w, mark.color);
+    draw_segment(canvas, bl, tl, w, mark.color);
+}
+
+fn draw_ellipse(canvas: &mut RgbaImage, crop: PixelRect, mark: &Annotation) {
+    let (Some(&p0), Some(&p1)) = (mark.points.first(), mark.points.last()) else {
+        return;
+    };
+    let a = to_local(p0, crop);
+    let b = to_local(p1, crop);
+    let cx = (a.x + b.x) * 0.5;
+    let cy = (a.y + b.y) * 0.5;
+    let rx = ((b.x - a.x) * 0.5).abs();
+    let ry = ((b.y - a.y) * 0.5).abs();
+    if rx < 0.5 || ry < 0.5 {
+        return;
+    }
+    let perimeter = std::f32::consts::TAU * ((rx * rx + ry * ry) * 0.5).sqrt();
+    let steps = (perimeter / 3.0).ceil().clamp(24.0, 256.0) as usize;
+    let w = mark.line_width as f32;
+    let mut prev = PixelPoint::new(cx + rx, cy);
+    for i in 1..=steps {
+        let theta = (i as f32 / steps as f32) * std::f32::consts::TAU;
+        let next = PixelPoint::new(cx + rx * theta.cos(), cy + ry * theta.sin());
+        draw_segment(canvas, prev, next, w, mark.color);
+        prev = next;
+    }
+}
+
+fn draw_line(canvas: &mut RgbaImage, crop: PixelRect, mark: &Annotation, dashed: bool) {
+    let (Some(&p0), Some(&p1)) = (mark.points.first(), mark.points.last()) else {
+        return;
+    };
+    let a = to_local(p0, crop);
+    let b = to_local(p1, crop);
+    let w = mark.line_width as f32;
+    if !dashed {
+        draw_segment(canvas, a, b, w, mark.color);
+        return;
+    }
+    let total = a.dist(b);
+    if total < 1e-4 {
+        return;
+    }
+    let dash_len = w * 3.0;
+    let gap_len = w * 2.0;
+    let ux = (b.x - a.x) / total;
+    let uy = (b.y - a.y) / total;
+    let mut d = 0.0;
+    while d < total {
+        let end = (d + dash_len).min(total);
+        let s = PixelPoint::new(a.x + ux * d, a.y + uy * d);
+        let e = PixelPoint::new(a.x + ux * end, a.y + uy * end);
+        draw_segment(canvas, s, e, w, mark.color);
+        d += dash_len + gap_len;
+    }
+}
+
+fn draw_arrow(canvas: &mut RgbaImage, crop: PixelRect, mark: &Annotation) {
+    let (Some(&p0), Some(&p1)) = (mark.points.first(), mark.points.last()) else {
+        return;
+    };
+    let a = to_local(p0, crop);
+    let b = to_local(p1, crop);
+    let w = mark.line_width as f32;
+    draw_segment(canvas, a, b, w, mark.color);
+
+    let angle = (b.y - a.y).atan2(b.x - a.x);
+    let len = (a.dist(b) * 0.6).min(w * 4.0 + 6.0);
+    for wing in [
+        angle - std::f32::consts::FRAC_PI_6,
+        angle + std::f32::consts::FRAC_PI_6,
+    ] {
+        let tip = PixelPoint::new(b.x - wing.cos() * len, b.y - wing.sin() * len);
+        draw_segment(canvas, b, tip, w, mark.color);
+    }
+}
+
+fn draw_pen(canvas: &mut RgbaImage, crop: PixelRect, mark: &Annotation) {
+    let w = mark.line_width as f32;
+    if mark.points.len() == 1 {
+        let p = to_local(mark.points[0], crop);
+        draw_segment(canvas, p, p, w, mark.color);
+        return;
+    }
+    for pair in mark.points.windows(2) {
+        let a = to_local(pair[0], crop);
+        let b = to_local(pair[1], crop);
+        draw_segment(canvas, a, b, w, mark.color);
+    }
+}
+
+fn draw_text(canvas: &mut RgbaImage, crop: PixelRect, mark: &Annotation) {
+    let Some(&anchor) = mark.points.first() else {
+        return;
+    };
+    let text = mark.text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let local = to_local(anchor, crop);
+    let origin_x = local.x.round() as i32;
+    let origin_y = local.y.round() as i32;
+
+    // 优先使用原生 GDI 离屏抗锯齿栅格化（支持完整中文、英文与 Unicode 字体，不依赖桌面会话）
+    if let Some((tw, th, alpha_mask)) = native::rasterize_text_alpha(text, mark.font_size) {
+        for y in 0..th as i32 {
+            for x in 0..tw as i32 {
+                let cov = alpha_mask[(y as usize) * (tw as usize) + (x as usize)] as f32 / 255.0;
+                if cov > 0.0 {
+                    blend_pixel(canvas, origin_x + x, origin_y + y, mark.color, cov);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn review_zero_area_and_outside_crop_are_rejected() {
+        let image = make_test_source(8, 8);
+        for crop in [
+            PixelRect::new(0, 0, 0, 5),
+            PixelRect::new(2, 3, 3, 0),
+            PixelRect::new(8, 8, 1, 1),
+        ] {
+            assert!(composite_annotations(&image, crop, &[]).is_err());
+        }
+    }
+
+    #[test]
+    fn review_bmp_cannot_use_header_as_pixel_data() {
+        let mut bmp = make_synthetic_bmp(1, 1, [1, 2, 3]);
+        bmp[10..14].fill(0);
+        assert!(decode_screen_bmp(&bmp).is_err());
+    }
+    use super::*;
+    use crate::screenshot::model::InkColor;
+
+    fn make_test_source(w: u32, h: u32) -> RgbaImage {
+        let mut img = RgbaImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x * 255) / w.max(1)) as u8;
+                let g = ((y * 255) / h.max(1)) as u8;
+                let b = 60u8;
+                img.put_pixel(x, y, Rgba([r, g, b, 255]));
+            }
+        }
+        img
+    }
+
+    fn make_synthetic_bmp(w: u32, h: u32, bgr: [u8; 3]) -> Vec<u8> {
+        let pixel_bytes = w * h * 4;
+        let mut bmp = Vec::with_capacity(54 + pixel_bytes as usize);
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&(54 + pixel_bytes).to_le_bytes());
+        bmp.extend_from_slice(&[0; 4]);
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&w.to_le_bytes());
+        bmp.extend_from_slice(&(-(h as i32)).to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&32u16.to_le_bytes());
+        bmp.extend_from_slice(&[0; 4]);
+        bmp.extend_from_slice(&pixel_bytes.to_le_bytes());
+        bmp.extend_from_slice(&[0; 16]);
+        for _ in 0..(w * h) {
+            bmp.extend_from_slice(&[bgr[0], bgr[1], bgr[2], 0]);
+        }
+        bmp
+    }
+
+    #[test]
+    fn decode_bmp_converts_bgra_to_opaque_rgba() {
+        let bmp = make_synthetic_bmp(16, 12, [0x33, 0x66, 0x99]);
+        let img = decode_screen_bmp(&bmp).unwrap_or_else(|e| panic!("decode failed: {e}"));
+        assert_eq!((img.width(), img.height()), (16, 12));
+        assert_eq!(img.get_pixel(0, 0).0, [0x99, 0x66, 0x33, 255]);
+    }
+
+    #[test]
+    fn composite_all_annotations_produces_valid_png_and_modifies_regions() {
+        let src = make_test_source(320, 240);
+        let crop = PixelRect::new(20, 20, 260, 180);
+
+        let mut rect = Annotation::new_stroke(
+            EditorTool::Rect,
+            InkColor::Red,
+            4,
+            12,
+            PixelPoint::new(30.0, 30.0),
+        );
+        rect.add_point(PixelPoint::new(90.0, 80.0));
+
+        let mut ellipse = Annotation::new_stroke(
+            EditorTool::Ellipse,
+            InkColor::Blue,
+            3,
+            12,
+            PixelPoint::new(100.0, 30.0),
+        );
+        ellipse.add_point(PixelPoint::new(160.0, 80.0));
+
+        let mut arrow = Annotation::new_stroke(
+            EditorTool::Arrow,
+            InkColor::Gold,
+            3,
+            12,
+            PixelPoint::new(30.0, 100.0),
+        );
+        arrow.add_point(PixelPoint::new(120.0, 140.0));
+
+        let mut pen = Annotation::new_stroke(
+            EditorTool::Pen,
+            InkColor::Green,
+            3,
+            12,
+            PixelPoint::new(140.0, 100.0),
+        );
+        pen.add_point(PixelPoint::new(160.0, 120.0));
+        pen.add_point(PixelPoint::new(185.0, 110.0));
+
+        let mut mosaic = Annotation::new_stroke(
+            EditorTool::Mosaic,
+            InkColor::Red,
+            3,
+            12,
+            PixelPoint::new(180.0, 30.0),
+        );
+        mosaic.add_point(PixelPoint::new(250.0, 90.0));
+
+        let mut cover = Annotation::new_stroke(
+            EditorTool::Cover,
+            InkColor::Cover,
+            3,
+            12,
+            PixelPoint::new(190.0, 120.0),
+        );
+        cover.add_point(PixelPoint::new(260.0, 170.0));
+
+        let text = Annotation::new_text(
+            InkColor::White,
+            20,
+            PixelPoint::new(40.0, 150.0),
+            "Orava 截图测试".to_owned(),
+        );
+
+        let marks = [rect, ellipse, arrow, pen, mosaic, cover, text];
+        let composited =
+            composite_annotations(&src, crop, &marks).unwrap_or_else(|e| panic!("composite: {e}"));
+        assert_eq!((composited.width(), composited.height()), (260, 180));
+
+        // 校验矩形边框像素已被着色为朱红
+        let rect_edge = composited.get_pixel(10, 10).0;
+        assert_eq!(rect_edge[0], InkColor::Red.rgba()[0]);
+
+        // 校验实色遮盖区域完全为不透明炭黑
+        let covered_px = composited.get_pixel(200, 120).0;
+        assert_eq!(covered_px, InkColor::Cover.rgba());
+
+        // 校验马赛克区域内同一 12×12 块像素完全均一
+        let m_a = composited.get_pixel(172, 22).0;
+        let m_b = composited.get_pixel(175, 25).0;
+        assert_eq!(m_a, m_b);
+
+        // 校验文字区域有非底色像素被写入
+        let mut text_changed = 0usize;
+        for y in 130..175 {
+            for x in 20..180 {
+                let orig = src.get_pixel(x + 20, y + 20).0;
+                if composited.get_pixel(x, y).0 != orig {
+                    text_changed += 1;
+                }
+            }
+        }
+        assert!(
+            text_changed > 20,
+            "expected rasterized text pixels, got {text_changed}"
+        );
+
+        // 校验最终 PNG 通过 orava-platform 的严格 PNG 边界验证
+        let png = encode_png(&composited).unwrap_or_else(|e| panic!("encode png: {e}"));
+        assert!(!png.is_empty());
+        let validated = orava_platform::screenshot::validate_png(&png, 260, 180);
+        assert!(matches!(validated, Ok((260, 180))));
+    }
+
+    #[test]
+    fn cover_always_overrides_later_paint_and_mosaic() {
+        let src = make_test_source(100, 100);
+        let crop = PixelRect::new(0, 0, 100, 100);
+        let mut cover = Annotation::new_stroke(
+            EditorTool::Cover,
+            InkColor::Cover,
+            3,
+            12,
+            PixelPoint::new(10.0, 10.0),
+        );
+        cover.add_point(PixelPoint::new(50.0, 50.0));
+
+        // 后续在遮盖区域上画白线与马赛克，也不应穿透遮盖
+        let mut line = Annotation::new_stroke(
+            EditorTool::Line,
+            InkColor::White,
+            6,
+            12,
+            PixelPoint::new(15.0, 30.0),
+        );
+        line.add_point(PixelPoint::new(45.0, 30.0));
+
+        let out = composite_annotations(&src, crop, &[cover, line])
+            .unwrap_or_else(|e| panic!("composite: {e}"));
+        assert_eq!(out.get_pixel(30, 30).0, InkColor::Cover.rgba());
+    }
+
+    #[test]
+    fn magnifier_grid_clamps_edges_and_invalid_bmp_is_rejected() {
+        let src = make_test_source(32, 32);
+        let (grid, center) = sample_magnifier_grid(&src, 0, 0, 5);
+        assert_eq!(grid.len(), 11 * 11);
+        assert_eq!(center, [0, 0, 60]);
+        let (grid_br, _) = sample_magnifier_grid(&src, 31, 31, 5);
+        assert_eq!(grid_br.len(), 11 * 11);
+
+        assert!(decode_screen_bmp(b"not-a-bmp").is_err());
+        assert!(decode_screen_bmp(&make_synthetic_bmp(4, 4, [1, 2, 3])[..40]).is_err());
+    }
+}

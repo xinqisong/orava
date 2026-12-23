@@ -2,7 +2,7 @@
 
 本文件是项目开发规范的**唯一来源**，人和编码 Agent 都遵守它。`CLAUDE.md` 只引用本文件，修改请改这里。
 
-> 部分原则参考了 [Kettu](https://github.com/KettuAI/Kettu) 的 AGENTS.md / CONTRIBUTING.md，并按本项目的技术栈（Tauri 2 + Rust + React）改写。只借鉴规范思路，没有复制其代码（Kettu 为 AGPL-3.0）。
+> 部分原则参考了 [Kettu](https://github.com/KettuAI/Kettu) 的 AGENTS.md / CONTRIBUTING.md，并按本项目的技术栈（纯 Rust + GPUI）改写。只借鉴规范思路，没有复制其代码（Kettu 为 AGPL-3.0）。
 
 ## 项目
 
@@ -69,28 +69,20 @@
 
 ## 二、技术栈
 
-Tauri 2、Rust（stable，edition 2024）、React 19、TypeScript（strict）、Vite、Tailwind CSS v4、pnpm。
+纯 Rust（stable，edition 2024）+ GPUI（`gpui` 0.3 / `gpui-component` 1.1）+ NSIS（Windows 安装包）。
 
 ### 每类需求只用一个库
 
 | 需求 | 选型 |
 | --- | --- |
-| 组件与视觉风格 | shadcn/ui（`base-nova` 风格，底层 Base UI） |
-| 图标 | Hugeicons 免费图标（`@hugeicons/react`），描边统一 1.9 |
-| 动画 | Motion（`motion/react`）+ tw-animate-css |
-| 状态管理 | zustand，每个领域一个 store |
-| 列表虚拟化 | `@tanstack/react-virtual` |
-| 代码高亮 | Shiki（动态加载） |
-| 国际化 | i18next + react-i18next（简体中文、英文） |
-| IPC 类型 | tauri-specta（从 Rust 生成 TS 类型） |
+| 原生 GPU 界面与组件 | `gpui` + `gpui-component` |
 | 剪贴板读写 | `clipboard-rs`，平台缺口由 `orava-platform` 补齐 |
 | 存储 | `rusqlite`（bundled，WAL），字节候选预过滤 + `LIKE` |
 | 模糊匹配 | FTS5 trigram + `nucleo`（规划，尚未启用） |
-| 哈希 | `blake3` |
-| HTML 清洗 | `ammonia`（规划，尚未启用） |
-| 图片缩放 | `fast_image_resize` |
+| 哈希 | `blake3`（内容去重）、`sha2`（安装包校验） |
 | P2P 传输 | `iroh` |
-| 错误处理 | 库 crate 用 `thiserror`，`app` crate 用 `anyhow` |
+| 离线加密信箱 | `orava-mailbox`（`reqwest` + `rustls`/`ring`，S3 / R2） |
+| 错误处理 | 库 crate 用 `thiserror`，`orava-gpui` 用 `anyhow` |
 | 日志 | `tracing` + `tracing-appender` |
 
 **不要引入与上表重叠的库。** 确实不合适时，先开 issue 讨论。
@@ -100,34 +92,21 @@ Tauri 2、Rust（stable，edition 2024）、React 19、TypeScript（strict）、
 ```text
 crates/
 ├── orava-core/      领域模型 + 纯逻辑规则 + 平台端口 trait；不做 IO，不依赖其他 workspace crate
+├── orava-gpui/      GPUI 原生界面、窗口、托盘、热键、截图与钉图、Runtime、单实例、自启与更新
 ├── orava-store/     SQLite + Blob 目录 + 搜索（字节预过滤 + LIKE）
 ├── orava-platform/  windows/ 与非 Windows 通用 fallback
 ├── orava-sync/      同步引擎，定义 P2P 的 Transport trait
 ├── orava-net/       iroh 实现的 Transport
 └── orava-mailbox/   独立的 MailboxObjectStore（S3 / R2，WebDAV 规划中）
-app/
-├── src-tauri/       组装、Command、窗口、托盘、热键、orava:// 协议
-└── src/             React 前端
-    ├── windows/     panel/、settings/、screenshot/、screenshot-pin/（多入口，含截图编辑窗与钉图窗）
-    ├── features/    clips/、preview/、search/、devices/ ……每个领域一个目录
-    ├── stores/      zustand，每个领域一个 store
-    ├── components/ui/  shadcn 组件（由 shadcn CLI 管理）
-    ├── lib/         cn、ipc（生成的类型）、格式化工具
-    └── styles/      globals.css、tokens.css
+packaging/
+└── windows/orava.nsi  Windows x64 NSIS 正式安装与静默升级脚本
 ```
 
-- **依赖方向**：`orava-core` 不依赖其他 workspace crate；`orava-store`、`orava-platform` 只依赖 `orava-core`；`orava-sync` 依赖 core 和 store；只有 `app` 知道全部具体实现，并负责组装。
+- **依赖方向**：`orava-core` 不依赖其他 workspace crate；`orava-store`、`orava-platform` 只依赖 `orava-core`；`orava-sync` 依赖 core 和 store；只有 `orava-gpui` 知道全部具体实现，并负责组装。
 - **只在真的会变的地方抽 trait**：一个接口有两个以上实现（含测试替身）才定义 trait，例如平台端口、P2P 的 `Transport` 和信箱的 `MailboxObjectStore`。只有一个实现时直接用具体类型，测试也直接测真实实现（例如临时目录里的 SQLite）。
-- **平台边界**：系统 API 只放在 `crates/orava-platform`。`app/src-tauri` 仅允许少量直接依赖 Tauri 窗口句柄或窗口构造的 `target_os` 分支，禁止借此直接调用系统 API。
-- **`unsafe` 只允许出现在 `orava-platform`**，每处都要写 `// SAFETY:` 注释说明为什么安全。
+- **平台边界**：通用系统 API 放在 `crates/orava-platform`；`crates/orava-gpui` 仅允许在 `native.rs` 封装与 GPUI 窗口句柄强绑定的 Windows 外壳逻辑。
+- **`unsafe` 仅限平台边界与 `orava-gpui/src/native.rs`**，每处都要写 `// SAFETY:` 注释说明为什么安全。
 - **SQLite 只有一个写连接**（单写线程），读走连接池。表结构变更必须写迁移脚本，不允许修改已发布的迁移。
-
-### 新增一个 IPC Command
-
-1. 在 `app/src-tauri/src/commands/<domain>.rs` 中用 `#[tauri::command] #[specta::specta]` 定义。命令名用 `domain_action` 风格的 snake_case，例如 `clips_search`。
-2. 在 Rust 端校验所有参数，错误返回带类型的错误枚举，不直接返回 `String`。
-3. 注册到 builder，并加入对应的 capability 文件。
-4. 运行 `pnpm gen:ipc` 重新生成 `app/src/lib/ipc.ts`，前端只通过它调用，**禁止手写 `invoke('...')`**。
 
 ## 四、测试
 
@@ -140,18 +119,16 @@ app/
 
 ## 五、完成标准（Definition of Done）
 
-- [ ] `cargo fmt --check`、`cargo clippy --workspace -- -D warnings`、`cargo test --workspace` 通过
-- [ ] `pnpm format:check`、`pnpm lint`、`pnpm typecheck` 通过
-- [ ] 改动了配置、Tauri 设置或 capability 时，`pnpm tauri build` 通过
+- [ ] `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 通过
+- [ ] 改动打包脚本或 Windows 安装逻辑时，本地 `build-windows.ps1` + NSIS 打包验证通过
 - [ ] **UI 改动**：实际运行应用，在亮色和暗色主题下看过效果，至少在改动涉及的平台上验证过
 - [ ] **性能敏感的改动**：PR 中附上前后测量数据，且没有超出性能预算
 - [ ] **文档同步**：涉及架构、同步协议、表结构、交互/界面结构或关键技术决策的改动，已同步更新对应的 `docs/*.md`（以及双语 README）
-- [ ] 新增权限、放宽 CSP、新增依赖的，PR 中写明理由
+- [ ] 新增依赖或修改安全边界的，PR 中写明理由
 
 ## 六、约定
 
-- **格式**：Rust 用 rustfmt 默认配置；前端用 Prettier（单引号、无分号、100 列）+ ESLint。不要和工具对着干。
-- **导入**：前端用 `@/*` 别名，不写很深的相对路径。
+- **格式**：Rust 用 rustfmt 默认配置。不要和工具对着干。
 - **错误处理**：非测试代码禁止 `unwrap()` / `expect()`，确定成立的不变量除外（要写注释说明）；不要吞掉错误，至少记一条 `tracing::warn!`。
 - **注释**：只写代码本身表达不了的东西，例如绕过某个问题的原因、边界情况。不留注释掉的代码。
 - **依赖**：新增任何 npm 包或 crate 之前，先和维护者确认；同时说明包体和内存影响。

@@ -1,7 +1,0 @@
-{
-  "$schema": "../gen/schemas/desktop-schema.json",
-  "identifier": "panel-minimal",
-  "description": "Minimal permissions for the Orava panel window: app commands, event listening, and frameless window dragging.",
-  "windows": ["panel"],
-  "permissions": ["core:event:default", "core:window:allow-start-dragging"]
-}

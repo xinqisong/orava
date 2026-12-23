@@ -78,8 +78,11 @@ try {
     try {
         $reg = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Orava' -Name 'InstallLocation' -ErrorAction SilentlyContinue
         if ($reg -and $reg.InstallLocation) {
-            $candidate = Join-Path $reg.InstallLocation 'Orava.exe'
-            if ([IO.File]::Exists($candidate)) { $target = $candidate }
+            $loc = ([string]$reg.InstallLocation).Trim().Trim('"')
+            if ($loc) {
+                $candidate = Join-Path $loc 'Orava.exe'
+                if ([IO.File]::Exists($candidate)) { $target = $candidate }
+            }
         }
     } catch {}
     if (-not $target -and $env:LOCALAPPDATA) {

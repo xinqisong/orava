@@ -1,6 +1,6 @@
 # Orava · 代码架构与模块设计
 
-> v0.3 · 2026-12-19 ｜ 反映当前 M0–M2 与 P3 S3/R2 离线加密信箱已落地代码结构 ｜ 上位文档：[architecture.md](./architecture.md)（分层与路线）、[sync-design.md](./sync-design.md)（同步）、[ui-design.md](./ui-design.md)（界面）、[screenshot-design.md](./screenshot-design.md)（Windows 截图）
+> v0.4 · 2026-12-23 ｜ 反映 `v0.1.6` 纯 Rust + GPUI 7-crate workspace 已落地代码结构 ｜ 上位文档：[architecture.md](./architecture.md)（分层与路线）、[sync-design.md](./sync-design.md)（同步）、[ui-design.md](./ui-design.md)（界面）、[screenshot-design.md](./screenshot-design.md)（Windows 截图）、[2026-12-23-gpui-v0.1.6-production-cutover.md](./specs/2026-12-23-gpui-v0.1.6-production-cutover.md)
 >
 > 本文回答"代码具体怎么组织"：每个模块对外暴露什么、内部藏什么、模块之间怎么传数据、怎么测试。
 
@@ -9,7 +9,7 @@
 1. **深模块**：每个模块对外只暴露很小的接口，把复杂度藏在里面。调用方要学的东西越少越好。
 2. **只在真的会变的地方放 trait**：一个接口有两个以上实现（含测试替身）才抽 trait；只有一个实现时直接用具体类型，测试也直接测真实实现（例如 SQLite 用临时目录）。
 3. **纯逻辑和 IO 分开**：能写成"输入 → 输出"的规则（去重、敏感过滤、HLC、淘汰策略）全部放进 `orava-core`，不碰文件、数据库和系统 API，单元测试最便宜。
-4. **app 只做组装和转发**：Tauri Command 是薄薄一层，参数校验后直接调用下层模块，不写业务规则。
+4. **`orava-gpui` 只做组装、原生窗口与运行时编排**：业务规则与协议状态机保留在下层库 crate 中，UI 线程与后台 `Runtime` 通过通道解耦。
 
 ## 2. 对 architecture.md 端口设计的两处调整（已确认，见 decisions.md 第 11 条）
 
@@ -33,19 +33,19 @@
 
 ```mermaid
 flowchart TD
-  app["app/src-tauri（组装、Command、窗口、托盘、热键、截图、同步运行时、orava:// 协议）"]
+  gpui["crates/orava-gpui（GPUI 原生界面、悬浮红松鼠、设置窗、截图与钉图、Runtime、单实例、自启与更新）"]
   core["orava-core（纯逻辑 + 平台端口 trait）"]
   store["orava-store（SQLite + Blob + LIKE 搜索）"]
-  platform["orava-platform（Windows / 非 Windows fallback + 窗口与截图适配）"]
+  platform["orava-platform（Windows / 非 Windows fallback + 窗口、自启、更新与截图适配）"]
   sync["orava-sync（同步引擎 + Transport trait）"]
   net["orava-net（iroh 1.7：orava-sync/1 + orava-blob/1 + orava-pair/1 + orava-cfg/1）"]
   mailbox["orava-mailbox（R2 / S3 离线加密信箱 + MailboxObjectStore trait）"]
-  app --> core
-  app --> store
-  app --> platform
-  app --> sync
-  app --> net
-  app --> mailbox
+  gpui --> core
+  gpui --> store
+  gpui --> platform
+  gpui --> sync
+  gpui --> net
+  gpui --> mailbox
   store --> core
   platform --> core
   sync --> core
@@ -122,7 +122,7 @@ core 里同时提供一个 `FakeClipboard`（`#[cfg(any(test, feature = "fake"))
 
 ### Windows 桌面悬浮条
 
-`orava-platform::dock` 负责屏幕选择、缩放、窗口样式、收起态与展开抽屉的无焦点拖动几何计算（含 `window_rect`、`drawer_drag_preview`、`drawer_drag_drop`）及事件钩子（`Watch::drop` 自动注销 WinEvent 钩子）。`app/src-tauri/src/edge_dock.rs` 管理窗口和 IPC，并按当前模式分流收起松鼠拖动与展开抽屉整窗平移：当 `edgeDockEnabled` 变为 `false` 时，通常直接销毁。通过悬浮条菜单关闭时，等待 2 秒鼠标穿透提示结束（全屏时可跳过），仅当前代次仍有效且未重新启用时销毁 `edge-dock` 窗口释放 WebView 资源（仅启用态下的临时隐藏或全屏自动隐藏保持 `hide()` 以维持退出全屏监听）；重新启用时按保存的停靠/悬浮坐标与尺寸重建窗口。设置、托盘与抽屉通过同一设置写锁保存并广播。直贴复用剪贴板回写、附件下载与防回环登记，等待期间目标改变就只复制，不恢复旧窗口焦点。
+`orava-platform::dock` 负责屏幕选择、缩放、贴边吸附与自由悬浮几何计算；`crates/orava-gpui/src/native.rs` 与 `native/bitmap.rs` 管理独立的 Win32 分层窗（`WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE`），提供贴边半藏、悬停探出、极简边条、拖动自由悬浮或边缘吸附以及全屏自动隐藏（通过 `SetWinEventHook` 监听前台与位置变化，退出时统一注销）。单击悬浮红松鼠展开 `panel.rs` 的抽屉视图，直贴复用剪贴板回写与防回环登记，支持固定抽屉连续粘贴。
 
 ## 5. orava-store：存储与搜索
 
@@ -146,7 +146,7 @@ impl Store {
 
 ### 5.2 内部藏起来的东西
 
-- **单写线程**：一个专用 OS 线程持有唯一的写连接，从通道里按顺序取命令执行；调用方通过 `tokio::sync::oneshot` 异步拿结果，不阻塞 Tauri 主线程。
+- **单写线程**：一个专用 OS 线程持有唯一的写连接，从通道里按顺序取命令执行；调用方通过 `tokio::sync::oneshot` 异步拿结果，不阻塞 GPUI UI 线程。
 - **读连接池**：自己实现的小连接池（4 个连接，WAL 模式），读操作在 `spawn_blocking` 里执行。
 - **迁移**：`migrations/0001_init.sql` 等文件用 `include_str!` 嵌入，按 `PRAGMA user_version` 顺序执行；已发布的迁移文件不再修改。
 - **Blob 目录**：小于 64 KB 的内容内联在 `clip_formats` 表里；更大的内容写入 `blobs/ab/cd/<hash>`，先写临时文件再原子重命名，按哈希去重并维护引用计数。
@@ -157,7 +157,7 @@ impl Store {
 
 同步开启时，`SyncEngine::insert_clip` 和 `change_meta` 把编码回调交给 Store。单写线程在同一 SQLite 事务内判断去重、更新业务行和 Blob 引用、按设备主键分配序号、编码并追加 oplog。提交成功后才广播、通知信箱。普通捕获和截图共用 `commit_capture`，关闭同步或无引擎时只写本地。备份恢复记录及其后续变更保持本地。事务范围不包括按哈希独立落盘的 Blob 文件和系统剪贴板。
 
-原始 HTML 随格式存储供回写，前端只显示文本摘要。`ammonia` 清洗和沙箱富文本预览尚未启用。`orava://localhost/clip-image/{id}/thumb` 提供缩略图。兼容路径 `orava://blob/{hash}` 在 `spawn_blocking` 中用 `fs::read` 读取整张图片，读前读后均校验可见性，最终返回 `Response<Vec<u8>>`。
+原始 HTML 随格式存储供回写，界面只展示纯文本摘要。`ammonia` 清洗和沙箱富文本预览尚未启用。图片缩略图由 `orava-gpui` 后台 `Runtime` 按需读取 `Store::get_for_preview_with_policy` 并在内存中缩放解码后交付 GPUI `Image`。
 
 ### 5.3 "最近复制"的排序（已确认）
 
@@ -173,7 +173,7 @@ impl Store {
 pub fn clipboard() -> Result<SystemClipboard, PlatformError>;  // 实现 ClipboardSource + ClipboardSink
 ```
 
-系统 API 与 `unsafe` 归属 `crates/orava-platform`。`app/src-tauri` 只允许少量与 Tauri 窗口句柄或构造强相关的 `target_os` 分支。
+通用系统 API 与 `unsafe` 归属 `crates/orava-platform`；`crates/orava-gpui` 仅允许在 `native.rs` 封装与 GPUI 窗口句柄强绑定的 Windows 外壳逻辑。
 
 | 实现 | 监听与来源 | 原生敏感标记 | 自动回贴 |
 | --- | --- | --- | --- |
@@ -182,144 +182,50 @@ pub fn clipboard() -> Result<SystemClipboard, PlatformError>;  // 实现 Clipboa
 
 解析剪贴板格式的部分（例如识别敏感标记、选主格式）写成纯函数并测试；调用系统 API 的部分不测（AGENTS.md 第四节）。
 
-## 7. app/src-tauri：组装层
+## 7. `crates/orava-gpui`：原生界面与应用组装层
 
-### 登录自启
-
-仅 settings 窗口可调用 `autostart_status()` 和 `autostart_set_enabled(enabled)`，返回 `{ supported, enabled, blockedBySystem, devBuild }`。宿主通过 `spawn_blocking` 执行注册表读写与启动路径自愈，提供当前可执行路径，写后回读，开发构建提前返回。通用页挂载及窗口聚焦时刷新，写入期间屏蔽重复操作和过期查询，并将写入中收到的聚焦刷新延后补发。
-
-`nsis/hooks.nsh` 在模板删除 Run 值前，仅对正式包按非静默且 `$EXEPATH == "$INSTDIR\uninstall.exe"` 识别升级向导通过 `_?=` 原地调用的卸载器，并设置 `$UpdateMode = 1`。静默安装 `/S` 覆盖文件，独立卸载（含 `/S` 与 `/S _?=`）仍按真卸载清理两值。更新 Tauri CLI 时需复核生成的 installer.nsi 和 pages/reinstall.nsh。
-
-### 客户端更新
-
-`updater/` 解析稳定版、限定 GitHub HTTPS 下载域和每次跳转、复用信箱的 DNS 地址策略，流式下载并复核磁盘文件。`commands/updater.rs` 管理单飞任务、内存缓存和本机启动偏好 `autoCheckUpdates`。宿主仅允许 settings 窗口调用 `update_*`，沿用现有事件权限与 CSP。
-
-- `update_check` 返回版本状态和可展示信息。安装 URL 仅保留在 Rust。
-- `update_snapshot` 读取缓存并消费一次托盘请求。设置窗先监听 `update_changed` 再取快照，兼容新建和已打开的窗口。
-- `update_download_and_install(expectedVersion)` 匹配缓存版本，发出 `update_progress`（phase、downloadedBytes、totalBytes），交给 `orava-platform::updater` 后退出。
-- `update_open_release_page(url)` 仅允许项目稳定版标签页。协议、失败路径和校验边界见[规格](specs/2026-12-19-in-app-updater.md)。
+`crates/orava-gpui` 编译产出正式可执行文件 `Orava.exe`，同时托管 GPUI 原生 UI 线程与异步后台 `Runtime`：
 
 ```text
-app/src-tauri/src/
-├── main.rs            # 只调用 lib::run()
-├── lib.rs             # Builder：插件、Command 注册、setup 里组装 AppState
-├── state.rs           # AppState、AppSettings 与跨 IPC DTO 定义
-├── capture.rs         # 捕获循环：有界背压队列（32 条 / 128 MiB，小文本优先）→ 锁外 analyze_raw → commit_capture → 提交后发事件
-├── lifecycle.rs       # 统一后台任务注册与优雅退出协调器（2 s 总预算 + Store::flush 落盘）
-├── sync_runtime.rs    # 同步运行时：桥接 orava-sync、orava-net、系统钥匙串与前端事件；按设备隔离地址更新锁
-├── mailbox_runtime.rs # 离线加密信箱运行时（含 mailbox_runtime/{config.rs, peers.rs}）：引擎生命周期、防抖推送、轮询退避、缩短写锁临界区的配置原子提交与 orava-cfg/1 收发
-├── screenshot.rs      # Windows 截图会话、透明无闪编辑窗与提交输出
-├── screenshot/pin.rs  # 独立钉图置顶窗管理
-├── backup_crypto.rs   # 加密备份口令派生与加解密
-├── backup_format.rs   # 加密备份导出 / 预览 / 追加恢复格式处理
-├── image_preview.rs   # 图片缩略图生成与预览缓存
-├── secrets.rs         # 系统钥匙串读写（设备私钥、设备组密钥、离线信箱 S3/R2 凭据）
-├── commands/
-│   ├── app.rs         # app_info 等应用级命令
-│   ├── autostart.rs   # autostart_status / autostart_set_enabled（仅 settings 窗口，开发版隔离）
-│   ├── backup.rs      # 加密备份导出、预览与恢复命令
-│   ├── clips.rs       # clips_page / clips_search / clips_get / clips_copy / clips_delete 等
-│   ├── mailbox.rs     # mailbox_test_connection / mailbox_save_config / mailbox_sync_now / mailbox_status
-│   ├── panel.rs       # panel_hide / 布局定位等
-│   ├── settings.rs    # settings_get / settings_patch / 存储统计等
-│   ├── support.rs     # 日志目录与支持信息
-│   ├── sync.rs        # 同步状态、配对邀请、加入设备、手动直连地址、路径探测、移除设备等
-│   └── updater.rs     # update_snapshot / update_check / update_download_and_install / update_open_release_page
-├── updater/           # 稳定版比较、GitHub HTTPS 白名单与重定向校验、流式 SHA-256 下载与磁盘复核
-├── error.rs           # 带类型的 IPC 错误枚举（specta 导出），不返回 String
-├── panel.rs           # 面板与设置窗口：Panel 预创建永不销毁；Settings 关闭即销毁（在途 settings_patch 隐藏排空后再销毁）
-├── tray.rs            # 托盘菜单（含 tray/brand.rs 图标配色适配）
-├── hotkey.rs          # 全局快捷键注册与冲突反馈
-├── protocol.rs        # 图片、缩略图和截图资源，校验窗口及参数，不提供 HTML
-├── paths.rs           # 数据目录：正式版 Orava，开发版 Orava Dev
-└── logging.rs         # tracing + 按天滚动
+crates/orava-gpui/
+├── build.rs                 # Windows 图标与 PE 版本元数据（Orava / Orava.exe）
+├── assets/                  # icon.ico、tray-mascot-32.png、mascot-squirrel.png、empty-history.png、no-results.png、app-icon-128.png
+├── fonts/                   # 内嵌 Inter 字体
+└── src/
+    ├── main.rs              # is_dev_build()、单实例互斥锁、--autostart 参数、GPUI 应用入口
+    ├── native.rs            # Windows 原生壳：热键、系统托盘、单实例唤醒、透明圆角、悬浮红松鼠、roaming_data_root
+    ├── native/bitmap.rs     # 分层窗预乘 BGRA、贴边半藏/极简耳片绘制、ICO/PNG 图标解码
+    ├── panel.rs             # 主面板（底部卡片 / 居中列表）、悬浮抽屉、托盘/松鼠菜单、键盘导航与搜索
+    ├── timeline.rs          # 时间轴刻度计算与拖动定位
+    ├── cards.rs             # 卡片模型、事件/动作通道枚举、缩略图生成
+    ├── theme.rs             # 暖灰亮/暗双主题色板与 §5.2.1 嵌套圆角公式
+    ├── icons.rs             # 内嵌 SVG 矢量图标常量
+    ├── settings_model.rs    # GpuiSettings（兼容 v0.1.5 app_settings_v1）、快捷键解析、状态快照
+    ├── settings_window.rs   # 独立单例设置窗外壳、弹窗与运行时事件订阅
+    ├── settings/            # 通用（含正式版自启）、快捷键、隐私与加密备份、P2P 同步与信箱、关于与一键更新
+    ├── runtime.rs           # 异步 Runtime：Store、捕获、同步、信箱、加密备份、自启自愈与更新编排
+    ├── runtime/mailbox.rs   # 离线加密信箱轮询、LWW 版本控制与 orava-cfg/1 收发
+    ├── secrets.rs           # 系统钥匙串（正式版 io.github.xinqisong.orava / 开发版 .dev 隔离）
+    ├── backup.rs            # ORAVABAK v1 加密备份（PBKDF2-HMAC-SHA256 600k + AES-256-GCM）
+    ├── updater.rs           # releases/latest 302 检查、SHA256SUMS.txt 校验、流式+落盘复核下载与静默升级
+    ├── screenshot/          # Windows 全屏截图定格、窗口识别、标注/马赛克编辑与渲染
+    └── screenshot_pin.rs    # 独立桌面置顶钉图窗
 ```
 
-`settings_patch(patch)` 接受白名单字段，返回完整 `AppSettings`。设置页和面板只传改动项，Dock 拖动和开关继续走受限原生命令。托盘、Dock、普通设置和信箱共用异步 writer 锁，在锁内取最新快照、合并校验、持久化，再发布运行时状态和事件。缺省键保留原值，显式 null 清除可空项。两个保留上限的 null 按旧格式保存为 0（不限）。普通补丁拒绝信箱字段。[字段与验收规则](specs/2026-12-20-sync-consistency-and-settings-patch.md)。
+### 登录自启、单实例与客户端更新
 
-### 7.1 线程、任务与优雅退出
+- **单实例保护**：启动最早期获取 `Local\io.github.xinqisong.orava.single-instance`（开发构建为 `.dev`），已存在实例时，非 `--autostart` 启动通过注册消息唤醒既有面板并退出；`--autostart` 重复启动则静默退出。
+- **登录自启**：正式构建在后台启动时调用 `orava_platform::autostart::sync_registered_path_if_enabled` 自愈安装路径，并在「设置 → 通用」开放真实开关；开发构建保持锁定只读。`packaging/windows/orava.nsi` 在 `/S` 静默升级时完整保留 `Run\Orava`，仅在真正卸载时清理 `Run\Orava` 与 `StartupApproved\Run\Orava`。
+- **客户端更新**：通过 `releases/latest` 302 跳转解析最新稳定版（避开 API 匿名限流），严格校验 GitHub HTTPS 白名单、最多 5 跳同域重定向、公网 DNS、128 MiB 上限与 `SHA256SUMS.txt`；流式计算并落盘复核 SHA-256 后，经 `orava_platform::updater::launch` 启动静默升级并发出 `Event::QuitForUpdate` 优雅退出释放句柄。开发构建禁用自动安装按钮。
 
-| 执行者 | 做什么 |
-| --- | --- |
-| Tauri 主线程 | 只处理窗口、托盘、热键事件 |
-| 平台监听线程 | 每个平台一个，只负责把 `RawClip` 送进通道 |
-| 捕获桥接与消费任务 | `orava-capture-bridge` 非阻塞投递到有界 `CaptureQueue`（上限 32 条 / 128 MiB，过载优先保 `<= 256 KiB` 非图片文本并记录脱敏告警）；消费任务锁外执行 `analyze_raw`，短锁执行 `finalize_analyzed`，移交所有权给 `commit_capture` |
-| Store 写线程 | 唯一写连接，顺序执行写命令；提供 FIFO `Store::flush()`（含非阻塞 `PRAGMA wal_checkpoint(PASSIVE)`） |
-| `spawn_blocking` | 读查询、大内容（`>= 256 KiB`）分析哈希、钥匙串读写、写 blob |
-| 优雅退出协调器（`lifecycle.rs`） | 托盘退出、更新安装和 `ExitRequested` 共享一次异步退出任务。2 秒总预算内并行发起停止监听、关闭队列、退役信箱和撤销同步许可，广播取消后等待在途任务，预留最多 300 ms 给 `Store::flush()`。超时中止可取消任务并按类别告警。已进入不可拦截的 `Exit` 时仅异步兜底，无法保证进程等待完成 |
+## 8. 打包与发布（`packaging/windows/orava.nsi`）
 
-跨 IO 锁约束：设备移除只持配置锁登记租约、轮换密钥和退役信箱。地址写入回读后复核租约，撤销落库后只锁目标槽清理。通过 `SyncEngine::begin_device_removal` 租约在锁外完成 250 ms 在线踢出等待；设备地址学习与手动直连地址按 `DeviceId` 隔离槽锁，无等待者和延迟写入后回收槽。端点重启清表和快照发布都持发布写锁。信箱 `commit_config` 仅在快照合并与 `set_settings_pair` 的最小临界区持有全局设置写锁，钥匙串 IO 与引擎重建均在该锁外执行。重建结束按当前通用设置发布引擎及通知，避免补丁被晚到快照覆盖。详见 [2026-12-20-memory-and-lifecycle.md](specs/2026-12-20-memory-and-lifecycle.md)。
-
-### 7.2 两条主链路
-
-```mermaid
-sequenceDiagram
-  participant OS as 系统剪贴板
-  participant PL as 平台监听线程
-  participant CAP as 捕获任务
-  participant CORE as core::prepare
-  participant ST as Store 写线程
-  participant UI as 前端面板
-  OS->>PL: 剪贴板变化
-  PL->>CAP: RawClip（通道）
-  CAP->>CORE: prepare(raw, ctx)
-  CORE-->>CAP: New(PreparedClip) 或 Skip
-  CAP->>ST: commit_capture（同事务写库与 oplog）
-  ST-->>CAP: LocalClipCommit { inserted, synced }
-  CAP-->>UI: 事件 clips_changed（只带摘要）
-```
-
-```mermaid
-sequenceDiagram
-  participant U as 用户
-  participant HK as 热键（主线程）
-  participant P as 面板窗口
-  participant UI as 前端
-  participant CMD as Command
-  U->>HK: Alt+V / ⌘⇧V
-  HK->>P: 定位并显示（窗口预先创建好）
-  P-->>UI: 事件 panel_shown
-  UI->>UI: 立即用缓存的第一屏渲染
-  UI->>CMD: clips_page（后台刷新）
-  U->>UI: Enter
-  UI->>CMD: clips_copy(id)
-  CMD->>CMD: echo_guard.remember → clipboard.write → 隐藏面板
-```
-
-## 8. 前端：app/src
-
-```text
-app/src/
-├── windows/
-│   ├── panel/           main.tsx、Panel.tsx、usePanelLayout.ts（顶栏 + 卡片条 / 居中列表 + 时间轴）
-│   ├── settings/        main.tsx、Settings.tsx、SettingsTitleBar.tsx
-│   ├── screenshot/      main.tsx、index.html（Windows 截图编辑窗入口）
-│   ├── edge-dock/       main.tsx、index.html、Dock.tsx、logic.ts（Windows 桌面悬浮条）
-│   └── screenshot-pin/  main.tsx、index.html（钉图置顶窗入口）
-├── features/
-│   ├── clips/           ClipStrip（虚拟列表）、ClipCard、ClipTimeline、useClipKeyboard、敏感内容确认等
-│   ├── screenshot/      Screenshot、CaptureEditor、CaptureChrome、ScreenshotPin、captureReady 等
-│   ├── search/          SearchBox（处理输入法组合状态）、KindFilter、LightKindSelect
-│   └── settings/        SyncSettings、MailboxSettings、EdgeDockSettings、GlassLabSettings、BackupSettings、ScreenshotSettings、ShortcutRecorder 等
-├── stores/              clips.ts、query.ts、selection.ts、settings.ts（zustand，每个领域一个）
-├── components/
-│   ├── glass/           轻量纯 CSS 控件与可选 WebGL2 液态玻璃适配层（默认纯 CSS，实验室开启 WebGL2）
-│   ├── glass-upstream/  上游 Liquid Glass 组件入口
-│   └── ui/              shadcn 组件与通用基础组件
-├── lib/                 ipc.ts（tauri-specta 生成）、events.ts（类型化的事件订阅）、theme.ts、time.ts、cn.ts
-├── i18n/                zh-CN.json、en.json
-└── styles/              tokens.css、globals.css、panel.css、settings.css、screenshot.css、screenshotPin.css
-```
-
-- **clips store** 保存 `ids` 顺序与 `byId` 索引，置顶与删除直接修补本地状态，其余列表变更通过防抖刷新首屏；组件用窄 selector 订阅单条记录，减少无关重渲染。
-- **列表刷新**：远端 `Touched` 发出 `clips_changed`。广播积压丢事件时同时发出 `sync_changed` 和全量列表刷新通知。信箱批次应用后或拉取出错时刷新，覆盖已部分提交的情况。
-- **并发请求与窗口节流**：Panel 的置顶和删除操作立即使旧查询失效；Panel 隐藏期间收到普通 `clips_changed` / `clips_updated` / `clips_removed` / `clips_restored` / `clip_blob_arrived` 仅置脏不触发 IPC 与重绘，隐藏时失效在途查询并保留已排队刷新，待下次 `panel_shown` 时按最新筛选统一刷新，而敏感隐藏/清空与敏感预览关闭仍零延迟即时擦除前端缓存。Settings 非首屏重面板（同步、隐私/备份、实验室、关于更新）采用 `React.lazy` + `Suspense` 按标签页懒加载，标题栏关闭前最多等待保存链 1.5 秒，宿主再为在途补丁等待最多 2 秒。重开取消旧代次，已投递销毁消息则待旧窗口注销后重建。托盘检查更新由顶层 `useUpdates` 先订阅再读取请求快照。同步设置先订阅事件，再读取一次状态快照。
-- **前端不做业务判断**：类型识别、预览截断、搜索都由 Rust 端返回结果，前端只负责显示和键盘交互。
+Windows x64 正式安装包由 `.github/release/build-windows.ps1` 调用 `cargo build --release --locked --target x86_64-pc-windows-msvc -p orava-gpui` 与 `makensis` 直接编译产出 `Orava_<version>_x64-setup.exe`、`SHA256SUMS.txt` 与 `build-info.txt`，彻底脱离 Node / pnpm / Tauri CLI 依赖。
 
 ## 9. 错误处理
 
-- 库 crate 用 `thiserror` 定义各自的错误（`StoreError`、`PlatformError`、`CaptureError`），app 用 `anyhow` 串起来。
-- 跨 IPC 的错误统一转成 `IpcError` 枚举（`NotFound`、`InvalidArgument`、`Storage`、`Platform`、`Internal`），由 specta 导出 TS 类型；错误信息里**不包含剪贴板内容**。
+- 库 crate 用 `thiserror` 定义各自的错误（`StoreError`、`PlatformError`、`CaptureError`），`orava-gpui` 用 `anyhow` 串起来。
+- UI 与 `Runtime` 之间的通道反馈只传递用户可读的脱敏错误消息或错误码，**不包含剪贴板内容或凭据明文**。
 - 捕获循环里单条内容失败只记 `tracing::warn!`（只记 id、类型、大小），不中断监听。
 
 ## 10. 测试分布
@@ -332,8 +238,7 @@ app/src/
 | `orava-sync` | 同步收敛、乱序缓冲、防回环、成员变更 LWW 与重配对保护、退避与大对象拉取策略 | 内存 `Transport` + 单元测试 / proptest |
 | `orava-net` | 分帧限额、配对挑战应答与失败次数限制、`orava-blob/1` 复用与断连恢复、`orava-cfg/1` 授权与确认 | 本地回环 QUIC 集成测试 |
 | `orava-mailbox` | HKDF 域隔离与 AES-256-GCM 封装、AWS SigV4 测试向量与 ListObjectsV2 分页、公网 HTTPS/DNS 校验、双设备离线互通、3 步原子性、大图解耦、断点续拉、熔断/退避与过期清理 | 单元测试 + 内存 `FakeObjectStore` 故障注入集成测试 |
-| `app` | 捕获循环（FakeClipboard → Store）、IPC 参数校验、信箱运行时配置锁/LWW/网络恢复/密钥轮换与旧引擎退役、加密备份、热键与截图状态机 | 单元测试 + 集成测试 |
-| 前端 | 核心纯逻辑（如状态归约、同步配置映射、截图首帧就绪编排、时间轴尺度）；纯 UI 样式、布局、文案不写单测（AGENTS.md 第四节） | `node --test` |
+| `orava-gpui` | `v0.1.5` 设置反序列化兼容、正式/开发隔离矩阵（数据目录/钥匙串/端口/热键/单实例）、`--autostart`、更新器安全下载校验、截图状态机与渲染、悬浮红松鼠几何与像素预乘、加密备份 | 单元测试 + 集成测试 |
 
 ## 11. M0 实施顺序
 

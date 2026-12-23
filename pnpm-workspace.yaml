@@ -1,4 +1,0 @@
-packages:
-  - app
-minimumReleaseAgeExclude:
-  - '@types/node@26.6.12'

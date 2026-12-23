@@ -1,6 +1,0 @@
-{
-"identifier":"edge-dock",
-"description":"Listen to saved preferences, dock geometry and history changes. App commands are restricted by the host.",
-"windows":["edge-dock"],
-"permissions":["core:event:allow-listen","core:event:allow-unlisten"]
-}

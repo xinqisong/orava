@@ -2,6 +2,7 @@ param(
     [string]$Version,
     [Parameter(Mandatory)][string]$TargetDir,
     [Parameter(Mandatory)][string]$ArtifactDir,
+    [string]$MakensisPath,
     [switch]$ValidateOnly
 )
 
@@ -10,67 +11,94 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $TargetDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDir)
 $ArtifactDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ArtifactDir)
 $previousTarget = $env:CARGO_TARGET_DIR
-$previousGlass = $env:VITE_ORAVA_DEV_PREVIEW_GLASS
+
+function Resolve-Makensis {
+    param([string]$Explicit)
+    if ($Explicit) {
+        if (!(Test-Path -LiteralPath $Explicit -PathType Leaf)) {
+            throw "makensis not found at explicit path: $Explicit"
+        }
+        return (Resolve-Path -LiteralPath $Explicit).Path
+    }
+    $fromPath = Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+    if ($fromPath -and (Test-Path -LiteralPath $fromPath -PathType Leaf)) {
+        return $fromPath
+    }
+    $candidates = New-Object System.Collections.Generic.List[string]
+    foreach ($std in @(
+        'C:\Program Files (x86)\NSIS\makensis.exe',
+        'C:\Program Files\NSIS\makensis.exe'
+    )) {
+        if (Test-Path -LiteralPath $std -PathType Leaf) {
+            $candidates.Add($std)
+        }
+    }
+    if ($env:LOCALAPPDATA) {
+        $ebRoot = Join-Path $env:LOCALAPPDATA 'electron-builder\Cache'
+        if (Test-Path -LiteralPath $ebRoot -PathType Container) {
+            foreach ($found in @(Get-ChildItem -LiteralPath $ebRoot -Recurse -Filter 'makensis.exe' -File -ErrorAction SilentlyContinue)) {
+                $candidates.Add($found.FullName)
+            }
+        }
+    }
+    if ($candidates.Count -gt 0) {
+        return $candidates[0]
+    }
+    throw 'Cannot locate makensis.exe. Install NSIS 3.x or pass -MakensisPath.'
+}
+
 Push-Location -LiteralPath $root
 try {
-    $commit = git rev-parse HEAD
+    $commit = (git rev-parse HEAD).Trim()
     if ($LASTEXITCODE -ne 0 -or !$commit) { throw 'Cannot resolve the source commit.' }
-    $tauri = Get-Content -Raw app/src-tauri/tauri.conf.json | ConvertFrom-Json
-    $windows = Get-Content -Raw app/src-tauri/tauri.windows.conf.json | ConvertFrom-Json
-    if ($tauri.productName -cne 'Orava' -or $tauri.identifier -cne 'io.github.xinqisong.orava' -or
-        $windows.mainBinaryName -cne 'Orava' -or $windows.productName -or $windows.identifier) {
-        throw 'Unexpected Orava Windows identity.'
-    }
-    $package = Get-Content -Raw app/package.json | ConvertFrom-Json
+
     $manifest = Get-Content -Raw Cargo.toml
     $workspace = [regex]::Match($manifest, '(?ms)^\[workspace\.package\][^\n]*\n(.*?)(?=^\[|\z)').Groups[1].Value
     $cargoVersion = [regex]::Match($workspace, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
-    if (!$PSBoundParameters.ContainsKey('Version')) { $Version = $tauri.version }
+    if (!$cargoVersion) { throw 'Cannot parse [workspace.package] version from Cargo.toml.' }
+
+    $gpuiManifest = Get-Content -Raw crates/orava-gpui/Cargo.toml
+    if ($gpuiManifest -notmatch '(?ms)\[\[bin\]\][^\[]*name\s*=\s*"Orava"') {
+        throw 'crates/orava-gpui/Cargo.toml must declare [[bin]] name = "Orava".'
+    }
+
+    $nsiScript = Join-Path $root 'packaging/windows/orava.nsi'
+    $iconPath = Join-Path $root 'crates/orava-gpui/assets/icon.ico'
+    if (!(Test-Path -LiteralPath $nsiScript -PathType Leaf)) { throw "Missing NSIS script: $nsiScript" }
+    if (!(Test-Path -LiteralPath $iconPath -PathType Leaf)) { throw "Missing app icon: $iconPath" }
+
+    if (!$PSBoundParameters.ContainsKey('Version') -or !$Version) { $Version = $cargoVersion }
     if ($Version -notmatch '\A(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\z') {
         throw 'Expected major.minor.patch without leading zeros.'
     }
     foreach ($part in $Version.Split('.')) {
         if ([int]$part -gt 65535) { throw 'Windows version components must fit in 16 bits.' }
     }
-    if ($Version -cne $cargoVersion -or $Version -cne $package.version -or $Version -cne $tauri.version) {
-        throw "Version mismatch: requested=$Version Cargo=$cargoVersion package=$($package.version) Tauri=$($tauri.version)"
+    if ($Version -cne $cargoVersion) {
+        throw "Version mismatch: requested=$Version Cargo=$cargoVersion"
     }
     if ($ValidateOnly) {
         "Validated stable Orava $Version on $commit"
         return
     }
 
+    $makensis = Resolve-Makensis -Explicit $MakensisPath
+
     if ((Test-Path -LiteralPath $TargetDir) -or (Test-Path -LiteralPath $ArtifactDir)) {
         throw 'Target and artifact directories must not already exist.'
     }
     New-Item -ItemType Directory -Path $TargetDir, $ArtifactDir | Out-Null
+
     $target = 'x86_64-pc-windows-msvc'
     $env:CARGO_TARGET_DIR = $TargetDir
-    $configPath = Join-Path $TargetDir 'orava-release.json'
-    @{
-        version = $Version
-        build = @{ devUrl = $null; beforeBuildCommand = $null }
-        bundle = @{ windows = @{ nsis = @{ installerIcon = 'icons/icon.ico'; installMode = 'currentUser' } } }
-    } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $configPath -Encoding ascii
 
-    Push-Location -LiteralPath (Join-Path $root 'app')
-    try {
-        [Environment]::SetEnvironmentVariable('VITE_ORAVA_DEV_PREVIEW_GLASS', $null)
-        pnpm build
-        if ($LASTEXITCODE -ne 0) { throw 'Frontend build failed.' }
-        $files = @(Get-ChildItem -LiteralPath 'dist' -Recurse -File -Filter '*.js')
-        if (!$files.Count -or ($files | Select-String -SimpleMatch '__ORAVA_DEV_GLASS_TUNING__' -List)) {
-            throw 'Missing frontend assets or unexpected glass tuning in stable build.'
-        }
-        pnpm exec tauri build --ci --no-sign --target $target --config $configPath --bundles nsis -- --locked
-        if ($LASTEXITCODE -ne 0) { throw 'Tauri NSIS build failed.' }
-    } finally {
-        Pop-Location
-    }
+    cargo build --release --locked --target $target -p orava-gpui
+    if ($LASTEXITCODE -ne 0) { throw 'Rust release build for orava-gpui failed.' }
 
     $compiled = Join-Path $TargetDir "$target/release"
     $binary = Join-Path $compiled 'Orava.exe'
-    if (!(Test-Path -LiteralPath $binary -PathType Leaf)) { throw 'Missing application executable.' }
+    if (!(Test-Path -LiteralPath $binary -PathType Leaf)) { throw "Missing application executable: $binary" }
+
     $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($binary))
     try {
         if ($reader.ReadUInt16() -ne 0x5A4D) { throw 'Invalid Windows application executable.' }
@@ -87,22 +115,34 @@ try {
     } finally {
         $reader.Dispose()
     }
-    $productVersion = (Get-Item -LiteralPath $binary).VersionInfo.ProductVersion
+
+    $verInfo = (Get-Item -LiteralPath $binary).VersionInfo
+    $productVersion = $verInfo.ProductVersion
     if ($productVersion -notmatch ('\A' + [Regex]::Escape($Version) + '(\.0)?\z')) {
-        throw "Unexpected binary version: $productVersion"
+        throw "Unexpected binary ProductVersion: $productVersion"
     }
-    $installers = @(Get-ChildItem -LiteralPath (Join-Path $compiled 'bundle/nsis') -File -Filter '*.exe')
-    if ($installers.Count -ne 1 -or $installers[0].Name -cne "Orava_$($Version)_x64-setup.exe") {
-        throw 'Expected exactly one correctly named Windows x64 NSIS installer.'
+    if ($verInfo.ProductName -cne 'Orava' -or $verInfo.OriginalFilename -cne 'Orava.exe') {
+        throw "Unexpected binary metadata: ProductName=$($verInfo.ProductName) OriginalFilename=$($verInfo.OriginalFilename)"
     }
-    $installer = $installers[0]
+
     $download = "Orava_$($Version)_x64-setup.exe"
     $out = Join-Path $ArtifactDir $download
-    Copy-Item -LiteralPath $installer.FullName -Destination $out
+
+    & $makensis '/V3' '/INPUTCHARSET' 'UTF8' "/DVERSION=$Version" "/DEXE_PATH=$binary" "/DICON_PATH=$iconPath" "/DOUT_FILE=$out" $nsiScript
+    if ($LASTEXITCODE -ne 0) { throw 'NSIS installer compilation failed.' }
+    if (!(Test-Path -LiteralPath $out -PathType Leaf)) {
+        throw "Expected NSIS installer not produced: $out"
+    }
+
     $sha = (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLowerInvariant()
     $signature = (Get-AuthenticodeSignature -LiteralPath $out).Status
-    "$sha  $download" | Set-Content -LiteralPath (Join-Path $ArtifactDir 'SHA256SUMS.txt') -Encoding ascii
-    @(
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    [System.IO.File]::WriteAllText(
+        (Join-Path $ArtifactDir 'SHA256SUMS.txt'),
+        "$sha  $download`n",
+        $utf8NoBom
+    )
+    $buildInfo = @(
         "version=$Version"
         "source=$commit"
         "target=$target"
@@ -110,10 +150,14 @@ try {
         'channel=stable'
         "signature=$signature"
         "sha256=$sha"
-    ) | Set-Content -LiteralPath (Join-Path $ArtifactDir 'build-info.txt') -Encoding ascii
+    ) -join "`n"
+    [System.IO.File]::WriteAllText(
+        (Join-Path $ArtifactDir 'build-info.txt'),
+        "$buildInfo`n",
+        $utf8NoBom
+    )
     "Built $download; SHA-256 $sha"
 } finally {
     $env:CARGO_TARGET_DIR = $previousTarget
-    $env:VITE_ORAVA_DEV_PREVIEW_GLASS = $previousGlass
     Pop-Location
 }
