@@ -529,6 +529,7 @@ pub enum ChecksumVerification {
     Verified,
     Missing,
     Invalid,
+    #[allow(dead_code)]
     SkippedUpToDate,
 }
 

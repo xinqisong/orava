@@ -12,7 +12,9 @@ use std::{net::ToSocketAddrs, time::Duration};
 use url::Url;
 
 const API_URL: &str = "https://api.github.com/repos/xinqisong/orava/releases/latest";
+const LATEST_WEB_URL: &str = "https://github.com/xinqisong/orava/releases/latest";
 const RELEASES_PREFIX: &str = "https://github.com/xinqisong/orava/releases/";
+const RELEASE_TAG_PREFIX: &str = "https://github.com/xinqisong/orava/releases/tag/";
 const SUMS_ASSET: &str = "SHA256SUMS.txt";
 const ALLOWED_HOSTS: &[&str] = &[
     "github.com",
@@ -25,16 +27,13 @@ const ALLOWED_HOSTS: &[&str] = &[
 struct Asset {
     name: String,
     size: u64,
-    browser_download_url: String,
 }
 
 #[derive(Deserialize)]
-struct Release {
-    tag_name: String,
-    draft: bool,
-    prerelease: bool,
-    html_url: String,
+struct ReleaseMeta {
+    tag_name: Option<String>,
     body: Option<String>,
+    #[serde(default)]
     assets: Vec<Asset>,
 }
 
@@ -66,7 +65,7 @@ fn allowed_asset_url(url: &Url) -> bool {
         && url.host_str().is_some_and(|h| ALLOWED_HOSTS.contains(&h))
 }
 
-fn build_client(follow_assets: bool) -> Result<Client, String> {
+fn build_client_with_timeout(follow_assets: bool, timeout: Duration) -> Result<Client, String> {
     #[allow(deprecated)]
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -75,8 +74,8 @@ fn build_client(follow_assets: bool) -> Result<Client, String> {
         .https_only(true)
         .dns_resolver(PublicResolver)
         .user_agent(format!("Orava/{APP_VERSION}"))
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(10).min(timeout))
+        .timeout(timeout)
         .redirect(Policy::custom(move |attempt| {
             if follow_assets && attempt.previous().len() <= 5 && allowed_asset_url(attempt.url()) {
                 attempt.follow()
@@ -86,6 +85,38 @@ fn build_client(follow_assets: bool) -> Result<Client, String> {
         }))
         .build()
         .map_err(|_| "无法初始化网络客户端，请检查系统网络或代理设置".to_owned())
+}
+
+fn build_client(follow_assets: bool) -> Result<Client, String> {
+    build_client_with_timeout(follow_assets, Duration::from_secs(20))
+}
+
+/// 纯函数：严格校验 `releases/latest` 的 302 `Location` 仅指向本仓库的 `releases/tag/<tag>`，拒绝非法域名/协议/路径/大小写与空白。
+pub(crate) fn parse_latest_redirect_tag(location: &str) -> Option<String> {
+    if !location.starts_with(RELEASE_TAG_PREFIX) {
+        return None;
+    }
+    let url = Url::parse(location).ok()?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("github.com")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let tag = location.strip_prefix(RELEASE_TAG_PREFIX)?;
+    if tag.is_empty()
+        || tag.contains(['/', '\\', '?', '#'])
+        || tag
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c.is_ascii_uppercase())
+    {
+        return None;
+    }
+    Some(tag.to_owned())
 }
 
 pub fn parse_semver(tag: &str) -> Option<[u64; 3]> {
@@ -154,12 +185,7 @@ pub async fn check_for_updates() -> UpdateCheckState {
         Ok(c) => c,
         Err(msg) => return UpdateCheckState::Error(msg),
     };
-    let response = match client
-        .get(API_URL)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .send()
-        .await
-    {
+    let response = match client.get(LATEST_WEB_URL).send().await {
         Ok(r) => r,
         Err(err) => {
             let msg = if err.is_timeout() {
@@ -180,44 +206,34 @@ pub async fn check_for_updates() -> UpdateCheckState {
     if code == 403 || code == 429 {
         return UpdateCheckState::Error("GitHub 暂时限制了请求次数，请稍后重试。".to_owned());
     }
-    if code != 200 {
+    if !matches!(code, 301 | 302 | 303 | 307 | 308) {
         return UpdateCheckState::Error(format!("GitHub 返回异常状态码 HTTP {code}"));
     }
 
-    let bytes = match bounded_body(response, 1024 * 1024).await {
-        Some(b) => b,
-        _ => return UpdateCheckState::Error("版本信息无效或响应过大".to_owned()),
+    let Some(location) = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return UpdateCheckState::Error("GitHub 未返回版本跳转地址".to_owned());
+    };
+    let Some(tag_name) = parse_latest_redirect_tag(location) else {
+        return UpdateCheckState::Error("远端版本跳转地址无效".to_owned());
     };
 
-    let release: Release = match serde_json::from_slice(&bytes) {
-        Ok(r) => r,
-        Err(_) => return UpdateCheckState::Error("版本信息 JSON 解析失败".to_owned()),
-    };
-
-    if release.draft || release.prerelease {
-        return UpdateCheckState::UpToDate {
-            latest_version: None,
-            checksum_status: ChecksumVerification::SkippedUpToDate,
-        };
-    }
-
-    let Some(latest_ver) = parse_semver(&release.tag_name) else {
+    let Some(latest_ver) = parse_semver(&tag_name) else {
         return UpdateCheckState::Error("远端版本号格式无效".to_owned());
     };
     let Some(current_ver) = parse_semver(APP_VERSION) else {
         return UpdateCheckState::Error("本地版本号格式无效".to_owned());
     };
 
-    let latest_num = release
-        .tag_name
-        .strip_prefix('v')
-        .unwrap_or(&release.tag_name)
-        .to_owned();
+    let latest_num = tag_name.strip_prefix('v').unwrap_or(&tag_name).to_owned();
     let expected_installer = format!("Orava_{latest_num}_x64-setup.exe");
 
-    // 校验 SHA256SUMS.txt 资产清单（即便当前已是最新版，也顺便展示清单可用状态）
+    // 直接走 github.com 下载链路校验 SHA256SUMS.txt，彻底避开 api.github.com 匿名限流
     let (checksum_status, checksum_prefix) =
-        verify_release_sums(&release, &expected_installer).await;
+        verify_release_sums(&tag_name, &expected_installer).await;
 
     if latest_ver <= current_ver {
         return UpdateCheckState::UpToDate {
@@ -226,52 +242,65 @@ pub async fn check_for_updates() -> UpdateCheckState {
         };
     }
 
-    let installer_asset = release.assets.iter().find(|a| a.name == expected_installer);
+    // 发现新版本后，可选短超时调用 API 补充更新说明与安装包大小；限流或失败静默降级
+    let (release_notes, asset_size_bytes) =
+        fetch_optional_release_meta(&tag_name, &expected_installer).await;
+
     UpdateCheckState::Available {
         latest_version: latest_num,
-        release_url: if release.html_url.starts_with(RELEASES_PREFIX) {
-            release.html_url
-        } else {
-            format!("{RELEASES_PREFIX}tag/{}", release.tag_name)
-        },
-        release_notes: release.body,
-        asset_name: installer_asset.map(|a| a.name.clone()),
-        asset_size_bytes: installer_asset.and_then(|a| u32::try_from(a.size).ok()),
+        release_url: format!("{RELEASE_TAG_PREFIX}{tag_name}"),
+        release_notes,
+        asset_name: Some(expected_installer),
+        asset_size_bytes,
         checksum_status,
         checksum_sha256_prefix: checksum_prefix,
     }
 }
 
+async fn fetch_optional_release_meta(
+    tag_name: &str,
+    installer_name: &str,
+) -> (Option<String>, Option<u32>) {
+    let Ok(client) = build_client_with_timeout(false, Duration::from_secs(5)) else {
+        return (None, None);
+    };
+    let Ok(resp) = client
+        .get(API_URL)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+    else {
+        return (None, None);
+    };
+    if resp.status().as_u16() != 200 {
+        return (None, None);
+    }
+    let Some(bytes) = bounded_body(resp, 1024 * 1024).await else {
+        return (None, None);
+    };
+    let Ok(meta) = serde_json::from_slice::<ReleaseMeta>(&bytes) else {
+        return (None, None);
+    };
+    if meta.tag_name.as_deref() != Some(tag_name) {
+        return (None, None);
+    }
+    let size = meta
+        .assets
+        .iter()
+        .find(|a| a.name == installer_name)
+        .and_then(|a| u32::try_from(a.size).ok());
+    (meta.body, size)
+}
+
 async fn verify_release_sums(
-    release: &Release,
+    tag_name: &str,
     installer_name: &str,
 ) -> (ChecksumVerification, Option<String>) {
-    let Some(sums_asset) = release.assets.iter().find(|a| a.name == SUMS_ASSET) else {
-        return (ChecksumVerification::Missing, None);
-    };
-    let Ok(url) = Url::parse(&sums_asset.browser_download_url) else {
+    let sums_url = format!("{RELEASES_PREFIX}download/{tag_name}/{SUMS_ASSET}");
+    let Ok(url) = Url::parse(&sums_url) else {
         return (ChecksumVerification::Invalid, None);
     };
-    if !allowed_asset_url(&url)
-        || url.as_str()
-            != format!(
-                "{RELEASES_PREFIX}download/{}/{SUMS_ASSET}",
-                release.tag_name
-            )
-        || sums_asset.size > 256 * 1024
-        || release
-            .assets
-            .iter()
-            .filter(|a| a.name == SUMS_ASSET)
-            .count()
-            != 1
-        || release
-            .assets
-            .iter()
-            .filter(|a| a.name == installer_name)
-            .count()
-            != 1
-    {
+    if !allowed_asset_url(&url) {
         return (ChecksumVerification::Invalid, None);
     }
     let Ok(client) = build_client(true) else {
@@ -280,16 +309,22 @@ async fn verify_release_sums(
     let Ok(resp) = client.get(url).send().await else {
         return (ChecksumVerification::Invalid, None);
     };
-    if resp.status().as_u16() != 200 {
-        return (ChecksumVerification::Invalid, None);
+    match resp.status().as_u16() {
+        200 => {}
+        404 => return (ChecksumVerification::Missing, None),
+        _ => return (ChecksumVerification::Invalid, None),
     }
     let Some(data) = bounded_body(resp, 256 * 1024).await else {
         return (ChecksumVerification::Invalid, None);
     };
-    if data.len() as u64 != sums_asset.size {
-        return (ChecksumVerification::Invalid, None);
-    }
-    match parse_sha256sums(&data, installer_name) {
+    verify_sums_bytes(&data, installer_name)
+}
+
+pub(crate) fn verify_sums_bytes(
+    data: &[u8],
+    installer_name: &str,
+) -> (ChecksumVerification, Option<String>) {
+    match parse_sha256sums(data, installer_name) {
         Ok(hash) => (
             ChecksumVerification::Verified,
             Some(hash.chars().take(16).collect()),
@@ -342,5 +377,42 @@ mod tests {
             parse_sha256sums(sums, "other.exe"),
             Err(ChecksumVerification::Missing)
         );
+        assert_eq!(
+            verify_sums_bytes(sums, "Orava_0.2.0_x64-setup.exe"),
+            (
+                ChecksumVerification::Verified,
+                Some("0123456789abcdef".to_owned())
+            )
+        );
+        assert_eq!(
+            verify_sums_bytes(sums, "other.exe"),
+            (ChecksumVerification::Missing, None)
+        );
+    }
+
+    #[test]
+    fn parses_latest_redirect_tag_strictly() {
+        assert_eq!(
+            parse_latest_redirect_tag("https://github.com/xinqisong/orava/releases/tag/v0.2.1"),
+            Some("v0.2.1".to_owned())
+        );
+        for invalid in [
+            "http://github.com/xinqisong/orava/releases/tag/v0.2.1",
+            "https://github.com.evil.org/xinqisong/orava/releases/tag/v0.2.1",
+            "https://github.com/other/orava/releases/tag/v0.2.1",
+            "https://github.com/xinqisong/orava/releases/tag/",
+            "https://github.com/xinqisong/orava/releases/tag/v0.2.1/extra",
+            "https://github.com/xinqisong/orava/releases/tag/v0.2.1?foo=bar",
+            "https://github.com/xinqisong/orava/releases/tag/v0.2.1#frag",
+            "https://github.com/xinqisong/orava/releases/tag/V0.2.1",
+            "https://github.com/xinqisong/orava/releases/tag/v0.2.1 ",
+            "https://github.com/xinqisong/orava/releases/latest",
+        ] {
+            assert_eq!(
+                parse_latest_redirect_tag(invalid),
+                None,
+                "expected rejection for {invalid}"
+            );
+        }
     }
 }
