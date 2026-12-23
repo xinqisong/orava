@@ -729,8 +729,8 @@ impl Runtime {
                 .await;
                 let _ = done.send(matches!(result, Ok(Ok(()))));
             }
-            Action::StartScreenshot { from_tray } => {
-                self.emit(Event::StartScreenshot { from_tray });
+            Action::StartScreenshot { trigger } => {
+                self.emit(Event::StartScreenshot { trigger });
             }
             Action::Preview(id) => {
                 let show_sensitive = self.settings_snapshot().show_sensitive_previews;

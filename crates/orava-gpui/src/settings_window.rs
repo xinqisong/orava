@@ -6,7 +6,7 @@
 //! - 内置清空历史二次确认弹窗与加密备份导出/恢复弹窗
 
 use crate::{
-    cards::{self, Action, BackupFeedback, Event},
+    cards::{self, Action, BackupFeedback, CaptureTrigger, Event},
     icons::*,
     native,
     settings::{
@@ -519,9 +519,9 @@ impl SettingsWindow {
     }
 
     pub fn launch_screenshot(&mut self, cx: &mut Context<Self>) {
-        let _ = self
-            .actions
-            .send(Action::StartScreenshot { from_tray: false });
+        let _ = self.actions.send(Action::StartScreenshot {
+            trigger: CaptureTrigger::SettingsButton,
+        });
         cx.notify();
     }
 

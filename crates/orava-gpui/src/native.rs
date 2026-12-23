@@ -1833,11 +1833,15 @@ pub fn window_physical_rect(window: &gpui::Window) -> Option<ScreenRect> {
     ScreenRect::from_edges(rc.left, rc.top, rc.right, rc.bottom).ok()
 }
 
-/// 枚举当前冻结显示器上按 Z 序自前向后排列的可见外部窗口候选矩形（跳过 Orava 自身、隐身/最小化与系统壳窗）。
-pub fn enumerate_window_candidates(frame: ScreenRect) -> Vec<PixelRect> {
+/// 枚举当前冻结显示器上按 Z 序自前向后排列的可见窗口候选矩形。
+/// `include_own_windows` 为 `true`（仅全局热键截图）时，允许纳入本进程可见的主面板/抽屉与设置窗（仍排除贴边小红松鼠、编辑覆盖窗、隐身/最小化与系统壳窗）。
+pub fn enumerate_window_candidates(frame: ScreenRect, include_own_windows: bool) -> Vec<PixelRect> {
     struct EnumCtx {
         frame: ScreenRect,
         own_pid: u32,
+        include_own_windows: bool,
+        own_panel: Option<HWND>,
+        own_settings: Option<HWND>,
         desktop: HWND,
         shell: HWND,
         out: Vec<PixelRect>,
@@ -1859,12 +1863,24 @@ pub fn enumerate_window_candidates(frame: ScreenRect) -> Vec<PixelRect> {
             }
             let mut pid = 0u32;
             let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if tid == 0 || pid == 0 || pid == ctx.own_pid {
+            if tid == 0 || pid == 0 {
                 return BOOL(1);
             }
-            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-            if ex_style & WS_EX_NOACTIVATE.0 != 0 {
-                return BOOL(1);
+            let is_own = pid == ctx.own_pid;
+            if is_own {
+                if !ctx.include_own_windows {
+                    return BOOL(1);
+                }
+                let allowed = ctx.own_panel.is_some_and(|p| p == hwnd)
+                    || ctx.own_settings.is_some_and(|s| s == hwnd);
+                if !allowed {
+                    return BOOL(1);
+                }
+            } else {
+                let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                if ex_style & WS_EX_NOACTIVATE.0 != 0 {
+                    return BOOL(1);
+                }
             }
             let mut class_buf = [0u16; 128];
             let n = GetClassNameW(hwnd, &mut class_buf);
@@ -1918,12 +1934,19 @@ pub fn enumerate_window_candidates(frame: ScreenRect) -> Vec<PixelRect> {
         BOOL(1)
     }
 
+    let own_panel = (panel_hwnd() != 0).then(|| HWND(panel_hwnd() as *mut _));
+    let own_settings = crate::settings_window::current_hwnd()
+        .filter(|&h| h != 0)
+        .map(|h| HWND(h as *mut _));
     let _dpi = PhysicalDpiGuard::enter();
     // SAFETY: 仅查询桌面/壳句柄与当前进程 PID，EnumWindows 同步执行完才返回。
     let mut ctx = unsafe {
         EnumCtx {
             frame,
             own_pid: GetCurrentProcessId(),
+            include_own_windows,
+            own_panel,
+            own_settings,
             desktop: GetDesktopWindow(),
             shell: GetShellWindow(),
             out: Vec::with_capacity(24),

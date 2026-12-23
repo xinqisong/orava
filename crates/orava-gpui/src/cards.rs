@@ -56,6 +56,14 @@ pub enum BackupFeedback {
     Error(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureTrigger {
+    GlobalHotkey,
+    SettingsButton,
+    PanelButton,
+    TrayMenu,
+}
+
 #[derive(Clone)]
 pub enum Event {
     Show(View),
@@ -70,7 +78,7 @@ pub enum Event {
     SettingsTextCopied(bool),
     ScreenshotHotkey,
     StartScreenshot {
-        from_tray: bool,
+        trigger: CaptureTrigger,
     },
     ScreenshotCopied,
     Cards(Vec<Card>),
@@ -116,7 +124,7 @@ pub enum Action {
         done: tokio::sync::oneshot::Sender<bool>,
     },
     StartScreenshot {
-        from_tray: bool,
+        trigger: CaptureTrigger,
     },
     Preview(ClipId),
     Pause(bool),

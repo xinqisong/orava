@@ -9,7 +9,7 @@ pub mod model;
 pub mod render;
 
 use crate::{
-    cards::{Action, Event, Events},
+    cards::{Action, CaptureTrigger, Event, Events},
     native,
     screenshot::{editor::ScreenshotEditor, geometry::PixelRect},
     settings_model::GpuiSettings,
@@ -77,12 +77,40 @@ fn decode_frame_pair(frame: &ScreenFrame) -> anyhow::Result<(Arc<RgbaImage>, Arc
     Ok((Arc::new(rgba), render_img))
 }
 
-/// 启动一次本地截图流程：自动隐藏 Orava 主面板与开启中的设置窗，完成后自动恢复。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapturePolicy {
+    pub hide_panel: bool,
+    pub hide_settings: bool,
+    pub include_own_windows: bool,
+}
+
+/// 纯函数：按截图触发入口决定是否隐藏主面板/设置窗，以及是否允许自动框选 Orava 自家窗口。
+pub const fn capture_policy(trigger: CaptureTrigger) -> CapturePolicy {
+    match trigger {
+        CaptureTrigger::GlobalHotkey => CapturePolicy {
+            hide_panel: false,
+            hide_settings: false,
+            include_own_windows: true,
+        },
+        CaptureTrigger::SettingsButton => CapturePolicy {
+            hide_panel: true,
+            hide_settings: true,
+            include_own_windows: false,
+        },
+        CaptureTrigger::PanelButton | CaptureTrigger::TrayMenu => CapturePolicy {
+            hide_panel: true,
+            hide_settings: false,
+            include_own_windows: false,
+        },
+    }
+}
+
+/// 启动一次本地截图流程：按触发入口决定隐藏范围，完成后仅恢复本次实际隐藏的窗口。
 pub fn start_capture(
     actions: Sender<Action>,
     events: Events,
     settings: GpuiSettings,
-    from_tray: bool,
+    trigger: CaptureTrigger,
     view: crate::cards::View,
     cx: &mut App,
 ) {
@@ -91,14 +119,17 @@ pub fn start_capture(
     }
     OPENING.with(|f| f.set(true));
 
+    let policy = capture_policy(trigger);
+    let from_tray = trigger == CaptureTrigger::TrayMenu;
     let target = native::resolve_foreground_target(from_tray);
     let panel_hwnd = native::panel_hwnd();
-    let panel_was_visible = native::is_hwnd_visible(panel_hwnd);
+    let panel_was_visible = policy.hide_panel && native::is_hwnd_visible(panel_hwnd);
     let settings_hwnd = settings_window::current_hwnd();
-    let settings_was_visible = settings_hwnd.is_some_and(native::is_hwnd_visible);
+    let settings_was_visible =
+        policy.hide_settings && settings_hwnd.is_some_and(native::is_hwnd_visible);
 
-    // 采集前隐藏并移出主面板与设置窗，绝不把 Orava 自己截进画面
-    let parked = if panel_hwnd != 0 {
+    // 仅在策略要求隐藏主面板/设置窗时移出或隐藏，全局快捷键保留 Orava 自家窗口供直接截图。
+    let parked = if policy.hide_panel && panel_hwnd != 0 {
         park_capture_panel(panel_hwnd).ok()
     } else {
         None
@@ -119,8 +150,8 @@ pub fn start_capture(
 
     let restore = Restore(Some(Box::new(move || {
         OPENING.with(|f| f.set(false));
-        let panel = panel_was_visible && view == crate::cards::View::Panel;
-        let settings = settings_hwnd.filter(|_| settings_was_visible);
+        let panel = policy.hide_panel && panel_was_visible && view == crate::cards::View::Panel;
+        let settings = settings_hwnd.filter(|_| policy.hide_settings && settings_was_visible);
         let _ = events.send(Event::RestoreWindows { panel, settings });
     })));
     let restore = std::rc::Rc::new(RefCell::new(Some(restore)));
@@ -139,24 +170,34 @@ pub fn start_capture(
             .background_executor()
             .spawn(async move {
                 let before = target.and_then(WindowTarget::bounds);
-                let parked = parked.ok_or_else(|| anyhow::anyhow!("panel unavailable"))?;
-                if settings_hwnd.is_some_and(native::is_hwnd_visible) {
+                if policy.hide_settings && settings_hwnd.is_some_and(native::is_hwnd_visible) {
                     anyhow::bail!("settings window still visible");
                 }
-                parked
-                    .wait_for_scanout(|| bg_permit.load(Ordering::Acquire))
-                    .map_err(|_| anyhow::anyhow!("scanout failed"))?;
-                let excluded = Some(parked.owner());
+                let excluded = if policy.hide_panel {
+                    let parked = parked.ok_or_else(|| anyhow::anyhow!("panel unavailable"))?;
+                    parked
+                        .wait_for_scanout(|| bg_permit.load(Ordering::Acquire))
+                        .map_err(|_| anyhow::anyhow!("scanout failed"))?;
+                    Some(parked.owner())
+                } else {
+                    // 等待 1 帧合成器刷新，确保贴边小红松鼠已完全隐藏，同时保留 Orava 主面板/抽屉/设置窗。
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    if !bg_permit.load(Ordering::Acquire) {
+                        anyhow::bail!("capture cancelled");
+                    }
+                    None
+                };
                 let frame = capture_cursor_monitor(excluded, || bg_permit.load(Ordering::Acquire))
                     .map_err(|_| anyhow::anyhow!("capture_cursor_monitor failed"))?;
-                if settings_hwnd.is_some_and(native::is_hwnd_visible) {
+                if policy.hide_settings && settings_hwnd.is_some_and(native::is_hwnd_visible) {
                     anyhow::bail!("settings window reappeared");
                 }
                 let initial_suggestion = before
                     .filter(|b| Some(*b) == target.and_then(WindowTarget::bounds))
                     .and_then(|b| b.relative_to(frame.rect))
                     .and_then(PixelRect::from_screen_rect);
-                let mut candidates = native::enumerate_window_candidates(frame.rect);
+                let mut candidates =
+                    native::enumerate_window_candidates(frame.rect, policy.include_own_windows);
                 if let Some(sug) = initial_suggestion
                     && !candidates.contains(&sug)
                 {
@@ -267,7 +308,8 @@ fn open_overlay_window(
 
 #[cfg(test)]
 mod tests {
-    use super::{Restore, WindowId};
+    use super::{CapturePolicy, CaptureTrigger, Restore, WindowId, capture_policy};
+
     #[test]
     fn restore_every_visible_window_once_even_on_drop() {
         let count = std::rc::Rc::new(std::cell::Cell::new(0));
@@ -280,5 +322,41 @@ mod tests {
         assert!(!super::clear_if_editor_window(WindowId::from(42)));
         assert!(super::clear_if_editor_window(id));
         assert!(!super::is_busy());
+    }
+
+    #[test]
+    fn capture_policy_matrix_matches_trigger_semantics() {
+        assert_eq!(
+            capture_policy(CaptureTrigger::GlobalHotkey),
+            CapturePolicy {
+                hide_panel: false,
+                hide_settings: false,
+                include_own_windows: true,
+            }
+        );
+        assert_eq!(
+            capture_policy(CaptureTrigger::SettingsButton),
+            CapturePolicy {
+                hide_panel: true,
+                hide_settings: true,
+                include_own_windows: false,
+            }
+        );
+        assert_eq!(
+            capture_policy(CaptureTrigger::PanelButton),
+            CapturePolicy {
+                hide_panel: true,
+                hide_settings: false,
+                include_own_windows: false,
+            }
+        );
+        assert_eq!(
+            capture_policy(CaptureTrigger::TrayMenu),
+            CapturePolicy {
+                hide_panel: true,
+                hide_settings: false,
+                include_own_windows: false,
+            }
+        );
     }
 }

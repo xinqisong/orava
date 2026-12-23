@@ -1,5 +1,5 @@
 use crate::{
-    cards::{self, Action, Card, Event, Events, View, tab_labels},
+    cards::{self, Action, CaptureTrigger, Card, Event, Events, View, tab_labels},
     icons::*,
     native::{self, Anchor},
     settings::{SettingsTab, tr},
@@ -373,16 +373,18 @@ impl Panel {
         }
     }
 
-    fn launch_screenshot(&mut self, from_tray: bool, cx: &mut Context<Self>) {
-        self.kind_menu_open = false;
-        self.drawer_pinned = false;
-        self.opened_at = None;
-        native::set_drawer_open(false);
+    fn launch_screenshot(&mut self, trigger: CaptureTrigger, cx: &mut Context<Self>) {
+        if trigger != CaptureTrigger::GlobalHotkey {
+            self.kind_menu_open = false;
+            self.drawer_pinned = false;
+            self.opened_at = None;
+            native::set_drawer_open(false);
+        }
         crate::screenshot::start_capture(
             self.actions.clone(),
             self.events.clone(),
             self.settings.clone(),
-            from_tray,
+            trigger,
             self.view,
             cx,
         );
@@ -449,10 +451,10 @@ impl Panel {
             Event::Toggle => self.open(View::Panel, w, cx),
             Event::Show(view) => self.open(view, w, cx),
             Event::ScreenshotHotkey => {
-                self.launch_screenshot(false, cx);
+                self.launch_screenshot(CaptureTrigger::GlobalHotkey, cx);
             }
-            Event::StartScreenshot { from_tray } => {
-                self.launch_screenshot(from_tray, cx);
+            Event::StartScreenshot { trigger } => {
+                self.launch_screenshot(trigger, cx);
             }
             Event::ScreenshotCopied => {
                 let msg = tr(self.en(), "已复制截图", "Screenshot copied");
@@ -814,7 +816,7 @@ impl Panel {
             return;
         }
         if self.view == View::Panel && key == "f8" {
-            self.launch_screenshot(false, cx);
+            self.launch_screenshot(CaptureTrigger::PanelButton, cx);
             cx.stop_propagation();
             return;
         }
@@ -1183,7 +1185,7 @@ impl Panel {
                     .tooltip(move |w, cx| Tooltip::new(shot_tip).build(w, cx))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.launch_screenshot(false, cx);
+                        this.launch_screenshot(CaptureTrigger::PanelButton, cx);
                     })),
             )
             .child(
@@ -1281,7 +1283,12 @@ impl Panel {
                         }
                         if i == 1 {
                             this.dismiss_window(w, cx);
-                            this.launch_screenshot(tray, cx);
+                            let trigger = if tray {
+                                CaptureTrigger::TrayMenu
+                            } else {
+                                CaptureTrigger::PanelButton
+                            };
+                            this.launch_screenshot(trigger, cx);
                             return;
                         }
                         if i == 2 {
