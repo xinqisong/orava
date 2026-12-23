@@ -26,20 +26,31 @@ use tokio::sync::{broadcast, mpsc::UnboundedReceiver};
 pub(crate) const DEACTIVATE_GRACE_MS: u64 = 180;
 const KIND_POPOVER_W: f32 = 138.;
 
-/// 纯函数：判定窗口失焦或窗外点击时是否应自动关闭悬浮面板/抽屉（保护刚呼出瞬间、IME 组合态、窗口拖动中与截图流程中绝不误关）。
+/// 纯函数：判定窗口失焦或窗外点击时是否应自动关闭悬浮面板/抽屉（保护刚呼出瞬间、IME 组合态、窗口拖动中、截图流程中与固定抽屉绝不误关）。
 pub(crate) fn should_dismiss_on_deactivate(
     elapsed_since_open_ms: Option<u64>,
     is_composing: bool,
     dragging_window: bool,
     screenshot_busy: bool,
+    drawer_pinned: bool,
 ) -> bool {
-    if is_composing || dragging_window || screenshot_busy {
+    if is_composing || dragging_window || screenshot_busy || drawer_pinned {
         return false;
     }
     if elapsed_since_open_ms.is_some_and(|ms| ms < DEACTIVATE_GRACE_MS) {
         return false;
     }
     true
+}
+
+/// 纯函数：判定透明留白 backdrop 点击是否应关闭当前悬浮窗（固定态抽屉忽略误点）。
+pub(crate) const fn should_dismiss_on_backdrop_click(view: View, drawer_pinned: bool) -> bool {
+    !(matches!(view, View::Drawer) && drawer_pinned)
+}
+
+/// 纯函数：判定粘贴后是否应自动收起悬浮窗（固定态抽屉保持打开，便于连续粘贴）。
+pub(crate) const fn should_dismiss_after_copy(view: View, drawer_pinned: bool) -> bool {
+    !(matches!(view, View::Drawer) && drawer_pinned)
 }
 
 /// 纯函数：从任何悬浮视图打开设置窗口前，必须隐藏当前置顶悬浮窗口，防止遮盖设置窗。
@@ -138,6 +149,7 @@ pub struct Panel {
     moved: bool,
     dark: bool,
     paused: bool,
+    drawer_pinned: bool,
     view: View,
     anchor: Anchor,
     ready: bool,
@@ -205,7 +217,14 @@ impl Panel {
         cx: &mut Context<Self>,
     ) -> Self {
         let dark = settings_window::resolve_dark(initial_settings.theme);
-        if let Err(err) = native::register(window, events.clone(), &initial_settings, dark) {
+        let paster = Arc::new(paster);
+        if let Err(err) = native::register(
+            window,
+            events.clone(),
+            &initial_settings,
+            dark,
+            paster.clone(),
+        ) {
             eprintln!("Windows integration: {err}");
         }
         sync_component_theme(dark, Some(window), cx);
@@ -242,6 +261,7 @@ impl Panel {
                     composing,
                     native::is_dragging_window(),
                     crate::screenshot::is_busy(),
+                    this.is_drawer_pinned(),
                 ) {
                     this.dismiss_window(w, cx);
                 }
@@ -266,7 +286,7 @@ impl Panel {
             bus,
             settings: initial_settings,
             input,
-            paster: Arc::new(paster),
+            paster,
             cards: vec![],
             requested: Default::default(),
             seeking: false,
@@ -285,6 +305,7 @@ impl Panel {
             moved: false,
             dark,
             paused,
+            drawer_pinned: false,
             view: View::Panel,
             anchor: Anchor::new(View::Panel),
             ready: false,
@@ -296,8 +317,13 @@ impl Panel {
         }
     }
 
+    fn is_drawer_pinned(&self) -> bool {
+        self.view == View::Drawer && self.drawer_pinned
+    }
+
     fn dismiss_window(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.kind_menu_open = false;
+        self.drawer_pinned = false;
         self.opened_at = None;
         self.drag = None;
         self.seeking = false;
@@ -349,6 +375,7 @@ impl Panel {
 
     fn launch_screenshot(&mut self, from_tray: bool, cx: &mut Context<Self>) {
         self.kind_menu_open = false;
+        self.drawer_pinned = false;
         self.opened_at = None;
         native::set_drawer_open(false);
         crate::screenshot::start_capture(
@@ -409,6 +436,7 @@ impl Panel {
                         composing,
                         native::is_dragging_window(),
                         crate::screenshot::is_busy(),
+                        self.is_drawer_pinned(),
                     ) {
                         self.dismiss_window(w, cx);
                     }
@@ -524,7 +552,11 @@ impl Panel {
                 }
             }
             Event::Copied => {
-                self.dismiss_window(w, cx);
+                if should_dismiss_after_copy(self.view, self.drawer_pinned) {
+                    self.dismiss_window(w, cx);
+                } else {
+                    self.show_toast(tr(self.en(), "已粘贴", "Pasted"), w, cx);
+                }
                 let target = self.paster.clone();
                 cx.background_spawn(async move {
                     if target.paste_into_target().is_err() {
@@ -548,6 +580,7 @@ impl Panel {
             native::remember_foreground();
         }
         self.view = view;
+        self.drawer_pinned = false;
         self.kind_menu_open = false;
         self.opened_at = Some(Instant::now());
         self.anchor = Anchor::new(view);
@@ -1284,6 +1317,11 @@ impl Panel {
 
     fn drawer(&self, ids: &[usize], p: Palette, cx: &Context<Self>) -> Div {
         let en = self.en();
+        let pin_tip = if self.drawer_pinned {
+            tr(en, "取消固定", "Unpin drawer")
+        } else {
+            tr(en, "固定窗口", "Pin drawer")
+        };
         let expand_tip = tr(en, "打开完整面板", "Open full panel");
         let settings_tip = tr(en, "Orava 设置", "Orava Settings");
         let collapse_tip = tr(en, "收起抽屉", "Collapse drawer");
@@ -1309,6 +1347,17 @@ impl Panel {
                             .child("Orava"),
                     )
                     .child(div().flex_1()),
+            )
+            .child(
+                icon_button("drawer-pin", PIN, TAB, 15., self.drawer_pinned, false, p)
+                    .tooltip(move |w, cx| Tooltip::new(pin_tip).build(w, cx))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.drawer_pinned = !this.drawer_pinned;
+                        let watch = !this.drawer_pinned && native::visible(w);
+                        native::set_outside_click_watch(watch);
+                        cx.notify();
+                    })),
             )
             .child(
                 icon_button("expand", ARROWEXPAND01, TAB, 15., false, false, p)
@@ -2675,13 +2724,17 @@ impl Render for Panel {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, w, cx| {
-                    this.dismiss_window(w, cx);
+                    if should_dismiss_on_backdrop_click(this.view, this.drawer_pinned) {
+                        this.dismiss_window(w, cx);
+                    }
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _, w, cx| {
-                    this.dismiss_window(w, cx);
+                    if should_dismiss_on_backdrop_click(this.view, this.drawer_pinned) {
+                        this.dismiss_window(w, cx);
+                    }
                 }),
             )
             .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
@@ -2888,7 +2941,8 @@ pub(crate) fn vertical_visible_range(
 mod tests {
     use super::{
         DEACTIVATE_GRACE_MS, KIND_POPOVER_W, bottom_toolbar_geometry, format_relative_time,
-        kind_popover_anchor, should_dismiss_on_deactivate, should_hide_floating_on_open_settings,
+        kind_popover_anchor, should_dismiss_after_copy, should_dismiss_on_backdrop_click,
+        should_dismiss_on_deactivate, should_hide_floating_on_open_settings,
         vertical_visible_range,
     };
     use crate::{
@@ -2953,9 +3007,10 @@ mod tests {
     }
 
     #[test]
-    fn deactivate_dismiss_respects_grace_ime_drag_and_screenshot_guards() {
+    fn deactivate_dismiss_respects_grace_ime_drag_screenshot_and_pin_guards() {
         assert!(!should_dismiss_on_deactivate(
             Some(DEACTIVATE_GRACE_MS.saturating_sub(1)),
+            false,
             false,
             false,
             false
@@ -2964,12 +3019,55 @@ mod tests {
             Some(DEACTIVATE_GRACE_MS),
             false,
             false,
+            false,
             false
         ));
-        assert!(!should_dismiss_on_deactivate(Some(500), true, false, false));
-        assert!(!should_dismiss_on_deactivate(Some(500), false, true, false));
-        assert!(!should_dismiss_on_deactivate(Some(500), false, false, true));
-        assert!(should_dismiss_on_deactivate(None, false, false, false));
+        assert!(!should_dismiss_on_deactivate(
+            Some(500),
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_dismiss_on_deactivate(
+            Some(500),
+            false,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_dismiss_on_deactivate(
+            Some(500),
+            false,
+            false,
+            true,
+            false
+        ));
+        assert!(!should_dismiss_on_deactivate(
+            Some(500),
+            false,
+            false,
+            false,
+            true
+        ));
+        assert!(should_dismiss_on_deactivate(
+            None, false, false, false, false
+        ));
+    }
+
+    #[test]
+    fn pinned_drawer_keeps_open_on_backdrop_and_copy() {
+        // 固定抽屉下点击留白与粘贴后均保持打开
+        assert!(!should_dismiss_on_backdrop_click(View::Drawer, true));
+        assert!(!should_dismiss_after_copy(View::Drawer, true));
+
+        // 取消固定后恢复自动收起
+        assert!(should_dismiss_on_backdrop_click(View::Drawer, false));
+        assert!(should_dismiss_after_copy(View::Drawer, false));
+
+        // 主面板即使残留 pinned 标志也不受影响
+        assert!(should_dismiss_on_backdrop_click(View::Panel, true));
+        assert!(should_dismiss_after_copy(View::Panel, true));
     }
 
     #[test]

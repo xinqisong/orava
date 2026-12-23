@@ -9,6 +9,7 @@ use crate::{
     },
     theme,
 };
+use orava_core::Paster;
 use orava_platform::{
     screenshot::ScreenRect,
     window_selection::{FocusHistory, WindowTarget},
@@ -219,6 +220,7 @@ struct Dock {
     panel_hwnd: HWND,
     hwnd: HWND,
     events: Events,
+    paster: std::sync::Arc<orava_platform::SystemPaster>,
     icon: HICON,
     base: Vec<u8>,
     size: i32,
@@ -468,6 +470,7 @@ pub fn register(
     events: Events,
     settings: &GpuiSettings,
     dark: bool,
+    paster: std::sync::Arc<orava_platform::SystemPaster>,
 ) -> anyhow::Result<()> {
     let panel = handle(window)?;
     orava_platform::disable_window_transitions(panel.0 as isize);
@@ -533,6 +536,7 @@ pub fn register(
             panel_hwnd: panel,
             hwnd,
             events,
+            paster,
             icon,
             base,
             size,
@@ -772,6 +776,15 @@ fn dock_tracks_fullscreen_without_a_focus_change() {
     ));
 }
 
+pub(crate) const fn should_remember_drawer_target(
+    event: u32,
+    drawer_open: bool,
+    window_pid: u32,
+    current_pid: u32,
+) -> bool {
+    event == EVENT_SYSTEM_FOREGROUND && drawer_open && window_pid != 0 && window_pid != current_pid
+}
+
 unsafe extern "system" fn foreground_changed(
     _: HWINEVENTHOOK,
     event: u32,
@@ -783,6 +796,27 @@ unsafe extern "system" fn foreground_changed(
 ) {
     // SAFETY: 仅比较前台窗口句柄，忽略光标、控件和非前台窗口的位置变化。
     if needs_dock_refresh(event, object, || unsafe { hwnd == GetForegroundWindow() }) {
+        if event == EVENT_SYSTEM_FOREGROUND && !hwnd.0.is_null() {
+            let mut pid = 0u32;
+            // SAFETY: 查询前台窗口进程 ID；仅在抽屉打开且切到其他进程窗口时更新粘贴目标。
+            let current_pid = unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                GetCurrentProcessId()
+            };
+            if should_remember_drawer_target(event, true, pid, current_pid) {
+                let paster = DOCK.with(|cell| {
+                    let Ok(guard) = cell.try_borrow() else {
+                        return None;
+                    };
+                    let d = guard.as_ref()?;
+                    should_remember_drawer_target(event, d.drawer_open, pid, current_pid)
+                        .then(|| d.paster.clone())
+                });
+                if let Some(paster) = paster {
+                    paster.remember_target();
+                }
+            }
+        }
         refresh_dock();
     }
 }
@@ -2435,6 +2469,38 @@ fn outside_click_hook_decision_and_lifecycle_guards() {
     // 主面板拖动结束不动红松鼠，仅抽屉拖动结束同步红松鼠
     assert!(!should_sync_dock_after_drag(false));
     assert!(should_sync_dock_after_drag(true));
+
+    // 抽屉打开期间切到外部进程窗口时实时更新粘贴目标，忽略本进程及非前台事件
+    assert!(should_remember_drawer_target(
+        EVENT_SYSTEM_FOREGROUND,
+        true,
+        4200,
+        1000
+    ));
+    assert!(!should_remember_drawer_target(
+        EVENT_SYSTEM_FOREGROUND,
+        false,
+        4200,
+        1000
+    ));
+    assert!(!should_remember_drawer_target(
+        EVENT_SYSTEM_FOREGROUND,
+        true,
+        1000,
+        1000
+    ));
+    assert!(!should_remember_drawer_target(
+        EVENT_SYSTEM_FOREGROUND,
+        true,
+        0,
+        1000
+    ));
+    assert!(!should_remember_drawer_target(
+        EVENT_OBJECT_LOCATIONCHANGE,
+        true,
+        4200,
+        1000
+    ));
 }
 
 #[test]
