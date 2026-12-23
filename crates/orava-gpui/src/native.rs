@@ -1,4 +1,4 @@
-//! Windows 实验壳。原生回调仅投递事件，不在窗口过程内借用 GPUI。
+//! Windows 原生壳：热键、系统托盘、单实例唤醒、透明圆角与桌面悬浮红松鼠。原生回调仅投递事件，不在窗口过程内借用 GPUI。
 #![allow(unsafe_code)]
 use crate::{
     cards::{Event, Events, MASCOT, View},
@@ -150,6 +150,9 @@ struct EnumActivateCtx {
 }
 
 unsafe extern "system" fn enum_activate_window(hwnd: HWND, lp: LPARAM) -> BOOL {
+    if lp.0 == 0 {
+        return BOOL(0);
+    }
     // SAFETY: lp 指向栈上存活于 EnumWindows 同步调用期间的 EnumActivateCtx。
     unsafe {
         let ctx = &mut *(lp.0 as *mut EnumActivateCtx);
@@ -300,7 +303,7 @@ fn destroy_owned_window_icons(hwnd: HWND) {
 }
 
 /// 为指定窗口绑定系统 DPI 匹配的 `ICON_BIG` 与 `ICON_SMALL` 应用图标。
-/// 正常打包的 `orava-gpui.exe` 走 `LR_SHARED` 共享资源，无额外句柄分配；回退图标将在 `WM_NCDESTROY` 时释放。
+/// 正常打包的 `Orava.exe` 走 `LR_SHARED` 共享资源，无额外句柄分配；回退图标将在 `WM_NCDESTROY` 时释放。
 fn apply_window_icons(hwnd: HWND) {
     // SAFETY: 查询系统 DPI 对应的大/小图标尺寸并向自有窗口投递 WM_SETICON。
     unsafe {

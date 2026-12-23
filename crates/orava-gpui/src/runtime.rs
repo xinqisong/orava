@@ -303,7 +303,8 @@ impl Runtime {
 
                 runtime.shutdown().await;
             });
-            drop(rt);
+            // 限定后台阻塞任务回收上限，避免 DNS/IO 阻塞拖垮静默升级的 15 秒退出窗口。
+            rt.shutdown_timeout(Duration::from_secs(1));
         });
 
         Ok((handle, initial_settings, bus_ret))
@@ -703,16 +704,35 @@ impl Runtime {
 
     async fn shutdown(&self) {
         self.sync_engine.stop_sync();
-        self.cancel_mailbox_jobs().await;
+        if tokio::time::timeout(Duration::from_secs(2), self.cancel_mailbox_jobs())
+            .await
+            .is_err()
+        {
+            tracing::warn!("timed out cancelling mailbox jobs during shutdown");
+        }
+        if tokio::time::timeout(Duration::from_secs(2), self.cancel_preview())
+            .await
+            .is_err()
+        {
+            tracing::warn!("timed out cancelling backup preview during shutdown");
+        }
         let old = self
             .transport
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some((_, t)) = old {
-            t.close().await;
+        if let Some((_, t)) = old
+            && tokio::time::timeout(Duration::from_secs(2), t.close())
+                .await
+                .is_err()
+        {
+            tracing::warn!("timed out closing sync transport during shutdown");
         }
-        let _ = self.store.flush().await;
+        match tokio::time::timeout(Duration::from_secs(2), self.store.flush()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => tracing::warn!(%err, "failed to flush store during shutdown"),
+            Err(_) => tracing::warn!("timed out flushing store during shutdown"),
+        }
     }
 
     async fn handle_action(self: &Arc<Self>, action: Action) {
@@ -2271,6 +2291,43 @@ mod tests {
         assert_eq!(rt.store.count_ops_since_origin(origin, 0).await?, 4);
         rt.shutdown().await;
         assert!(!permit.is_current());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_aborts_pending_preview_and_mailbox_jobs_promptly() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (bus, _) = broadcast::channel(8);
+        let (events, _) = tokio::sync::mpsc::unbounded_channel();
+        let (commands, _) = tokio::sync::mpsc::unbounded_channel();
+        let (rt, _) = Runtime::init(
+            dir.path().into(),
+            events,
+            bus,
+            commands,
+            orava_sync::DeviceIdentity::generate(),
+            GroupKey::generate(),
+        )
+        .await?;
+        let rt = Arc::new(rt);
+        rt.track_job(tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }));
+        *rt.preview_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }));
+
+        let started = std::time::Instant::now();
+        rt.shutdown().await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            rt.preview_task
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none()
+        );
         Ok(())
     }
 

@@ -122,7 +122,7 @@ core 里同时提供一个 `FakeClipboard`（`#[cfg(any(test, feature = "fake"))
 
 ### Windows 桌面悬浮条
 
-`orava-platform::dock` 负责屏幕选择、缩放、窗口样式、收起态与展开抽屉的无焦点拖动几何计算（含 `window_rect`、`drawer_drag_preview`、`drawer_drag_drop`）及事件钩子（`Watch::drop` 自动注销 WinEvent 钩子）。`app/src-tauri/src/edge_dock.rs` 管理窗口和 IPC，并按当前模式分流收起松鼠拖动与展开抽屉整窗平移：当 `edgeDockEnabled` 变为 `false` 时，通常直接销毁。通过悬浮条菜单关闭时，等待 2 秒鼠标穿透提示结束（全屏时可跳过），仅当前代次仍有效且未重新启用时销毁 `edge-dock` 窗口释放 WebView 资源（仅启用态下的临时隐藏或全屏自动隐藏保持 `hide()` 以维持退出全屏监听）；重新启用时按保存的停靠/悬浮坐标与尺寸重建窗口。设置、托盘与抽屉通过同一设置写锁保存并广播。直贴复用剪贴板回写、附件下载与防回环登记，等待期间目标改变就只复制，不恢复旧窗口焦点。
+`orava-platform::dock` 负责屏幕选择、缩放、贴边吸附与自由悬浮几何计算；`crates/orava-gpui/src/native.rs` 与 `native/bitmap.rs` 管理独立的 Win32 分层窗（`WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE`），提供贴边半藏、悬停探出、极简边条、拖动自由悬浮或边缘吸附以及全屏自动隐藏（通过 `SetWinEventHook` 监听前台与位置变化，退出时统一注销）。单击悬浮红松鼠展开 `panel.rs` 的抽屉视图，直贴复用剪贴板回写与防回环登记，支持固定抽屉连续粘贴。
 
 ## 5. orava-store：存储与搜索
 
@@ -146,7 +146,7 @@ impl Store {
 
 ### 5.2 内部藏起来的东西
 
-- **单写线程**：一个专用 OS 线程持有唯一的写连接，从通道里按顺序取命令执行；调用方通过 `tokio::sync::oneshot` 异步拿结果，不阻塞 Tauri 主线程。
+- **单写线程**：一个专用 OS 线程持有唯一的写连接，从通道里按顺序取命令执行；调用方通过 `tokio::sync::oneshot` 异步拿结果，不阻塞 GPUI UI 线程。
 - **读连接池**：自己实现的小连接池（4 个连接，WAL 模式），读操作在 `spawn_blocking` 里执行。
 - **迁移**：`migrations/0001_init.sql` 等文件用 `include_str!` 嵌入，按 `PRAGMA user_version` 顺序执行；已发布的迁移文件不再修改。
 - **Blob 目录**：小于 64 KB 的内容内联在 `clip_formats` 表里；更大的内容写入 `blobs/ab/cd/<hash>`，先写临时文件再原子重命名，按哈希去重并维护引用计数。
@@ -157,7 +157,7 @@ impl Store {
 
 同步开启时，`SyncEngine::insert_clip` 和 `change_meta` 把编码回调交给 Store。单写线程在同一 SQLite 事务内判断去重、更新业务行和 Blob 引用、按设备主键分配序号、编码并追加 oplog。提交成功后才广播、通知信箱。普通捕获和截图共用 `commit_capture`，关闭同步或无引擎时只写本地。备份恢复记录及其后续变更保持本地。事务范围不包括按哈希独立落盘的 Blob 文件和系统剪贴板。
 
-原始 HTML 随格式存储供回写，前端只显示文本摘要。`ammonia` 清洗和沙箱富文本预览尚未启用。`orava://localhost/clip-image/{id}/thumb` 提供缩略图。兼容路径 `orava://blob/{hash}` 在 `spawn_blocking` 中用 `fs::read` 读取整张图片，读前读后均校验可见性，最终返回 `Response<Vec<u8>>`。
+原始 HTML 随格式存储供回写，界面只展示纯文本摘要。`ammonia` 清洗和沙箱富文本预览尚未启用。图片缩略图由 `orava-gpui` 后台 `Runtime` 按需读取 `Store::get_for_preview_with_policy` 并在内存中缩放解码后交付 GPUI `Image`。
 
 ### 5.3 "最近复制"的排序（已确认）
 
@@ -173,7 +173,7 @@ impl Store {
 pub fn clipboard() -> Result<SystemClipboard, PlatformError>;  // 实现 ClipboardSource + ClipboardSink
 ```
 
-系统 API 与 `unsafe` 归属 `crates/orava-platform`。`app/src-tauri` 只允许少量与 Tauri 窗口句柄或构造强相关的 `target_os` 分支。
+通用系统 API 与 `unsafe` 归属 `crates/orava-platform`；`crates/orava-gpui` 仅允许在 `native.rs` 封装与 GPUI 窗口句柄强绑定的 Windows 外壳逻辑。
 
 | 实现 | 监听与来源 | 原生敏感标记 | 自动回贴 |
 | --- | --- | --- | --- |
@@ -224,8 +224,8 @@ Windows x64 正式安装包由 `.github/release/build-windows.ps1` 调用 `cargo
 
 ## 9. 错误处理
 
-- 库 crate 用 `thiserror` 定义各自的错误（`StoreError`、`PlatformError`、`CaptureError`），app 用 `anyhow` 串起来。
-- 跨 IPC 的错误统一转成 `IpcError` 枚举（`NotFound`、`InvalidArgument`、`Storage`、`Platform`、`Internal`），由 specta 导出 TS 类型；错误信息里**不包含剪贴板内容**。
+- 库 crate 用 `thiserror` 定义各自的错误（`StoreError`、`PlatformError`、`CaptureError`），`orava-gpui` 用 `anyhow` 串起来。
+- UI 与 `Runtime` 之间的通道反馈只传递用户可读的脱敏错误消息或错误码，**不包含剪贴板内容或凭据明文**。
 - 捕获循环里单条内容失败只记 `tracing::warn!`（只记 id、类型、大小），不中断监听。
 
 ## 10. 测试分布

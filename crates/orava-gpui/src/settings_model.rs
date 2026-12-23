@@ -337,6 +337,12 @@ impl GpuiSettings {
             if !map.contains_key("syncPort") {
                 s.sync_port = Some(default_sync_port_for(is_dev));
             }
+            // 兼容早期 v0.1.x 仅有 allowRelay=false 且尚无 relayMode 的旧配置，避免升级后意外重新开启中继。
+            if !map.contains_key("relayMode")
+                && map.get("allowRelay").and_then(serde_json::Value::as_bool) == Some(false)
+            {
+                s.relay_mode = RelayModeSetting::Disabled;
+            }
         }
         s.edge_dock_size = s.edge_dock_size.clamp(DOCK_SIZE_MIN, DOCK_SIZE_MAX);
         if !(s.edge_dock_size - DOCK_SIZE_MIN).is_multiple_of(DOCK_SIZE_STEP) {
@@ -952,6 +958,17 @@ mod tests {
         assert_eq!(loaded.mailbox_poll_interval_secs, 180);
         // 安全不变量：v0.1.5 旧版默认开启的 mailboxSyncConfig 绝不自动授予凭据共享。
         assert!(!loaded.mailbox_sync_config);
+
+        // 早期 v0.1.x 仅有 allowRelay=false 且未写入 relayMode 时，升级后必须保持禁用中继（仅直连）。
+        let legacy_no_relay = GpuiSettings::from_disk_for(r#"{"allowRelay": false}"#, false);
+        assert_eq!(legacy_no_relay.relay_mode, RelayModeSetting::Disabled);
+
+        // 已显式配置 relayMode 时以 relayMode 为准。
+        let explicit_relay = GpuiSettings::from_disk_for(
+            r#"{"allowRelay": false, "relayMode": "custom", "customRelayUrl": "https://relay.example.com"}"#,
+            false,
+        );
+        assert_eq!(explicit_relay.relay_mode, RelayModeSetting::Custom);
     }
 
     #[test]

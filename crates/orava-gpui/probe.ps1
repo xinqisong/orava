@@ -242,6 +242,6 @@ try {
 } finally {
     if ($hwnd -and !$panel.HasExited) {
         [void][PanelProbe]::PostMessage($hwnd,16,0,0)
-        if (!$panel.WaitForExit(3000)) { throw '实验窗口未按时退出' }
+        if (!$panel.WaitForExit(3000)) { throw 'Orava 窗口未按时退出' }
     }
 }

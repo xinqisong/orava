@@ -216,11 +216,19 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
                         busy,
                         p,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.update_state = UpdateCheckState::Checking;
-                        let _ = this.actions.send(crate::cards::Action::CheckUpdates);
-                        cx.notify();
-                    })),
+                    .when(!busy, |btn| {
+                        btn.on_click(cx.listener(|this, _, _, cx| {
+                            if matches!(
+                                this.update_state,
+                                UpdateCheckState::Checking | UpdateCheckState::Installing { .. }
+                            ) {
+                                return;
+                            }
+                            this.update_state = UpdateCheckState::Checking;
+                            let _ = this.actions.send(crate::cards::Action::CheckUpdates);
+                            cx.notify();
+                        }))
+                    }),
                 ),
         )
         // 检查错误态

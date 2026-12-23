@@ -85,11 +85,18 @@ Section "Orava" SecMain
 
   ; 清理旧版 Tauri v0.1.5 遗留运行库，绝不触碰 %APPDATA%\Orava 用户数据
   Delete "$INSTDIR\WebView2Loader.dll"
-  ClearErrors
+!ifndef SKIP_SHORTCUTS
+  Delete "$SMPROGRAMS\Orava.lnk"
+!endif
 
   SetOverwrite on
+  ClearErrors
   File "/oname=Orava.exe" "${EXE_PATH}"
+  IfErrors 0 +2
+    Abort "Failed to write Orava.exe"
   WriteUninstaller "$INSTDIR\uninstall.exe"
+  IfErrors 0 +2
+    Abort "Failed to write uninstall.exe"
 
 !ifndef SKIP_SHORTCUTS
   CreateDirectory "$SMPROGRAMS\Orava"
@@ -125,6 +132,7 @@ Section "Uninstall"
   RMDir "$INSTDIR"
 
 !ifndef SKIP_SHORTCUTS
+  Delete "$SMPROGRAMS\Orava.lnk"
   Delete "$SMPROGRAMS\Orava\Orava.lnk"
   Delete "$SMPROGRAMS\Orava\卸载 Orava.lnk"
   Delete "$SMPROGRAMS\Orava\Uninstall Orava.lnk"
