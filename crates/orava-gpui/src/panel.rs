@@ -58,6 +58,12 @@ pub(crate) const fn should_hide_floating_on_open_settings(_view: View) -> bool {
     true
 }
 
+/// 纯函数：首次就绪时决定是否自动弹出主面板。
+/// 携带 `--autostart` 登录静默启动或 `--open-settings` 时不弹出主面板。
+pub(crate) const fn should_show_panel_on_startup(is_autostart: bool, open_settings: bool) -> bool {
+    !is_autostart && !open_settings
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BottomToolbarGeometry {
     pub search_w: f32,
@@ -519,7 +525,9 @@ impl Panel {
                 self.failed = false;
                 if !self.ready {
                     self.ready = true;
-                    if std::env::args().any(|a| a == "--open-settings") {
+                    let is_autostart = crate::has_autostart_arg(std::env::args());
+                    let open_settings = std::env::args().any(|a| a == "--open-settings");
+                    if open_settings {
                         let tab = std::env::args()
                             .find_map(|a| {
                                 a.strip_prefix("--settings-tab=")
@@ -527,10 +535,15 @@ impl Panel {
                             })
                             .unwrap_or(SettingsTab::General);
                         self.open_settings_window(tab, w, cx);
-                    } else {
+                    } else if should_show_panel_on_startup(is_autostart, open_settings) {
                         self.open(View::Panel, w, cx);
                     }
                 }
+            }
+            Event::QuitForUpdate => {
+                native::quit(w);
+                cx.quit();
+                return;
             }
             Event::SettingsSaved(Err(_)) => {
                 let _ = native::update_panel_hotkey(&self.settings.shortcut);
@@ -550,7 +563,11 @@ impl Panel {
             Event::Failed => {
                 self.failed = true;
                 if !self.ready {
-                    self.open(View::Panel, w, cx)
+                    self.ready = true;
+                    let is_autostart = crate::has_autostart_arg(std::env::args());
+                    if should_show_panel_on_startup(is_autostart, false) {
+                        self.open(View::Panel, w, cx);
+                    }
                 }
             }
             Event::Copied => {
@@ -3094,5 +3111,14 @@ mod tests {
         assert_eq!(wide.search_w, 160.);
         assert_eq!(wide.tab_px, 8.);
         assert_eq!(wide.btn_size, 40.);
+    }
+
+    #[test]
+    fn autostart_launch_keeps_panel_hidden_in_tray() {
+        use super::should_show_panel_on_startup;
+        assert!(!should_show_panel_on_startup(true, false));
+        assert!(!should_show_panel_on_startup(true, true));
+        assert!(!should_show_panel_on_startup(false, true));
+        assert!(should_show_panel_on_startup(false, false));
     }
 }

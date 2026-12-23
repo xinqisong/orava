@@ -2,7 +2,7 @@
 use crate::{
     icons::CROP,
     settings::{ButtonVariant, col, glass_button, glass_card, glass_icon_button, row, tr},
-    settings_model::{DEFAULT_GPUI_SHORTCUT, PanelLayout},
+    settings_model::{PanelLayout, current_default_shortcut},
     settings_window::{RecorderTarget, SettingsWindow},
     theme::{BASE, CARD_RADIUS, CONTROL, Palette, SMALL, code_font, nested_corner_radius},
 };
@@ -47,12 +47,18 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
                                     "正在录制，请按下 Ctrl 或 Alt 加字母/数字/功能键（按 Esc 取消）。",
                                     "Recording… press Ctrl or Alt + key (Esc to cancel).",
                                 )
+                                .to_owned()
                             } else {
-                                tr(
-                                    en,
-                                    "点击「录制」录入新的组合键，再点击「应用」立即重新注册生效（实验版默认 Ctrl+Alt+Shift+V，不与正式版 Alt+V 冲突）。",
-                                    "Click Record, press Ctrl or Alt + key, then Apply (default Ctrl+Alt+Shift+V).",
-                                )
+                                let default_chord = current_default_shortcut();
+                                if en {
+                                    format!(
+                                        "Click Record, press Ctrl or Alt + key, then Apply (default {default_chord})."
+                                    )
+                                } else {
+                                    format!(
+                                        "点击「录制」录入新的组合键，再点击「应用」立即重新注册生效（默认 {default_chord}）。"
+                                    )
+                                }
                             }),
                     ),
             )
@@ -112,7 +118,7 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
                             tr(en, "恢复默认", "Restore default"),
                             ButtonVariant::Ghost,
                             panel_recording
-                                || (this.settings.shortcut == DEFAULT_GPUI_SHORTCUT
+                                || (this.settings.shortcut == current_default_shortcut()
                                     && this.panel_shortcut_draft.is_none()),
                             p,
                         )

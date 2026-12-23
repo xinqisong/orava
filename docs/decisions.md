@@ -101,3 +101,10 @@ Kopio 是芬兰语的"复制"，和 Kettu（芬兰语"狐狸"）是同一种命�
 
 - **不引入重型 `iroh-blobs`**：Orava 的大附件主要是剪贴板原图与单条大对象，不需要完整的 BLAKE3 校验树与外部 blob 存储服务。引入 `iroh-blobs` 会显著增加依赖体积、后台任务复杂度与内存占用。
 - **自定义 `orava-blob/1` ALPN**：复用现有 `iroh` 端点新增 `orava-blob/1`（`BLOB_ALPN`），每台已信任设备复用一条 QUIC 连接，单连接入站限制最多 4 路并发流、单帧上限 64 MiB，并在静默半断时自动摘除旧连接重拨，接收完成后校验 blake3 哈希再原子落盘。设备被移除时立即关闭并封禁该设备的 blob 复用通道。
+
+## 16. 全面切换为纯 Rust + GPUI 原生架构与独立 NSIS 打包（2026-12-23，取代第 2 条与第 13 条）
+
+- **告别 WebView2 内存天花板**：Tauri 2 + WebView2 在 Windows 上存在多进程常驻开销（常驻易超 150–200 MB），即便销毁辅助窗口也难以逼近原生低占用目标。经过 GPUI M1–M3 实机验证，纯 Rust + `gpui` / `gpui-component` 原生 GPU 渲染可在完整覆盖主面板、悬浮红松鼠与抽屉、截图编辑与钉图、独立设置窗、加密备份、P2P 同步与 S3/R2 离线加密信箱的前提下显著降低空闲内存与呼出延迟。
+- **彻底移除旧 Tauri/React `app/`（`v0.1.6`）**：全仓收敛为纯 Rust 7-crate workspace（`orava-core`、`orava-gpui`、`orava-store`、`orava-platform`、`orava-sync`、`orava-net`、`orava-mailbox`），移除 `app/` 与 Node/pnpm 依赖链，消除双前端维护成本与 WebGL 液态玻璃负担；富文本仍保存原格式供回写并在界面展示纯文本摘要。
+- **纯 Rust + NSIS 无缝升级**：新增 `packaging/windows/orava.nsi` 直接打包 `Orava.exe` 为 `Orava_<version>_x64-setup.exe`，沿用 `%APPDATA%\Orava`、`io.github.xinqisong.orava`、`$LOCALAPPDATA\Orava` 与 `HKCU\...\Uninstall\Orava`，确保 `v0.1.5` 用户一键静默升级零丢数据、零重配对。
+

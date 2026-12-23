@@ -14,10 +14,11 @@ use crate::{
         segmented_rail, svg_icon, tr,
     },
     settings_model::{
-        APP_VERSION, AutostartSnapshot, BackupPreviewInfo, DEFAULT_GPUI_SHORTCUT, DOCK_SIZE_MAX,
-        DOCK_SIZE_MIN, DOCK_SIZE_STEP, GpuiSettings, MailboxFormSubmission, MailboxProviderSetting,
+        APP_VERSION, AutostartSnapshot, BackupPreviewInfo, DOCK_SIZE_MAX, DOCK_SIZE_MIN,
+        DOCK_SIZE_STEP, GpuiSettings, MailboxFormSubmission, MailboxProviderSetting,
         MailboxStatusSnapshot, StorageStats, SyncStatusSnapshot, ThemeMode, UpdateCheckState,
-        format_gpui_keystroke, shortcuts_conflict,
+        current_default_shortcut, current_default_sync_port, format_gpui_keystroke,
+        shortcuts_conflict,
     },
     theme::*,
 };
@@ -182,6 +183,7 @@ pub struct SettingsWindow {
     pub feedback: Option<(bool, String)>,
     pub brand_icon: Arc<Image>,
     pub autostart: AutostartSnapshot,
+    pub autostart_busy: bool,
     pub storage_stats: StorageStats,
     pub sync_status: SyncStatusSnapshot,
     pub mailbox_status: MailboxStatusSnapshot,
@@ -312,7 +314,7 @@ impl SettingsWindow {
         });
         let sync_port_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("41843")
+                .placeholder(current_default_sync_port().to_string())
                 .default_value(
                     settings
                         .sync_port
@@ -388,6 +390,7 @@ impl SettingsWindow {
             }
         });
 
+        let _ = actions.send(Action::RefreshAutostart);
         let _ = actions.send(Action::RefreshUpdateState);
         let _ = actions.send(Action::RefreshStorageStats);
         let _ = actions.send(Action::RefreshSyncStatus);
@@ -409,6 +412,7 @@ impl SettingsWindow {
             feedback: None,
             brand_icon: cards::png(cards::ICON.to_vec()),
             autostart,
+            autostart_busy: false,
             storage_stats: StorageStats::default(),
             sync_status: SyncStatusSnapshot::default(),
             mailbox_status: MailboxStatusSnapshot::default(),
@@ -515,6 +519,21 @@ impl SettingsWindow {
 
     pub fn set_feedback_err(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
         self.feedback = Some((true, msg.into()));
+        cx.notify();
+    }
+
+    pub fn toggle_autostart(&mut self, cx: &mut Context<Self>) {
+        if crate::is_dev_build()
+            || !self.autostart.supported
+            || self.autostart.read_error
+            || self.autostart_busy
+        {
+            return;
+        }
+        let target = !(self.autostart.enabled && !self.autostart.blocked_by_system);
+        self.autostart_busy = true;
+        self.feedback = None;
+        let _ = self.actions.send(Action::SetAutostart(target));
         cx.notify();
     }
 
@@ -678,7 +697,8 @@ impl SettingsWindow {
     }
 
     pub fn reset_panel_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(err) = native::update_panel_hotkey(DEFAULT_GPUI_SHORTCUT) {
+        let default_chord = current_default_shortcut();
+        if let Err(err) = native::update_panel_hotkey(default_chord) {
             self.panel_shortcut_error = Some(err.clone());
             self.set_feedback_err(err, cx);
             return;
@@ -686,7 +706,7 @@ impl SettingsWindow {
         self.panel_shortcut_draft = None;
         self.panel_shortcut_error = None;
         self.update_settings(window, cx, |s| {
-            s.shortcut = DEFAULT_GPUI_SHORTCUT.to_owned()
+            s.shortcut = default_chord.to_owned();
         });
     }
 
@@ -857,20 +877,27 @@ impl SettingsWindow {
 
     pub fn save_sync_port(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.sync_port_input.read(cx).value().trim().to_owned();
+        let is_dev = crate::is_dev_build();
         let next_port = if raw.is_empty() {
             None
         } else {
             match raw.parse::<u16>() {
-                Ok(p) if p >= 1024 && p != 41842 => Some(p),
+                Ok(p) if p >= 1024 && (!is_dev || p != 41842) => Some(p),
                 _ => {
-                    self.set_feedback_err(
+                    let msg = if is_dev {
                         tr(
                             self.settings.is_english(),
-                            "端口范围 1024–65535，保留正式版 41842，留空随机分配",
-                            "Use 1024–65535 except reserved port 41842, or leave blank.",
-                        ),
-                        cx,
-                    );
+                            "端口范围 1024–65535，开发模式保留正式版 41842，留空随机分配",
+                            "Use 1024–65535 except reserved port 41842 in dev mode, or leave blank.",
+                        )
+                    } else {
+                        tr(
+                            self.settings.is_english(),
+                            "端口范围 1024–65535，留空由系统随机分配",
+                            "Use a port in 1024–65535, or leave blank for automatic.",
+                        )
+                    };
+                    self.set_feedback_err(msg, cx);
                     return;
                 }
             }
@@ -1191,6 +1218,13 @@ impl SettingsWindow {
                     }
                 }
             }
+            Event::Autostart(st, err) => {
+                self.autostart = st;
+                self.autostart_busy = false;
+                if let Some(msg) = err {
+                    self.feedback = Some((true, msg));
+                }
+            }
             Event::UpdateState(st) => {
                 self.update_state = st;
             }
@@ -1406,8 +1440,8 @@ impl SettingsWindow {
                             .text_color(p.muted)
                             .child(tr(
                                 en,
-                                "此操作将彻底清空当前隔离实验库中的全部剪贴记录（含置顶项）并立即同步刷新主面板与抽屉，不可撤销。",
-                                "This permanently deletes all clips (including pinned) in the isolated store.",
+                                "此操作将彻底清空本地全部剪贴记录（含置顶项）并立即同步刷新主面板与抽屉，不可撤销。",
+                                "This permanently deletes all clips (including pinned) in local storage.",
                             )),
                     )
                     .child(

@@ -298,7 +298,11 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
                     .text_size(px(BASE))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.ink)
-                    .child(tr(en, "本地存储（隔离实验库）", "Local storage (isolated)")),
+                    .child(if crate::is_dev_build() {
+                        tr(en, "本地存储（开发隔离库）", "Local storage (dev isolated)")
+                    } else {
+                        tr(en, "本地存储", "Local storage")
+                    }),
             )
             .child(detail_row(
                 tr(en, "当前记录数", "Saved items"),
@@ -316,7 +320,7 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
                 p,
             ))
             .child(detail_row(
-                tr(en, "隔离数据目录", "Isolated data directory"),
+                tr(en, "数据目录", "Data directory"),
                 if stats.data_dir.is_empty() {
                     tr(en, "正在读取…", "Loading…").to_owned()
                 } else {
@@ -382,7 +386,7 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
                             .text_color(p.muted)
                             .child(tr(
                                 en,
-                                "使用 PBKDF2-HMAC-SHA256 + AES-256-GCM 手动导出 .oravabackup 加密文件，或从备份追加恢复（兼容正式版格式）。",
+                                "使用 PBKDF2-HMAC-SHA256 + AES-256-GCM 手动导出 .oravabackup 加密文件，或从备份追加恢复。",
                                 "Export or append-restore PBKDF2 + AES-256-GCM .oravabackup archives.",
                             )),
                     ),

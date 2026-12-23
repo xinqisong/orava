@@ -1,15 +1,14 @@
-//! GPUI 完整后台运行时（Option 3A 严格隔离）：
-//! - 独立持久化隔离数据目录（`%LOCALAPPDATA%\Orava GPUI Experiment`，不碰正式 `%APPDATA%\Orava`）
-//! - 独立钥匙串服务名（`io.github.xinqisong.orava.gpui-exp`）
-//! - 独立 P2P 同步端口（默认 `41843`，避开正式版 `41842`）
-//! - 统一托管 Store、设置持久化、加密备份、P2P 同步（orava-sync + orava-net）、离线加密信箱（orava-mailbox）与更新检查。
+//! Orava 完整后台运行时：
+//! - 正式构建（`!is_dev_build()`）：使用 `%APPDATA%\Orava`、钥匙串 `io.github.xinqisong.orava`、默认同步端口 `41842`、开启自启与一键升级；
+//! - 开发/测试构建（`is_dev_build()`）：严格隔离至 `%APPDATA%\Orava Dev`、钥匙串 `io.github.xinqisong.orava.dev`、默认端口 `41843`，禁止修改正式自启与覆盖安装；
+//! - 统一托管 Store、设置持久化、加密备份、P2P 同步（orava-sync + orava-net）、离线加密信箱（orava-mailbox）、登录自启与更新检查/静默安装。
 
 use crate::{
     backup,
     cards::{self, Action, BackupFeedback, Card, Event, Events},
     secrets,
     settings_model::{
-        BackupPreviewInfo, GpuiSettings, MailboxFormSubmission, MailboxRunPhase,
+        AutostartSnapshot, BackupPreviewInfo, GpuiSettings, MailboxFormSubmission, MailboxRunPhase,
         MailboxStatusSnapshot, RelayModeSetting, SETTINGS_KEY, StorageStats, SyncDeviceSnapshot,
         SyncStatusSnapshot, UpdateCheckState,
     },
@@ -41,6 +40,16 @@ use zeroize::Zeroize;
 
 mod mailbox;
 const SEEDED_FLAG_KEY: &str = "gpui_seeded_v1";
+pub const PROD_DATA_DIR_NAME: &str = "Orava";
+pub const DEV_DATA_DIR_NAME: &str = "Orava Dev";
+
+pub const fn data_dir_name_for(is_dev: bool) -> &'static str {
+    if is_dev {
+        DEV_DATA_DIR_NAME
+    } else {
+        PROD_DATA_DIR_NAME
+    }
+}
 
 fn check_entry(path: &Path) -> anyhow::Result<()> {
     use std::os::windows::fs::MetadataExt;
@@ -63,8 +72,7 @@ fn check_entry(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn isolated_dir(root: &Path, custom: Option<PathBuf>) -> anyhow::Result<PathBuf> {
-    let dir = custom.unwrap_or_else(|| root.to_owned());
+fn validate_data_dir(root: &Path, dir: &Path) -> anyhow::Result<()> {
     let suffix = dir.strip_prefix(root)?;
     for part in suffix.components() {
         let std::path::Component::Normal(part) = part else {
@@ -91,28 +99,67 @@ fn isolated_dir(root: &Path, custom: Option<PathBuf>) -> anyhow::Result<PathBuf>
         "orava.db-shm",
         "orava.db-journal",
         "blobs",
+        "updates",
     ] {
         check_entry(&dir.join(entry))?;
     }
     if dir.join("blobs").try_exists()? {
         scan_blobs(&dir.join("blobs"), 0)?;
     }
-    std::fs::create_dir_all(&dir)?;
+    std::fs::create_dir_all(dir)?;
+    Ok(())
+}
+
+/// 按正式/开发模式解析数据目录：
+/// - 正式构建（`!is_dev`）固定为 `<base_dir>\Orava`，忽略任何自定义逃逸参数；
+/// - 开发构建（`is_dev`）默认为 `<base_dir>\Orava Dev`，仅允许位于 `<base_dir>\Orava Dev` 下的 `--data-dir=` 子目录。
+pub fn resolve_data_dir_for(
+    base_dir: &Path,
+    is_dev: bool,
+    custom: Option<PathBuf>,
+) -> anyhow::Result<PathBuf> {
+    let root = base_dir.join(data_dir_name_for(is_dev));
+    let dir = if is_dev {
+        custom.unwrap_or_else(|| root.clone())
+    } else {
+        root.clone()
+    };
+    validate_data_dir(&root, &dir)?;
     Ok(dir)
 }
 
-fn resolve_isolated_data_dir() -> anyhow::Result<PathBuf> {
-    let root = crate::native::local_data_root()?.join("Orava GPUI Experiment");
-    let custom =
-        std::env::args().find_map(|arg| arg.strip_prefix("--data-dir=").map(PathBuf::from));
-    isolated_dir(&root, custom)
+fn resolve_data_dir() -> anyhow::Result<PathBuf> {
+    let base = crate::native::roaming_data_root()?;
+    let is_dev = crate::is_dev_build();
+    let custom = if is_dev {
+        std::env::args().find_map(|arg| arg.strip_prefix("--data-dir=").map(PathBuf::from))
+    } else {
+        None
+    };
+    resolve_data_dir_for(&base, is_dev, custom)
 }
 
-// 对话框返回的路径也要检查，拒绝正式目录、设备路径、目录联接和硬链接。
-pub fn safe_user_file(path: &Path) -> bool {
+fn path_starts_with_ignore_ascii_case(path: &Path, prefix: &Path) -> bool {
+    let mut p_iter = path.components();
+    for pre in prefix.components() {
+        let Some(cur) = p_iter.next() else {
+            return false;
+        };
+        if !cur
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&pre.as_os_str().to_string_lossy())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn safe_user_file_with_protected(path: &Path, protected_dirs: &[PathBuf]) -> bool {
     use std::path::{Component, Prefix};
     if !path.is_absolute()
-        || !matches!(path.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)))
+        || !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
     {
         return false;
     }
@@ -120,20 +167,39 @@ pub fn safe_user_file(path: &Path) -> bool {
         let Component::Normal(part) = c else {
             return false;
         };
-        let text = part.to_string_lossy();
-        if text
-            .trim_end_matches([' ', '.'])
-            .eq_ignore_ascii_case("orava")
-            || text.contains(':')
-        {
+        if part.to_string_lossy().contains(':') {
             return false;
         }
+    }
+    if protected_dirs
+        .iter()
+        .any(|dir| path_starts_with_ignore_ascii_case(path, dir))
+    {
+        return false;
     }
     path.ancestors()
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
         .all(|p| check_entry(p).is_ok())
+}
+
+// 对话框返回的路径也要检查，拒绝应用内部数据目录、设备路径、目录联接和硬链接；开发构建同时拒绝正式版目录。
+pub fn safe_user_file(path: &Path) -> bool {
+    let mut protected = Vec::new();
+    if let Ok(roaming) = crate::native::roaming_data_root() {
+        protected.push(roaming.join(PROD_DATA_DIR_NAME));
+        protected.push(roaming.join(DEV_DATA_DIR_NAME));
+    }
+    if let Ok(local) = crate::native::local_data_root() {
+        protected.push(local.join(PROD_DATA_DIR_NAME));
+    }
+    safe_user_file_with_protected(path, &protected)
+}
+
+pub(crate) fn is_own_process_name(source_app: &str) -> bool {
+    let name = source_app.rsplit(['\\', '/']).next().unwrap_or(source_app);
+    name.eq_ignore_ascii_case("Orava.exe") || name.eq_ignore_ascii_case("orava-gpui.exe")
 }
 
 struct PendingRestore {
@@ -167,6 +233,7 @@ pub struct Runtime {
     mailbox_jobs: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     mailbox_epoch: std::sync::atomic::AtomicU64,
     cards_writer: tokio::sync::Mutex<()>,
+    update_lock: Arc<tokio::sync::Mutex<()>>,
     update_state: Mutex<UpdateCheckState>,
     events: Events,
     bus: broadcast::Sender<Event>,
@@ -181,7 +248,7 @@ impl Runtime {
         GpuiSettings,
         broadcast::Sender<Event>,
     )> {
-        let data_dir = resolve_isolated_data_dir()?;
+        let data_dir = resolve_data_dir()?;
         let (bus, _) = broadcast::channel(256);
         let bus_ret = bus.clone();
 
@@ -250,15 +317,16 @@ impl Runtime {
         identity: orava_sync::DeviceIdentity,
         group_key: GroupKey,
     ) -> anyhow::Result<(Self, GpuiSettings)> {
+        let is_dev = crate::is_dev_build();
         let store = Store::open(&data_dir)?;
         let settings = match store.get_setting(SETTINGS_KEY).await? {
             Some(raw) => {
                 // 损坏的隐私配置不能恢复成自动采集、自动联网。
                 serde_json::from_str::<GpuiSettings>(&raw)
-                    .map_err(|_| anyhow::anyhow!("invalid isolated settings"))?;
-                GpuiSettings::from_disk(&raw)
+                    .map_err(|_| anyhow::anyhow!("invalid persisted settings"))?;
+                GpuiSettings::from_disk_for(&raw, is_dev)
             }
-            None => GpuiSettings::default(),
+            None => GpuiSettings::default_for(is_dev),
         };
 
         let local_id = identity.device_id();
@@ -268,14 +336,17 @@ impl Runtime {
             .with_clock(Arc::new(Mutex::new(orava_core::HlcClock::new(latest))));
         capture.policy = settings.to_capture_policy();
 
-        let seeded = store.get_setting(SEEDED_FLAG_KEY).await?.is_some();
-        if !seeded && store.count().await? == 0 {
-            cards::seed_demo_clips(&store, &mut capture).await?;
-            let _ = store.set_setting(SEEDED_FLAG_KEY, "1").await;
+        // 仅在开发/测试构建下写入演示条目，正式版空库保持纯净空态。
+        if is_dev {
+            let seeded = store.get_setting(SEEDED_FLAG_KEY).await?.is_some();
+            if !seeded && store.count().await? == 0 {
+                cards::seed_demo_clips(&store, &mut capture).await?;
+                let _ = store.set_setting(SEEDED_FLAG_KEY, "1").await;
+            }
         }
 
         let clock = Arc::clone(&capture.clock);
-        let device_name = detect_device_name();
+        let device_name = detect_device_name_for(is_dev);
         let platform = orava_platform::platform_name();
         let sync_engine = SyncEngine::new(
             identity,
@@ -307,6 +378,7 @@ impl Runtime {
             mailbox_jobs: Default::default(),
             mailbox_epoch: Default::default(),
             cards_writer: Default::default(),
+            update_lock: Arc::new(tokio::sync::Mutex::new(())),
             update_state: Mutex::new(UpdateCheckState::Idle),
             events,
             bus,
@@ -382,6 +454,18 @@ impl Runtime {
                 }
             }
         });
+
+        // 正式构建后台静默修正登录自启注册表中的可执行文件路径（不阻塞 UI，开发构建跳过）
+        if !crate::is_dev_build() {
+            tokio::task::spawn_blocking(|| {
+                if let Ok(exe) = std::env::current_exe()
+                    && let Err(err) =
+                        orava_platform::autostart::sync_registered_path_if_enabled(&exe)
+                {
+                    tracing::warn!(kind = ?err.kind(), "failed to sync autostart executable path");
+                }
+            });
+        }
 
         self.rebuild_sync_transport().await;
         self.rebuild_mailbox_engine().await;
@@ -640,12 +724,7 @@ impl Runtime {
             }
             Action::Capture(raw) => {
                 let s = self.settings_snapshot();
-                if s.paused
-                    || raw
-                        .source_app
-                        .as_deref()
-                        .is_some_and(|app| app.eq_ignore_ascii_case("orava-gpui.exe"))
-                {
+                if s.paused || raw.source_app.as_deref().is_some_and(is_own_process_name) {
                     return;
                 }
                 let prepared = {
@@ -909,6 +988,12 @@ impl Runtime {
                     this.run_mailbox_sync_now().await;
                 }));
             }
+            Action::RefreshAutostart => {
+                self.publish_autostart(None).await;
+            }
+            Action::SetAutostart(enabled) => {
+                self.run_set_autostart(enabled).await;
+            }
             Action::CheckUpdates => self.check_updates(),
             Action::RefreshUpdateState => {
                 let current = self
@@ -918,28 +1003,178 @@ impl Runtime {
                     .clone();
                 self.emit(Event::UpdateState(current));
             }
+            Action::InstallUpdate { expected_version } => {
+                self.install_update(expected_version);
+            }
             Action::Stop => {}
         }
     }
 
-    fn check_updates(self: &Arc<Self>) {
-        let mut state = self
-            .update_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if matches!(*state, UpdateCheckState::Checking) {
+    async fn publish_autostart(&self, error: Option<String>) {
+        let status = tokio::task::spawn_blocking(orava_platform::autostart::status).await;
+        let snapshot = match status {
+            Ok(Ok(st)) => AutostartSnapshot {
+                supported: st.supported,
+                enabled: st.enabled,
+                blocked_by_system: st.blocked_by_system,
+                read_error: false,
+            },
+            _ => AutostartSnapshot {
+                read_error: true,
+                ..Default::default()
+            },
+        };
+        self.emit(Event::Autostart(snapshot, error));
+    }
+
+    async fn run_set_autostart(&self, enabled: bool) {
+        if crate::is_dev_build() {
+            self.publish_autostart(Some("开发构建禁止写入正式版开机自启注册表".to_owned()))
+                .await;
             return;
         }
-        *state = UpdateCheckState::Checking;
-        self.emit(Event::UpdateState(state.clone()));
+        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let exe = std::env::current_exe()?;
+            orava_platform::autostart::set_enabled(&exe, enabled)?;
+            Ok(())
+        })
+        .await;
+        let err_msg = match result {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => {
+                tracing::warn!(%err, "failed to update autostart setting");
+                Some("更新开机自动启动设置失败".to_owned())
+            }
+            Err(_) => Some("更新开机自动启动任务异常中止".to_owned()),
+        };
+        self.publish_autostart(err_msg).await;
+    }
+
+    fn check_updates(self: &Arc<Self>) {
+        let Ok(guard) = Arc::clone(&self.update_lock).try_lock_owned() else {
+            return;
+        };
+        {
+            let mut state = self
+                .update_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *state = UpdateCheckState::Checking;
+            self.emit(Event::UpdateState(state.clone()));
+        }
         let this = self.clone();
         tokio::spawn(async move {
+            let _guard = guard;
             let result = updater::check_for_updates().await;
             *this
                 .update_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = result.clone();
             this.emit(Event::UpdateState(result));
+        });
+    }
+
+    fn install_update(self: &Arc<Self>, expected_version: String) {
+        if !updater::can_auto_install_runtime() {
+            return;
+        }
+        let Ok(guard) = Arc::clone(&self.update_lock).try_lock_owned() else {
+            return;
+        };
+        let available = {
+            let state = self
+                .update_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.clone()
+        };
+        let UpdateCheckState::Available {
+            ref latest_version,
+            ref tag_name,
+            ref asset_name,
+            asset_size_bytes,
+            can_auto_install,
+            ..
+        } = available
+        else {
+            return;
+        };
+        if !can_auto_install || latest_version != &expected_version {
+            return;
+        }
+        let Some(asset_name) = asset_name.clone() else {
+            return;
+        };
+        let tag_name = tag_name.clone();
+        let target_version = latest_version.clone();
+        let updates_dir = self.data_dir.join("updates");
+
+        let this = self.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let progress_rt = Arc::clone(&this);
+            let progress_ver = target_version.clone();
+            let result = updater::download_and_install(
+                &tag_name,
+                &target_version,
+                &asset_name,
+                asset_size_bytes,
+                updates_dir,
+                move |p| {
+                    let st = UpdateCheckState::Installing {
+                        latest_version: progress_ver.clone(),
+                        phase: p.phase,
+                        downloaded_bytes: p.downloaded_bytes,
+                        total_bytes: p.total_bytes,
+                    };
+                    *progress_rt
+                        .update_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = st.clone();
+                    progress_rt.emit(Event::UpdateState(st));
+                },
+            )
+            .await;
+
+            match result {
+                Ok(()) => {
+                    // 辅助安装进程已就绪并等待本进程退出，发出优雅退出事件释放 SQLite 与 EXE 句柄。
+                    this.emit(Event::QuitForUpdate);
+                }
+                Err(err) => {
+                    let restored = match available {
+                        UpdateCheckState::Available {
+                            latest_version,
+                            tag_name,
+                            release_url,
+                            release_notes,
+                            asset_name,
+                            asset_size_bytes,
+                            checksum_status,
+                            checksum_sha256,
+                            can_auto_install,
+                            ..
+                        } => UpdateCheckState::Available {
+                            latest_version,
+                            tag_name,
+                            release_url,
+                            release_notes,
+                            asset_name,
+                            asset_size_bytes,
+                            checksum_status,
+                            checksum_sha256,
+                            can_auto_install,
+                            install_error: Some(err),
+                        },
+                        _ => UpdateCheckState::Error(err),
+                    };
+                    *this
+                        .update_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = restored.clone();
+                    this.emit(Event::UpdateState(restored));
+                }
+            }
         });
     }
 
@@ -959,7 +1194,7 @@ impl Runtime {
             return false;
         };
         if let Err(err) = self.store.set_setting(SETTINGS_KEY, &json).await {
-            self.emit(Event::SettingsSaved(Err(format!("写入隔离库失败：{err}"))));
+            self.emit(Event::SettingsSaved(Err(format!("写入设置库失败：{err}"))));
             self.emit(Event::SettingsLoaded(prev));
             return false;
         }
@@ -1855,11 +2090,17 @@ impl Runtime {
     }
 }
 
-fn detect_device_name() -> String {
+fn detect_device_name_for(is_dev: bool) -> String {
     let host = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "Orava".to_owned());
-    format!("{} (GPUI)", host.trim())
+    let trimmed = host.trim();
+    let base = if trimmed.is_empty() { "Orava" } else { trimmed };
+    if is_dev {
+        format!("{base} (Dev)")
+    } else {
+        base.to_owned()
+    }
 }
 
 // orava-store 采用 blobs/ab/cd/<hash>，不可计入临时文件或跟随目录联接。
@@ -2009,6 +2250,7 @@ mod tests {
             is_sensitive: false,
             captured_at_ms: cards::now(),
         };
+        rt.handle_action(Action::Capture(raw("Orava.exe"))).await;
         rt.handle_action(Action::Capture(raw("Orava-GPUI.exe")))
             .await;
         assert_eq!(rt.store.count_ops_since_origin(origin, 0).await?, 0);
@@ -2072,32 +2314,75 @@ mod tests {
     }
 
     #[test]
-    fn isolate_even_when_overridden() -> anyhow::Result<()> {
+    fn prod_and_dev_data_dirs_enforce_isolation_and_path_safety() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        let root = dir.path().join("Orava GPUI Experiment");
-        for path in [
+        let prod_root = dir.path().join("Orava");
+        let dev_root = dir.path().join("Orava Dev");
+
+        // 正式构建固定返回 <base>\Orava，忽略外部 --data-dir 覆盖尝试。
+        assert_eq!(
+            resolve_data_dir_for(dir.path(), false, Some(dev_root.join("escape")))?,
+            prod_root
+        );
+        assert!(prod_root.exists());
+
+        // 开发构建默认返回 <base>\Orava Dev，且拒绝逃逸到 Orava、父级目录、非法流名与相对路径。
+        for bad in [
+            dir.path().join("Orava"),
             dir.path().join("oRava"),
-            root.join("..").join("Orava"),
-            root.join(".. "),
-            root.join("abc:def"),
+            dev_root.join("..").join("Orava"),
+            dev_root.join(".. "),
+            dev_root.join("abc:def"),
             PathBuf::from("relative"),
         ] {
-            assert!(isolated_dir(&root, Some(path)).is_err());
+            assert!(
+                resolve_data_dir_for(dir.path(), true, Some(bad)).is_err(),
+                "expected dev data dir escape to fail"
+            );
         }
-        assert!(!safe_user_file(
-            &dir.path().join("oRava").join("backup.oravabackup")
-        ));
-        assert!(!root.exists());
-        assert_eq!(isolated_dir(&root, None)?, root);
-        let override_dir = root.join("test");
+        assert_eq!(resolve_data_dir_for(dir.path(), true, None)?, dev_root);
+        let custom_dev = dev_root.join("case-1");
         assert_eq!(
-            isolated_dir(&root, Some(override_dir.clone()))?,
-            override_dir
+            resolve_data_dir_for(dir.path(), true, Some(custom_dev.clone()))?,
+            custom_dev
         );
+
+        // 禁止硬链接文件伪装数据库。
         let original = dir.path().join("file");
         std::fs::write(&original, b"test")?;
-        std::fs::hard_link(original, root.join("orava.db"))?;
-        assert!(isolated_dir(&root, None).is_err());
+        std::fs::hard_link(&original, dev_root.join("orava.db"))?;
+        assert!(resolve_data_dir_for(dir.path(), true, None).is_err());
+
+        // 备份文件路径校验：拒绝应用内部数据目录，允许普通用户目录（含名为 Orava 的外部文件夹）。
+        let protected = vec![prod_root.clone(), dev_root.clone()];
+        assert!(!safe_user_file_with_protected(
+            &prod_root.join("backup.oravabackup"),
+            &protected
+        ));
+        assert!(!safe_user_file_with_protected(
+            &dev_root.join("backup.oravabackup"),
+            &protected
+        ));
+        let user_docs = dir.path().join("Documents").join("Orava");
+        std::fs::create_dir_all(&user_docs)?;
+        assert!(safe_user_file_with_protected(
+            &user_docs.join("backup.oravabackup"),
+            &protected
+        ));
+
+        // 自身进程过滤同时覆盖 Orava.exe 与历史开发名 orava-gpui.exe
+        assert!(is_own_process_name("Orava.exe"));
+        assert!(is_own_process_name("orava.exe"));
+        assert!(is_own_process_name(
+            r"C:\Users\demo\AppData\Local\Orava\Orava.exe"
+        ));
+        assert!(is_own_process_name("orava-gpui.exe"));
+        assert!(!is_own_process_name("notepad.exe"));
+
+        // 设备名正式版不附带 (GPUI)/(Dev)，开发版附带 (Dev)
+        assert!(!detect_device_name_for(false).contains("(GPUI)"));
+        assert!(!detect_device_name_for(false).contains("(Dev)"));
+        assert!(detect_device_name_for(true).ends_with("(Dev)"));
         Ok(())
     }
 

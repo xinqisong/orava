@@ -1,4 +1,4 @@
-# 使用 pwsh x64 单独运行。测试会模拟全局组合键并切换前台，期间请勿操作键盘。
+﻿# 使用 pwsh x64 单独运行。测试会模拟全局组合键并切换前台，期间请勿操作键盘。
 # 仅在本脚本启动的面板已成功注册快捷键时执行。只读两个屏幕标记，不保存截图。
 param([switch]$LatencyOnly)
 $ErrorActionPreference = 'Stop'
@@ -79,7 +79,7 @@ public static class PanelProbe {
     public static void Attach(int pid) {
         SetThreadDpiAwarenessContext((IntPtr)(-4));
         for (int i=0; i<200; i++) {
-            Window = FindWindow(null,"Orava GPUI");
+            Window = FindWindow(null,"Orava");
             int owner;
             GetWindowThreadProcessId(Window,out owner);
             if (owner==pid && GetWindowRect(Window,out Bounds)) {
@@ -146,8 +146,8 @@ public static class PanelProbe {
 '@
 
 if ($MyInvocation.InvocationName -eq '.') { return }
-if (Get-Process -Name orava-gpui -ErrorAction SilentlyContinue) {
-    throw '请先用退出按钮关闭已有 GPUI 实验窗口'
+if (Get-Process -Name Orava -ErrorAction SilentlyContinue) {
+    throw '请先用退出按钮关闭已有 Orava 窗口'
 }
 
 $samples = [Collections.Generic.List[object]]::new()
@@ -178,7 +178,7 @@ function Select-Category([int]$x) {
     }
 }
 
-$exe = Resolve-Path "$PSScriptRoot/../../target/release/orava-gpui.exe"
+$exe = Resolve-Path "$PSScriptRoot/../../target/release/Orava.exe"
 $hwnd = $null
 $panel = Start-Process -FilePath $exe.Path -PassThru
 try {

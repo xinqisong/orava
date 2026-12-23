@@ -1,7 +1,7 @@
 //! 剪贴板摘要、演示数据与事件类型定义。
 use crate::settings_model::{
-    BackupPreviewInfo, GpuiSettings, MailboxFormSubmission, MailboxStatusSnapshot, StorageStats,
-    SyncStatusSnapshot, UpdateCheckState,
+    AutostartSnapshot, BackupPreviewInfo, GpuiSettings, MailboxFormSubmission,
+    MailboxStatusSnapshot, StorageStats, SyncStatusSnapshot, UpdateCheckState,
 };
 use chrono::{Duration, Local, NaiveTime, TimeZone};
 use gpui::{Image, ImageFormat};
@@ -10,10 +10,10 @@ use orava_store::{BackupScope, Store, SyncMode};
 use std::{io::Cursor, path::PathBuf, sync::Arc, time::SystemTime};
 use tokio::sync::mpsc::UnboundedSender;
 
-pub const MASCOT: &[u8] = include_bytes!("../../../app/src/assets/mascot-squirrel.png");
-pub const EMPTY: &[u8] = include_bytes!("../../../app/src/assets/empty-history.png");
-pub const MISS: &[u8] = include_bytes!("../../../app/src/assets/no-results.png");
-pub const ICON: &[u8] = include_bytes!("../../../app/src/assets/app-icon-128.png");
+pub const MASCOT: &[u8] = include_bytes!("../assets/mascot-squirrel.png");
+pub const EMPTY: &[u8] = include_bytes!("../assets/empty-history.png");
+pub const MISS: &[u8] = include_bytes!("../assets/no-results.png");
+pub const ICON: &[u8] = include_bytes!("../assets/app-icon-128.png");
 pub const TABS: [&str; 7] = ["全部", "文本", "图片", "链接", "代码", "颜色", "置顶"];
 pub const TABS_EN: [&str; 7] = ["All", "Text", "Image", "Link", "Code", "Color", "Pinned"];
 
@@ -101,7 +101,9 @@ pub enum Event {
     MailboxStatus(MailboxStatusSnapshot),
     MailboxTest(Result<u64, String>),
     MailboxAction(Result<String, String>),
+    Autostart(AutostartSnapshot, Option<String>),
     UpdateState(UpdateCheckState),
+    QuitForUpdate,
 }
 
 pub type Events = UnboundedSender<Event>;
@@ -177,8 +179,13 @@ pub enum Action {
     MailboxDisable,
     MailboxClearCredentials,
     MailboxSyncNow,
+    RefreshAutostart,
+    SetAutostart(bool),
     CheckUpdates,
     RefreshUpdateState,
+    InstallUpdate {
+        expected_version: String,
+    },
     Stop,
 }
 

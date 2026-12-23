@@ -24,7 +24,7 @@ use windows::{
             LibraryLoader::GetModuleHandleW,
             Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
             SystemServices::SS_NOTIFY,
-            Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId},
+            Threading::{AttachThreadInput, CreateMutexW, GetCurrentProcessId, GetCurrentThreadId},
         },
         UI::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
@@ -58,6 +58,148 @@ pub fn local_data_root() -> anyhow::Result<PathBuf> {
         windows::Win32::System::Com::CoTaskMemFree(Some(ptr.0.cast()));
         Ok(path)
     }
+}
+
+/// 返回当前用户 Roaming 应用数据根目录（`%APPDATA%`），对齐 Tauri `app.path().data_dir()`。
+pub fn roaming_data_root() -> anyhow::Result<PathBuf> {
+    // SAFETY: 系统返回以 NUL 结尾的已知文件夹路径，复制后用配套分配器释放。
+    unsafe {
+        let ptr = SHGetKnownFolderPath(&FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, None)?;
+        let path = PathBuf::from(OsString::from_wide(ptr.as_wide()));
+        windows::Win32::System::Com::CoTaskMemFree(Some(ptr.0.cast()));
+        Ok(path)
+    }
+}
+
+pub const SINGLE_INSTANCE_MUTEX_PROD: &str = r"Local\io.github.xinqisong.orava.single-instance";
+pub const SINGLE_INSTANCE_MUTEX_DEV: &str = r"Local\io.github.xinqisong.orava.dev.single-instance";
+pub const SINGLE_INSTANCE_MSG_PROD: &str = "io.github.xinqisong.orava.activate";
+pub const SINGLE_INSTANCE_MSG_DEV: &str = "io.github.xinqisong.orava.dev.activate";
+
+pub const fn single_instance_mutex_name(is_dev: bool) -> &'static str {
+    if is_dev {
+        SINGLE_INSTANCE_MUTEX_DEV
+    } else {
+        SINGLE_INSTANCE_MUTEX_PROD
+    }
+}
+
+pub const fn single_instance_msg_name(is_dev: bool) -> &'static str {
+    if is_dev {
+        SINGLE_INSTANCE_MSG_DEV
+    } else {
+        SINGLE_INSTANCE_MSG_PROD
+    }
+}
+
+pub const fn main_window_title(is_dev: bool) -> &'static str {
+    if is_dev { "Orava Dev" } else { "Orava" }
+}
+
+pub const fn tray_tooltip(is_dev: bool) -> &'static str {
+    if is_dev { "Orava Dev" } else { "Orava" }
+}
+
+/// Windows 命名互斥锁守卫：持有期间阻止同模式双开，退出时自动释放句柄。
+pub struct SingleInstanceGuard(HANDLE);
+
+impl SingleInstanceGuard {
+    pub fn acquire(is_dev: bool) -> anyhow::Result<Option<Self>> {
+        Self::acquire_named(single_instance_mutex_name(is_dev))
+    }
+
+    pub(crate) fn acquire_named(name: &str) -> anyhow::Result<Option<Self>> {
+        let wide = HSTRING::from(name);
+        // SAFETY: CreateMutexW 接收有效以 NUL 结尾的宽字符串名称；立即读取线程最后错误码区分首次创建与已存在。
+        unsafe {
+            let handle = CreateMutexW(None, false, &wide)?;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(handle);
+                return Ok(None);
+            }
+            Ok(Some(Self(handle)))
+        }
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        // SAFETY: 句柄由 CreateMutexW 创建且仅在此处释放一次。
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+fn activate_window_message(is_dev: bool) -> u32 {
+    static PROD_MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    static DEV_MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let slot = if is_dev { &DEV_MSG } else { &PROD_MSG };
+    *slot.get_or_init(|| {
+        let wide = HSTRING::from(single_instance_msg_name(is_dev));
+        // SAFETY: RegisterWindowMessageW 接收有效宽字符串，返回系统全局唯一私有消息编号。
+        unsafe { RegisterWindowMessageW(&wide) }
+    })
+}
+
+struct EnumActivateCtx {
+    target_title: Vec<u16>,
+    current_pid: u32,
+    msg: u32,
+    notified: bool,
+}
+
+unsafe extern "system" fn enum_activate_window(hwnd: HWND, lp: LPARAM) -> BOOL {
+    // SAFETY: lp 指向栈上存活于 EnumWindows 同步调用期间的 EnumActivateCtx。
+    unsafe {
+        let ctx = &mut *(lp.0 as *mut EnumActivateCtx);
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == ctx.current_pid {
+            return BOOL(1);
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 || len as usize != ctx.target_title.len() {
+            return BOOL(1);
+        }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let copied = GetWindowTextW(hwnd, &mut buf) as usize;
+        if copied == ctx.target_title.len() && buf[..copied] == ctx.target_title[..] {
+            let _ = AllowSetForegroundWindow(pid);
+            if PostMessageW(Some(hwnd), ctx.msg, WPARAM(0), LPARAM(0)).is_ok() {
+                ctx.notified = true;
+            }
+        }
+        BOOL(1)
+    }
+}
+
+/// 查找已运行的同模式 Orava 实例并投递私有激活消息唤醒主面板。
+pub fn notify_existing_instance(is_dev: bool) -> bool {
+    let msg = activate_window_message(is_dev);
+    if msg == 0 {
+        return false;
+    }
+    let target_title: Vec<u16> = main_window_title(is_dev).encode_utf16().collect();
+    // SAFETY: GetCurrentProcessId 无前置条件。
+    let current_pid = unsafe { GetCurrentProcessId() };
+    for _ in 0..10 {
+        let mut ctx = EnumActivateCtx {
+            target_title: target_title.clone(),
+            current_pid,
+            msg,
+            notified: false,
+        };
+        // SAFETY: 同步枚举顶层窗口，ctx 在调用返回前始终有效。
+        unsafe {
+            let _ = EnumWindows(Some(enum_activate_window), LPARAM((&raw mut ctx) as isize));
+        }
+        if ctx.notified {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    false
 }
 
 pub fn single_link(path: &std::path::Path) -> std::io::Result<bool> {
@@ -95,7 +237,7 @@ const SETTINGS_SUBCLASS_ID: usize = 0x4f58;
 const PIN_SUBCLASS_ID: usize = 0x4f59;
 /// 主应用图标资源 ID，与 `build.rs` 中 `tauri_winres::WindowsResource::set_icon` 默认写入的 ID 一致。
 const APP_ICON_RES_ID: u16 = 32512;
-const APP_ICON_ICO: &[u8] = include_bytes!("../../../app/src-tauri/icons/icon.ico");
+const APP_ICON_ICO: &[u8] = include_bytes!("../assets/icon.ico");
 
 thread_local! {static PIN_KEY:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 pub fn consume_pin_key() {
@@ -362,7 +504,11 @@ fn tray(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
         hIcon: icon,
         ..Default::default()
     };
-    for (dst, src) in data.szTip.iter_mut().zip("Orava GPUI".encode_utf16()) {
+    for (dst, src) in data
+        .szTip
+        .iter_mut()
+        .zip(tray_tooltip(crate::is_dev_build()).encode_utf16())
+    {
         *dst = src
     }
     data
@@ -1311,6 +1457,14 @@ unsafe extern "system" fn messages(
 ) -> LRESULT {
     // SAFETY: 系统在窗口所属线程回调，仅操作本进程自有窗口句柄。
     unsafe {
+        let activate_msg = activate_window_message(crate::is_dev_build());
+        if activate_msg != 0 && msg == activate_msg {
+            let _ = AllowSetForegroundWindow(GetCurrentProcessId());
+            with_dock(|d| {
+                let _ = d.events.send(Event::Show(View::Panel));
+            });
+            return LRESULT(0);
+        }
         match msg {
             WM_SETTINGCHANGE | WM_THEMECHANGED => with_dock(|d| {
                 let _ = d.events.send(Event::SystemThemeChanged);
@@ -2560,4 +2714,49 @@ fn app_icon_loader_returns_valid_handle_and_respects_ownership() {
             assert!(DestroyIcon(small).is_ok());
         }
     }
+}
+
+#[test]
+fn single_instance_guard_blocks_duplicate_and_releases_on_drop() {
+    assert_eq!(
+        single_instance_mutex_name(false),
+        r"Local\io.github.xinqisong.orava.single-instance"
+    );
+    assert_eq!(
+        single_instance_mutex_name(true),
+        r"Local\io.github.xinqisong.orava.dev.single-instance"
+    );
+    assert_ne!(
+        single_instance_msg_name(false),
+        single_instance_msg_name(true)
+    );
+    assert_eq!(main_window_title(false), "Orava");
+    assert_eq!(main_window_title(true), "Orava Dev");
+
+    // 仅使用随机测试互斥锁名，绝不触碰正式或开发实例互斥锁。
+    let unique = format!(
+        r"Local\io.github.xinqisong.orava.test.{}.{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let first = SingleInstanceGuard::acquire_named(&unique)
+        .unwrap_or_else(|e| panic!("first acquire failed: {e}"));
+    assert!(first.is_some());
+    let second = SingleInstanceGuard::acquire_named(&unique)
+        .unwrap_or_else(|e| panic!("second acquire failed: {e}"));
+    assert!(second.is_none());
+    drop(first);
+    let third = SingleInstanceGuard::acquire_named(&unique)
+        .unwrap_or_else(|e| panic!("third acquire after drop failed: {e}"));
+    assert!(third.is_some());
+}
+
+#[test]
+fn roaming_data_root_resolves_absolute_directory() {
+    let root = roaming_data_root().unwrap_or_else(|e| panic!("roaming_data_root failed: {e}"));
+    assert!(root.is_absolute());
+    assert!(root.exists());
 }

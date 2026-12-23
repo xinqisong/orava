@@ -9,8 +9,8 @@ use crate::{
     },
     settings_model::{
         ALLOWED_IMAGE_MAX_MB, ALLOWED_MAILBOX_POLL_SECS, ALLOWED_MAILBOX_RETENTION_DAYS,
-        ALLOWED_UCB_WINDOW_SECS, DEFAULT_GPUI_SYNC_PORT, MailboxProviderSetting, MailboxRunPhase,
-        RelayModeSetting, short_device_id,
+        ALLOWED_UCB_WINDOW_SECS, MailboxProviderSetting, MailboxRunPhase, RelayModeSetting,
+        current_default_sync_port, short_device_id,
     },
     settings_window::{PairTab, SettingsWindow},
     theme::{BASE, CARD_RADIUS, CONTROL, Palette, SMALL, code_font, nested_corner_radius},
@@ -49,8 +49,8 @@ fn mailbox_error_text(code: &str, en: bool) -> &'static str {
         ),
         "mailbox_storage_error" => tr(
             en,
-            "隔离系统钥匙串或本地数据库读写失败。",
-            "Failed to access isolated OS keyring or local store.",
+            "系统钥匙串或本地数据库读写失败。",
+            "Failed to access OS keyring or local store.",
         ),
         _ => tr(
             en,
@@ -111,8 +111,8 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
             Some(
                 tr(
                     en,
-                    "通过 iroh P2P 端到端加密同步剪贴历史（使用隔离身份与端口）。",
-                    "End-to-end encrypted P2P sync using isolated identity and port.",
+                    "通过 iroh P2P 端到端加密在你的多台设备间同步剪贴历史。",
+                    "End-to-end encrypted P2P clipboard sync across your devices via iroh.",
                 )
                 .into(),
             ),
@@ -130,7 +130,7 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
                 "{} · {}",
                 tr(en, "本机身份", "This device"),
                 if sync.device_name.is_empty() {
-                    "Orava (GPUI)"
+                    "Orava"
                 } else {
                     sync.device_name.as_str()
                 }
@@ -766,11 +766,22 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
             p,
         ))
         .child(setting_row(
-            tr(en, "隔离同步 UDP 端口", "Isolated UDP sync port"),
+            tr(en, "同步 UDP 端口", "UDP sync port"),
             Some(
-                format!(
-                    "默认 {DEFAULT_GPUI_SYNC_PORT}（避开正式版 41842 防止冲突）；留空由系统随机分配。"
-                )
+                {
+                    let port = current_default_sync_port();
+                    if crate::is_dev_build() {
+                        if en {
+                            format!("Default {port} in dev mode (keeps 41842 free); leave blank for random.")
+                        } else {
+                            format!("开发模式默认 {port}（避开正式版 41842 防止冲突）；留空由系统随机分配。")
+                        }
+                    } else if en {
+                        format!("Default {port}; leave blank for an automatically assigned port.")
+                    } else {
+                        format!("默认 {port}，方便路由器或防火墙放行；留空由系统随机分配。")
+                    }
+                }
                 .into(),
             ),
             port_ctrl,
@@ -1010,8 +1021,8 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
                                 .text_color(p.muted)
                                 .child(tr(
                                     en,
-                                    "两台设备错峰开关机时，通过私有 Cloudflare R2 或 S3 中转端到端加密剪贴历史。凭据仅存于隔离系统钥匙串。",
-                                    "Relay E2E encrypted clipboard history via private R2 or S3. Credentials stay in isolated OS keyring.",
+                                    "两台设备错峰开关机时，通过私有 Cloudflare R2 或 S3 中转端到端加密剪贴历史。凭据仅存于系统钥匙串。",
+                                    "Relay E2E encrypted clipboard history via private R2 or S3. Credentials stay in OS keyring.",
                                 )),
                         ),
                 )
@@ -1081,8 +1092,8 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
                     Some(tr(en, "最小权限安全提醒", "Least-privilege token recommended").into()),
                     tr(
                         en,
-                        "请创建仅限单个专用 Bucket 的「Object Read & Write」最小权限 API Token；凭据仅存入独立隔离钥匙串，绝不写入 SQLite。",
-                        "Use a single-bucket Object Read & Write API token; keys stay in isolated OS keyring only.",
+                        "请创建仅限单个专用 Bucket 的「Object Read & Write」最小权限 API Token；凭据仅存入系统钥匙串，绝不写入 SQLite。",
+                        "Use a single-bucket Object Read & Write API token; keys stay in OS keyring only.",
                     )
                     .into(),
                     false,
@@ -1154,8 +1165,8 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
                             .text_color(p.muted)
                             .child(tr(
                                 en,
-                                "隔离系统钥匙串中已存有凭据，两项密钥留空即可沿用。",
-                                "Credentials already saved in isolated OS keyring; leave blank to reuse.",
+                                "系统钥匙串中已存有凭据，两项密钥留空即可沿用。",
+                                "Credentials already saved in OS keyring; leave blank to reuse.",
                             )),
                     )
                 }),

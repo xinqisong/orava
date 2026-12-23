@@ -6,6 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[[bin]]
+name = "Orava"
+path = "src/main.rs"
+
 [target.'cfg(windows)'.dependencies]
 anyhow.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -46,6 +50,7 @@ windows = { workspace = true, features = [
     "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",
     "Win32_System_SystemServices",
+    "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",

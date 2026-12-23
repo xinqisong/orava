@@ -346,7 +346,7 @@ pub(super) fn draw(hwnd: HWND, n: i32, buf: &[u8]) -> windows::core::Result<()> 
 }
 
 pub(super) fn tray_icon() -> anyhow::Result<HICON> {
-    let bytes = include_bytes!("../../../../app/src-tauri/icons/tray/tray-mascot-32.png");
+    let bytes = include_bytes!("../../assets/tray-mascot-32.png");
     icon_from_png(bytes, 32)
 }
 
@@ -614,7 +614,7 @@ mod tests {
 
     #[test]
     fn app_icon_ico_selects_frames_and_creates_releasable_hicons() {
-        let ico = include_bytes!("../../../../app/src-tauri/icons/icon.ico");
+        let ico = include_bytes!("../../assets/icon.ico");
         for target in [16, 20, 24, 32, 48, 64, 256] {
             let png = select_ico_png(ico, target)
                 .unwrap_or_else(|| panic!("expected PNG frame for {target}px"));

@@ -1,14 +1,27 @@
-//! 真实 GitHub Releases (`xinqisong/orava`) 检查与 `SHA256SUMS.txt` 校验状态检查。
-//! GPUI 实验版绝不静默覆盖正式版安装目录，仅展示检查结果与校验状态。
+//! 真实 GitHub Releases (`xinqisong/orava`) 检查、`SHA256SUMS.txt` 校验、
+//! 安全流式下载与静默升级。
+//! - 检查链路走 `/releases/latest` 网页 302 跳转，彻底避开 GitHub API 匿名限流；
+//! - 下载严格执行 HTTPS 白名单、最多 5 跳同域重定向、公网 DNS、128 MiB 上限、
+//!   流式 SHA-256 与落盘二次复核；
+//! - 自动下载安装仅对 Windows x64 正式构建（`!is_dev_build()`）开放。
 
-use crate::settings_model::{APP_VERSION, ChecksumVerification, UpdateCheckState};
+use crate::settings_model::{
+    APP_VERSION, ChecksumVerification, UpdateCheckState, UpdateInstallPhase,
+};
 use reqwest::{
     Client,
     dns::{Addrs, Name, Resolve, Resolving},
     redirect::Policy,
 };
 use serde::Deserialize;
-use std::{net::ToSocketAddrs, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{
+    fmt::Write as _,
+    io::{BufWriter, Read, Write},
+    net::ToSocketAddrs,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 use url::Url;
 
 const API_URL: &str = "https://api.github.com/repos/xinqisong/orava/releases/latest";
@@ -16,12 +29,30 @@ const LATEST_WEB_URL: &str = "https://github.com/xinqisong/orava/releases/latest
 const RELEASES_PREFIX: &str = "https://github.com/xinqisong/orava/releases/";
 const RELEASE_TAG_PREFIX: &str = "https://github.com/xinqisong/orava/releases/tag/";
 const SUMS_ASSET: &str = "SHA256SUMS.txt";
+pub const MAX_INSTALLER_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_SUMS_BYTES: usize = 256 * 1024;
 const ALLOWED_HOSTS: &[&str] = &[
     "github.com",
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
     "github-releases.githubusercontent.com",
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadProgress {
+    pub phase: UpdateInstallPhase,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+}
+
+/// 门控：仅 Windows x64 正式构建允许应用内下载并静默覆盖安装。
+pub const fn can_auto_install_for(is_dev: bool) -> bool {
+    orava_platform::updater::supported() && !is_dev
+}
+
+pub const fn can_auto_install_runtime() -> bool {
+    can_auto_install_for(crate::is_dev_build())
+}
 
 #[derive(Deserialize)]
 struct Asset {
@@ -57,12 +88,16 @@ impl Resolve for PublicResolver {
     }
 }
 
-fn allowed_asset_url(url: &Url) -> bool {
+pub(crate) fn allowed_asset_url(url: &Url) -> bool {
     url.scheme() == "https"
         && url.username().is_empty()
         && url.password().is_none()
         && url.port().is_none()
         && url.host_str().is_some_and(|h| ALLOWED_HOSTS.contains(&h))
+}
+
+pub(crate) fn redirect_ok(next: &Url, hops: usize) -> bool {
+    hops <= 5 && allowed_asset_url(next)
 }
 
 fn build_client_with_timeout(follow_assets: bool, timeout: Duration) -> Result<Client, String> {
@@ -77,7 +112,7 @@ fn build_client_with_timeout(follow_assets: bool, timeout: Duration) -> Result<C
         .connect_timeout(Duration::from_secs(10).min(timeout))
         .timeout(timeout)
         .redirect(Policy::custom(move |attempt| {
-            if follow_assets && attempt.previous().len() <= 5 && allowed_asset_url(attempt.url()) {
+            if follow_assets && redirect_ok(attempt.url(), attempt.previous().len()) {
                 attempt.follow()
             } else {
                 attempt.stop()
@@ -232,7 +267,7 @@ pub async fn check_for_updates() -> UpdateCheckState {
     let expected_installer = format!("Orava_{latest_num}_x64-setup.exe");
 
     // 直接走 github.com 下载链路校验 SHA256SUMS.txt，彻底避开 api.github.com 匿名限流
-    let (checksum_status, checksum_prefix) =
+    let (checksum_status, checksum_sha256) =
         verify_release_sums(&tag_name, &expected_installer).await;
 
     if latest_ver <= current_ver {
@@ -248,12 +283,15 @@ pub async fn check_for_updates() -> UpdateCheckState {
 
     UpdateCheckState::Available {
         latest_version: latest_num,
+        tag_name: tag_name.clone(),
         release_url: format!("{RELEASE_TAG_PREFIX}{tag_name}"),
         release_notes,
         asset_name: Some(expected_installer),
         asset_size_bytes,
         checksum_status,
-        checksum_sha256_prefix: checksum_prefix,
+        checksum_sha256,
+        can_auto_install: can_auto_install_runtime(),
+        install_error: None,
     }
 }
 
@@ -288,21 +326,34 @@ async fn fetch_optional_release_meta(
         .assets
         .iter()
         .find(|a| a.name == installer_name)
-        .and_then(|a| u32::try_from(a.size).ok());
+        .and_then(|a| u32::try_from(a.size).ok())
+        .filter(|&n| u64::from(n) <= MAX_INSTALLER_BYTES);
     (meta.body, size)
+}
+
+fn release_download_url(tag_name: &str, file_name: &str) -> Result<Url, String> {
+    if parse_semver(tag_name).is_none()
+        || file_name.is_empty()
+        || file_name.contains(['/', '\\', ':', '?'])
+        || file_name.contains("..")
+    {
+        return Err("远端下载路径无效".to_owned());
+    }
+    let raw = format!("{RELEASES_PREFIX}download/{tag_name}/{file_name}");
+    let url = Url::parse(&raw).map_err(|_| "远端下载地址格式无效".to_owned())?;
+    if !allowed_asset_url(&url) {
+        return Err("远端下载地址不在安全白名单内".to_owned());
+    }
+    Ok(url)
 }
 
 async fn verify_release_sums(
     tag_name: &str,
     installer_name: &str,
 ) -> (ChecksumVerification, Option<String>) {
-    let sums_url = format!("{RELEASES_PREFIX}download/{tag_name}/{SUMS_ASSET}");
-    let Ok(url) = Url::parse(&sums_url) else {
+    let Ok(url) = release_download_url(tag_name, SUMS_ASSET) else {
         return (ChecksumVerification::Invalid, None);
     };
-    if !allowed_asset_url(&url) {
-        return (ChecksumVerification::Invalid, None);
-    }
     let Ok(client) = build_client(true) else {
         return (ChecksumVerification::Invalid, None);
     };
@@ -314,7 +365,7 @@ async fn verify_release_sums(
         404 => return (ChecksumVerification::Missing, None),
         _ => return (ChecksumVerification::Invalid, None),
     }
-    let Some(data) = bounded_body(resp, 256 * 1024).await else {
+    let Some(data) = bounded_body(resp, MAX_SUMS_BYTES).await else {
         return (ChecksumVerification::Invalid, None);
     };
     verify_sums_bytes(&data, installer_name)
@@ -325,19 +376,319 @@ pub(crate) fn verify_sums_bytes(
     installer_name: &str,
 ) -> (ChecksumVerification, Option<String>) {
     match parse_sha256sums(data, installer_name) {
-        Ok(hash) => (
-            ChecksumVerification::Verified,
-            Some(hash.chars().take(16).collect()),
-        ),
+        Ok(hash) => (ChecksumVerification::Verified, Some(hash)),
         Err(status) => (status, None),
     }
 }
 
+/// 纯函数：流式计算 SHA-256 并强制执行 128 MiB 上限与可选预期大小校验。
+#[derive(Default)]
+pub(crate) struct BoundedHasher {
+    hash: Sha256,
+    bytes: u64,
+}
+
+impl BoundedHasher {
+    pub(crate) fn push(&mut self, data: &[u8], expected_limit: Option<u64>) -> Result<(), String> {
+        let len = data.len() as u64;
+        if len > MAX_INSTALLER_BYTES.saturating_sub(self.bytes) {
+            return Err("安装包体积超过安全上限（128 MiB），已中止下载".to_owned());
+        }
+        self.bytes += len;
+        if let Some(limit) = expected_limit
+            && self.bytes > limit
+        {
+            return Err("安装包大小与校验清单不符，已删除临时文件".to_owned());
+        }
+        self.hash.update(data);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub(crate) fn verify(
+        self,
+        expected_size: Option<u64>,
+        expected_sha256: &str,
+    ) -> Result<u64, String> {
+        if self.bytes == 0 {
+            return Err("下载的安装包为空".to_owned());
+        }
+        if let Some(size) = expected_size
+            && self.bytes != size
+        {
+            return Err("安装包下载不完整，大小与预期不一致".to_owned());
+        }
+        let mut actual = String::with_capacity(64);
+        for b in self.hash.finalize() {
+            write!(&mut actual, "{b:02x}").map_err(|_| "计算摘要失败".to_owned())?;
+        }
+        if !actual.eq_ignore_ascii_case(expected_sha256) {
+            return Err("安装包 SHA-256 校验不匹配，已删除临时文件".to_owned());
+        }
+        Ok(self.bytes)
+    }
+}
+
+/// 落盘后重新打开文件复核 SHA-256，防止写入缓冲或磁盘篡改。
+pub(crate) fn verify_disk(
+    path: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<(), String> {
+    let mut file =
+        std::fs::File::open(path).map_err(|_| "无法重新打开已下载的安装包进行复核".to_owned())?;
+    let mut hasher = BoundedHasher::default();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let count = file
+            .read(&mut buf)
+            .map_err(|_| "读取临时安装包复核摘要失败".to_owned())?;
+        if count == 0 {
+            hasher.verify(Some(expected_size), expected_sha256)?;
+            return Ok(());
+        }
+        hasher.push(&buf[..count], Some(expected_size))?;
+    }
+}
+
+/// 校验安装请求的版本、文件名和运行环境门控（纯函数，便于单测全覆盖）。
+pub(crate) fn validate_install_request(
+    tag_name: &str,
+    expected_version: &str,
+    asset_name: &str,
+    current_version: &str,
+    can_auto_install: bool,
+) -> Result<(Url, Url), String> {
+    if !can_auto_install {
+        return Err("当前构建不支持应用内自动安装，请前往发布页手动下载".to_owned());
+    }
+    let Some(target_ver) = parse_semver(expected_version) else {
+        return Err("目标版本号无效".to_owned());
+    };
+    let Some(cur_ver) = parse_semver(current_version) else {
+        return Err("本地版本号无效".to_owned());
+    };
+    if target_ver <= cur_ver {
+        return Err("当前版本已是最新，无需重复安装".to_owned());
+    }
+    if tag_name.strip_prefix('v').unwrap_or(tag_name) != expected_version {
+        return Err("版本标签与目标版本号不匹配".to_owned());
+    }
+    let canonical_name = format!("Orava_{expected_version}_x64-setup.exe");
+    if asset_name != canonical_name {
+        return Err("安装包文件名与目标版本不匹配".to_owned());
+    }
+    let sums_url = release_download_url(tag_name, SUMS_ASSET)?;
+    let installer_url = release_download_url(tag_name, &canonical_name)?;
+    Ok((sums_url, installer_url))
+}
+
+/// 正式版下载、流式 + 落盘双重 SHA-256 校验，并调用 `orava_platform::updater::launch` 启动静默升级。
+/// 任意步骤失败时自动清理临时安装包，调用方仅在返回 `Ok(())` 时触发应用优雅退出。
+pub async fn download_and_install(
+    tag_name: &str,
+    expected_version: &str,
+    asset_name: &str,
+    expected_size: Option<u32>,
+    dir: PathBuf,
+    progress: impl Fn(DownloadProgress) + Send + Sync + 'static,
+) -> Result<(), String> {
+    let (sums_url, installer_url) = validate_install_request(
+        tag_name,
+        expected_version,
+        asset_name,
+        APP_VERSION,
+        can_auto_install_runtime(),
+    )?;
+
+    let mut total_bytes = expected_size.map(u64::from);
+    if total_bytes.is_some_and(|n| n == 0 || n > MAX_INSTALLER_BYTES) {
+        return Err("远端安装包体积元数据无效".to_owned());
+    }
+
+    progress(DownloadProgress {
+        phase: UpdateInstallPhase::Downloading,
+        downloaded_bytes: 0,
+        total_bytes,
+    });
+
+    let client = build_client_with_timeout(true, Duration::from_secs(180))?;
+
+    // 1. 拉取并严格解析同源 SHA256SUMS.txt
+    let sums_resp = client.get(sums_url).send().await.map_err(|err| {
+        if err.is_timeout() {
+            "下载 SHA256SUMS.txt 超时，请稍后重试".to_owned()
+        } else {
+            "无法下载 SHA256SUMS.txt，请检查网络连接".to_owned()
+        }
+    })?;
+    if sums_resp.status().as_u16() != 200 {
+        return Err(format!(
+            "无法获取 SHA256SUMS.txt（HTTP {}）",
+            sums_resp.status().as_u16()
+        ));
+    }
+    let sums_bytes = bounded_body(sums_resp, MAX_SUMS_BYTES)
+        .await
+        .ok_or_else(|| "SHA256SUMS.txt 内容超限或读取失败".to_owned())?;
+    let expected_sha256 = parse_sha256sums(&sums_bytes, asset_name)
+        .map_err(|_| "SHA256SUMS.txt 中缺少有效安装包摘要".to_owned())?;
+
+    // 2. 下载安装包并流式写盘 + 计算 SHA-256
+    let mut response = client.get(installer_url).send().await.map_err(|err| {
+        if err.is_timeout() {
+            "下载安装包超时，请稍后重试".to_owned()
+        } else {
+            "无法下载安装包，请检查网络连接".to_owned()
+        }
+    })?;
+    if response.status().as_u16() != 200 {
+        return Err(format!(
+            "下载安装包失败（HTTP {}）",
+            response.status().as_u16()
+        ));
+    }
+    if let Some(cl) = response.content_length() {
+        if cl == 0 || cl > MAX_INSTALLER_BYTES {
+            return Err("远端安装包体积超出安全上限（128 MiB）".to_owned());
+        }
+        if let Some(meta_size) = total_bytes
+            && meta_size != cl
+        {
+            return Err("远端安装包长度与版本元数据不一致".to_owned());
+        }
+        total_bytes = Some(cl);
+    }
+
+    let (file, mut temp_path) = tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir)?;
+        tempfile::Builder::new()
+            .prefix("Orava-")
+            .suffix(".exe")
+            .tempfile_in(dir)
+    })
+    .await
+    .map_err(|_| "创建临时安装包任务失败".to_owned())?
+    .map_err(|_| "无法创建临时安装包文件，请检查磁盘权限".to_owned())?
+    .into_parts();
+
+    // 使用专用阻塞写入任务接收数据块，不阻塞 Tokio worker，不额外引入 tokio fs 特性。
+    let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    let expected_sha_writer = expected_sha256.clone();
+    let writer_handle = tokio::task::spawn_blocking(move || -> Result<u64, String> {
+        let mut writer = BufWriter::new(file);
+        let mut hasher = BoundedHasher::default();
+        while let Some(chunk) = chunk_rx.blocking_recv() {
+            hasher.push(&chunk, total_bytes)?;
+            writer
+                .write_all(&chunk)
+                .map_err(|_| "写入临时安装包失败，请检查磁盘空间".to_owned())?;
+        }
+        writer
+            .flush()
+            .map_err(|_| "刷新临时安装包失败，请检查磁盘空间".to_owned())?;
+        let inner = writer
+            .into_inner()
+            .map_err(|_| "刷新临时安装包失败".to_owned())?;
+        let _ = inner.sync_all();
+        drop(inner);
+        hasher.verify(total_bytes, &expected_sha_writer)
+    });
+
+    let mut downloaded: u64 = 0;
+    let mut last_report = Instant::now();
+    let mut stream_err: Option<String> = None;
+    while let Some(chunk) = match response.chunk().await {
+        Ok(c) => c,
+        Err(err) => {
+            stream_err = Some(
+                if err.is_timeout() {
+                    "下载安装包超时，请稍后重试"
+                } else {
+                    "下载安装包中断，请检查网络后重试"
+                }
+                .to_owned(),
+            );
+            None
+        }
+    } {
+        let len = chunk.len() as u64;
+        if len > MAX_INSTALLER_BYTES.saturating_sub(downloaded) {
+            stream_err = Some("安装包体积超过安全上限（128 MiB），已中止下载".to_owned());
+            break;
+        }
+        downloaded += len;
+        if chunk_tx.send(chunk.to_vec()).await.is_err() {
+            break;
+        }
+        if last_report.elapsed() >= Duration::from_millis(100) {
+            progress(DownloadProgress {
+                phase: UpdateInstallPhase::Downloading,
+                downloaded_bytes: downloaded,
+                total_bytes,
+            });
+            last_report = Instant::now();
+        }
+    }
+    drop(chunk_tx);
+
+    let writer_result = writer_handle
+        .await
+        .map_err(|_| "临时安装包写入任务异常中止".to_owned())?;
+    if let Some(err) = stream_err {
+        return Err(err);
+    }
+    let verified_size = writer_result?;
+
+    // 3. 落盘二次复核 SHA-256
+    progress(DownloadProgress {
+        phase: UpdateInstallPhase::Verifying,
+        downloaded_bytes: verified_size,
+        total_bytes: Some(verified_size),
+    });
+    let disk_path = temp_path.to_path_buf();
+    let disk_sha = expected_sha256.clone();
+    tokio::task::spawn_blocking(move || verify_disk(&disk_path, verified_size, &disk_sha))
+        .await
+        .map_err(|_| "安装包磁盘复核任务失败".to_owned())??;
+
+    // 4. 启动独立静默安装辅助进程（等待本进程退出 → 再次校验 SHA-256 → /S 安装 → 重启 Orava.exe）
+    progress(DownloadProgress {
+        phase: UpdateInstallPhase::Installing,
+        downloaded_bytes: verified_size,
+        total_bytes: Some(verified_size),
+    });
+    let launch_path = temp_path.to_path_buf();
+    let launch_sha = expected_sha256.clone();
+    tokio::task::spawn_blocking(move || orava_platform::updater::launch(&launch_path, &launch_sha))
+        .await
+        .map_err(|_| "启动安装辅助进程任务失败".to_owned())?
+        .map_err(|_| "无法启动静默更新安装程序".to_owned())?;
+
+    // 仅在成功移交辅助进程后取消 TempPath 自动清理，此前任意错误均立刻删除临时文件。
+    temp_path.disable_cleanup(true);
+    Ok(())
+}
+
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
+    use super::*;
+
+    const SHA_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
     #[test]
     fn review_asset_redirects_and_sum_manifest() {
+        for host in ALLOWED_HOSTS {
+            let url = Url::parse(&format!("https://{host}/path?token=1")).unwrap();
+            assert!(allowed_asset_url(&url));
+            assert!(redirect_ok(&url, 5));
+            assert!(!redirect_ok(&url, 6));
+        }
         for url in [
             "http://github.com/file",
             "https://github.com.evil.org/",
@@ -346,13 +697,13 @@ mod tests {
             "https://198.18.0.1/",
             "https://127.0.0.1/",
         ] {
-            assert!(!allowed_asset_url(
-                &Url::parse(url).unwrap_or_else(|e| panic!("{e}"))
-            ));
+            let parsed = Url::parse(url).unwrap();
+            assert!(!allowed_asset_url(&parsed));
+            assert!(!redirect_ok(&parsed, 1));
         }
         for ip in ["198.18.0.0", "198.19.255.255", "::ffff:198.18.1.2"] {
             assert!(orava_mailbox::s3::is_allowed_resolved_ip(
-                ip.parse().unwrap_or_else(|e| panic!("{e}"))
+                ip.parse().unwrap()
             ));
         }
         let hash = "a".repeat(64);
@@ -364,11 +715,10 @@ mod tests {
             );
         }
     }
-    use super::*;
 
     #[test]
     fn parses_semver_and_sha256sums() {
-        assert_eq!(parse_semver("v0.1.5"), Some([0, 1, 5]));
+        assert_eq!(parse_semver("v0.1.6"), Some([0, 1, 6]));
         assert_eq!(parse_semver("0.2.0"), Some([0, 2, 0]));
         assert_eq!(parse_semver("v0.01.5"), None);
         let sums = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  Orava_0.2.0_x64-setup.exe\n";
@@ -381,7 +731,7 @@ mod tests {
             verify_sums_bytes(sums, "Orava_0.2.0_x64-setup.exe"),
             (
                 ChecksumVerification::Verified,
-                Some("0123456789abcdef".to_owned())
+                Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned())
             )
         );
         assert_eq!(
@@ -414,5 +764,110 @@ mod tests {
                 "expected rejection for {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn auto_install_gating_and_request_validation() {
+        assert!(!can_auto_install_for(true));
+        assert!(!can_auto_install_runtime());
+        assert_eq!(
+            can_auto_install_for(false),
+            orava_platform::updater::supported()
+        );
+
+        let (sums, inst) = validate_install_request(
+            "v0.2.0",
+            "0.2.0",
+            "Orava_0.2.0_x64-setup.exe",
+            "0.1.6",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            sums.as_str(),
+            "https://github.com/xinqisong/orava/releases/download/v0.2.0/SHA256SUMS.txt"
+        );
+        assert_eq!(
+            inst.as_str(),
+            "https://github.com/xinqisong/orava/releases/download/v0.2.0/Orava_0.2.0_x64-setup.exe"
+        );
+
+        // 拒绝开发构建、同版本、降级、标签不一致和路径穿越文件名
+        assert!(
+            validate_install_request(
+                "v0.2.0",
+                "0.2.0",
+                "Orava_0.2.0_x64-setup.exe",
+                "0.1.6",
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validate_install_request(
+                "v0.1.6",
+                "0.1.6",
+                "Orava_0.1.6_x64-setup.exe",
+                "0.1.6",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            validate_install_request(
+                "v0.1.5",
+                "0.1.5",
+                "Orava_0.1.5_x64-setup.exe",
+                "0.1.6",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            validate_install_request(
+                "v0.2.1",
+                "0.2.0",
+                "Orava_0.2.0_x64-setup.exe",
+                "0.1.6",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            validate_install_request(
+                "v0.2.0",
+                "0.2.0",
+                "../Orava_0.2.0_x64-setup.exe",
+                "0.1.6",
+                true
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn streamed_and_disk_hash_enforce_bounds_and_exact_digest() {
+        let mut ok = BoundedHasher::default();
+        ok.push(b"a", Some(3)).unwrap();
+        ok.push(b"bc", Some(3)).unwrap();
+        assert_eq!(ok.bytes(), 3);
+        assert_eq!(ok.verify(Some(3), SHA_ABC).unwrap(), 3);
+
+        let mut bad = BoundedHasher::default();
+        bad.push(b"abd", Some(3)).unwrap();
+        assert!(bad.verify(Some(3), SHA_ABC).is_err());
+
+        let mut over_limit = BoundedHasher::default();
+        let chunk = vec![0u8; 1024 * 1024];
+        for _ in 0..128 {
+            over_limit.push(&chunk, None).unwrap();
+        }
+        assert!(over_limit.push(&[1], None).is_err());
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"abc").unwrap();
+        verify_disk(file.path(), 3, SHA_ABC).unwrap();
+        std::fs::write(file.path(), b"abd").unwrap();
+        assert!(verify_disk(file.path(), 3, SHA_ABC).is_err());
     }
 }

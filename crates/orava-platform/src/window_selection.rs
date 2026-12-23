@@ -10,6 +10,8 @@ pub struct WindowTarget {
     tid: u32,
 }
 
+// 非 Windows 下没有原生前台窗口分类实现，这些变体仅在 Windows 与单测中构造。
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Foreground {
     Other(WindowTarget),

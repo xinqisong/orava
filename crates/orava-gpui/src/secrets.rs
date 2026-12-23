@@ -1,61 +1,69 @@
-//! 隔离实验版系统钥匙串密钥管理：使用独立服务名 `io.github.xinqisong.orava.gpui-exp`，
-//! 绝不读取或覆盖正式版 (`io.github.xinqisong.orava`) 与开发版 (`io.github.xinqisong.orava.dev`) 凭据。
+//! 系统钥匙串密钥管理：存放设备 Ed25519 私钥、256-bit 设备组密钥与离线信箱 S3 凭据，绝不明文落盘（AGENTS.md §3）。
+//! - 正式构建：`io.github.xinqisong.orava`（与 `v0.1.5` 100% 一致，无缝继承既有配对与信箱凭据）
+//! - 开发 / 测试构建：`io.github.xinqisong.orava.dev`（与正式版严格隔离）
 
 use orava_mailbox::MailboxCredentials;
 use orava_sync::{DeviceIdentity, GroupKey};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
-/// GPUI 隔离实验版专用钥匙串服务名（Option 3A）。
-pub const SERVICE_GPUI_EXP: &str = "io.github.xinqisong.orava.gpui-exp";
+/// 正式版系统钥匙串服务名（与 `v0.1.5` 100% 一致）。
+pub const SERVICE_PROD: &str = "io.github.xinqisong.orava";
+/// 开发 / 测试构建系统钥匙串服务名。
+pub const SERVICE_DEV: &str = "io.github.xinqisong.orava.dev";
 
-const ACCOUNT_IDENTITY: &str = "device_identity_secret_v1";
-const ACCOUNT_GROUP_KEY: &str = "device_group_key_v1";
-const ACCOUNT_MAILBOX_S3: &str = "mailbox_s3_credentials_v1";
+/// 钥匙串账号名（与 `v0.1.5` `app/src-tauri/src/secrets.rs` 逐字一致）。
+pub const ACCOUNT_IDENTITY: &str = "device_identity_secret_v1";
+pub const ACCOUNT_GROUP_KEY: &str = "device_group_key_v1";
+pub const ACCOUNT_MAILBOX_S3: &str = "mailbox_s3_credentials_v1";
+
+pub const fn service_name_for(is_dev: bool) -> &'static str {
+    if is_dev { SERVICE_DEV } else { SERVICE_PROD }
+}
+
+pub const fn current_service_name() -> &'static str {
+    service_name_for(crate::is_dev_build())
+}
 
 pub fn load_or_create_identity() -> DeviceIdentity {
-    match read_key_32(SERVICE_GPUI_EXP, ACCOUNT_IDENTITY) {
+    let service = current_service_name();
+    match read_key_32(service, ACCOUNT_IDENTITY) {
         Ok(Some(secret)) => DeviceIdentity::from_secret_bytes(secret),
         Ok(None) => {
             let generated = DeviceIdentity::generate();
-            if write_key_32(
-                SERVICE_GPUI_EXP,
-                ACCOUNT_IDENTITY,
-                &generated.secret_bytes(),
-            )
-            .is_err()
-            {
-                tracing::warn!("failed to store GPUI device identity in isolated keyring");
+            if write_key_32(service, ACCOUNT_IDENTITY, &generated.secret_bytes()).is_err() {
+                tracing::warn!("failed to store device identity in OS keyring");
             }
             generated
         }
         Err(_) => {
-            tracing::warn!("isolated keyring unavailable for device identity; using ephemeral key");
+            tracing::warn!("OS keyring unavailable for device identity; using ephemeral key");
             DeviceIdentity::generate()
         }
     }
 }
 
 pub fn load_or_create_group_key() -> GroupKey {
-    match read_key_32(SERVICE_GPUI_EXP, ACCOUNT_GROUP_KEY) {
+    let service = current_service_name();
+    match read_key_32(service, ACCOUNT_GROUP_KEY) {
         Ok(Some(bytes)) => GroupKey::from_bytes(bytes),
         Ok(None) => {
             let generated = GroupKey::generate();
-            if write_key_32(SERVICE_GPUI_EXP, ACCOUNT_GROUP_KEY, generated.as_bytes()).is_err() {
-                tracing::warn!("failed to store GPUI group key in isolated keyring");
+            if write_key_32(service, ACCOUNT_GROUP_KEY, generated.as_bytes()).is_err() {
+                tracing::warn!("failed to store group key in OS keyring");
             }
             generated
         }
         Err(_) => {
-            tracing::warn!("isolated keyring unavailable for group key; using ephemeral key");
+            tracing::warn!("OS keyring unavailable for group key; using ephemeral key");
             GroupKey::generate()
         }
     }
 }
 
 pub fn store_group_key(key: &GroupKey) -> Result<(), ()> {
-    write_key_32(SERVICE_GPUI_EXP, ACCOUNT_GROUP_KEY, key.as_bytes()).map_err(|_| {
-        tracing::warn!("failed to update GPUI group key in isolated keyring");
+    write_key_32(current_service_name(), ACCOUNT_GROUP_KEY, key.as_bytes()).map_err(|_| {
+        tracing::warn!("failed to update group key in OS keyring");
     })
 }
 
@@ -102,7 +110,7 @@ pub fn decode_mailbox_credentials_json(raw: &str) -> Result<MailboxCredentials, 
 }
 
 pub fn load_mailbox_credentials() -> Result<Option<MailboxCredentials>, String> {
-    let entry = keyring::Entry::new(SERVICE_GPUI_EXP, ACCOUNT_MAILBOX_S3)
+    let entry = keyring::Entry::new(current_service_name(), ACCOUNT_MAILBOX_S3)
         .map_err(|_| "keyring unavailable".to_owned())?;
     match entry.get_password() {
         Ok(raw) => {
@@ -110,25 +118,25 @@ pub fn load_mailbox_credentials() -> Result<Option<MailboxCredentials>, String> 
             decode_mailbox_credentials_json(&raw).map(Some)
         }
         Err(keyring::Error::NoEntry) => Ok(None),
-        Err(_) => Err("failed to read mailbox credentials from isolated keyring".to_owned()),
+        Err(_) => Err("failed to read mailbox credentials from keyring".to_owned()),
     }
 }
 
 pub fn save_mailbox_credentials(creds: &MailboxCredentials) -> Result<(), String> {
     let encoded = encode_mailbox_credentials_json(creds)?;
-    let entry = keyring::Entry::new(SERVICE_GPUI_EXP, ACCOUNT_MAILBOX_S3)
+    let entry = keyring::Entry::new(current_service_name(), ACCOUNT_MAILBOX_S3)
         .map_err(|_| "keyring unavailable".to_owned())?;
     entry
         .set_password(&encoded)
-        .map_err(|_| "failed to save mailbox credentials to isolated keyring".to_owned())
+        .map_err(|_| "failed to save mailbox credentials to keyring".to_owned())
 }
 
 pub fn clear_mailbox_credentials() -> Result<(), String> {
-    let entry = keyring::Entry::new(SERVICE_GPUI_EXP, ACCOUNT_MAILBOX_S3)
+    let entry = keyring::Entry::new(current_service_name(), ACCOUNT_MAILBOX_S3)
         .map_err(|_| "keyring unavailable".to_owned())?;
     match entry.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(_) => Err("failed to clear mailbox credentials from isolated keyring".to_owned()),
+        Err(_) => Err("failed to clear mailbox credentials from keyring".to_owned()),
     }
 }
 
@@ -189,9 +197,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keyring_service_is_isolated_from_prod_and_dev() {
-        assert_ne!(SERVICE_GPUI_EXP, "io.github.xinqisong.orava");
-        assert_ne!(SERVICE_GPUI_EXP, "io.github.xinqisong.orava.dev");
+    fn keyring_service_and_accounts_align_with_v015_and_isolate_dev() {
+        assert_eq!(service_name_for(false), "io.github.xinqisong.orava");
+        assert_eq!(service_name_for(true), "io.github.xinqisong.orava.dev");
+        assert_ne!(service_name_for(false), service_name_for(true));
+        // 单元测试处于 debug 构建，运行时必须指向隔离开发服务名。
+        assert_eq!(current_service_name(), "io.github.xinqisong.orava.dev");
+        // 账号名与 v0.1.5 100% 逐字对齐，升级零重配对。
+        assert_eq!(ACCOUNT_IDENTITY, "device_identity_secret_v1");
+        assert_eq!(ACCOUNT_GROUP_KEY, "device_group_key_v1");
+        assert_eq!(ACCOUNT_MAILBOX_S3, "mailbox_s3_credentials_v1");
     }
 
     #[test]

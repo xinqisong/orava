@@ -31,9 +31,27 @@ mod timeline;
 #[cfg(windows)]
 mod updater;
 
+/// 判定当前构建是否为开发/测试构建。
+/// 正式发行版（release）恒返回 `false`，绝不读取环境变量逃逸数据目录、钥匙串或更新门控。
+#[cfg(windows)]
+pub const fn is_dev_build() -> bool {
+    cfg!(debug_assertions)
+}
+
+/// 识别命令行参数中是否包含静默登录自启参数 `--autostart`。
+#[cfg(windows)]
+pub fn has_autostart_arg<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter()
+        .any(|arg| arg.as_ref() == orava_platform::autostart::AUTOSTART_ARG)
+}
+
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("This experiment requires Windows.");
+    eprintln!("Orava GPUI currently requires Windows.");
 }
 
 #[cfg(windows)]
@@ -42,6 +60,17 @@ fn main() -> anyhow::Result<()> {
     use gpui_component::Root;
     use orava_core::{ClipboardSource, Paster};
     use std::sync::mpsc;
+
+    let is_dev = is_dev_build();
+    let is_autostart = has_autostart_arg(std::env::args());
+
+    // 启动最早期（打开 SQLite 与绑定同步端口前）获取单实例互斥锁。
+    let Some(_single_instance) = native::SingleInstanceGuard::acquire(is_dev)? else {
+        if !is_autostart {
+            native::notify_existing_instance(is_dev);
+        }
+        return Ok(());
+    };
 
     let (events, inbox) = tokio::sync::mpsc::unbounded_channel();
     let (actions, rx) = mpsc::channel();
@@ -72,6 +101,7 @@ fn main() -> anyhow::Result<()> {
     let stop = actions.clone();
     let paster = orava_platform::paster();
     paster.remember_target();
+    let window_title = native::main_window_title(is_dev);
 
     gpui_platform::application().run(move |cx| {
         if cx
@@ -129,7 +159,7 @@ fn main() -> anyhow::Result<()> {
                     screenshot_pin::clear_if_pin_window(id);
                 })
                 .detach();
-                window.set_window_title("Orava GPUI");
+                window.set_window_title(window_title);
                 let view = cx.new(|cx| {
                     panel::Panel::new(
                         actions,
@@ -159,4 +189,22 @@ fn main() -> anyhow::Result<()> {
     let _ = stop.send(cards::Action::Stop);
     let _ = worker.join();
     Ok(())
+}
+
+#[cfg(all(windows, test))]
+mod tests {
+    use super::{has_autostart_arg, is_dev_build};
+
+    #[test]
+    fn recognizes_autostart_cli_flag() {
+        assert!(has_autostart_arg(["Orava.exe", "--autostart"]));
+        assert!(!has_autostart_arg(["Orava.exe"]));
+        assert!(!has_autostart_arg(["Orava.exe", "--autostart=1"]));
+        assert!(!has_autostart_arg(["Orava.exe", "--open-settings"]));
+    }
+
+    #[test]
+    fn debug_test_build_is_always_dev_isolated() {
+        assert!(is_dev_build());
+    }
 }

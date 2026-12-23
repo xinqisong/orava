@@ -1,13 +1,13 @@
 # Orava · 整体架构设计
 
-> Tauri 2 + Rust 核心 + React 19 ｜ v0.2 · 2026-12-17 ｜ 同步细节见 [sync-design.md](./sync-design.md)
+> 纯 Rust + GPUI 原生桌面应用 ｜ v0.3 · 2026-12-23 ｜ 同步细节见 [sync-design.md](./sync-design.md) ｜ `v0.1.6` 转正规格见 [2026-12-23-gpui-v0.1.6-production-cutover.md](./specs/2026-12-23-gpui-v0.1.6-production-cutover.md)
 
 ## 1. 设计目标与约束
 
 | 目标 | 指标（预算） | 对架构的影响 |
 | --- | --- | --- |
-| 低占用 | 空闲内存 ≤ 60 MB，CPU 空闲时接近 0 | 后台工作全部在 Rust 里做，WebView 只管显示，可以随时销毁 |
-| 高性能 | 热键到窗口可见 < 100 ms；1 万条中搜索 < 16 ms；文本从捕获到入库 < 50 ms | 面板预先创建好并隐藏；搜索在 Rust 端做；图片走自定义协议，不走 IPC |
+| 低占用 | 空闲内存 ≤ 60 MB，CPU 空闲时接近 0 | 纯 Rust 单进程 + GPUI 原生 GPU 渲染，彻底移除 WebView2/Node 多进程开销 |
+| 高性能 | 热键到窗口可见 < 100 ms；1 万条中搜索 < 16 ms；文本从捕获到入库 < 50 ms | 主面板预先创建并隐藏；存储/搜索在后台线程执行，图片缩略图内存按需解码 |
 | 富文本 | 保留 HTML / RTF 原格式 | 当前仅展示文本摘要，沙箱预览待实现 |
 | 跨平台 | Win / macOS / Linux（X11 + Wayland） | 系统 API 限于平台适配层，核心代码不出现 `#[cfg(target_os)]` |
 | 可演进 | 后续加同步、CLI、MCP、移动端 | 六边形架构：领域层是纯逻辑；会变的外部能力（平台、传输）定义成端口（trait），做成可替换的适配器 |
@@ -16,16 +16,9 @@
 
 ```mermaid
 flowchart TB
-  subgraph UI["表现层 · React 19（WebView）"]
-    P["主面板：搜索 / 卡片 / 文本摘要"]
-    S["设置 / 设备配对"]
-  end
-  subgraph IPC["接口层 · Tauri"]
-    C["Commands / Events"]
-    U["orava:// 自定义协议（图片、缩略图、截图）"]
-  end
-  subgraph APP["应用层 · app crate"]
-    UC["用例：捕获 / 搜索 / 回贴 / 置顶 / 配对"]
+  subgraph UI["表现与组装层 · orava-gpui（GPUI + gpui-component）"]
+    P["主面板 / 悬浮红松鼠与抽屉 / 设置窗 / 截图与钉图"]
+    RT["Runtime：剪贴板捕获 / 加密备份 / 同步与信箱 / 单实例 / 自启 / 更新"]
   end
   subgraph CORE["领域层 · orava-core（纯逻辑 + 平台端口）"]
     D["Clip / Op / 去重 / 敏感策略 / HLC"]
@@ -36,19 +29,18 @@ flowchart TB
     SY["orava-sync + orava-net：iroh（含 orava-cfg/1）"]
     MB["orava-mailbox：R2 / S3 离线加密信箱"]
   end
-  UI --> IPC --> APP --> CORE
+  P --> RT --> CORE
+  RT --> AD
   AD -. "依赖" .-> CORE
 ```
 
 | 层 | 内容 |
 | --- | --- |
-| 表现层（React 19，WebView） | 主面板（搜索 / 筛选 / 卡片列表）、富文本的纯文本摘要、设置窗口、设备与配对；zustand 状态；shadcn + Tailwind v4 + tokens |
-| 接口层（Tauri IPC） | Commands（请求 / 响应）、Events（Rust 向前端推送）、`orava://` 自定义协议（图片、缩略图、截图）、tauri-specta 生成 TS 类型 |
-| 应用层（app crate） | 用例编排：CaptureClip、SearchClips、PasteClip、UpdateMeta、PairDevice；事件总线；窗口与热键管理 |
-| 领域层（orava-core） | Clip / Format / Device / Op、规范化与去重、敏感内容策略、保留策略、HLC、平台端口（trait）定义；纯逻辑，不做 IO |
-| 适配层 | orava-platform、orava-store（含搜索）、orava-sync / orava-net、orava-mailbox |
+| 表现与组装层（`orava-gpui`） | GPUI 原生窗口（主面板、悬浮红松鼠/极简边条与抽屉、独立设置窗、截图编辑窗与钉图窗）、系统托盘、全局热键、单实例与异步后台 `Runtime` |
+| 领域层（`orava-core`） | Clip / Format / Device / Op、规范化与去重、敏感内容策略、保留策略、HLC、平台端口（trait）定义；纯逻辑，不做 IO |
+| 适配层 | `orava-platform`、`orava-store`（含搜索）、`orava-sync` / `orava-net`、`orava-mailbox` |
 
-依赖方向只允许从上往下、从外往里：适配层依赖领域层，领域层不依赖任何适配层。只有 `app` crate 知道所有具体实现，并负责把它们组装起来。各模块的具体接口见 [code-architecture.md](./code-architecture.md)。
+依赖方向只允许从上往下、从外往里：适配层依赖领域层，领域层不依赖任何适配层。只有 `orava-gpui` 知道所有具体实现，并负责把它们组装起来。各模块的具体接口见 [code-architecture.md](./code-architecture.md)。
 
 ### 端口
 
@@ -67,9 +59,8 @@ trait Paster          { fn remember_target(&self); fn paste_into_target(&self) -
 
 **进程**
 
-- 一个主进程（Rust）：常驻托盘，负责所有后台工作。
-- WebView 进程：由系统管理。Windows 上的 WebView2 是多进程的。
-- 不单独拆出守护进程：Tauri 应用在没有窗口时也能继续运行，"省内存模式"直接销毁窗口就行。
+- 单进程纯 Rust 应用（`Orava.exe`）：同时承担 GPUI 原生渲染、系统托盘、全局热键、剪贴板监听、SQLite 持久化与 P2P/信箱后台同步，无 WebView2 子进程。
+- Windows 启动最早阶段通过命名互斥锁保护单实例（正式版 `Local\io.github.xinqisong.orava.single-instance`，开发版 `.dev` 隔离）；重复启动在非 `--autostart` 模式下唤醒既有实例面板并退出。
 
 **线程、任务与优雅退出**
 
@@ -90,26 +81,17 @@ trait Paster          { fn remember_target(&self); fn paste_into_target(&self) -
 
 FTS5 trigram + `nucleo` 模糊打分属于后续规划，当前未启用。
 
-## 5. 前端架构
+## 5. 界面与窗口架构（GPUI）
 
 - **窗口**
-  - `panel`：启动时预创建并保持驻留（绝不因隐藏而销毁，保障热键呼出 `< 100 ms`）。无边框、透明、置顶、不在任务栏显示；隐藏期间跳过普通列表事件重拉与 DOM 重绘，仅置脏待下次 `panel_shown` 刷新，同时保持敏感内容隐藏/清空零延迟生效。macOS 上转成 NSPanel，可以浮在全屏应用上方。
-  - `settings`：按需创建，关闭时销毁 WebView，允许运行时回收渲染进程资源（关闭瞬间存在在途 `settings_patch` 时先隐藏排空再销毁，排空期间重开则取消销毁）；非首屏重标签页（同步、隐私/备份、实验室、关于更新）按需 `React.lazy` 懒加载。
-  - `screenshot`（Windows 截图编辑窗）：按需在截屏定格后创建，完成复制/钉图或取消后立即销毁释放像素与 WebView。
-  - `pin`（钉图置顶窗，前端入口 `screenshot-pin`）：按需创建，独立置顶显示已钉住的截图，单独关闭并销毁。
-  - `edge-dock`（Windows 桌面悬浮条）：启用时创建独立透明置顶窗；`edgeDockEnabled` 变为 `false` 时在必要找回提示结束后真正销毁窗口释放 WebView 与 WinEvent 钩子（仅启用态的临时隐藏或全屏隐藏保持 `hide()`），重新启用时按保存位置与尺寸重建。原生窗口不激活，按收起/展开状态切换物理尺寸，支持点击展开与整窗拖移落位。仅授权事件订阅，宿主另行限制应用命令和缩略图读取。
-  - 以上窗口是同一个 Vite 工程的多入口，各自按需加载代码。
-- **数据怎么传**
-  - 小数据（列表摘要、设置）走 Command 和 Event。
-  - 面板原图走 `orava://localhost/clip-image/{id}`，面板和 Dock 缩略图走 `orava://localhost/clip-image/{id}/thumb`。兼容路径 `orava://blob/{hash}` 在后台线程用 `fs::read` 整块读取，读前读后均检查图片可见性，响应为 `Vec<u8>`。
-  - 用 tauri-specta 从 Rust 生成 TS 类型，前后端契约在编译期就能检查。
-- **富文本预览**
-  - HTML 原格式存储供回写，前端只显示文本摘要。协议不提供 HTML 资源。
-  - `ammonia` 清洗和严格 CSP 下的沙箱 iframe 预览均为规划项。提取摘要不能替代安全清洗。
-- **状态与样式**
-  - zustand 分成几个 store：clips（分页缓存）、query、selection、settings、devices。
-  - 设计变量集中在 `tokens.css`，用 lint 禁止其他文件出现颜色字面量。
-  - 动画用 motion，并尊重系统的"减少动态效果"设置。
+  - `panel`（主面板 / 悬浮抽屉 / 托盘菜单共用宿主窗）：启动时预创建并保持驻留，确保热键呼出 `< 100 ms`；无边框 DirectComposition 透明圆角，关闭 DWM 矩形边框与阴影避免纯白底拖影；支持底部卡片与居中列表双布局与时间轴定位。
+  - `settings`（独立设置窗）：按需创建、单例聚焦，关闭即销毁释放窗口资源，涵盖通用、快捷键、隐私与加密备份、P2P 同步与离线信箱、关于与一键更新五个标签页。
+  - `screenshot`（Windows 截图编辑窗）：按需全屏定格创建，支持窗口识别、框选、标注、马赛克、复制/保存与桌面钉图，结束后立即释放像素资源。
+  - `screenshot_pin`（桌面钉图置顶窗）：独立透明置顶窗口，闭窗回调统一归还钉图配额。
+  - `edge_dock`（Windows 桌面悬浮红松鼠 / 极简边条）：独立 Win32 分层窗（`WS_EX_LAYERED | WS_EX_NOACTIVATE`），贴边半藏、悬停探出、拖动自由悬浮或边缘吸附，全屏时自动隐藏。
+- **数据流**：UI 线程与后台 `Runtime` 通过无锁/有界通道解耦（`Action` 下行、`Event` 广播上行），图片缩略图按需在后台线程解码后交付 GPUI `Image`，杜绝阻塞主 UI 线程。
+- **富文本处理**：HTML 原格式存储供回写，界面只展示纯文本摘要，不引入不可信 HTML 渲染。
+- **配色与字体**：统一遵循 `docs/ui-design.md` 暖灰亮/暗双主题色板与 §5.2.1 嵌套圆角公式，内置 Inter 字体并自动回退系统 CJK 字体。
 
 ## 6. 本地存储布局
 
@@ -125,7 +107,7 @@ FTS5 trigram + `nucleo` 模糊打分属于后续规划，当前未启用。
 
 ## 7. 平台适配一览
 
-当前仅 Windows 完整实现原生敏感标记识别和自动回贴。系统 API 与 `unsafe` 限于 `crates/orava-platform`，`app/src-tauri` 只允许少量与 Tauri 窗口句柄或构造直接相关的 `target_os` 分支。
+当前仅 Windows 完整实现原生敏感标记识别、自动回贴与 GPUI 桌面外壳。通用系统 API 位于 `crates/orava-platform`，Windows GPUI 壳层句柄封装位于 `crates/orava-gpui/src/native.rs`。
 
 | | Windows | macOS | Linux |
 | --- | --- | --- | --- |
@@ -153,38 +135,30 @@ NSIS 覆盖升级保留用户选择，真正卸载清理注册和系统禁用标
 | --- | --- |
 | 配置 | 存在 SQLite 的 settings 表里，按 schema 做版本迁移；导出 / 导入用 JSON |
 | 日志 | tracing + 按天滚动的文件；日志里不记录剪贴板内容 |
-| 更新 | [公开稳定版更新](specs/2026-12-19-in-app-updater.md)。默认手动检查，可选启动时仅查一次。宿主访问 GitHub Releases 并校验 SHA-256，Windows x64 平台层等待退出后静默安装并重启。其他平台使用浏览器。清单与安装包同源，信任边界包括发布账号。 |
+| 更新 | [公开稳定版更新](specs/2026-12-19-in-app-updater.md) 与 [v0.1.6 转正规格](specs/2026-12-23-gpui-v0.1.6-production-cutover.md)。通过 `/releases/latest` 302 跳转解析最新版本（避开 API 匿名限流），严格校验 GitHub HTTPS 域名白名单、同域重定向、公网 DNS、128 MiB 上限与 `SHA256SUMS.txt` 流式+落盘双重摘要；Windows x64 正式版由 `orava-platform::updater` 静默覆盖安装并重启。 |
 | 崩溃报告 | 默认关闭，用户同意后才上报，内容脱敏 |
 | 遥测 | 不做 |
-| 国际化 | i18next（前端）；托盘菜单等原生部分用简单的字符串表 |
-| 安全 | Tauri capability 白名单只开放必要命令；全局 CSP；不向 WebView 提供原始 HTML 资源；密钥放在系统钥匙串 |
-
-Windows 打包版仅在 connect-src 中允许 http://ipc.localhost：这是 Tauri WebView2 内部的二进制 IPC，截图提交需要原始 PNG 与请求头。其它远程源仍禁止连接，截图窗口的命令白名单不变。
+| 国际化 | 内置简体中文 / 英文双语表（跟随系统或手动切换） |
+| 安全 | 无 WebView/HTML 注入攻击面；下载与信箱严格限制公网 HTTPS 白名单；备份使用 PBKDF2-HMAC-SHA256 + AES-256-GCM；密钥仅存系统钥匙串 |
 
 ## 9. 仓库结构
 
 ```text
 orava/
-├─ Cargo.toml                 # workspace
+├─ Cargo.toml                 # 纯 Rust 7-crate workspace
 ├─ crates/
 │  ├─ orava-core/             # 领域模型 + 纯逻辑 + 平台端口 trait（无 IO）
+│  ├─ orava-gpui/             # GPUI 原生应用（主面板、设置窗、悬浮红松鼠、截图与钉图、Runtime、assets/）
 │  ├─ orava-store/            # SQLite + Blob + 搜索（字节预过滤 + LIKE）
 │  ├─ orava-platform/         # windows/ 与非 Windows 的 fallback.rs
 │  ├─ orava-sync/             # 同步引擎（P2P 通过 Transport）
 │  ├─ orava-net/              # iroh 传输
-│  ├─ orava-mailbox/          # 离线加密信箱：Cloudflare R2 / S3（已落地）+ MailboxObjectStore trait（预留 WebDAV）
-│  └─ orava-cli/              # 命令行工具（后续）
-├─ app/
-│  ├─ src-tauri/              # 组装、命令、窗口、托盘、热键、orava:// 协议
-│  └─ src/                    # React 前端
-│     ├─ windows/panel/  windows/settings/  windows/screenshot/  windows/screenshot-pin/
-│     ├─ components/ui/       # shadcn 组件源码
-│     ├─ features/            # clips / preview / search / devices
-│     ├─ stores/  lib/ipc.ts  # tauri-specta 生成的类型
-│     └─ styles/tokens.css
-├─ docs/
-├─ relay/                     # 自建中继的 Docker 配置（P2）
-└─ .github/workflows/         # 三平台构建、签名、发布
+│  └─ orava-mailbox/          # 离线加密信箱：Cloudflare R2 / S3（已落地）+ MailboxObjectStore trait（预留 WebDAV）
+├─ packaging/
+│  └─ windows/orava.nsi       # 独立 NSIS 正式安装与静默升级脚本
+├─ docs/                      # 架构、同步、UI、决策与冻结 specs/
+├─ scripts/                   # 性能/内存采样等辅助脚本
+└─ .github/                   # 三平台纯 Rust CI 与 Windows NSIS 发版工作流
 ```
 
 ## 10. 演进路线

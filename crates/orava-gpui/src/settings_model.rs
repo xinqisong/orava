@@ -8,10 +8,38 @@ use serde::{Deserialize, Serialize};
 pub const SETTINGS_KEY: &str = "app_settings_v1";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// GPUI 隔离实验版默认主面板快捷键（避开正式版 Alt+V）。
-pub const DEFAULT_GPUI_SHORTCUT: &str = "Ctrl+Alt+Shift+V";
-/// GPUI 隔离实验版默认 P2P 同步端口（避开正式版 41842）。
-pub const DEFAULT_GPUI_SYNC_PORT: u16 = 41843;
+/// 正式版默认主面板快捷键。
+pub const DEFAULT_PROD_SHORTCUT: &str = "Alt+V";
+/// 开发 / 测试构建默认主面板快捷键（避开正式版 Alt+V）。
+pub const DEFAULT_DEV_SHORTCUT: &str = "Ctrl+Alt+Shift+V";
+/// 正式版默认 P2P 同步端口。
+pub const DEFAULT_PROD_SYNC_PORT: u16 = 41842;
+/// 开发 / 测试构建默认 P2P 同步端口（避开正式版 41842）。
+pub const DEFAULT_DEV_SYNC_PORT: u16 = 41843;
+
+pub const fn default_shortcut_for(is_dev: bool) -> &'static str {
+    if is_dev {
+        DEFAULT_DEV_SHORTCUT
+    } else {
+        DEFAULT_PROD_SHORTCUT
+    }
+}
+
+pub const fn default_sync_port_for(is_dev: bool) -> u16 {
+    if is_dev {
+        DEFAULT_DEV_SYNC_PORT
+    } else {
+        DEFAULT_PROD_SYNC_PORT
+    }
+}
+
+pub const fn current_default_shortcut() -> &'static str {
+    default_shortcut_for(crate::is_dev_build())
+}
+
+pub const fn current_default_sync_port() -> u16 {
+    default_sync_port_for(crate::is_dev_build())
+}
 
 pub const DOCK_SIZE_MIN: u16 = orava_platform::dock::DOCK_SIZE_MIN;
 pub const DOCK_SIZE_MAX: u16 = orava_platform::dock::DOCK_SIZE_MAX;
@@ -32,12 +60,24 @@ pub enum ThemeMode {
     Dark,
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PanelLayout {
     #[default]
     BottomCards,
     CenteredList,
+}
+
+// 未知或新版本的布局值安全回退为 BottomCards，不导致整份设置反序列化失败。
+impl<'de> Deserialize<'de> for PanelLayout {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(
+            match serde_json::Value::deserialize(deserializer)?.as_str() {
+                Some("centered_list") => Self::CenteredList,
+                _ => Self::BottomCards,
+            },
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize, Default)]
@@ -106,7 +146,7 @@ fn default_language() -> String {
 }
 
 fn default_shortcut() -> String {
-    DEFAULT_GPUI_SHORTCUT.to_owned()
+    current_default_shortcut().to_owned()
 }
 
 fn default_max_items() -> u32 {
@@ -118,7 +158,7 @@ fn default_max_age_days() -> u32 {
 }
 
 fn default_sync_port() -> Option<u16> {
-    Some(DEFAULT_GPUI_SYNC_PORT)
+    Some(current_default_sync_port())
 }
 
 fn default_ucb_window_secs() -> u32 {
@@ -233,6 +273,12 @@ pub struct GpuiSettings {
 
 impl Default for GpuiSettings {
     fn default() -> Self {
+        Self::default_for(crate::is_dev_build())
+    }
+}
+
+impl GpuiSettings {
+    pub fn default_for(is_dev: bool) -> Self {
         Self {
             theme: ThemeMode::System,
             panel_layout: PanelLayout::BottomCards,
@@ -243,7 +289,7 @@ impl Default for GpuiSettings {
             edge_dock_size: DOCK_SIZE_DEFAULT,
             edge_dock_edge: EdgeDockEdge::Right,
             edge_dock_hide_fullscreen: true,
-            shortcut: default_shortcut(),
+            shortcut: default_shortcut_for(is_dev).to_owned(),
             screenshot_shortcut: None,
             paused: false,
             show_sensitive_previews: false,
@@ -254,7 +300,7 @@ impl Default for GpuiSettings {
             relay_mode: RelayModeSetting::Default,
             custom_relay_url: None,
             lan_discovery: true,
-            sync_port: default_sync_port(),
+            sync_port: Some(default_sync_port_for(is_dev)),
             universal_clipboard: false,
             universal_clipboard_window_secs: default_ucb_window_secs(),
             auto_fetch_image_max_mb: default_image_max_mb(),
@@ -273,11 +319,25 @@ impl Default for GpuiSettings {
             auto_check_updates: false,
         }
     }
-}
 
-impl GpuiSettings {
+    #[cfg(test)]
     pub fn from_disk(raw: &str) -> Self {
-        let mut s: Self = serde_json::from_str(raw).unwrap_or_default();
+        Self::from_disk_for(raw, crate::is_dev_build())
+    }
+
+    pub fn from_disk_for(raw: &str, is_dev: bool) -> Self {
+        let obj = serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .and_then(|v| v.as_object().cloned());
+        let mut s: Self = serde_json::from_str(raw).unwrap_or_else(|_| Self::default_for(is_dev));
+        if let Some(map) = &obj {
+            if !map.contains_key("shortcut") {
+                s.shortcut = default_shortcut_for(is_dev).to_owned();
+            }
+            if !map.contains_key("syncPort") {
+                s.sync_port = Some(default_sync_port_for(is_dev));
+            }
+        }
         s.edge_dock_size = s.edge_dock_size.clamp(DOCK_SIZE_MIN, DOCK_SIZE_MAX);
         if !(s.edge_dock_size - DOCK_SIZE_MIN).is_multiple_of(DOCK_SIZE_STEP) {
             s.edge_dock_size = ((s.edge_dock_size - DOCK_SIZE_MIN) / DOCK_SIZE_STEP)
@@ -297,13 +357,13 @@ impl GpuiSettings {
             s.mailbox_poll_interval_secs = default_mailbox_poll_secs();
         }
         if s.shortcut.trim().is_empty() || parse_hotkey(&s.shortcut).is_none() {
-            s.shortcut = default_shortcut();
+            s.shortcut = default_shortcut_for(is_dev).to_owned();
         }
         s.custom_relay_url = s
             .custom_relay_url
             .filter(|url| orava_net::validate_relay_url(url).is_ok());
         s.sync_port = match s.sync_port {
-            Some(41842) => default_sync_port(),
+            Some(DEFAULT_PROD_SYNC_PORT) if is_dev => Some(DEFAULT_DEV_SYNC_PORT),
             p => p.filter(|&p| p >= 1024),
         };
         s.screenshot_shortcut = s
@@ -533,6 +593,13 @@ pub enum ChecksumVerification {
     SkippedUpToDate,
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum UpdateInstallPhase {
+    Downloading,
+    Verifying,
+    Installing,
+}
+
 #[derive(Debug, Clone)]
 pub enum UpdateCheckState {
     Idle,
@@ -543,12 +610,21 @@ pub enum UpdateCheckState {
     },
     Available {
         latest_version: String,
+        tag_name: String,
         release_url: String,
         release_notes: Option<String>,
         asset_name: Option<String>,
         asset_size_bytes: Option<u32>,
         checksum_status: ChecksumVerification,
-        checksum_sha256_prefix: Option<String>,
+        checksum_sha256: Option<String>,
+        can_auto_install: bool,
+        install_error: Option<String>,
+    },
+    Installing {
+        latest_version: String,
+        phase: UpdateInstallPhase,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
     },
     Error(String),
 }
@@ -759,14 +835,123 @@ mod tests {
     }
 
     #[test]
-    fn defaults_strictly_isolate_port_and_shortcut() {
-        let s = GpuiSettings::default();
-        assert_eq!(s.sync_port, Some(41843));
-        assert_ne!(s.sync_port, Some(41842));
-        assert_eq!(s.shortcut, "Ctrl+Alt+Shift+V");
-        assert_ne!(s.shortcut, "Alt+V");
-        assert_eq!(s.edge_dock_size, 60);
-        assert!(!s.auto_check_updates);
+    fn defaults_strictly_separate_prod_and_dev_port_and_shortcut() {
+        let prod = GpuiSettings::default_for(false);
+        assert_eq!(prod.sync_port, Some(41842));
+        assert_eq!(prod.shortcut, "Alt+V");
+        assert_eq!(prod.edge_dock_size, 60);
+        assert!(!prod.auto_check_updates);
+
+        let dev = GpuiSettings::default_for(true);
+        assert_eq!(dev.sync_port, Some(41843));
+        assert_ne!(dev.sync_port, Some(41842));
+        assert_eq!(dev.shortcut, "Ctrl+Alt+Shift+V");
+        assert_ne!(dev.shortcut, "Alt+V");
+
+        // 空 JSON 按模式回退默认热键和端口。
+        let prod_empty = GpuiSettings::from_disk_for("{}", false);
+        assert_eq!(prod_empty.shortcut, "Alt+V");
+        assert_eq!(prod_empty.sync_port, Some(41842));
+        let dev_empty = GpuiSettings::from_disk_for("{}", true);
+        assert_eq!(dev_empty.shortcut, "Ctrl+Alt+Shift+V");
+        assert_eq!(dev_empty.sync_port, Some(41843));
+    }
+
+    #[test]
+    fn deserializes_v015_tauri_app_settings_v1_losslessly_for_production() {
+        let v015_json = r#"{
+            "autoCheckUpdates": true,
+            "edgeDockEnabled": true,
+            "edgeDockEdge": "left",
+            "edgeDockStyle": "tab",
+            "edgeDockSize": 72,
+            "edgeDockHoverDelayMs": 250,
+            "edgeDockVerticalPct": 45,
+            "edgeDockHideFullscreen": false,
+            "edgeDockFloatX": 320,
+            "edgeDockFloatY": 640,
+            "theme": "dark",
+            "glassMaterial": "clear",
+            "liquidGlassEffect": true,
+            "language": "zh-CN",
+            "density": "standard",
+            "panelLayout": "centered_list",
+            "shortcut": "Alt+V",
+            "screenshotShortcut": "Ctrl+Shift+A",
+            "paused": true,
+            "maxItems": 2500,
+            "maxAgeDays": 90,
+            "ignoredApps": ["1Password.exe", "KeePassXC.exe"],
+            "syncEnabled": true,
+            "allowRelay": true,
+            "relayMode": "custom",
+            "customRelayUrl": "https://relay.example.com",
+            "lanDiscovery": false,
+            "syncPort": 41842,
+            "universalClipboard": true,
+            "universalClipboardWindowSecs": 60,
+            "autoFetchImageMaxMb": 32,
+            "showSensitivePreviews": true,
+            "mailboxEnabled": true,
+            "mailboxProvider": "r2",
+            "mailboxAccountId": "0123456789abcdef0123456789abcdef",
+            "mailboxEndpoint": null,
+            "mailboxRegion": "auto",
+            "mailboxBucket": "orava-prod-bucket",
+            "mailboxPrefix": "orava/",
+            "mailboxPathStyle": true,
+            "mailboxRetentionDays": 90,
+            "mailboxPollIntervalSecs": 180,
+            "mailboxSyncConfig": true,
+            "mailboxConfigHlc": "123456789012345",
+            "mailboxEverSyncedConfig": true
+        }"#;
+
+        // 严格解析不能报错（旧 Tauri 专属字段被 serde 安全忽略）
+        serde_json::from_str::<GpuiSettings>(v015_json).unwrap();
+
+        let loaded = GpuiSettings::from_disk_for(v015_json, false);
+        assert!(loaded.auto_check_updates);
+        assert!(loaded.edge_dock_enabled);
+        assert_eq!(loaded.edge_dock_edge, EdgeDockEdge::Left);
+        assert_eq!(loaded.edge_dock_style, EdgeDockStyle::Squirrel);
+        assert_eq!(loaded.edge_dock_size, 72);
+        assert!(!loaded.edge_dock_hide_fullscreen);
+        assert_eq!(loaded.theme, ThemeMode::Dark);
+        assert_eq!(loaded.language, "zh-CN");
+        assert_eq!(loaded.density, DensityMode::Default);
+        assert_eq!(loaded.panel_layout, PanelLayout::CenteredList);
+        assert_eq!(loaded.shortcut, "Alt+V");
+        assert_eq!(loaded.screenshot_shortcut.as_deref(), Some("Ctrl+Shift+A"));
+        assert!(loaded.paused);
+        assert_eq!(loaded.max_items, 2500);
+        assert_eq!(loaded.max_age_days, 90);
+        assert_eq!(loaded.ignored_apps, vec!["1Password.exe", "KeePassXC.exe"]);
+        assert!(loaded.sync_enabled);
+        assert_eq!(loaded.relay_mode, RelayModeSetting::Custom);
+        assert_eq!(
+            loaded.custom_relay_url.as_deref(),
+            Some("https://relay.example.com")
+        );
+        assert!(!loaded.lan_discovery);
+        assert_eq!(loaded.sync_port, Some(41842));
+        assert!(loaded.universal_clipboard);
+        assert_eq!(loaded.universal_clipboard_window_secs, 60);
+        assert_eq!(loaded.auto_fetch_image_max_mb, 32);
+        assert!(loaded.show_sensitive_previews);
+        assert!(loaded.mailbox_enabled);
+        assert_eq!(loaded.mailbox_provider, MailboxProviderSetting::R2);
+        assert_eq!(
+            loaded.mailbox_account_id.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(loaded.mailbox_bucket.as_deref(), Some("orava-prod-bucket"));
+        assert_eq!(loaded.mailbox_prefix, "orava/");
+        assert!(loaded.mailbox_path_style);
+        assert_eq!(loaded.mailbox_retention_days, 90);
+        assert_eq!(loaded.mailbox_poll_interval_secs, 180);
+        // 安全不变量：v0.1.5 旧版默认开启的 mailboxSyncConfig 绝不自动授予凭据共享。
+        assert!(!loaded.mailbox_sync_config);
     }
 
     #[test]

@@ -17,48 +17,81 @@ use gpui::{prelude::*, *};
 pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow>) -> Div {
     let en = this.settings.is_english();
 
-    // 1. 开机自动启动（只读探测 orava_platform::autostart，实验版明确保护禁用，绝不改写正式版注册表）
-    let autostart_desc = if this.autostart.read_error {
+    // 1. 开机自动启动（正式构建开放真实读写 HKCU\...\Run\Orava；开发构建锁定只读保护，绝不写正式注册表）
+    let is_dev = crate::is_dev_build();
+    let autostart_checked = this.autostart.enabled && !this.autostart.blocked_by_system;
+    let autostart_disabled =
+        is_dev || !this.autostart.supported || this.autostart.read_error || this.autostart_busy;
+
+    let autostart_desc = if is_dev {
+        if this.autostart.read_error {
+            tr(
+                en,
+                "无法读取当前系统自启状态。开发构建已锁定禁止写入正式版注册表。",
+                "Could not read startup status. Dev build blocks official registry writes.",
+            )
+        } else if !this.autostart.supported {
+            tr(
+                en,
+                "当前平台不支持开机自启。",
+                "Automatic startup is unavailable on this platform.",
+            )
+        } else if this.autostart.enabled {
+            tr(
+                en,
+                "已检测到正式版 Orava 处于开机自启状态；开发构建不改写正式版注册表。",
+                "Official Orava autostart is enabled; dev build never modifies official startup registry.",
+            )
+        } else if this.autostart.blocked_by_system {
+            tr(
+                en,
+                "正式版自启已在 Windows 任务管理器中被禁用；开发构建不改写正式版注册表。",
+                "Official Orava autostart is disabled in Task Manager; dev build never modifies it.",
+            )
+        } else {
+            tr(
+                en,
+                "开发构建不写入正式版开机自启注册表，避免干扰已安装的正式版。",
+                "Dev build does not modify Windows startup registry to protect official Orava.",
+            )
+        }
+    } else if this.autostart.read_error {
         tr(
             en,
-            "无法读取当前系统自启状态。实验版已锁定禁止写入注册表。",
-            "Could not read startup status. Experimental build blocks registry writes.",
+            "无法读取当前系统开机自启状态，请检查当前用户注册表权限。",
+            "Could not read Windows startup status. Check user registry permissions.",
         )
     } else if !this.autostart.supported {
         tr(
             en,
-            "当前平台不支持开机自启。",
+            "当前平台不支持开机自动启动。",
             "Automatic startup is unavailable on this platform.",
-        )
-    } else if this.autostart.enabled {
-        tr(
-            en,
-            "已检测到正式版 Orava 处于开机自启状态；GPUI 实验版不改写正式版注册表（请在正式版中修改）。",
-            "Official Orava autostart is enabled; GPUI experimental build never modifies official startup registry.",
         )
     } else if this.autostart.blocked_by_system {
         tr(
             en,
-            "正式版自启已在 Windows 任务管理器中被禁用；GPUI 实验版不改写正式版注册表。",
-            "Official Orava autostart is disabled in Task Manager; GPUI experimental build never modifies it.",
+            "已在 Windows 任务管理器的「启动应用」中被禁用；重新开启此开关将恢复登录自启。",
+            "Disabled in Windows Task Manager Startup Apps; turning this switch on will re-enable it.",
         )
     } else {
         tr(
             en,
-            "GPUI 隔离实验版不支持写入开机自启注册表，避免干扰正式版配置。请在正式版中设置。",
-            "Experimental GPUI build does not modify Windows startup registry to protect official Orava.",
+            "登录 Windows 时在后台静默启动 Orava 并驻留系统托盘，仅在本机生效。",
+            "Launch Orava silently in the background when you sign in to Windows (this device only).",
         )
     };
 
+    let autostart_switch = glass_switch("gen-autostart", autostart_checked, autostart_disabled, p)
+        .when(!autostart_disabled, |sw| {
+            sw.on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_autostart(cx);
+            }))
+        });
+
     let autostart_row = setting_row(
-        tr(en, "开机自动启动", "Start at sign-in"),
+        tr(en, "登录时自动启动", "Start at sign-in"),
         Some(autostart_desc.into()),
-        glass_switch(
-            "gen-autostart",
-            this.autostart.enabled && !this.autostart.blocked_by_system,
-            true,
-            p,
-        ),
+        autostart_switch,
         true,
         p,
     );
