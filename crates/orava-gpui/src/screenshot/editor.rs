@@ -21,7 +21,7 @@ use crate::{
             Annotation, CaptureMode, ColorFormat, ColorPickerKeyAction, EditorTool, FONT_DEFAULT,
             FONT_MAX, FONT_MIN, InkColor, MOSAIC_DEFAULT, MOSAIC_MAX, MOSAIC_MIN, MarkHistory,
             STROKE_DEFAULT, STROKE_MAX, STROKE_MIN, ScreenshotCopy, resolve_color_picker_key,
-            resolve_screenshot_color_pick_key,
+            resolve_screenshot_color_pick_key, step_shift_format_toggle,
         },
         render,
     },
@@ -152,7 +152,7 @@ impl ScreenshotEditor {
             tool: EditorTool::Move,
             color: InkColor::Red,
             color_format: ColorFormat::Hex,
-            shift_was_down: false,
+            shift_was_down: window.modifiers().shift || native::is_shift_key_down(),
             line_width: STROKE_DEFAULT,
             mosaic_size: MOSAIC_DEFAULT,
             font_size: FONT_DEFAULT,
@@ -222,6 +222,9 @@ impl ScreenshotEditor {
     }
 
     fn sample_cursor_rgb(&self, w: &Window) -> [u8; 3] {
+        if self.source_rgba.width() == 0 || self.source_rgba.height() == 0 {
+            return [0, 0, 0];
+        }
         let viewport = Self::viewport_size(w);
         let src = self
             .current_cursor_logical(viewport)
@@ -675,13 +678,11 @@ impl ScreenshotEditor {
         if self.mode != CaptureMode::ColorPicker || self.busy {
             return;
         }
-        let shift_only =
-            e.modifiers.shift && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.platform;
-        if shift_only && !self.shift_was_down {
+        let other_mods = e.modifiers.control || e.modifiers.alt || e.modifiers.platform;
+        if step_shift_format_toggle(&mut self.shift_was_down, e.modifiers.shift, other_mods) {
             self.color_format = self.color_format.toggle();
             cx.notify();
         }
-        self.shift_was_down = e.modifiers.shift;
     }
 
     fn on_stage_mouse_down(&mut self, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
@@ -1376,7 +1377,7 @@ impl ScreenshotEditor {
         let cell = if picker_mode { 12.0f32 } else { 10.0f32 };
         let grid_px = side as f32 * cell;
         let mag_w = if picker_mode {
-            grid_px.max(246.0) + 12.0
+            grid_px.max(264.0) + 12.0
         } else {
             grid_px.max(132.0) + 10.0
         };

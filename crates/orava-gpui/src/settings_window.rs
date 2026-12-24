@@ -180,7 +180,7 @@ pub(crate) struct SegmentedLens {
     x: Tween,
     w: Tween,
     initialized: bool,
-    last_active: usize,
+    last_active: Option<usize>,
 }
 
 impl SegmentedLens {
@@ -191,7 +191,7 @@ impl SegmentedLens {
             x: Tween::settled(0.0),
             w: Tween::settled(0.0),
             initialized: false,
-            last_active: 0,
+            last_active: None,
         }
     }
 
@@ -201,6 +201,7 @@ impl SegmentedLens {
             slot.set(None);
         }
         self.initialized = false;
+        self.last_active = None;
     }
 
     fn measure(&self, idx: usize) -> Option<(f32, f32)> {
@@ -221,28 +222,41 @@ impl SegmentedLens {
         reduce_motion: bool,
     ) -> (Option<(f32, f32)>, bool) {
         let Some((target_x, target_w)) = self.measure(active) else {
-            self.last_active = active;
+            self.last_active = Some(active);
             return (None, false);
         };
+        let dur = if reduce_motion { 0.0 } else { DURATION_BASE_MS };
         if !self.initialized {
-            self.x.snap(target_x);
-            self.w.snap(target_w);
             self.initialized = true;
-            self.last_active = active;
-            return (Some((target_x, target_w)), false);
-        }
-        if self.last_active != active {
-            self.last_active = active;
-            let dur = if reduce_motion { 0.0 } else { DURATION_BASE_MS };
+            if let Some(prev) = self.last_active
+                && prev != active
+                && let Some((prev_x, prev_w)) = self.measure(prev)
+            {
+                self.x.snap(prev_x);
+                self.w.snap(prev_w);
+                self.last_active = Some(active);
+                self.x.retarget(target_x, now, dur, Easing::Standard);
+                self.w.retarget(target_w, now, dur, Easing::Standard);
+            } else {
+                self.x.snap(target_x);
+                self.w.snap(target_w);
+                self.last_active = Some(active);
+                return (Some((target_x, target_w)), false);
+            }
+        } else if self.last_active != Some(active) {
+            self.last_active = Some(active);
             self.x.retarget(target_x, now, dur, Easing::Standard);
             self.w.retarget(target_w, now, dur, Easing::Standard);
-        } else if !self.x.is_active(now)
-            && !self.w.is_active(now)
-            && ((self.x.target() - target_x).abs() > 0.5
-                || (self.w.target() - target_w).abs() > 0.5)
+        } else if (self.x.target() - target_x).abs() > 0.5
+            || (self.w.target() - target_w).abs() > 0.5
         {
-            self.x.snap(target_x);
-            self.w.snap(target_w);
+            if self.x.is_active(now) || self.w.is_active(now) {
+                self.x.retarget(target_x, now, dur, Easing::Standard);
+                self.w.retarget(target_w, now, dur, Easing::Standard);
+            } else {
+                self.x.snap(target_x);
+                self.w.snap(target_w);
+            }
         }
         let (x, ax) = self.x.sample(now);
         let (w, aw) = self.w.sample(now);
@@ -799,37 +813,8 @@ impl SettingsWindow {
         match format_gpui_keystroke(&event.keystroke) {
             Ok(chord) => {
                 // 检查与其余两项功能是否冲突
-                let conflict = match target {
-                    RecorderTarget::Panel => {
-                        self.settings
-                            .screenshot_shortcut
-                            .as_deref()
-                            .is_some_and(|other| shortcuts_conflict(&chord, other))
-                            || self
-                                .settings
-                                .color_picker_shortcut
-                                .as_deref()
-                                .is_some_and(|other| shortcuts_conflict(&chord, other))
-                    }
-                    RecorderTarget::Screenshot => {
-                        shortcuts_conflict(&chord, &self.settings.shortcut)
-                            || self
-                                .settings
-                                .color_picker_shortcut
-                                .as_deref()
-                                .is_some_and(|other| shortcuts_conflict(&chord, other))
-                    }
-                    RecorderTarget::ColorPicker => {
-                        shortcuts_conflict(&chord, &self.settings.shortcut)
-                            || self
-                                .settings
-                                .screenshot_shortcut
-                                .as_deref()
-                                .is_some_and(|other| shortcuts_conflict(&chord, other))
-                    }
-                };
-                if conflict {
-                    let msg = "此组合键已被 Orava 另一项功能占用，请选择其他组合。".to_owned();
+                if self.has_shortcut_conflict(target, &chord) {
+                    let msg = self.shortcut_conflict_msg();
                     match target {
                         RecorderTarget::Panel => self.panel_shortcut_error = Some(msg),
                         RecorderTarget::Screenshot => self.screenshot_shortcut_error = Some(msg),
@@ -877,10 +862,57 @@ impl SettingsWindow {
         }
     }
 
+    fn has_shortcut_conflict(&self, target: RecorderTarget, chord: &str) -> bool {
+        match target {
+            RecorderTarget::Panel => {
+                self.settings
+                    .screenshot_shortcut
+                    .as_deref()
+                    .is_some_and(|other| shortcuts_conflict(chord, other))
+                    || self
+                        .settings
+                        .color_picker_shortcut
+                        .as_deref()
+                        .is_some_and(|other| shortcuts_conflict(chord, other))
+            }
+            RecorderTarget::Screenshot => {
+                shortcuts_conflict(chord, &self.settings.shortcut)
+                    || self
+                        .settings
+                        .color_picker_shortcut
+                        .as_deref()
+                        .is_some_and(|other| shortcuts_conflict(chord, other))
+            }
+            RecorderTarget::ColorPicker => {
+                shortcuts_conflict(chord, &self.settings.shortcut)
+                    || self
+                        .settings
+                        .screenshot_shortcut
+                        .as_deref()
+                        .is_some_and(|other| shortcuts_conflict(chord, other))
+            }
+        }
+    }
+
+    fn shortcut_conflict_msg(&self) -> String {
+        tr(
+            self.settings.is_english(),
+            "该快捷键与已绑定的快捷键冲突",
+            "Conflicts with another shortcut",
+        )
+        .to_owned()
+    }
+
     pub fn apply_panel_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(draft) = self.panel_shortcut_draft.clone() else {
             return;
         };
+        if self.has_shortcut_conflict(RecorderTarget::Panel, &draft) {
+            let msg = self.shortcut_conflict_msg();
+            self.panel_shortcut_error = Some(msg.clone());
+            self.set_feedback_err(msg, cx);
+            return;
+        }
         if let Err(err) = native::update_panel_hotkey(&draft) {
             self.panel_shortcut_error = Some(err.clone());
             self.set_feedback_err(err, cx);
@@ -893,6 +925,12 @@ impl SettingsWindow {
 
     pub fn reset_panel_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let default_chord = current_default_shortcut();
+        if self.has_shortcut_conflict(RecorderTarget::Panel, default_chord) {
+            let msg = self.shortcut_conflict_msg();
+            self.panel_shortcut_error = Some(msg.clone());
+            self.set_feedback_err(msg, cx);
+            return;
+        }
         if let Err(err) = native::update_panel_hotkey(default_chord) {
             self.panel_shortcut_error = Some(err.clone());
             self.set_feedback_err(err, cx);
@@ -909,6 +947,12 @@ impl SettingsWindow {
         let Some(draft) = self.screenshot_shortcut_draft.clone() else {
             return;
         };
+        if self.has_shortcut_conflict(RecorderTarget::Screenshot, &draft) {
+            let msg = self.shortcut_conflict_msg();
+            self.screenshot_shortcut_error = Some(msg.clone());
+            self.set_feedback_err(msg, cx);
+            return;
+        }
         if let Err(err) = native::update_screenshot_hotkey(Some(&draft)) {
             self.screenshot_shortcut_error = Some(err.clone());
             self.set_feedback_err(err, cx);
@@ -933,6 +977,12 @@ impl SettingsWindow {
         let Some(draft) = self.color_picker_shortcut_draft.clone() else {
             return;
         };
+        if self.has_shortcut_conflict(RecorderTarget::ColorPicker, &draft) {
+            let msg = self.shortcut_conflict_msg();
+            self.color_picker_shortcut_error = Some(msg.clone());
+            self.set_feedback_err(msg, cx);
+            return;
+        }
         if let Err(err) = native::update_color_picker_hotkey(Some(&draft)) {
             self.color_picker_shortcut_error = Some(err.clone());
             self.set_feedback_err(err, cx);
@@ -2168,5 +2218,58 @@ impl Render for SettingsWindow {
             .size_full()
             .when(!maximized, |v| v.p(px(SETTINGS_SHADOW_INSET)))
             .child(shell)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SegmentedLens;
+    use gpui::{Bounds, point, px, size};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn segmented_lens_animates_on_first_click_after_initial_render_and_stops() {
+        let t0 = Instant::now();
+        let mut lens = SegmentedLens::new(3);
+
+        // 首帧 render 尚未完成 canvas paint 测量，记录当前选中索引 0
+        let (r0, a0) = lens.sync_and_sample(0, t0, false);
+        assert!(r0.is_none());
+        assert!(!a0);
+
+        // 首帧 paint 写入边界
+        lens.track_bounds.set(Some(Bounds::new(
+            point(px(20.0), px(0.0)),
+            size(px(210.0), px(32.0)),
+        )));
+        lens.item_bounds[0].set(Some(Bounds::new(
+            point(px(23.0), px(0.0)),
+            size(px(64.0), px(26.0)),
+        )));
+        lens.item_bounds[2].set(Some(Bounds::new(
+            point(px(155.0), px(0.0)),
+            size(px(72.0), px(26.0)),
+        )));
+
+        // 用户首次点击第 3 项（index=2），应从 index=0 滑向 index=2 而非瞬移
+        let (r1, a1) = lens.sync_and_sample(2, t0, false);
+        assert!(a1);
+        let (x1, w1) = r1.expect("first click must glide from previous slot");
+        assert!((x1 - 3.0).abs() < 0.1);
+        assert!((w1 - 64.0).abs() < 0.1);
+
+        // 180ms 后精准停帧
+        let t_done = t0 + Duration::from_millis(200);
+        let (r_done, a_done) = lens.sync_and_sample(2, t_done, false);
+        assert!(!a_done);
+        let (xd, wd) = r_done.expect("settled segmented lens");
+        assert!((xd - 135.0).abs() < 0.1);
+        assert!((wd - 72.0).abs() < 0.1);
+
+        // reset 后重新初始化不跨布局乱飞
+        lens.reset();
+        let (r_reset, a_reset) = lens.sync_and_sample(2, t_done, false);
+        assert!(r_reset.is_none());
+        assert!(!a_reset);
     }
 }

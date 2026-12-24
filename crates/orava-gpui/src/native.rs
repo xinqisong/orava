@@ -2099,6 +2099,12 @@ pub fn is_hwnd_visible(raw: isize) -> bool {
     unsafe { IsWindowVisible(HWND(raw as *mut _)).as_bool() }
 }
 
+/// 读取当前 Shift 修饰键物理按下状态，避免全局热键（如 `Ctrl+Shift+C`）触发取色器后松开 `Ctrl` 时误触 `HEX/RGB` 切换。
+pub fn is_shift_key_down() -> bool {
+    // SAFETY: GetAsyncKeyState 只读查询系统虚拟键状态，无内存副作用。
+    unsafe { (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 }
+}
+
 pub fn cursor_physical_pos() -> (i32, i32) {
     let _dpi = PhysicalDpiGuard::enter();
     let mut pt = POINT::default();

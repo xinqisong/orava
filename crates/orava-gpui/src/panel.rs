@@ -266,7 +266,7 @@ struct TabLens<const N: usize> {
     x: Tween,
     w: Tween,
     initialized: bool,
-    last_active: usize,
+    last_active: Option<usize>,
 }
 
 impl<const N: usize> TabLens<N> {
@@ -277,7 +277,7 @@ impl<const N: usize> TabLens<N> {
             x: Tween::settled(0.0),
             w: Tween::settled(0.0),
             initialized: false,
-            last_active: 0,
+            last_active: None,
         }
     }
 
@@ -287,6 +287,7 @@ impl<const N: usize> TabLens<N> {
             slot.set(None);
         }
         self.initialized = false;
+        self.last_active = None;
         self.x.snap(self.x.target());
         self.w.snap(self.w.target());
     }
@@ -314,28 +315,41 @@ impl<const N: usize> TabLens<N> {
         reduce_motion: bool,
     ) -> (Option<(f32, f32)>, bool) {
         let Some((target_x, target_w)) = self.measure(active) else {
-            self.last_active = active;
+            self.last_active = Some(active);
             return (None, false);
         };
+        let dur = if reduce_motion { 0.0 } else { DURATION_BASE_MS };
         if !self.initialized {
-            self.x.snap(target_x);
-            self.w.snap(target_w);
             self.initialized = true;
-            self.last_active = active;
-            return (Some((target_x, target_w)), false);
-        }
-        if self.last_active != active {
-            self.last_active = active;
-            let dur = if reduce_motion { 0.0 } else { DURATION_BASE_MS };
+            if let Some(prev) = self.last_active
+                && prev != active
+                && let Some((prev_x, prev_w)) = self.measure(prev)
+            {
+                self.x.snap(prev_x);
+                self.w.snap(prev_w);
+                self.last_active = Some(active);
+                self.x.retarget(target_x, now, dur, Easing::Standard);
+                self.w.retarget(target_w, now, dur, Easing::Standard);
+            } else {
+                self.x.snap(target_x);
+                self.w.snap(target_w);
+                self.last_active = Some(active);
+                return (Some((target_x, target_w)), false);
+            }
+        } else if self.last_active != Some(active) {
+            self.last_active = Some(active);
             self.x.retarget(target_x, now, dur, Easing::Standard);
             self.w.retarget(target_w, now, dur, Easing::Standard);
-        } else if !self.x.is_active(now)
-            && !self.w.is_active(now)
-            && ((self.x.target() - target_x).abs() > 0.5
-                || (self.w.target() - target_w).abs() > 0.5)
+        } else if (self.x.target() - target_x).abs() > 0.5
+            || (self.w.target() - target_w).abs() > 0.5
         {
-            self.x.snap(target_x);
-            self.w.snap(target_w);
+            if self.x.is_active(now) || self.w.is_active(now) {
+                self.x.retarget(target_x, now, dur, Easing::Standard);
+                self.w.retarget(target_w, now, dur, Easing::Standard);
+            } else {
+                self.x.snap(target_x);
+                self.w.snap(target_w);
+            }
         }
         let (x, ax) = self.x.sample(now);
         let (w, aw) = self.w.sample(now);
@@ -389,6 +403,7 @@ pub struct Panel {
     dock_tab: usize,
     panel_tab_lens: TabLens<7>,
     dock_tab_lens: TabLens<3>,
+    last_tab_px: f32,
     hovered_clip: Option<orava_core::ClipId>,
     card_hover_tweens: std::collections::HashMap<orava_core::ClipId, Tween>,
     selected: usize,
@@ -552,6 +567,7 @@ impl Panel {
             dock_tab: 0,
             panel_tab_lens: TabLens::new(),
             dock_tab_lens: TabLens::new(),
+            last_tab_px: 0.0,
             hovered_clip: None,
             card_hover_tweens: Default::default(),
             selected: 0,
@@ -696,12 +712,17 @@ impl Panel {
     }
 
     fn launch_screenshot(&mut self, trigger: CaptureTrigger, cx: &mut Context<Self>) {
+        if crate::screenshot::is_busy() {
+            return;
+        }
         if trigger != CaptureTrigger::GlobalHotkey {
             self.lifecycle.hide_immediate();
             self.stop_idle_animations();
             self.kind_menu_open = false;
             self.drawer_pinned = false;
             self.opened_at = None;
+            self.drag = None;
+            self.seeking = false;
             native::set_drawer_open(false);
         }
         crate::screenshot::start_capture(
@@ -715,12 +736,17 @@ impl Panel {
     }
 
     fn launch_color_picker(&mut self, trigger: CaptureTrigger, cx: &mut Context<Self>) {
+        if crate::screenshot::is_busy() {
+            return;
+        }
         if trigger != CaptureTrigger::GlobalHotkey {
             self.lifecycle.hide_immediate();
             self.stop_idle_animations();
             self.kind_menu_open = false;
             self.drawer_pinned = false;
             self.opened_at = None;
+            self.drag = None;
+            self.seeking = false;
             native::set_drawer_open(false);
         }
         crate::screenshot::start_color_picker(
@@ -882,6 +908,16 @@ impl Panel {
                 }
                 self.cards = cards;
                 self.failed = false;
+                if let Some(hovered) = self.hovered_clip
+                    && !self.cards.iter().any(|c| c.clip.id == hovered)
+                {
+                    self.hovered_clip = None;
+                }
+                if !self.card_hover_tweens.is_empty() {
+                    let live: std::collections::HashSet<_> =
+                        self.cards.iter().map(|c| c.clip.id).collect();
+                    self.card_hover_tweens.retain(|id, _| live.contains(id));
+                }
                 if !self.ready {
                     self.ready = true;
                     let is_autostart = crate::has_autostart_arg(std::env::args());
@@ -1006,6 +1042,8 @@ impl Panel {
         self.selected = 0;
         self.scroll.set_offset(Point::default());
         self.smooth_scroll.snap(0.0);
+        self.hovered_clip = None;
+        self.card_hover_tweens.clear();
         self.drag = None;
         self.seeking = false;
         self.moved = false;
@@ -3412,6 +3450,13 @@ impl Render for Panel {
 
         // 4. 筛选药丸滑行胶囊（180ms ease_standard）
         let panel_lens = if self.view == View::Panel && !is_list {
+            let geom = bottom_toolbar_geometry(self.shell_width(w), self.anchor.compact, self.en());
+            if (geom.tab_px - self.last_tab_px).abs() > 0.1 {
+                self.last_tab_px = geom.tab_px;
+                if can_animate {
+                    any_anim_active = true;
+                }
+            }
             let (lens, active) =
                 self.panel_tab_lens
                     .sync_and_sample(self.tab, now, reduce_motion || !can_animate);
@@ -3927,5 +3972,64 @@ mod tests {
             ExitDecision::HideImmediate
         );
         assert_eq!(rm.phase, VisibilityPhase::Hidden);
+    }
+
+    #[test]
+    fn tab_lens_glides_on_first_switch_after_initial_paint_and_realigns_on_layout_shift() {
+        use super::TabLens;
+        use gpui::{Bounds, point, px, size};
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut lens = TabLens::<3>::new();
+
+        // 帧 1：首帧尚未完成 canvas 测量，记录 last_active=0，返回 None
+        let (rect0, active0) = lens.sync_and_sample(0, t0, false);
+        assert!(rect0.is_none());
+        assert!(!active0);
+
+        // 模拟帧 1 paint 写入测量边界
+        lens.track_bounds.set(Some(Bounds::new(
+            point(px(10.0), px(0.0)),
+            size(px(200.0), px(32.0)),
+        )));
+        lens.item_bounds[0].set(Some(Bounds::new(
+            point(px(14.0), px(0.0)),
+            size(px(50.0), px(32.0)),
+        )));
+        lens.item_bounds[1].set(Some(Bounds::new(
+            point(px(70.0), px(0.0)),
+            size(px(64.0), px(32.0)),
+        )));
+
+        // 帧 2：首次点击切换到 tab 1，应从 prev(4, 50) 平滑滑向 (60, 64)，而非直接瞬移
+        let (rect1, active1) = lens.sync_and_sample(1, t0, false);
+        assert!(active1);
+        let (x1, w1) = rect1.expect("measured lens");
+        assert!((x1 - 4.0).abs() < 0.1);
+        assert!((w1 - 50.0).abs() < 0.1);
+
+        // 中途响应宽度变化导致 tab 1 边界左移并收窄，应同步更新终点并最终对齐停帧
+        let t_mid = t0 + Duration::from_millis(90);
+        lens.item_bounds[1].set(Some(Bounds::new(
+            point(px(58.0), px(0.0)),
+            size(px(56.0), px(32.0)),
+        )));
+        let (_, active_mid) = lens.sync_and_sample(1, t_mid, false);
+        assert!(active_mid);
+
+        let t_done = t_mid + Duration::from_millis(220);
+        let (rect_done, active_done) = lens.sync_and_sample(1, t_done, false);
+        assert!(!active_done);
+        let (xd, wd) = rect_done.expect("settled lens");
+        assert!((xd - 48.0).abs() < 0.1);
+        assert!((wd - 56.0).abs() < 0.1);
+
+        // 减少动态效果：立即落位不请求帧
+        let (rect_rm, active_rm) = lens.sync_and_sample(0, t_done, true);
+        assert!(!active_rm);
+        let (xr, wr) = rect_rm.expect("reduced motion lens");
+        assert!((xr - 4.0).abs() < 0.1);
+        assert!((wr - 50.0).abs() < 0.1);
     }
 }

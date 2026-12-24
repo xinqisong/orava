@@ -46,6 +46,15 @@ pub enum ColorPickerKeyAction {
     Ignore,
 }
 
+/// 纯函数：独立屏幕取色模式单按 `Shift` 切换 `HEX/RGB` 的边沿判定状态机。
+/// 当打开取色器时 `Shift` 已处于按下状态（例如全局热键 `Ctrl+Shift+C` 触发），
+/// 先松开 `Ctrl` 时 `shift_was_down` 为 `true`，不会误触切换；直到松开 `Shift` 并再次单独按下才切换。
+pub fn step_shift_format_toggle(shift_was_down: &mut bool, shift: bool, other_mods: bool) -> bool {
+    let toggled = shift && !other_mods && !*shift_was_down;
+    *shift_was_down = shift;
+    toggled
+}
+
 /// 纯函数：独立屏幕取色模式按键映射（Esc 取消，Enter/C 复制，Shift+C 强制 RGB，Tab/Space 切换 HEX/RGB）。
 pub fn resolve_color_picker_key(
     key: &str,
@@ -606,5 +615,20 @@ mod tests {
             resolve_screenshot_color_pick_key("c", false, false, false, false),
             None
         );
+
+        // 全局热键 Ctrl+Shift+C 触发取色器时（打开瞬间 Shift 已按下），先松开 Ctrl 不得误触 HEX/RGB 切换
+        let mut shift_down = true;
+        assert!(!step_shift_format_toggle(&mut shift_down, true, false));
+        assert!(shift_down);
+        // 松开 Shift 后恢复未按下状态
+        assert!(!step_shift_format_toggle(&mut shift_down, false, false));
+        assert!(!shift_down);
+        // 再次单独按下 Shift 正常切换格式，长按重复事件不二次切换
+        assert!(step_shift_format_toggle(&mut shift_down, true, false));
+        assert!(!step_shift_format_toggle(&mut shift_down, true, false));
+        // 组合键 Ctrl+Shift 不切换格式，且后续先松开 Ctrl 也不误触
+        assert!(!step_shift_format_toggle(&mut shift_down, false, false));
+        assert!(!step_shift_format_toggle(&mut shift_down, true, true));
+        assert!(!step_shift_format_toggle(&mut shift_down, true, false));
     }
 }
