@@ -366,13 +366,19 @@ impl ScreenshotEditor {
         let Some(crop) = self.crop else {
             return;
         };
-        if let Some((width, height, rgba)) = render::extract_crop_rgba(&self.source_rgba, crop) {
-            let _ = self.actions.send(Action::OcrRgba {
-                width,
-                height,
-                rgba,
-            });
-        }
+        let source = Arc::clone(&self.source_rgba);
+        let actions = self.actions.clone();
+        cx.background_executor()
+            .spawn(async move {
+                if let Some((width, height, rgba)) = render::extract_crop_rgba(&source, crop) {
+                    let _ = actions.send(Action::OcrRgba {
+                        width,
+                        height,
+                        rgba,
+                    });
+                }
+            })
+            .detach();
         self.close_editor(w, cx);
     }
 
@@ -633,19 +639,6 @@ impl ScreenshotEditor {
         }
 
         if ctrl {
-            if should_trigger_ocr_shortcut(
-                &lower,
-                ctrl,
-                mods.alt,
-                self.crop.is_some(),
-                self.text_draft.is_some(),
-                self.busy,
-            ) {
-                cx.stop_propagation();
-                self.trigger_ocr(w, cx);
-                return;
-            }
-
             match lower.as_str() {
                 "z" => {
                     cx.stop_propagation();

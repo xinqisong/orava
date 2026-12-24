@@ -142,10 +142,14 @@ pub enum Action {
     PinImageClip(ClipId),
     SaveImageClip(ClipId),
     OpenLink(ClipId),
+    CopyPlainLink(ClipId),
+    FormatJsonCopy(ClipId),
+    TrimAndPaste(ClipId),
     CopyTextDirect {
         text: String,
         paste: bool,
         toast: Option<String>,
+        record_in_history: bool,
     },
     LoadClipText(ClipId),
     UpdateClipMeta {

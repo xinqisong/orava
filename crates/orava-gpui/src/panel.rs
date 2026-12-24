@@ -36,7 +36,89 @@ pub(crate) const DEACTIVATE_GRACE_MS: u64 = 180;
 const KIND_POPOVER_W: f32 = 138.;
 const CARD_MENU_W: f32 = 184.;
 const GROUP_MENU_W: f32 = 176.;
-const GROUP_BAR_H: f32 = 28.;
+const GROUP_BAR_H: f32 = 26.;
+const GROUP_BAR_MB_LIST: f32 = 4.;
+const GROUP_BAR_MB_BOTTOM: f32 = 2.;
+
+/// 底部横卡模式各垂直分段的像素预算（保证切入「自定义」展开分组条后总高度绝不超出 `height_for`，且时间轴与悬停阴影零裁切）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BottomVerticalLayout {
+    pub header_pt: f32,
+    pub header_pb: f32,
+    pub group_bar_h: f32,
+    pub group_bar_mb: f32,
+    pub strip_h: f32,
+    pub timeline_h: f32,
+    pub shell_pb: f32,
+}
+
+impl BottomVerticalLayout {
+    #[cfg(test)]
+    pub const fn total_height(self) -> f32 {
+        2.0 + self.header_pt
+            + SEARCH
+            + self.header_pb
+            + self.group_bar_h
+            + self.group_bar_mb
+            + self.strip_h
+            + self.timeline_h
+            + self.shell_pb
+    }
+}
+
+pub(crate) const fn bottom_panel_vertical_budget(
+    card_h: f32,
+    has_group_bar: bool,
+) -> BottomVerticalLayout {
+    if has_group_bar {
+        BottomVerticalLayout {
+            header_pt: 6.0,
+            header_pb: 2.0,
+            group_bar_h: GROUP_BAR_H,
+            group_bar_mb: GROUP_BAR_MB_BOTTOM,
+            strip_h: card_h + 6.0,
+            timeline_h: 30.0,
+            shell_pb: 6.0,
+        }
+    } else {
+        BottomVerticalLayout {
+            header_pt: 12.0,
+            header_pb: 8.0,
+            group_bar_h: 0.0,
+            group_bar_mb: 0.0,
+            strip_h: card_h + 16.0,
+            timeline_h: TIMELINE,
+            shell_pb: 12.0,
+        }
+    }
+}
+
+/// 居中列表模式列表滚动区可用视口高度（精确扣除壳体边框、顶栏、底边距与可选自定义分组条）。
+pub(crate) fn centered_list_viewport_height(shell_h: f32, has_group_bar: bool) -> f32 {
+    let group_offset = if has_group_bar {
+        GROUP_BAR_H + GROUP_BAR_MB_LIST
+    } else {
+        0.0
+    };
+    // shell border(2) + shell pb(12) + header pt(12) + SEARCH(48) + header pb(8) + group_offset
+    (shell_h - 2.0 - 12.0 - 12.0 - SEARCH - 8.0 - group_offset).max(0.0)
+}
+
+/// 纯函数：判定 `Space` / `Shift+Space` 是否应打开全文查看与编辑弹层。
+/// - 搜索框有内容时普通 `Space` 绝不拦截，保证用户输入含空格关键词（如 `"hello world"`）；
+/// - `Shift+Space` 在搜索框有内容时也允许快速预览编辑（对齐 `docs/ui-design.md` §7.2）；
+/// - 任何右键/分类弹层打开时绝不穿透触发。
+pub(crate) fn should_trigger_full_text_space_shortcut(
+    search_empty: bool,
+    shift: bool,
+    popover_open: bool,
+    kind: Kind,
+) -> bool {
+    if popover_open || !matches!(kind, Kind::Text | Kind::Code | Kind::RichText) {
+        return false;
+    }
+    search_empty || shift
+}
 
 /// 纯函数：判定窗口失焦或窗外点击时是否应自动关闭悬浮面板/抽屉（保护刚呼出瞬间、IME 组合态、窗口拖动中、截图流程中与固定抽屉绝不误关）。
 pub(crate) fn should_dismiss_on_deactivate(
@@ -456,6 +538,7 @@ pub struct Panel {
     card_hover_tweens: std::collections::HashMap<orava_core::ClipId, Tween>,
     selected: usize,
     scroll: ScrollHandle,
+    group_bar_scroll: ScrollHandle,
     smooth_scroll: SmoothScroller,
     drag: Option<(Pixels, Pixels)>,
     moved: bool,
@@ -627,6 +710,7 @@ impl Panel {
             card_hover_tweens: Default::default(),
             selected: 0,
             scroll: ScrollHandle::new(),
+            group_bar_scroll: ScrollHandle::new(),
             smooth_scroll: SmoothScroller::new(),
             drag: None,
             moved: false,
@@ -656,9 +740,17 @@ impl Panel {
 
     fn group_bar_offset(&self) -> f32 {
         if self.is_custom_tab() {
-            GROUP_BAR_H + 4.0
+            GROUP_BAR_H + GROUP_BAR_MB_LIST
         } else {
             0.0
+        }
+    }
+
+    fn reconcile_custom_group_filter(&mut self) {
+        if let CustomGroupFilter::Group(ref name) = self.custom_group_filter
+            && !self.visible_groups().iter().any(|g| g == name)
+        {
+            self.custom_group_filter = CustomGroupFilter::All;
         }
     }
 
@@ -986,6 +1078,7 @@ impl Panel {
                 }
                 self.paused = s.paused;
                 self.settings = s;
+                self.reconcile_custom_group_filter();
                 self.set_dark(dark, w, cx);
                 if lang_changed {
                     gpui_component::set_locale(if self.en() { "en" } else { "zh-CN" });
@@ -1033,6 +1126,7 @@ impl Panel {
                     card.preview = images.remove(&card.clip.id);
                 }
                 self.cards = cards;
+                self.reconcile_custom_group_filter();
                 self.failed = false;
                 if let Some(hovered) = self.hovered_clip
                     && !self.cards.iter().any(|c| c.clip.id == hovered)
@@ -1161,6 +1255,7 @@ impl Panel {
         self.view = view;
         self.drawer_pinned = false;
         self.close_all_overlays();
+        toast_window::dismiss_active_toast(cx);
         self.opened_at = Some(Instant::now());
         self.anchor = Anchor::new(view);
         self.hovered_clip = None;
@@ -1317,8 +1412,7 @@ impl Panel {
     fn max_scroll_for(&self, count: usize, w: &Window) -> f32 {
         let m = self.metrics();
         if self.is_list() {
-            let list_h =
-                (self.shell_height(w) - 24. - SEARCH - 8. - 12. - self.group_bar_offset()).max(0.);
+            let list_h = centered_list_viewport_height(self.shell_height(w), self.is_custom_tab());
             let content_h = if count == 0 {
                 0.
             } else {
@@ -1338,7 +1432,8 @@ impl Panel {
 
     fn rail_length(&self, w: &Window) -> f32 {
         if self.is_list() {
-            (self.shell_height(w) - 24. - SEARCH - 8. - 24. - self.group_bar_offset()).max(1.)
+            (centered_list_viewport_height(self.shell_height(w), self.is_custom_tab()) - 24.)
+                .max(1.)
         } else {
             (self.shell_width(w) - 2. * TRACK_OFFSET_X).max(1.)
         }
@@ -1403,8 +1498,7 @@ impl Panel {
         let now = Instant::now();
         if self.is_list() {
             let start = (m.list_row + ROW_GAP) * self.selected as f32;
-            let list_h =
-                (self.shell_height(w) - 24. - SEARCH - 8. - 12. - self.group_bar_offset()).max(0.);
+            let list_h = centered_list_viewport_height(self.shell_height(w), self.is_custom_tab());
             let room = (list_h - m.list_row).max(0.);
             let bound = f32::from(self.scroll.max_offset().y).max(max_s);
             let cur = if self.smooth_scroll.is_active() {
@@ -1496,6 +1590,12 @@ impl Panel {
             cx.stop_propagation();
             return;
         }
+        // 右键菜单或分类下拉菜单开启时，禁止卡片级快捷键穿透误删/误贴
+        let popover_open =
+            self.kind_menu_open || self.card_menu.is_some() || self.group_menu.is_some();
+        if popover_open {
+            return;
+        }
         if self.view == View::Panel && key == "f8" {
             self.launch_screenshot(CaptureTrigger::PanelButton, cx);
             cx.stop_propagation();
@@ -1578,8 +1678,12 @@ impl Panel {
                 self.scroll_selected_into_view(ids.len(), w, cx);
             }
             "space"
-                if self.input.read(cx).value().is_empty()
-                    && matches!(clip_kind, Kind::Text | Kind::Code | Kind::RichText) =>
+                if should_trigger_full_text_space_shortcut(
+                    self.input.read(cx).value().is_empty(),
+                    mods.shift,
+                    popover_open,
+                    clip_kind,
+                ) =>
             {
                 self.close_popovers();
                 let _ = self.actions.send(Action::LoadClipText(clip_id));
@@ -1869,6 +1973,7 @@ impl Panel {
                         text: formatted,
                         paste: false,
                         toast: Some(toast),
+                        record_in_history: false,
                     });
                 } else {
                     self.show_toast_styled(
@@ -1916,11 +2021,7 @@ impl Panel {
                 let _ = self.actions.send(Action::OpenLink(id));
             }
             CardMenuAction::CopyPlainLink => {
-                let _ = self.actions.send(Action::CopyTextDirect {
-                    text: preview.trim().to_owned(),
-                    paste: false,
-                    toast: Some(tr(en, "已复制纯链接", "Copied plain link").into()),
-                });
+                let _ = self.actions.send(Action::CopyPlainLink(id));
             }
             CardMenuAction::CopyColorHex
             | CardMenuAction::CopyColorRgb
@@ -1942,6 +2043,7 @@ impl Panel {
                         text: formatted,
                         paste: false,
                         toast: Some(toast),
+                        record_in_history: false,
                     });
                 } else {
                     self.show_toast_styled(
@@ -1955,30 +2057,11 @@ impl Panel {
             CardMenuAction::EditFullText => {
                 let _ = self.actions.send(Action::LoadClipText(id));
             }
-            CardMenuAction::FormatJsonCopy => match smart_actions::format_json_pretty(&preview) {
-                Ok(pretty) => {
-                    let _ = self.actions.send(Action::CopyTextDirect {
-                        text: pretty,
-                        paste: false,
-                        toast: Some(tr(en, "已格式化 JSON 并复制", "Formatted JSON copied").into()),
-                    });
-                }
-                Err(_) => {
-                    self.show_toast_styled(
-                        tr(en, "内容不是合法的 JSON", "Content is not valid JSON"),
-                        true,
-                        w,
-                        cx,
-                    );
-                }
-            },
+            CardMenuAction::FormatJsonCopy => {
+                let _ = self.actions.send(Action::FormatJsonCopy(id));
+            }
             CardMenuAction::TrimAndPaste => {
-                let trimmed = smart_actions::trim_clip_text(&preview);
-                let _ = self.actions.send(Action::CopyTextDirect {
-                    text: trimmed,
-                    paste: true,
-                    toast: None,
-                });
+                let _ = self.actions.send(Action::TrimAndPaste(id));
             }
             CardMenuAction::TogglePin => {
                 let _ = self.actions.send(Action::Pin(id, !pinned));
@@ -2102,11 +2185,13 @@ impl Panel {
         };
         match prompt.kind {
             GroupPromptKind::Create => {
+                let _ = self.settings.add_custom_group(&norm);
                 let _ = self.actions.send(Action::AddGroup(norm.clone()));
                 self.custom_group_filter = CustomGroupFilter::Group(norm);
             }
             GroupPromptKind::Rename { from } => {
                 if from != norm {
+                    let _ = self.settings.rename_custom_group(&from, &norm);
                     let _ = self.actions.send(Action::RenameGroup {
                         from: from.clone(),
                         to: norm.clone(),
@@ -2149,14 +2234,33 @@ impl Panel {
                 .child(label)
         };
 
+        let (bar_h, bar_mb) = if self.view == View::Panel && !self.is_list() {
+            let v = bottom_panel_vertical_budget(self.metrics().height, true);
+            (v.group_bar_h, v.group_bar_mb)
+        } else {
+            (GROUP_BAR_H, GROUP_BAR_MB_LIST)
+        };
+
         row()
             .id("custom-group-bar")
             .w_full()
-            .h(px(GROUP_BAR_H))
-            .mb(px(4.))
+            .h(px(bar_h))
+            .mb(px(bar_mb))
             .flex_none()
             .gap(px(6.))
+            .track_scroll(&self.group_bar_scroll)
             .overflow_x_scroll()
+            .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
+                let d = e.delta.pixel_delta(px(36.));
+                let delta = if d.y.abs() > d.x.abs() { d.y } else { d.x };
+                let bound = this.group_bar_scroll.max_offset().x;
+                if bound > px(0.) {
+                    cx.stop_propagation();
+                    let next = (this.group_bar_scroll.offset().x + delta).clamp(-bound, px(0.));
+                    this.group_bar_scroll.set_offset(point(next, px(0.)));
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 pill(
@@ -2244,6 +2348,8 @@ impl Panel {
             self.en(),
         );
         let menu_h = estimate_menu_height(&entries);
+        let max_menu_h = (shell_h - 16.0).max(120.0);
+        let effective_h = menu_h.min(max_menu_h);
         let (raw_x, raw_y) = if let Some(shell) = self.shell_bounds.get() {
             (
                 f32::from(menu.pos.x - shell.origin.x),
@@ -2255,8 +2361,15 @@ impl Panel {
                 f32::from(menu.pos.y) - SHELL_SHADOW_INSET,
             )
         };
-        let (left, top) =
-            clamp_menu_position(raw_x, raw_y, CARD_MENU_W, menu_h, shell_w, shell_h, 8.0);
+        let (left, top) = clamp_menu_position(
+            raw_x,
+            raw_y,
+            CARD_MENU_W,
+            effective_h,
+            shell_w,
+            shell_h,
+            8.0,
+        );
         // §5.2.1：父容器 R=14、s=1、p=6 => d=7，仅首项上两角与末项下两角按公式匹配
         let end_r = nested_corner_radius(CARD_RADIUS, CONTROL, 7.0, 28.0);
         let last_idx = entries.len().saturating_sub(1);
@@ -2269,6 +2382,8 @@ impl Panel {
                 .left(px(left))
                 .top(px(top))
                 .w(px(CARD_MENU_W))
+                .max_h(px(max_menu_h))
+                .overflow_y_scroll()
                 .p(px(6.))
                 .gap(px(2.))
                 .rounded(px(CARD_RADIUS))
@@ -2415,6 +2530,7 @@ impl Panel {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.close_popovers();
+                        let _ = this.settings.delete_custom_group(&group_delete);
                         let _ = this.actions.send(Action::DeleteGroup(group_delete.clone()));
                         if this.custom_group_filter
                             == CustomGroupFilter::Group(group_delete.clone())
@@ -2429,10 +2545,19 @@ impl Panel {
     fn text_editor_overlay_el(
         &self,
         ed: &TextEditorOverlay,
+        shell_w: f32,
+        shell_h: f32,
         p: Palette,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let en = self.en();
+        let compact_h = shell_h <= 336.0;
+        let narrow_w = shell_w < 460.0;
+        let modal_pad = if compact_h { 10.0 } else { 12.0 };
+        let modal_gap = if compact_h { 6.0 } else { 8.0 };
+        let backdrop_pad = if compact_h { 6.0 } else { 10.0 };
+        // §5.2.1：父容器 R=14、s=1、p=modal_pad => d=modal_pad+1，按公式计算嵌套圆角
+        let child_r = nested_corner_radius(CARD_RADIUS, CONTROL, modal_pad + 1.0, 28.0);
         let textarea_for_pretty = ed.textarea.clone();
         let textarea_for_minify = ed.textarea.clone();
         let textarea_for_trim = ed.textarea.clone();
@@ -2442,9 +2567,10 @@ impl Panel {
         let tool_btn = |id: &'static str, label: &'static str| {
             row()
                 .id(id)
+                .flex_none()
                 .h(px(24.))
                 .px(px(8.))
-                .rounded(px(CONTROL))
+                .rounded(px(child_r))
                 .bg(p.track)
                 .border_1()
                 .border_color(p.line)
@@ -2452,16 +2578,90 @@ impl Panel {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.ink)
                 .cursor_pointer()
+                .whitespace_nowrap()
                 .hover(move |s| s.bg(p.hover).border_color(p.brand).text_color(p.brand))
                 .active(move |s| s.bg(p.pressed))
                 .child(label)
         };
 
+        let toolbar_actions = row()
+            .flex_wrap()
+            .gap(px(4.))
+            .child(
+                tool_btn("ed-json-pretty", tr(en, "格式化 JSON", "Format JSON")).on_click(
+                    cx.listener(move |this, _, w, cx| {
+                        let cur = textarea_for_pretty.read(cx).value().to_string();
+                        match smart_actions::format_json_pretty(&cur) {
+                            Ok(pretty) => {
+                                textarea_for_pretty.update(cx, |s, cx| {
+                                    s.set_value(pretty, w, cx);
+                                });
+                            }
+                            Err(_) => {
+                                this.show_toast_styled(
+                                    tr(
+                                        this.en(),
+                                        "内容不是合法的 JSON",
+                                        "Content is not valid JSON",
+                                    ),
+                                    true,
+                                    w,
+                                    cx,
+                                );
+                            }
+                        }
+                    }),
+                ),
+            )
+            .child(
+                tool_btn("ed-json-minify", tr(en, "压缩 JSON", "Minify JSON")).on_click(
+                    cx.listener(move |this, _, w, cx| {
+                        let cur = textarea_for_minify.read(cx).value().to_string();
+                        match smart_actions::minify_json(&cur) {
+                            Ok(compact) => {
+                                textarea_for_minify.update(cx, |s, cx| {
+                                    s.set_value(compact, w, cx);
+                                });
+                            }
+                            Err(_) => {
+                                this.show_toast_styled(
+                                    tr(
+                                        this.en(),
+                                        "内容不是合法的 JSON",
+                                        "Content is not valid JSON",
+                                    ),
+                                    true,
+                                    w,
+                                    cx,
+                                );
+                            }
+                        }
+                    }),
+                ),
+            )
+            .child(
+                tool_btn("ed-trim", tr(en, "去首尾空白", "Trim")).on_click(cx.listener(
+                    move |_, _, w, cx| {
+                        let cur = textarea_for_trim.read(cx).value().to_string();
+                        let trimmed = smart_actions::trim_clip_text(&cur);
+                        textarea_for_trim.update(cx, |s, cx| {
+                            s.set_value(trimmed, w, cx);
+                        });
+                    },
+                )),
+            );
+
+        let title_el = div()
+            .text_size(px(BASE))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(p.ink)
+            .child(tr(en, "查看与编辑全文", "View & edit text"));
+
         div()
             .id("text-editor-backdrop")
             .absolute()
             .inset_0()
-            .p(px(10.))
+            .p(px(backdrop_pad))
             .flex()
             .items_center()
             .justify_center()
@@ -2483,115 +2683,34 @@ impl Panel {
                     .max_w(px(580.))
                     .h_full()
                     .max_h(px(440.))
-                    .p(px(12.))
-                    .gap(px(8.))
+                    .p(px(modal_pad))
+                    .gap(px(modal_gap))
                     .rounded(px(CARD_RADIUS))
                     .bg(p.card)
                     .border_1()
                     .border_color(p.line)
                     .shadow(vec![p.popover_shadow()])
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
+                    .child(if narrow_w {
+                        col()
+                            .flex_none()
+                            .gap(px(6.))
+                            .child(title_el)
+                            .child(toolbar_actions)
+                    } else {
                         row()
                             .flex_none()
                             .justify_between()
                             .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_size(px(BASE))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.ink)
-                                    .child(tr(en, "查看与编辑全文", "View & edit text")),
-                            )
-                            .child(
-                                row()
-                                    .gap(px(4.))
-                                    .child(
-                                        tool_btn(
-                                            "ed-json-pretty",
-                                            tr(en, "格式化 JSON", "Format JSON"),
-                                        )
-                                        .on_click(
-                                            cx.listener(move |this, _, w, cx| {
-                                                let cur = textarea_for_pretty
-                                                    .read(cx)
-                                                    .value()
-                                                    .to_string();
-                                                match smart_actions::format_json_pretty(&cur) {
-                                                    Ok(pretty) => {
-                                                        textarea_for_pretty.update(cx, |s, cx| {
-                                                            s.set_value(pretty, w, cx);
-                                                        });
-                                                    }
-                                                    Err(_) => {
-                                                        this.show_toast_styled(
-                                                            tr(
-                                                                this.en(),
-                                                                "内容不是合法的 JSON",
-                                                                "Content is not valid JSON",
-                                                            ),
-                                                            true,
-                                                            w,
-                                                            cx,
-                                                        );
-                                                    }
-                                                }
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        tool_btn(
-                                            "ed-json-minify",
-                                            tr(en, "压缩 JSON", "Minify JSON"),
-                                        )
-                                        .on_click(
-                                            cx.listener(move |this, _, w, cx| {
-                                                let cur = textarea_for_minify
-                                                    .read(cx)
-                                                    .value()
-                                                    .to_string();
-                                                match smart_actions::minify_json(&cur) {
-                                                    Ok(compact) => {
-                                                        textarea_for_minify.update(cx, |s, cx| {
-                                                            s.set_value(compact, w, cx);
-                                                        });
-                                                    }
-                                                    Err(_) => {
-                                                        this.show_toast_styled(
-                                                            tr(
-                                                                this.en(),
-                                                                "内容不是合法的 JSON",
-                                                                "Content is not valid JSON",
-                                                            ),
-                                                            true,
-                                                            w,
-                                                            cx,
-                                                        );
-                                                    }
-                                                }
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        tool_btn("ed-trim", tr(en, "去首尾空白", "Trim")).on_click(
-                                            cx.listener(move |_, _, w, cx| {
-                                                let cur =
-                                                    textarea_for_trim.read(cx).value().to_string();
-                                                let trimmed = smart_actions::trim_clip_text(&cur);
-                                                textarea_for_trim.update(cx, |s, cx| {
-                                                    s.set_value(trimmed, w, cx);
-                                                });
-                                            }),
-                                        ),
-                                    ),
-                            ),
-                    )
+                            .child(title_el)
+                            .child(toolbar_actions)
+                    })
                     .child(
                         div()
                             .flex_1()
                             .min_h_0()
                             .w_full()
-                            .rounded(px(CONTROL))
+                            .rounded(px(child_r))
                             .bg(p.solid)
                             .border_1()
                             .border_color(p.line)
@@ -2615,7 +2734,7 @@ impl Panel {
                                     .id("ed-cancel")
                                     .h(px(28.))
                                     .px(px(12.))
-                                    .rounded(px(CONTROL))
+                                    .rounded(px(child_r))
                                     .bg(p.track)
                                     .text_size(px(12.))
                                     .text_color(p.ink)
@@ -2633,7 +2752,7 @@ impl Panel {
                                     .id("ed-copy-only")
                                     .h(px(28.))
                                     .px(px(12.))
-                                    .rounded(px(CONTROL))
+                                    .rounded(px(child_r))
                                     .bg(p.card)
                                     .border_1()
                                     .border_color(p.line)
@@ -2653,6 +2772,7 @@ impl Panel {
                                             text,
                                             paste: false,
                                             toast: Some(msg.into()),
+                                            record_in_history: true,
                                         });
                                         this.text_editor = None;
                                         this.focus(w, cx);
@@ -2664,7 +2784,7 @@ impl Panel {
                                     .id("ed-save-paste")
                                     .h(px(28.))
                                     .px(px(14.))
-                                    .rounded(px(CONTROL))
+                                    .rounded(px(child_r))
                                     .bg(p.brand)
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -2679,6 +2799,7 @@ impl Panel {
                                             text,
                                             paste: true,
                                             toast: None,
+                                            record_in_history: true,
                                         });
                                         cx.notify();
                                     })),
@@ -2690,10 +2811,18 @@ impl Panel {
     fn meta_editor_overlay_el(
         &self,
         meta: &MetaEditorOverlay,
+        shell_h: f32,
         p: Palette,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let en = self.en();
+        let compact_h = shell_h <= 336.0;
+        let backdrop_pad = if compact_h { 6.0 } else { 10.0 };
+        let modal_pad = if compact_h { 10.0 } else { 12.0 };
+        let modal_gap = if compact_h { 6.0 } else { 8.0 };
+        let max_modal_h = (shell_h - 2.0 * backdrop_pad).max(160.0);
+        // §5.2.1：父容器 R=14、s=1、p=modal_pad => d=modal_pad+1
+        let child_r = nested_corner_radius(CARD_RADIUS, CONTROL, modal_pad + 1.0, 28.0);
         let groups = self.visible_groups();
         let clip_id = meta.clip_id;
         let title_input = meta.title_input.clone();
@@ -2705,7 +2834,7 @@ impl Panel {
             .id("meta-editor-backdrop")
             .absolute()
             .inset_0()
-            .p(px(10.))
+            .p(px(backdrop_pad))
             .flex()
             .items_center()
             .justify_center()
@@ -2725,8 +2854,10 @@ impl Panel {
                     .id("meta-editor-modal")
                     .w_full()
                     .max_w(px(390.))
-                    .p(px(12.))
-                    .gap(px(8.))
+                    .max_h(px(max_modal_h))
+                    .overflow_y_scroll()
+                    .p(px(modal_pad))
+                    .gap(px(modal_gap))
                     .rounded(px(CARD_RADIUS))
                     .bg(p.card)
                     .border_1()
@@ -2735,6 +2866,7 @@ impl Panel {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
+                            .flex_none()
                             .text_size(px(BASE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.ink)
@@ -2742,9 +2874,10 @@ impl Panel {
                     )
                     .child(
                         row()
-                            .h(px(32.))
+                            .flex_none()
+                            .h(px(30.))
                             .px(px(10.))
-                            .rounded(px(CONTROL))
+                            .rounded(px(child_r))
                             .bg(p.solid)
                             .border_1()
                             .border_color(p.line)
@@ -2759,14 +2892,15 @@ impl Panel {
                     )
                     .child(
                         row()
+                            .flex_none()
                             .gap(px(6.))
                             .child(
                                 row()
                                     .flex_1()
                                     .min_w_0()
-                                    .h(px(32.))
+                                    .h(px(30.))
                                     .px(px(10.))
-                                    .rounded(px(CONTROL))
+                                    .rounded(px(child_r))
                                     .bg(p.solid)
                                     .border_1()
                                     .border_color(p.line)
@@ -2783,9 +2917,9 @@ impl Panel {
                                 row()
                                     .id("meta-clear-board")
                                     .flex_none()
-                                    .h(px(32.))
+                                    .h(px(30.))
                                     .px(px(10.))
-                                    .rounded(px(CONTROL))
+                                    .rounded(px(child_r))
                                     .bg(p.track)
                                     .text_size(px(SMALL))
                                     .text_color(p.muted)
@@ -2802,9 +2936,10 @@ impl Panel {
                         v.child(
                             row()
                                 .id("meta-grp-scroll")
+                                .flex_none()
                                 .w_full()
+                                .flex_wrap()
                                 .gap(px(4.))
-                                .overflow_x_scroll()
                                 .children(groups.into_iter().enumerate().map(move |(idx, g)| {
                                     let b_inp = board_pick.clone();
                                     let g_val = g.clone();
@@ -2835,6 +2970,7 @@ impl Panel {
                     .child(
                         row()
                             .id("meta-keep-pin")
+                            .flex_none()
                             .gap(px(6.))
                             .cursor_pointer()
                             .child(
@@ -2867,6 +3003,7 @@ impl Panel {
                     )
                     .child(
                         row()
+                            .flex_none()
                             .justify_end()
                             .gap(px(8.))
                             .child(
@@ -2874,7 +3011,7 @@ impl Panel {
                                     .id("meta-cancel")
                                     .h(px(28.))
                                     .px(px(12.))
-                                    .rounded(px(CONTROL))
+                                    .rounded(px(child_r))
                                     .bg(p.track)
                                     .text_size(px(12.))
                                     .text_color(p.ink)
@@ -2892,7 +3029,7 @@ impl Panel {
                                     .id("meta-save")
                                     .h(px(28.))
                                     .px(px(14.))
-                                    .rounded(px(CONTROL))
+                                    .rounded(px(child_r))
                                     .bg(p.brand)
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -2927,10 +3064,15 @@ impl Panel {
     fn group_prompt_overlay_el(
         &self,
         prompt: &GroupPromptOverlay,
+        shell_h: f32,
         p: Palette,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let en = self.en();
+        let compact_h = shell_h <= 336.0;
+        let backdrop_pad = if compact_h { 6.0 } else { 10.0 };
+        let modal_pad = if compact_h { 10.0 } else { 12.0 };
+        let child_r = nested_corner_radius(CARD_RADIUS, CONTROL, modal_pad + 1.0, 28.0);
         let title = match &prompt.kind {
             GroupPromptKind::Create => tr(en, "新建分组", "New group"),
             GroupPromptKind::Rename { .. } => tr(en, "重命名分组", "Rename group"),
@@ -2939,7 +3081,7 @@ impl Panel {
             .id("group-prompt-backdrop")
             .absolute()
             .inset_0()
-            .p(px(10.))
+            .p(px(backdrop_pad))
             .flex()
             .items_center()
             .justify_center()
@@ -2959,7 +3101,9 @@ impl Panel {
                     .id("group-prompt-modal")
                     .w_full()
                     .max_w(px(320.))
-                    .p(px(12.))
+                    .max_h(px((shell_h - 2.0 * backdrop_pad).max(120.0)))
+                    .overflow_y_scroll()
+                    .p(px(modal_pad))
                     .gap(px(8.))
                     .rounded(px(CARD_RADIUS))
                     .bg(p.card)
@@ -2978,7 +3122,7 @@ impl Panel {
                         row()
                             .h(px(32.))
                             .px(px(10.))
-                            .rounded(px(CONTROL))
+                            .rounded(px(child_r))
                             .bg(p.solid)
                             .border_1()
                             .border_color(p.line)
@@ -3000,7 +3144,7 @@ impl Panel {
                                     .id("gp-cancel")
                                     .h(px(28.))
                                     .px(px(12.))
-                                    .rounded(px(CONTROL))
+                                    .rounded(px(child_r))
                                     .bg(p.track)
                                     .text_size(px(12.))
                                     .text_color(p.ink)
@@ -3018,7 +3162,7 @@ impl Panel {
                                     .id("gp-confirm")
                                     .h(px(28.))
                                     .px(px(14.))
-                                    .rounded(px(CONTROL))
+                                    .rounded(px(child_r))
                                     .bg(p.brand)
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -3197,12 +3341,17 @@ impl Panel {
                     })),
             );
 
-        let compact_hdr = !is_list && self.is_custom_tab();
+        let (hdr_pt, hdr_pb) = if is_list {
+            (12.0, 8.0)
+        } else {
+            let v = bottom_panel_vertical_budget(self.metrics().height, self.is_custom_tab());
+            (v.header_pt, v.header_pb)
+        };
         let bar = row()
             .id("panel-header-drag")
             .w_full()
-            .pt(px(if compact_hdr { 8. } else { 12. }))
-            .pb(px(if compact_hdr { 4. } else { 8. }))
+            .pt(px(hdr_pt))
+            .pb(px(hdr_pb))
             .gap(px(8.))
             .flex_none()
             .cursor_grab()
@@ -4439,10 +4588,16 @@ impl Panel {
         let text = if self.failed {
             tr(en, "操作失败，请重试", "Action failed, please retry").into()
         } else if filtered {
-            let term = if query.is_empty() {
-                labels[self.tab.min(labels.len() - 1)]
+            let term: String = if !query.is_empty() {
+                query.to_string()
+            } else if self.tab == 6 {
+                match &self.custom_group_filter {
+                    CustomGroupFilter::All => labels[6].to_owned(),
+                    CustomGroupFilter::Ungrouped => tr(en, "未分组", "Ungrouped").to_owned(),
+                    CustomGroupFilter::Group(name) => name.clone(),
+                }
             } else {
-                query.as_ref()
+                labels[self.tab.min(labels.len() - 1)].to_owned()
             };
             if en {
                 format!("No clips matching \"{term}\"")
@@ -4504,6 +4659,7 @@ impl Panel {
                     .child(hint)
                     .on_click(cx.listener(|this, _, w, cx| {
                         this.tab = 0;
+                        this.custom_group_filter = CustomGroupFilter::All;
                         this.input.update(cx, |input, cx| {
                             input.set_value("", w, cx);
                             input.focus(w, cx)
@@ -4534,7 +4690,7 @@ impl Panel {
         let m = self.metrics();
         if self.is_list() {
             let list_h =
-                (self.shell_height(w) - 24. - SEARCH - 8. - 12. - self.group_bar_offset()).max(1.);
+                centered_list_viewport_height(self.shell_height(w), self.is_custom_tab()).max(1.);
             vertical_visible_range(
                 count,
                 m.list_row + ROW_GAP,
@@ -4590,11 +4746,7 @@ impl Panel {
                 .flex_none()
                 .w(px((m.width + m.gap) * slots as f32 - m.gap))
         };
-        let strip_h = if self.is_custom_tab() {
-            m.height + 4.
-        } else {
-            m.height + 16.
-        };
+        let strip_h = bottom_panel_vertical_budget(m.height, self.is_custom_tab()).strip_h;
         row()
             .id("history")
             .flex_none()
@@ -4987,7 +5139,8 @@ impl Panel {
                     .children((0..3).map(|_| div().w(px(1.)).h(px(grip_h)).bg(p.brand))),
             );
 
-        let tl_h = if self.is_custom_tab() { 24. } else { TIMELINE };
+        let tl_h =
+            bottom_panel_vertical_budget(self.metrics().height, self.is_custom_tab()).timeline_h;
         let model_click = model.clone();
         div()
             .relative()
@@ -5348,13 +5501,13 @@ impl Render for Panel {
                 el = el.child(self.group_context_menu_el(menu, sw, sh, p, cx));
             }
             if let Some(ref ed) = self.text_editor {
-                el = el.child(self.text_editor_overlay_el(ed, p, cx));
+                el = el.child(self.text_editor_overlay_el(ed, sw, sh, p, cx));
             }
             if let Some(ref meta) = self.meta_editor {
-                el = el.child(self.meta_editor_overlay_el(meta, p, cx));
+                el = el.child(self.meta_editor_overlay_el(meta, sh, p, cx));
             }
             if let Some(ref gp) = self.group_prompt {
-                el = el.child(self.group_prompt_overlay_el(gp, p, cx));
+                el = el.child(self.group_prompt_overlay_el(gp, sh, p, cx));
             }
             el
         };
@@ -5371,11 +5524,17 @@ impl Render for Panel {
                 } else {
                     shell_h
                 };
+                let shell_pb = if is_list {
+                    12.0
+                } else {
+                    bottom_panel_vertical_budget(self.metrics().height, self.is_custom_tab())
+                        .shell_pb
+                };
                 let shell = shell_base
                     .when(is_list, |v| v.size_full())
                     .when(!is_list, |v| v.w(px(shell_w)).h(px(shell_h)).flex_none())
                     .px(px(PAD))
-                    .pb(px(12.))
+                    .pb(px(shell_pb))
                     .child(
                         canvas(
                             move |bounds, _, _| {
@@ -5749,5 +5908,81 @@ mod tests {
         let (xr, wr) = rect_rm.expect("reduced motion lens");
         assert!((xr - 4.0).abs() < 0.1);
         assert!((wr - 50.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn bottom_custom_group_bar_fits_within_shell_height_and_preserves_timeline_labels() {
+        use super::bottom_panel_vertical_budget;
+        use crate::theme::height_for;
+
+        for (density, auto_compact) in [
+            (DensityMode::Compact, false),
+            (DensityMode::Default, true),
+            (DensityMode::Default, false),
+            (DensityMode::Comfortable, false),
+        ] {
+            let m = Metrics::for_density(density, auto_compact);
+            let shell_h = height_for(density, auto_compact);
+            let normal = bottom_panel_vertical_budget(m.height, false);
+            let custom = bottom_panel_vertical_budget(m.height, true);
+            assert!(
+                normal.total_height() <= shell_h + 0.01,
+                "normal total {} exceeded shell_h {shell_h}",
+                normal.total_height()
+            );
+            assert!(
+                custom.total_height() <= shell_h + 0.01,
+                "custom total {} exceeded shell_h {shell_h} for {density:?}",
+                custom.total_height()
+            );
+            // 时间轴日期标签 top=16 + line_height=14 => 需要至少 30px，绝不裁切下半截
+            assert!(custom.timeline_h >= 30.0);
+            // 卡片条需要给悬停上浮 (-2.5px) 与阴影留足空间
+            assert!(custom.strip_h >= m.height + 6.0);
+        }
+    }
+
+    #[test]
+    fn centered_list_viewport_height_deducts_group_bar_and_space_shortcut_respects_search() {
+        use super::{centered_list_viewport_height, should_trigger_full_text_space_shortcut};
+        use orava_core::Kind;
+
+        let h_normal = centered_list_viewport_height(580.0, false);
+        let h_custom = centered_list_viewport_height(580.0, true);
+        assert!((h_normal - 498.0).abs() < 0.01);
+        assert!((h_normal - h_custom - 30.0).abs() < 0.01);
+
+        // 搜索框为空按 Space 打开全文编辑；搜索框有词时普通 Space 绝不误触；Shift+Space 允许快速预览
+        assert!(should_trigger_full_text_space_shortcut(
+            true,
+            false,
+            false,
+            Kind::Text
+        ));
+        assert!(!should_trigger_full_text_space_shortcut(
+            false,
+            false,
+            false,
+            Kind::Text
+        ));
+        assert!(should_trigger_full_text_space_shortcut(
+            false,
+            true,
+            false,
+            Kind::Code
+        ));
+        // 弹层/右键菜单开启或图片类型绝不触发
+        assert!(!should_trigger_full_text_space_shortcut(
+            true,
+            false,
+            true,
+            Kind::Text
+        ));
+        assert!(!should_trigger_full_text_space_shortcut(
+            true,
+            false,
+            false,
+            Kind::Image
+        ));
     }
 }

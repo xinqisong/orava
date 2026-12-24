@@ -157,7 +157,7 @@ pub fn build_card_menu(
                 "View & edit full text",
                 false,
             ));
-            if smart_actions::is_valid_json_container(preview_text) {
+            if smart_actions::may_be_json_container_preview(preview_text) {
                 items.push(act(
                     CardMenuAction::FormatJsonCopy,
                     "格式化 JSON 并复制",
@@ -388,6 +388,16 @@ mod tests {
         assert!(!plain_menu.contains(&CardMenuAction::FormatJsonCopy));
         let num_menu = menu_actions(&build_card_menu(Kind::Text, "12345", false, false));
         assert!(!num_menu.contains(&CardMenuAction::FormatJsonCopy));
+
+        // 超过 512 字符被截断的长 JSON 预览仍显示「格式化 JSON 并复制」（由 Runtime 读完整正文解析）
+        let long_json_preview = format!("{{\"items\":[{{\"name\":\"{}\"…", "a".repeat(500));
+        let long_json_menu = menu_actions(&build_card_menu(
+            Kind::Code,
+            &long_json_preview,
+            false,
+            false,
+        ));
+        assert!(long_json_menu.contains(&CardMenuAction::FormatJsonCopy));
     }
 
     #[test]

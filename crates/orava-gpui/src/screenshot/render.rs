@@ -68,26 +68,43 @@ pub fn encode_png(image: &RgbaImage) -> Result<Vec<u8>> {
 }
 
 /// 从原始定格截图底图中裁剪选区纯 RGBA 像素（不含暗遮罩、选框线条或标注）。
+/// 选区坐标以底图左上角为 `(0, 0)`，对负坐标、越界、0 宽/0 高与整数溢出做全边界安全防御。
 pub fn extract_crop_rgba(source: &RgbaImage, crop: PixelRect) -> Option<(u32, u32, Vec<u8>)> {
-    let src_w = source.width() as i32;
-    let src_h = source.height() as i32;
-    if src_w <= 0 || src_h <= 0 {
+    let Ok(src_w) = i32::try_from(source.width()) else {
+        return None;
+    };
+    let Ok(src_h) = i32::try_from(source.height()) else {
+        return None;
+    };
+    if src_w <= 0 || src_h <= 0 || crop.width <= 0 || crop.height <= 0 {
         return None;
     }
     let cx = crop.x.max(0);
     let cy = crop.y.max(0);
-    let cw = crop.right().min(src_w).saturating_sub(cx);
-    let ch = crop.bottom().min(src_h).saturating_sub(cy);
+    if cx >= src_w || cy >= src_h {
+        return None;
+    }
+    let right = crop.right().min(src_w);
+    let bottom = crop.bottom().min(src_h);
+    let cw = right.saturating_sub(cx);
+    let ch = bottom.saturating_sub(cy);
     if cw <= 0 || ch <= 0 {
         return None;
     }
     let w = cw as u32;
     let h = ch as u32;
-    let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
-    for y in 0..ch {
-        for x in 0..cw {
-            rgba.extend_from_slice(&source.get_pixel((cx + x) as u32, (cy + y) as u32).0);
-        }
+    let total_bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let src_stride = (source.width() as usize).checked_mul(4)?;
+    let row_bytes = (w as usize).checked_mul(4)?;
+    let src_raw = source.as_raw();
+    let mut rgba = Vec::with_capacity(total_bytes);
+    let x_byte_off = (cx as usize).checked_mul(4)?;
+    for y in 0..ch as usize {
+        let row_start = (cy as usize + y)
+            .checked_mul(src_stride)?
+            .checked_add(x_byte_off)?;
+        let row_end = row_start.checked_add(row_bytes)?;
+        rgba.extend_from_slice(src_raw.get(row_start..row_end)?);
     }
     Some((w, h, rgba))
 }
@@ -492,6 +509,54 @@ mod tests {
             PixelRect::new(8, 8, 1, 1),
         ] {
             assert!(composite_annotations(&image, crop, &[]).is_err());
+        }
+    }
+
+    #[test]
+    fn extract_crop_rgba_handles_exact_partial_negative_and_empty_bounds() {
+        let mut src = RgbaImage::new(10, 8);
+        for y in 0..8 {
+            for x in 0..10 {
+                src.put_pixel(x, y, Rgba([x as u8 * 20, y as u8 * 30, 99, 255]));
+            }
+        }
+
+        // 正常区域裁剪：像素逐字节精确对齐
+        let (w, h, buf) = extract_crop_rgba(&src, PixelRect::new(2, 3, 4, 2))
+            .expect("normal crop should succeed");
+        assert_eq!((w, h), (4, 2));
+        assert_eq!(buf.len(), 4 * 2 * 4);
+        assert_eq!(&buf[0..4], &[40, 90, 99, 255]); // (2, 3)
+        assert_eq!(&buf[12..16], &[100, 90, 99, 255]); // (5, 3)
+        assert_eq!(&buf[16..20], &[40, 120, 99, 255]); // (2, 4)
+
+        // 左/上负坐标部分越界自动夹紧到 [0, src)
+        let (nw, nh, nbuf) = extract_crop_rgba(&src, PixelRect::new(-3, -2, 5, 4))
+            .expect("partial negative crop should clamp cleanly");
+        assert_eq!((nw, nh), (2, 2));
+        assert_eq!(&nbuf[0..4], &[0, 0, 99, 255]); // (0, 0)
+
+        // 右/下越界部分裁剪自动夹紧
+        let (rw, rh, rbuf) = extract_crop_rgba(&src, PixelRect::new(8, 6, 10, 10))
+            .expect("partial bottom-right crop should clamp cleanly");
+        assert_eq!((rw, rh), (2, 2));
+        assert_eq!(&rbuf[0..4], &[160, 180, 99, 255]); // (8, 6)
+
+        // 0 宽/0 高/负宽高/完全越界/极大坐标溢出均返回 None 且绝不 panic
+        for bad in [
+            PixelRect::new(0, 0, 0, 4),
+            PixelRect::new(0, 0, 4, 0),
+            PixelRect::new(2, 2, -4, 4),
+            PixelRect::new(-10, 0, 5, 5),
+            PixelRect::new(10, 0, 2, 2),
+            PixelRect::new(0, 8, 2, 2),
+            PixelRect::new(i32::MAX, i32::MAX, 100, 100),
+        ] {
+            assert_eq!(
+                extract_crop_rgba(&src, bad),
+                None,
+                "expected None for {bad:?}"
+            );
         }
     }
 

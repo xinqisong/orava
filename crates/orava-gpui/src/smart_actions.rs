@@ -1,5 +1,3 @@
-#![allow(dead_code)] // 供第 2 棒 UI 智能动作（颜色切换/链接打开/JSON/全文编辑）对接使用
-
 //! 智能卡片动作纯函数工具模块：
 //! - 颜色解析与 `HEX` / `RGB` / `HSL` 双向无损换算与循环切换
 //! - 链接安全白名单校验（严格仅放行 `http://` 与 `https://`）
@@ -92,6 +90,7 @@ pub fn format_color(rgb: (u8, u8, u8), format: ColorFormat) -> String {
 }
 
 /// 根据当前文本自动推进到下一色值格式（`HEX -> RGB -> HSL -> HEX`）。
+#[allow(dead_code)] // 保留公开单步换算契约并由单元测试覆盖
 pub fn next_color_format(current_text: &str) -> Option<(ColorFormat, String)> {
     let rgb = parse_color_rgb(current_text)?;
     let current = detect_color_format(current_text)?;
@@ -130,6 +129,36 @@ pub fn is_valid_json_container(text: &str) -> bool {
     matches!(
         serde_json::from_str::<serde_json::Value>(trimmed),
         Ok(serde_json::Value::Object(_) | serde_json::Value::Array(_))
+    )
+}
+
+/// 判定列表摘要 `preview_text` 是否应展示「格式化 JSON 并复制」菜单项：
+/// - 未截断文本严格走 `is_valid_json_container`；
+/// - 超过预览上限被 `orava-core` 截断（以 `…` 结尾）的长文本，若前缀符合 JSON 对象/数组语法结构，
+///   也允许展示菜单项，点击后交由 Runtime 读取完整 `text/plain` 正文执行真正的严格解析与格式化。
+pub fn may_be_json_container_preview(preview_text: &str) -> bool {
+    if is_valid_json_container(preview_text) {
+        return true;
+    }
+    let trimmed = preview_text.trim();
+    let Some(prefix) = trimmed.strip_suffix('…') else {
+        return false;
+    };
+    if prefix.chars().count() < 128 {
+        return false;
+    }
+    let mut chars = prefix.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let next_non_ws = chars.find(|c| !c.is_whitespace());
+    matches!(
+        (first, next_non_ws),
+        ('{', Some('"' | '}'))
+            | (
+                '[',
+                Some('{' | '[' | '"' | 't' | 'f' | 'n' | '-' | '0'..='9' | ']')
+            )
     )
 }
 
@@ -427,6 +456,15 @@ mod tests {
 
         assert!(format_json_pretty("42").is_err());
         assert!(minify_json("not json").is_err());
+
+        // 超长被截断的合法 JSON 预览也应放行菜单入口，非 JSON 前缀则拒绝
+        let long_json_preview = format!("{{\"key\":\"{}\"…", "x".repeat(500));
+        assert!(may_be_json_container_preview(&long_json_preview));
+        let long_arr_preview = format!("[{{\"id\":1}},\"{}…", "y".repeat(500));
+        assert!(may_be_json_container_preview(&long_arr_preview));
+        let long_rust_block = format!("{{ let x = 1; {}…", "z".repeat(500));
+        assert!(!may_be_json_container_preview(&long_rust_block));
+        assert!(!may_be_json_container_preview("{broken…"));
 
         assert_eq!(
             trim_clip_text("  \n hello \n world \t\r\n "),

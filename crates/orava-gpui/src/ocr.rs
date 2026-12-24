@@ -104,11 +104,13 @@ fn recognize_rgba_in_mta(width: u32, height: u32, rgba: &[u8]) -> Result<String,
         SoftwareBitmap::CreateCopyFromBuffer(&buffer, BitmapPixelFormat::Rgba8, w_i32, h_i32)
             .map_err(|e| OcrError::EngineFailed(e.message()))?;
 
-    let result = engine
+    let recognize_res = engine
         .RecognizeAsync(&bitmap)
-        .map_err(|e| OcrError::EngineFailed(e.message()))?
-        .join()
-        .map_err(|e| OcrError::EngineFailed(e.message()))?;
+        .map_err(|e| OcrError::EngineFailed(e.message()))
+        .and_then(|op| op.join().map_err(|e| OcrError::EngineFailed(e.message())));
+    // 立即显式关闭 WinRT SoftwareBitmap，确定性释放大尺寸位图非托管内存。
+    let _ = bitmap.Close();
+    let result = recognize_res?;
 
     let ocr_lines = result
         .Lines()

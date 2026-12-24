@@ -789,12 +789,10 @@ impl Runtime {
                 if s.paused {
                     return;
                 }
-                if raw.source_app.as_deref().is_some_and(is_own_process_name) {
-                    if let Some(label) = self.consume_own_capture(&raw) {
-                        raw.source_app = Some(label.to_owned());
-                    } else {
-                        return;
-                    }
+                if let Some(label) = self.consume_own_capture(&raw) {
+                    raw.source_app = Some(label.to_owned());
+                } else if raw.source_app.as_deref().is_some_and(is_own_process_name) {
+                    return;
                 }
                 let prepared = {
                     let mut cap = self
@@ -886,8 +884,32 @@ impl Runtime {
                     this.run_open_link(id).await;
                 });
             }
-            Action::CopyTextDirect { text, paste, toast } => {
-                self.run_copy_text_direct(text, paste, toast).await;
+            Action::CopyPlainLink(id) => {
+                let this = Arc::clone(self);
+                tokio::spawn(async move {
+                    this.run_copy_plain_link(id).await;
+                });
+            }
+            Action::FormatJsonCopy(id) => {
+                let this = Arc::clone(self);
+                tokio::spawn(async move {
+                    this.run_format_json_copy(id).await;
+                });
+            }
+            Action::TrimAndPaste(id) => {
+                let this = Arc::clone(self);
+                tokio::spawn(async move {
+                    this.run_trim_and_paste(id).await;
+                });
+            }
+            Action::CopyTextDirect {
+                text,
+                paste,
+                toast,
+                record_in_history,
+            } => {
+                self.run_copy_text_direct(text, paste, toast, record_in_history)
+                    .await;
             }
             Action::LoadClipText(id) => {
                 self.run_load_clip_text(id).await;
@@ -1639,16 +1661,116 @@ impl Runtime {
         }
     }
 
-    async fn run_copy_text_direct(&self, text: String, paste: bool, toast: Option<String>) {
+    async fn run_copy_plain_link(&self, id: ClipId) {
+        let detail = match self.store.get(id).await {
+            Ok(detail) => detail,
+            Err(_) => {
+                self.emit_toast("未找到链接记录", "Link clip not found", true);
+                return;
+            }
+        };
+        if detail.summary.sensitive {
+            self.emit_toast(
+                "敏感记录暂不支持此操作",
+                "Sensitive clip cannot run this action",
+                true,
+            );
+            return;
+        }
+        let plain = extract_clip_full_text(&detail).trim().to_owned();
+        if plain.is_empty() {
+            self.emit_toast("内容为空，未复制", "Nothing to copy", true);
+            return;
+        }
+        let toast = if self.settings_snapshot().is_english() {
+            "Copied plain link".to_owned()
+        } else {
+            "已复制纯链接".to_owned()
+        };
+        self.run_copy_text_direct(plain, false, Some(toast), false)
+            .await;
+    }
+
+    async fn run_format_json_copy(&self, id: ClipId) {
+        let detail = match self.store.get(id).await {
+            Ok(detail) => detail,
+            Err(_) => {
+                self.emit_toast("未找到剪贴记录", "Clip not found", true);
+                return;
+            }
+        };
+        if detail.summary.sensitive {
+            self.emit_toast(
+                "敏感记录暂不支持此操作",
+                "Sensitive clip cannot run this action",
+                true,
+            );
+            return;
+        }
+        let full_text = extract_clip_full_text(&detail);
+        match smart_actions::format_json_pretty(&full_text) {
+            Ok(pretty) => {
+                let toast = if self.settings_snapshot().is_english() {
+                    "Formatted JSON copied".to_owned()
+                } else {
+                    "已格式化 JSON 并复制".to_owned()
+                };
+                self.run_copy_text_direct(pretty, false, Some(toast), true)
+                    .await;
+            }
+            Err(_) => {
+                self.emit_toast("内容不是合法的 JSON", "Content is not valid JSON", true);
+            }
+        }
+    }
+
+    async fn run_trim_and_paste(&self, id: ClipId) {
+        let detail = match self.store.get(id).await {
+            Ok(detail) => detail,
+            Err(_) => {
+                self.emit_toast("未找到剪贴记录", "Clip not found", true);
+                return;
+            }
+        };
+        if detail.summary.sensitive {
+            self.emit_toast(
+                "敏感记录暂不支持此操作",
+                "Sensitive clip cannot run this action",
+                true,
+            );
+            return;
+        }
+        let full_text = extract_clip_full_text(&detail);
+        let trimmed = smart_actions::trim_clip_text(&full_text);
+        self.run_copy_text_direct(trimmed, true, None, false).await;
+    }
+
+    async fn run_copy_text_direct(
+        &self,
+        text: String,
+        paste: bool,
+        toast: Option<String>,
+        record_in_history: bool,
+    ) {
         if text.is_empty() {
             self.emit_toast("内容为空，未复制", "Nothing to copy", true);
             return;
         }
-        // 2A 策略：写入系统剪贴板时不写 EchoGuard，同时放行 5 秒内自身进程捕获，
-        // 保留原记录不变并由监听管线自然记为新记录（兼顾多设备不可变同步模型）。
         let formats = vec![Format::text(&text)];
         if let Some(hash) = compute_primary_hash(&formats) {
-            self.register_own_capture(hash, "Orava");
+            if record_in_history {
+                // 2A 策略：写入系统剪贴板时不写 EchoGuard，同时放行 5 秒内自身进程捕获，
+                // 保留原记录不变并由监听管线自然记为新记录（兼顾多设备不可变同步模型）。
+                self.register_own_capture(hash, "Orava");
+            } else {
+                // 非新记录复制（如颜色循环切换、复制纯链接、去空白粘贴）：写入 EchoGuard，
+                // 绝不刷出重复历史卡片或挤跑用户当前悬停的卡片。
+                self.capture
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .echo_guard
+                    .remember(hash, cards::now());
+            }
         }
         let write_res =
             tokio::task::spawn_blocking(move || orava_platform::clipboard()?.write(&formats)).await;
@@ -3302,12 +3424,13 @@ mod tests {
         assert!(rt.store.count_ops_since_origin(origin, 0).await? >= 6);
 
         // 自身进程回采放行表：仅放行精确登记哈希一次，未登记的自有复制仍被拦截
-        let ocr_text = "识别出的文本内容";
+        let ocr_text = "第一行识别文本\n第二行识别文本";
         let ocr_formats = vec![Format::text(ocr_text)];
         let ocr_hash = compute_primary_hash(&ocr_formats).unwrap();
         rt.register_own_capture(ocr_hash, "Orava OCR");
+        // 模拟 Windows 剪贴板将 LF 规范为 CRLF 后回采，哈希仍精准命中放行表
         rt.handle_action(Action::Capture(RawClip {
-            formats: ocr_formats,
+            formats: vec![Format::text("第一行识别文本\r\n第二行识别文本")],
             source_app: Some("Orava.exe".to_owned()),
             is_sensitive: false,
             captured_at_ms: cards::now(),
@@ -3324,8 +3447,39 @@ mod tests {
             .items
             .iter()
             .find(|c| c.preview_text == ocr_text)
-            .expect("registered own capture should be recorded");
+            .expect("registered own capture should be recorded across CRLF normalization");
         assert_eq!(captured_ocr.source_app.as_deref(), Some("Orava OCR"));
+
+        // 截图窗口关闭后焦点回到外部窗口时，回采来源仍被准确标注为 Orava OCR
+        let ocr_text2 = "跨窗口回采\n第二行";
+        let ocr_hash2 = compute_primary_hash(&[Format::text(ocr_text2)]).unwrap();
+        rt.register_own_capture(ocr_hash2, "Orava OCR");
+        rt.handle_action(Action::Capture(RawClip {
+            formats: vec![Format::text("跨窗口回采\r\n第二行")],
+            source_app: Some("notepad.exe".to_owned()),
+            is_sensitive: false,
+            captured_at_ms: cards::now(),
+        }))
+        .await;
+        let after2 = rt
+            .store
+            .page(PageQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .await?;
+        let captured_ocr2 = after2
+            .items
+            .iter()
+            .find(|c| c.preview_text == ocr_text2)
+            .expect("cross-window own capture should still be tagged");
+        assert_eq!(captured_ocr2.source_app.as_deref(), Some("Orava OCR"));
+
+        // 验证超长 JSON 正文（超过 512 字符截断预览）提取完整正文与合法格式化无截断
+        let long_detail = rt.store.get(id).await?;
+        let extracted = extract_clip_full_text(&long_detail);
+        assert_eq!(extracted, long_body);
+        assert!(smart_actions::format_json_pretty(&extracted).is_ok());
 
         // 未登记的 Orava.exe 复制仍被安全拦截
         rt.handle_action(Action::Capture(RawClip {

@@ -240,6 +240,7 @@ const HOTKEY_COLOR_PICKER: i32 = 0x4f5a;
 const SETTINGS_SUBCLASS_ID: usize = 0x4f58;
 const PIN_SUBCLASS_ID: usize = 0x4f59;
 const DOCK_ANIM_TIMER_ID: usize = 0x4f60;
+const TOAST_SUBCLASS_ID: usize = 0x4f61;
 /// 主应用图标资源 ID，与 `build.rs` 中 `tauri_winres::WindowsResource::set_icon` 默认写入的 ID 一致。
 const APP_ICON_RES_ID: u16 = 32512;
 const APP_ICON_ICO: &[u8] = include_bytes!("../assets/icon.ico");
@@ -253,6 +254,7 @@ const FIT: u32 = WM_APP + 9;
 const START_DRAG: u32 = WM_APP + 10;
 const DISMISS_OUTSIDE: u32 = WM_APP + 11;
 const PIN_FIT: u32 = WM_APP + 12;
+const TOAST_FIT: u32 = WM_APP + 13;
 thread_local! {
     static DOCK: RefCell<Option<Dock>> = const { RefCell::new(None) };
     static FOCUS_HISTORY: RefCell<FocusHistory> = RefCell::new(FocusHistory::default());
@@ -2364,11 +2366,61 @@ fn schedule_pin_bounds_inner(hwnd: HWND, rect: ScreenRect, show_and_focus: bool)
     }
 }
 
-/// 配置独立全局轻提示窗口：无边框、置顶、不抢焦点、不进任务栏、点击穿透且无 DWM 阴影残影。
-pub fn configure_toast_window(window: &gpui::Window) {
+thread_local! {
+    static TOAST_BOUNDS: RefCell<std::collections::HashMap<isize, ScreenRect>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+unsafe extern "system" fn toast_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    // SAFETY: 仅处理本进程自建轻提示窗口的穿透命中、防激活与异步物理定位，不借用任何 GPUI 状态。
+    unsafe {
+        match msg {
+            WM_NCCALCSIZE => return LRESULT(0),
+            WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            TOAST_FIT => {
+                let pending = TOAST_BOUNDS.with(|m| m.borrow_mut().remove(&(hwnd.0 as isize)));
+                if let Some(rect) = pending
+                    && let (Ok(w), Ok(h)) = (i32::try_from(rect.width), i32::try_from(rect.height))
+                {
+                    let _dpi = PhysicalDpiGuard::enter();
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        rect.x,
+                        rect.y,
+                        w,
+                        h,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
+                    );
+                }
+                return LRESULT(0);
+            }
+            WM_NCDESTROY => {
+                TOAST_BOUNDS.with(|m| {
+                    m.borrow_mut().remove(&(hwnd.0 as isize));
+                });
+                let _ = RemoveWindowSubclass(hwnd, Some(toast_wndproc), TOAST_SUBCLASS_ID);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+}
+
+/// 配置独立全局轻提示窗口：无边框、置顶、不抢焦点、不进任务栏、点击穿透且无 DWM 阴影残影；
+/// 经 `TOAST_FIT` 异步对齐目标显示器的精确物理像素坐标，兼容多屏异 DPI 与副屏负坐标且不重入 `WM_SIZE`。
+pub fn configure_toast_window(window: &gpui::Window, rect: ScreenRect) {
     let Ok(hwnd) = handle(window) else { return };
     orava_platform::disable_window_transitions(hwnd.0 as isize);
-    // SAFETY: 仅设置本进程自建轻提示窗口的样式并无激活展示（SWP_NOSIZE/SWP_NOMOVE 不触发 WM_SIZE 重入）。
+    // SAFETY: 仅设置本进程自建轻提示窗口的样式与子类，改位置/尺寸延后到 TOAST_FIT 执行。
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let strip = (WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME).0 as isize;
@@ -2380,16 +2432,15 @@ pub fn configure_toast_window(window: &gpui::Window) {
         let remove = (WS_EX_APPWINDOW | WS_EX_LAYERED).0 as isize;
         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !remove) | add);
 
+        let _ = SetWindowSubclass(hwnd, Some(toast_wndproc), TOAST_SUBCLASS_ID, 0);
         disable_dwm_frame_artifacts(hwnd);
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
-        );
+    }
+    TOAST_BOUNDS.with(|m| {
+        m.borrow_mut().insert(hwnd.0 as isize, rect);
+    });
+    // SAFETY: 异步投递自定义消息到自有轻提示窗口消息队列，脱离 GPUI 回调借用栈。
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), TOAST_FIT, WPARAM(0), LPARAM(0));
     }
 }
 

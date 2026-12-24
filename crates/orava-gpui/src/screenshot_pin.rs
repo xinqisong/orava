@@ -120,6 +120,13 @@ thread_local! {
     static PIN_REGISTRY: RefCell<PinRegistry> = RefCell::new(PinRegistry::default());
 }
 
+/// 钉图右键菜单估算总高度：
+/// 边框 2px + 上下 padding 12px + 5 个 28px 动作项（复制/提字/另存/重置/关闭）
+/// + 2 条 5px 分割线 + 28px 透明度行 + 7 个 2px 间距 = 206px，取 208px 留 2px 安全余量。
+const fn pin_context_menu_height() -> f32 {
+    2.0 + 12.0 + 5.0 * 28.0 + 2.0 * 5.0 + 28.0 + 7.0 * 2.0 + 2.0
+}
+
 pub fn can_accept_new_pin() -> bool {
     PIN_REGISTRY.with(|r| r.borrow().count() < MAX_PINS)
 }
@@ -873,11 +880,13 @@ impl Render for ScreenshotPinView {
 
         let context_menu_el = self.context_menu.map(|pos| {
             let menu_w = 164.0f32;
-            let menu_h = 218.0f32;
+            let menu_h = pin_context_menu_height();
+            let max_menu_h = (frame_h - 12.0).max(40.0);
+            let effective_h = menu_h.min(max_menu_h);
             let mx =
                 (f32::from(pos.x) - PIN_SHADOW_INSET).clamp(6.0, (frame_w - menu_w - 6.0).max(6.0));
-            let my =
-                (f32::from(pos.y) - PIN_SHADOW_INSET).clamp(6.0, (frame_h - menu_h - 6.0).max(6.0));
+            let my = (f32::from(pos.y) - PIN_SHADOW_INSET)
+                .clamp(6.0, (frame_h - effective_h - 6.0).max(6.0));
             // §5.2.1：钉图右键菜单父圆角 R=10、s=1、p=6 => d=7，仅首项上两角与末项下两角匹配内圆角
             let item_b = 6.0f32;
             let end_r = nested_corner_radius(10.0, item_b, 7.0, 28.0);
@@ -915,6 +924,8 @@ impl Render for ScreenshotPinView {
                 .left(px(mx))
                 .top(px(my))
                 .w(px(menu_w))
+                .max_h(px(max_menu_h))
+                .overflow_y_scroll()
                 .p(px(6.))
                 .flex()
                 .flex_col()
@@ -1324,5 +1335,7 @@ mod tests {
                 .message(true)
                 .contains("64")
         );
+        // 钉图右键菜单含 5 项动作（含提取文字）+ 2 分割线 + 透明度行，高度必须覆盖全部内容（>= 206px）
+        assert!(super::pin_context_menu_height() >= 206.0);
     }
 }

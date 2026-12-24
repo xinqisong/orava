@@ -874,7 +874,6 @@ pub fn normalize_group_list(groups: &[String]) -> Vec<String> {
 }
 
 /// 合并配置中的空分组与当前卡片中实际出现的 `board` 列表，保序去重供「自定义」胶囊条展示。
-#[allow(dead_code)] // 供第 2 棒「自定义」标签胶囊条渲染对接使用
 pub fn merge_visible_groups<'a>(
     configured: &[String],
     card_boards: impl IntoIterator<Item = &'a str>,
