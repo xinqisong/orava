@@ -77,10 +77,15 @@ pub enum Event {
     },
     SettingsTextCopied(bool),
     ScreenshotHotkey,
+    ColorPickerHotkey,
     StartScreenshot {
         trigger: CaptureTrigger,
     },
+    StartColorPicker {
+        trigger: CaptureTrigger,
+    },
     ScreenshotCopied,
+    ColorPicked(String),
     Cards(Vec<Card>),
     Preview(ClipId, Option<Arc<Image>>),
     Failed,
@@ -120,12 +125,19 @@ pub enum Action {
         owner_hwnd: isize,
         done: tokio::sync::oneshot::Sender<bool>,
     },
+    PublishPickedColor {
+        text: String,
+        done: tokio::sync::oneshot::Sender<bool>,
+    },
     CopyRawPng {
         png: Arc<[u8]>,
         owner_hwnd: isize,
         done: tokio::sync::oneshot::Sender<bool>,
     },
     StartScreenshot {
+        trigger: CaptureTrigger,
+    },
+    StartColorPicker {
         trigger: CaptureTrigger,
     },
     Preview(ClipId),

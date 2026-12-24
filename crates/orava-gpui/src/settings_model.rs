@@ -212,6 +212,8 @@ pub struct GpuiSettings {
     pub shortcut: String,
     #[serde(default)]
     pub screenshot_shortcut: Option<String>,
+    #[serde(default)]
+    pub color_picker_shortcut: Option<String>,
 
     #[serde(default)]
     pub paused: bool,
@@ -291,6 +293,7 @@ impl GpuiSettings {
             edge_dock_hide_fullscreen: true,
             shortcut: default_shortcut_for(is_dev).to_owned(),
             screenshot_shortcut: None,
+            color_picker_shortcut: None,
             paused: false,
             show_sensitive_previews: false,
             max_items: default_max_items(),
@@ -375,6 +378,14 @@ impl GpuiSettings {
         s.screenshot_shortcut = s
             .screenshot_shortcut
             .filter(|key| parse_hotkey(key).is_some() && !shortcuts_conflict(key, &s.shortcut));
+        s.color_picker_shortcut = s.color_picker_shortcut.filter(|key| {
+            parse_hotkey(key).is_some()
+                && !shortcuts_conflict(key, &s.shortcut)
+                && !s
+                    .screenshot_shortcut
+                    .as_deref()
+                    .is_some_and(|shot| shortcuts_conflict(key, shot))
+        });
 
         s
     }
@@ -398,6 +409,7 @@ impl GpuiSettings {
             edge_dock_hide_fullscreen,
             shortcut,
             screenshot_shortcut,
+            color_picker_shortcut,
             paused,
             show_sensitive_previews,
             max_items,
@@ -929,6 +941,7 @@ mod tests {
         assert_eq!(loaded.panel_layout, PanelLayout::CenteredList);
         assert_eq!(loaded.shortcut, "Alt+V");
         assert_eq!(loaded.screenshot_shortcut.as_deref(), Some("Ctrl+Shift+A"));
+        assert!(loaded.color_picker_shortcut.is_none());
         assert!(loaded.paused);
         assert_eq!(loaded.max_items, 2500);
         assert_eq!(loaded.max_age_days, 90);
@@ -1006,5 +1019,31 @@ mod tests {
         assert!(parse_hotkey("Shift+V").is_none());
         assert!(shortcuts_conflict("Ctrl+Alt+V", "alt+ctrl+v"));
         assert!(!shortcuts_conflict("Ctrl+Alt+V", "Ctrl+Shift+V"));
+
+        // 旧版 v0.1.6 配置缺少 colorPickerShortcut 时无损默认 None
+        let v016 = GpuiSettings::from_disk_for(
+            r#"{"shortcut":"Alt+V","screenshotShortcut":"Ctrl+Shift+A"}"#,
+            false,
+        );
+        assert_eq!(v016.color_picker_shortcut, None);
+
+        // 与主面板热键或截图热键冲突的 colorPickerShortcut 自动丢弃，不冲突时保留
+        let conflict_panel = GpuiSettings::from_disk_for(
+            r#"{"shortcut":"Alt+V","colorPickerShortcut":"alt+v"}"#,
+            false,
+        );
+        assert_eq!(conflict_panel.color_picker_shortcut, None);
+
+        let conflict_shot = GpuiSettings::from_disk_for(
+            r#"{"shortcut":"Alt+V","screenshotShortcut":"Ctrl+Shift+A","colorPickerShortcut":"Shift+Ctrl+A"}"#,
+            false,
+        );
+        assert_eq!(conflict_shot.color_picker_shortcut, None);
+
+        let valid = GpuiSettings::from_disk_for(
+            r#"{"shortcut":"Alt+V","screenshotShortcut":"Ctrl+Shift+A","colorPickerShortcut":"Ctrl+Shift+C"}"#,
+            false,
+        );
+        assert_eq!(valid.color_picker_shortcut.as_deref(), Some("Ctrl+Shift+C"));
     }
 }

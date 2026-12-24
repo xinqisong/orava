@@ -810,6 +810,9 @@ impl Runtime {
             } => {
                 self.run_publish_screenshot(png, owner_hwnd, done).await;
             }
+            Action::PublishPickedColor { text, done } => {
+                self.run_publish_picked_color(text, done).await;
+            }
             Action::CopyRawPng {
                 png,
                 owner_hwnd,
@@ -830,6 +833,9 @@ impl Runtime {
             }
             Action::StartScreenshot { trigger } => {
                 self.emit(Event::StartScreenshot { trigger });
+            }
+            Action::StartColorPicker { trigger } => {
+                self.emit(Event::StartColorPicker { trigger });
             }
             Action::Preview(id) => {
                 let show_sensitive = self.settings_snapshot().show_sensitive_previews;
@@ -1200,11 +1206,18 @@ impl Runtime {
 
     async fn save_settings(self: &Arc<Self>, next: GpuiSettings) -> bool {
         let prev = self.settings_snapshot();
-        if next
+        let shot_conflicts = next
             .screenshot_shortcut
             .as_ref()
-            .is_some_and(|shot| crate::settings_model::shortcuts_conflict(shot, &next.shortcut))
-        {
+            .is_some_and(|shot| crate::settings_model::shortcuts_conflict(shot, &next.shortcut));
+        let picker_conflicts = next.color_picker_shortcut.as_ref().is_some_and(|picker| {
+            crate::settings_model::shortcuts_conflict(picker, &next.shortcut)
+                || next
+                    .screenshot_shortcut
+                    .as_ref()
+                    .is_some_and(|shot| crate::settings_model::shortcuts_conflict(picker, shot))
+        });
+        if shot_conflicts || picker_conflicts {
             self.emit(Event::SettingsSaved(Err("快捷键冲突".into())));
             return false;
         }
@@ -1369,6 +1382,58 @@ impl Runtime {
             }
         }
         self.emit(Event::ScreenshotCopied);
+    }
+
+    async fn run_publish_picked_color(
+        self: &Arc<Self>,
+        text: String,
+        done: tokio::sync::oneshot::Sender<bool>,
+    ) {
+        let capture = Arc::clone(&self.capture);
+        let settings = Arc::clone(&self.settings);
+        let color_text = text.clone();
+        let publish_res = tokio::task::spawn_blocking(move || {
+            publish_picked_color(color_text, &capture, &settings, |formats| {
+                orava_platform::clipboard()?
+                    .write(formats)
+                    .map_err(|err| anyhow::anyhow!("color clipboard write failed: {err}"))
+            })
+        })
+        .await;
+
+        let Ok(Ok(prepared_opt)) = publish_res else {
+            let _ = done.send(false);
+            return;
+        };
+        let _ = done.send(true);
+
+        if let Some((clip, sync_allowed)) = prepared_opt {
+            let inserted = if sync_allowed {
+                self.sync_engine.insert_clip(clip).await.is_ok()
+            } else {
+                self.store.insert(clip).await.is_ok()
+            };
+            if inserted {
+                let retention = self.settings_snapshot().to_retention_policy();
+                if retention.max_items.is_some() || retention.max_age_ms.is_some() {
+                    let _ = self.store.evict(&retention, cards::now()).await;
+                }
+                let _ = self.publish_cards().await;
+                self.publish_storage_stats().await;
+                if sync_allowed
+                    && let Some(mb) = self
+                        .mailbox_engine
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
+                {
+                    self.track_job(tokio::spawn(async move {
+                        let _ = mb.push_auto(cards::now()).await;
+                    }));
+                }
+            }
+        }
+        self.emit(Event::ColorPicked(text));
     }
 
     async fn publish_cards(&self) -> anyhow::Result<()> {
@@ -2225,6 +2290,81 @@ pub fn publish_edited_screenshot(
     Ok(Some((clip, sync_allowed && still_syncing)))
 }
 
+/// 屏幕取色发布纯逻辑：先登记 `EchoGuard` 防回采哈希，再写系统剪贴板；随后按暂停/忽略规则入库为 `Kind::Color`。
+pub fn publish_picked_color(
+    text: String,
+    capture: &Mutex<CaptureContext>,
+    settings: &RwLock<GpuiSettings>,
+    publish: impl FnOnce(&[Format]) -> anyhow::Result<()>,
+) -> anyhow::Result<Option<(PreparedClip, bool)>> {
+    const SOURCE: &str = "Orava Color Picker";
+    let trimmed = text.trim().to_owned();
+    if trimmed.is_empty() {
+        anyhow::bail!("empty picked color text");
+    }
+    let permissions = || {
+        let prefs = settings
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            !prefs.paused && !source_is_ignored(SOURCE, &prefs.ignored_apps),
+            prefs.sync_enabled,
+        )
+    };
+    let (capture_allowed, sync_allowed) = permissions();
+    let formats = vec![Format::text(&trimmed)];
+    let hash = compute_primary_hash(&formats)
+        .ok_or_else(|| anyhow::anyhow!("failed to hash picked color"))?;
+    let captured_at_ms = cards::now();
+    capture
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .echo_guard
+        .remember(hash, captured_at_ms);
+
+    // 写系统剪贴板期间绝不持有任何 Orava 锁
+    publish(&formats)?;
+
+    let (still_allowed, still_syncing) = permissions();
+    if !capture_allowed || !still_allowed {
+        return Ok(None);
+    }
+
+    let total_size = trimmed.len() as u64;
+    let (origin_device, created_hlc) = {
+        let ctx = capture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if source_is_ignored(SOURCE, &ctx.policy.ignored_apps)
+            || total_size > ctx.policy.max_clip_bytes
+        {
+            return Ok(None);
+        }
+        let Ok(hlc) = ctx
+            .clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tick(captured_at_ms)
+        else {
+            return Ok(None);
+        };
+        (ctx.device_id, hlc)
+    };
+
+    let clip = PreparedClip {
+        id: ClipId::new_v7(captured_at_ms),
+        content_hash: hash,
+        origin_device,
+        created_hlc,
+        kind: Kind::Color,
+        formats,
+        preview_text: trimmed,
+        source_app: Some(SOURCE.to_owned()),
+        total_size,
+    };
+    Ok(Some((clip, sync_allowed && still_syncing)))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -2515,6 +2655,57 @@ mod tests {
         // 暂停状态下仍写入剪贴板，但不入库
         settings.write().unwrap().paused = true;
         let paused_res = publish_edited_screenshot(png, &capture, &settings, |_| Ok(()))?;
+        assert!(paused_res.is_none());
+        assert_eq!(store.count().await?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn publish_picked_color_sets_echo_guard_classifies_color_and_respects_pause()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        let capture = Mutex::new(CaptureContext::new(DeviceId::from_bytes([9; 32])));
+        let settings = RwLock::new(GpuiSettings {
+            sync_enabled: true,
+            ..GpuiSettings::default()
+        });
+
+        let color = "#F28C69".to_owned();
+        let result = publish_picked_color(color.clone(), &capture, &settings, |formats| {
+            assert_eq!(formats.len(), 1);
+            assert_eq!(formats[0].mime, "text/plain");
+            assert_eq!(formats[0].bytes.as_slice(), color.as_bytes());
+            // 写系统剪贴板期间锁已释放且 EchoGuard 已登记防回采哈希
+            let mut ctx = capture.try_lock().unwrap();
+            let echo = RawClip {
+                formats: formats.to_vec(),
+                source_app: None,
+                is_sensitive: false,
+                captured_at_ms: cards::now(),
+            };
+            assert!(matches!(
+                prepare(echo, &mut ctx),
+                CaptureOutcome::Skip(SkipReason::Echo)
+            ));
+            Ok(())
+        })?;
+
+        let (clip, sync_allowed) = result.unwrap();
+        assert!(sync_allowed);
+        assert_eq!(clip.kind, Kind::Color);
+        assert_eq!(clip.preview_text, "#F28C69");
+        assert_eq!(clip.source_app.as_deref(), Some("Orava Color Picker"));
+        let inserted = store.insert(clip).await?;
+        assert!(!inserted.deduped);
+        assert_eq!(store.count().await?, 1);
+
+        // 暂停状态下仍写入系统剪贴板，但不入库历史
+        settings.write().unwrap().paused = true;
+        let paused_res =
+            publish_picked_color("rgb(242, 140, 105)".to_owned(), &capture, &settings, |_| {
+                Ok(())
+            })?;
         assert!(paused_res.is_none());
         assert_eq!(store.count().await?, 1);
         Ok(())

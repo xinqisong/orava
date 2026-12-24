@@ -18,9 +18,10 @@ use crate::{
             viewport_to_source,
         },
         model::{
-            Annotation, EditorTool, FONT_DEFAULT, FONT_MAX, FONT_MIN, InkColor, MOSAIC_DEFAULT,
-            MOSAIC_MAX, MOSAIC_MIN, MarkHistory, STROKE_DEFAULT, STROKE_MAX, STROKE_MIN,
-            ScreenshotCopy,
+            Annotation, CaptureMode, ColorFormat, ColorPickerKeyAction, EditorTool, FONT_DEFAULT,
+            FONT_MAX, FONT_MIN, InkColor, MOSAIC_DEFAULT, MOSAIC_MAX, MOSAIC_MIN, MarkHistory,
+            STROKE_DEFAULT, STROKE_MAX, STROKE_MIN, ScreenshotCopy, resolve_color_picker_key,
+            resolve_screenshot_color_pick_key,
         },
         render,
     },
@@ -57,6 +58,7 @@ struct TextDraft {
 
 pub struct ScreenshotEditor {
     actions: Sender<Action>,
+    mode: CaptureMode,
     monitor_rect: ScreenRect,
     source_size: SizePx,
     source_rgba: Arc<RgbaImage>,
@@ -69,6 +71,8 @@ pub struct ScreenshotEditor {
 
     tool: EditorTool,
     color: InkColor,
+    color_format: ColorFormat,
+    shift_was_down: bool,
     line_width: u32,
     mosaic_size: u32,
     font_size: u32,
@@ -84,6 +88,7 @@ pub struct ScreenshotEditor {
     text_draft: Option<TextDraft>,
 
     cursor_logical: Option<PixelPoint>,
+    initial_cursor_source: Option<PixelPoint>,
     chrome_hidden: bool,
     peek: bool,
     busy: bool,
@@ -96,6 +101,7 @@ impl ScreenshotEditor {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         actions: Sender<Action>,
+        mode: CaptureMode,
         monitor_rect: ScreenRect,
         source_rgba: Arc<RgbaImage>,
         base_render: Arc<RenderImage>,
@@ -108,6 +114,11 @@ impl ScreenshotEditor {
         cx: &mut Context<Self>,
     ) -> Self {
         let source_size = SizePx::new(source_rgba.width() as i32, source_rgba.height() as i32);
+        let (phys_x, phys_y) = native::cursor_physical_pos();
+        let initial_cursor_source = Some(PixelPoint::new(
+            (phys_x - monitor_rect.x).clamp(0, (source_size.width - 1).max(0)) as f32,
+            (phys_y - monitor_rect.y).clamp(0, (source_size.height - 1).max(0)) as f32,
+        ));
         let focus = cx.focus_handle();
         focus.focus(window, cx);
 
@@ -122,9 +133,14 @@ impl ScreenshotEditor {
             }
         });
 
-        let suggestion = initial_suggestion.or_else(|| candidates.first().copied());
+        let suggestion = if mode == CaptureMode::Screenshot {
+            initial_suggestion.or_else(|| candidates.first().copied())
+        } else {
+            None
+        };
         Self {
             actions,
+            mode,
             monitor_rect,
             source_size,
             source_rgba,
@@ -135,6 +151,8 @@ impl ScreenshotEditor {
             focus,
             tool: EditorTool::Move,
             color: InkColor::Red,
+            color_format: ColorFormat::Hex,
+            shift_was_down: false,
             line_width: STROKE_DEFAULT,
             mosaic_size: MOSAIC_DEFAULT,
             font_size: FONT_DEFAULT,
@@ -147,6 +165,7 @@ impl ScreenshotEditor {
             drawing: None,
             text_draft: None,
             cursor_logical: None,
+            initial_cursor_source,
             chrome_hidden: false,
             peek: false,
             busy: false,
@@ -167,6 +186,87 @@ impl ScreenshotEditor {
             Self::viewport_size(w),
             self.source_size,
         )
+    }
+
+    fn current_cursor_logical(&self, viewport: SizeF) -> Option<PixelPoint> {
+        if let Some(pt) = self.cursor_logical {
+            return Some(pt);
+        }
+        let src = self.initial_cursor_source?;
+        let sx = if self.source_size.width > 0 {
+            viewport.width / self.source_size.width as f32
+        } else {
+            1.0
+        };
+        let sy = if self.source_size.height > 0 {
+            viewport.height / self.source_size.height as f32
+        } else {
+            1.0
+        };
+        Some(PixelPoint::new(
+            (src.x * sx).clamp(0.0, viewport.width),
+            (src.y * sy).clamp(0.0, viewport.height),
+        ))
+    }
+
+    fn is_magnifier_visible(&self, viewport: SizeF) -> bool {
+        if self.current_cursor_logical(viewport).is_none() {
+            return false;
+        }
+        if self.mode == CaptureMode::ColorPicker {
+            return true;
+        }
+        (self.crop.is_none() || self.draft_crop.is_some() || self.drag.is_some())
+            && self.text_draft.is_none()
+            && self.drawing.is_none()
+    }
+
+    fn sample_cursor_rgb(&self, w: &Window) -> [u8; 3] {
+        let viewport = Self::viewport_size(w);
+        let src = self
+            .current_cursor_logical(viewport)
+            .map(|pt| viewport_to_source(pt, viewport, self.source_size))
+            .unwrap_or(PixelPoint::new(
+                self.source_size.width as f32 * 0.5,
+                self.source_size.height as f32 * 0.5,
+            ));
+        let max_x = self.source_size.width.saturating_sub(1).max(0);
+        let max_y = self.source_size.height.saturating_sub(1).max(0);
+        let sx = (src.x.round() as i32).clamp(0, max_x) as u32;
+        let sy = (src.y.round() as i32).clamp(0, max_y) as u32;
+        let p = self.source_rgba.get_pixel(sx, sy).0;
+        [p[0], p[1], p[2]]
+    }
+
+    fn trigger_pick_color(&mut self, format: ColorFormat, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let rgb_val = self.sample_cursor_rgb(w);
+        let text = format.format(rgb_val);
+        let copy = ScreenshotCopy::for_lang(self.en);
+        let actions = self.actions.clone();
+        self.busy = true;
+        self.status_msg = None;
+        cx.notify();
+
+        cx.spawn_in(w, async move |weak, cx| {
+            let (done, rx) = tokio::sync::oneshot::channel();
+            let ok = actions
+                .send(Action::PublishPickedColor { text, done })
+                .is_ok()
+                && rx.await == Ok(true);
+            let _ = weak.update_in(cx, |this, w, cx| {
+                if ok {
+                    this.close_editor(w, cx);
+                } else {
+                    this.busy = false;
+                    this.status_msg = Some((true, copy.color_pick_failed.into()));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn active_region(&self) -> Option<PixelRect> {
@@ -400,6 +500,27 @@ impl ScreenshotEditor {
         let key = event.keystroke.key.as_str();
         let lower = key.to_ascii_lowercase();
         let mods = event.keystroke.modifiers;
+        let ctrl = mods.control || mods.platform;
+
+        if self.mode == CaptureMode::ColorPicker {
+            match resolve_color_picker_key(&lower, mods.shift, ctrl, self.color_format) {
+                ColorPickerKeyAction::Cancel => {
+                    cx.stop_propagation();
+                    self.close_editor(w, cx);
+                }
+                ColorPickerKeyAction::Pick(fmt) => {
+                    cx.stop_propagation();
+                    self.trigger_pick_color(fmt, w, cx);
+                }
+                ColorPickerKeyAction::ToggleFormat => {
+                    cx.stop_propagation();
+                    self.color_format = self.color_format.toggle();
+                    cx.notify();
+                }
+                ColorPickerKeyAction::Ignore => {}
+            }
+            return;
+        }
 
         // 文字标注输入期间：尊重中文输入法组合态，仅拦截 Esc 取消与 Enter 确认
         if let Some(ref draft) = self.text_draft {
@@ -427,11 +548,21 @@ impl ScreenshotEditor {
             self.close_editor(w, cx);
             return;
         }
+
+        // 截图模式放大镜可见且未拖拽画标注时，按 C 取 #RRGGBB、按 Shift+C 取 rgb(r, g, b)
+        let mag_visible = self.is_magnifier_visible(Self::viewport_size(w));
+        if let Some(fmt) =
+            resolve_screenshot_color_pick_key(&lower, mods.shift, ctrl, mods.alt, mag_visible)
+        {
+            cx.stop_propagation();
+            self.trigger_pick_color(fmt, w, cx);
+            return;
+        }
+
         if self.drag.is_some() || self.drawing.is_some() {
             return;
         }
 
-        let ctrl = mods.control || mods.platform;
         if ctrl && lower == "a" {
             cx.stop_propagation();
             self.suggestion = None;
@@ -540,6 +671,19 @@ impl ScreenshotEditor {
         }
     }
 
+    fn on_stage_modifiers_changed(&mut self, e: &ModifiersChangedEvent, cx: &mut Context<Self>) {
+        if self.mode != CaptureMode::ColorPicker || self.busy {
+            return;
+        }
+        let shift_only =
+            e.modifiers.shift && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.platform;
+        if shift_only && !self.shift_was_down {
+            self.color_format = self.color_format.toggle();
+            cx.notify();
+        }
+        self.shift_was_down = e.modifiers.shift;
+    }
+
     fn on_stage_mouse_down(&mut self, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -553,8 +697,12 @@ impl ScreenshotEditor {
         }
 
         let logical = PixelPoint::new(f32::from(e.position.x), f32::from(e.position.y));
-        let src_pt = self.logical_to_source(e.position, w);
         self.cursor_logical = Some(logical);
+        if self.mode == CaptureMode::ColorPicker {
+            self.trigger_pick_color(self.color_format, w, cx);
+            return;
+        }
+        let src_pt = self.logical_to_source(e.position, w);
         self.status_msg = None;
 
         // 移动模式下双击选区直接完成并复制（确认建议框的同一次单击不触发误复制）
@@ -684,8 +832,12 @@ impl ScreenshotEditor {
 
     fn on_stage_mouse_move(&mut self, e: &MouseMoveEvent, w: &mut Window, cx: &mut Context<Self>) {
         let logical = PixelPoint::new(f32::from(e.position.x), f32::from(e.position.y));
-        let src_pt = self.logical_to_source(e.position, w);
         self.cursor_logical = Some(logical);
+        if self.mode == CaptureMode::ColorPicker {
+            cx.notify();
+            return;
+        }
+        let src_pt = self.logical_to_source(e.position, w);
 
         if let Some(mut active) = self.drag {
             if e.pressed_button != Some(MouseButton::Left) {
@@ -1214,21 +1366,38 @@ impl ScreenshotEditor {
     }
 
     fn render_magnifier(&self, cursor: PixelPoint, viewport: SizeF) -> Div {
+        let copy = ScreenshotCopy::for_lang(self.en);
+        let picker_mode = self.mode == CaptureMode::ColorPicker;
         let src = viewport_to_source(cursor, viewport, self.source_size);
         let sx = src.x.round() as i32;
         let sy = src.y.round() as i32;
         let half = 5i32;
         let side = (half * 2 + 1) as usize;
-        let cell = 10.0f32;
+        let cell = if picker_mode { 12.0f32 } else { 10.0f32 };
         let grid_px = side as f32 * cell;
-        let mag_w = grid_px + 8.0;
-        let mag_h = grid_px + 38.0;
+        let mag_w = if picker_mode {
+            grid_px.max(246.0) + 12.0
+        } else {
+            grid_px.max(132.0) + 10.0
+        };
+        let mag_h = if picker_mode {
+            grid_px + 76.0
+        } else {
+            grid_px + 48.0
+        };
         let (mx, my) = place_magnifier(cursor, viewport, SizeF::new(mag_w, mag_h), SAFE_MARGIN);
         let (grid, center_rgb) = render::sample_magnifier_grid(&self.source_rgba, sx, sy, half);
-        let hex = format!(
-            "#{:02X}{:02X}{:02X}",
-            center_rgb[0], center_rgb[1], center_rgb[2]
-        );
+        let center_rgba = Rgba {
+            r: center_rgb[0] as f32 / 255.0,
+            g: center_rgb[1] as f32 / 255.0,
+            b: center_rgb[2] as f32 / 255.0,
+            a: 1.0,
+        };
+        let formatted = if picker_mode {
+            self.color_format.format(center_rgb)
+        } else {
+            ColorFormat::Hex.format(center_rgb)
+        };
 
         let grid_canvas = canvas(
             |_, _, _| {},
@@ -1269,39 +1438,149 @@ impl ScreenshotEditor {
         .w(px(grid_px))
         .h(px(grid_px));
 
-        div()
-            .absolute()
-            .left(px(mx))
-            .top(px(my))
-            .w(px(mag_w))
-            .p(px(4.))
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .rounded(px(8.))
-            .bg(rgba(CAPTURE_INFO_RGBA))
-            .border_1()
-            .border_color(rgba(0xffffff38))
-            .child(
-                div()
-                    .rounded(px(4.))
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(rgba(0xffffff28))
-                    .child(grid_canvas),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(px(2.))
-                    .font(code_font())
-                    .text_size(px(10.))
-                    .text_color(rgb(0xffffff))
-                    .child(format!("{sx},{sy}"))
-                    .child(hex),
-            )
+        let card_bg = rgba(0x242221f2);
+        let card_border = rgba(0xf4f0ed38);
+
+        if picker_mode {
+            div()
+                .absolute()
+                .left(px(mx))
+                .top(px(my))
+                .w(px(mag_w))
+                .p(px(6.))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .rounded(px(10.))
+                .bg(card_bg)
+                .border_1()
+                .border_color(card_border)
+                .child(
+                    div().w_full().flex().justify_center().child(
+                        div()
+                            .rounded(px(5.))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(rgba(0xf4f0ed2c))
+                            .child(grid_canvas),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .px(px(2.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .size(px(16.))
+                                        .rounded(px(4.))
+                                        .bg(center_rgba)
+                                        .border_1()
+                                        .border_color(rgba(0xf4f0ed55)),
+                                )
+                                .child(
+                                    div()
+                                        .font(code_font())
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xeeedea))
+                                        .whitespace_nowrap()
+                                        .child(formatted),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(rgba(0xf28c6930))
+                                .font(code_font())
+                                .text_size(px(9.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xf28c69))
+                                .child(self.color_format.badge()),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .px(px(2.))
+                        .text_size(px(10.))
+                        .text_color(rgb(0xc8c5bd))
+                        .whitespace_nowrap()
+                        .child(copy.color_picker_hint),
+                )
+        } else {
+            div()
+                .absolute()
+                .left(px(mx))
+                .top(px(my))
+                .w(px(mag_w))
+                .p(px(5.))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .rounded(px(8.))
+                .bg(card_bg)
+                .border_1()
+                .border_color(card_border)
+                .child(
+                    div().w_full().flex().justify_center().child(
+                        div()
+                            .rounded(px(4.))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(rgba(0xf4f0ed28))
+                            .child(grid_canvas),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.))
+                        .px(px(2.))
+                        .font(code_font())
+                        .text_size(px(10.))
+                        .text_color(rgb(0xeeedea))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .size(px(10.))
+                                        .rounded(px(3.))
+                                        .bg(center_rgba)
+                                        .border_1()
+                                        .border_color(rgba(0xf4f0ed55)),
+                                )
+                                .child(formatted),
+                        )
+                        .child(div().text_color(rgb(0xc8c5bd)).child(format!("{sx},{sy}"))),
+                )
+                .child(
+                    div()
+                        .px(px(2.))
+                        .text_size(px(9.5))
+                        .text_color(rgb(0xc8c5bd))
+                        .child(copy.magnifier_pick_hint),
+                )
+        }
     }
 
     fn render_chrome(
@@ -1722,6 +2001,76 @@ impl Render for ScreenshotEditor {
         let p = Palette::new(self.dark);
         let copy = ScreenshotCopy::for_lang(self.en);
         let viewport = Self::viewport_size(w);
+        let cursor_pos = self.current_cursor_logical(viewport);
+
+        if self.mode == CaptureMode::ColorPicker {
+            let mut stage =
+                div()
+                    .id("color-picker-stage")
+                    .relative()
+                    .size_full()
+                    .overflow_hidden()
+                    .font(ui_font())
+                    .text_size(px(BASE))
+                    .cursor(CursorStyle::Crosshair)
+                    .track_focus(&self.focus)
+                    .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, _, cx| {
+                        this.on_stage_modifiers_changed(e, cx)
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, e: &MouseDownEvent, w, cx| {
+                            this.on_stage_mouse_down(e, w, cx)
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, e: &MouseDownEvent, w, cx| {
+                            this.on_stage_mouse_down(e, w, cx)
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, w, cx| {
+                        this.on_stage_mouse_move(e, w, cx)
+                    }))
+                    .child(
+                        img(self.base_render.clone())
+                            .absolute()
+                            .inset_0()
+                            .size_full()
+                            .object_fit(ObjectFit::Fill),
+                    );
+
+            if let Some(cursor) = cursor_pos {
+                stage = stage.child(self.render_magnifier(cursor, viewport));
+            }
+            if let Some((is_err, ref msg)) = self.status_msg {
+                stage = stage.child(
+                    div()
+                        .absolute()
+                        .top(px(20.))
+                        .left(px((viewport.width - 360.0).max(SAFE_MARGIN) * 0.5))
+                        .w(px(360.0_f32.min(viewport.width - 2.0 * SAFE_MARGIN)))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px(px(14.))
+                                .py(px(6.))
+                                .rounded(px(10.))
+                                .bg(p.card)
+                                .border_1()
+                                .border_color(if is_err { p.danger } else { p.line })
+                                .shadow(vec![p.popover_shadow()])
+                                .text_size(px(SMALL))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if is_err { p.danger } else { p.ink })
+                                .child(msg.clone()),
+                        ),
+                );
+            }
+            return stage;
+        }
+
         let region = self.active_region();
         let highlight_rect = region.or(self.suggestion);
         let show_chrome =
@@ -1771,9 +2120,7 @@ impl Render for ScreenshotEditor {
                     .child(format!("{} × {} px", r.width, r.height))
             });
 
-        let show_magnifier = self.cursor_logical.is_some()
-            && (self.crop.is_none() || self.draft_crop.is_some() || self.drag.is_some())
-            && self.text_draft.is_none();
+        let show_magnifier = self.is_magnifier_visible(viewport);
 
         let stage_cursor = if self.crop.is_some() && self.tool == EditorTool::Move {
             CursorStyle::PointingHand
@@ -1870,8 +2217,8 @@ impl Render for ScreenshotEditor {
             stage = stage.child(badge);
         }
 
-        // 像素放大镜 + 坐标 + RGB 色值
-        if show_magnifier && let Some(cursor) = self.cursor_logical {
+        // 像素放大镜 + 坐标 + RGB 色值 + C 取色提示
+        if show_magnifier && let Some(cursor) = cursor_pos {
             stage = stage.child(self.render_magnifier(cursor, viewport));
         }
 

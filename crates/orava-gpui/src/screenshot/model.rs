@@ -3,6 +3,93 @@
 
 use crate::screenshot::geometry::{PixelPoint, PixelRect, SizePx};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureMode {
+    Screenshot,
+    ColorPicker,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorFormat {
+    Hex,
+    Rgb,
+}
+
+impl ColorFormat {
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Hex => Self::Rgb,
+            Self::Rgb => Self::Hex,
+        }
+    }
+
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Hex => "HEX",
+            Self::Rgb => "RGB",
+        }
+    }
+
+    pub fn format(self, rgb: [u8; 3]) -> String {
+        match self {
+            Self::Hex => format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]),
+            Self::Rgb => format!("rgb({}, {}, {})", rgb[0], rgb[1], rgb[2]),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorPickerKeyAction {
+    Pick(ColorFormat),
+    ToggleFormat,
+    Cancel,
+    Ignore,
+}
+
+/// 纯函数：独立屏幕取色模式按键映射（Esc 取消，Enter/C 复制，Shift+C 强制 RGB，Tab/Space 切换 HEX/RGB）。
+pub fn resolve_color_picker_key(
+    key: &str,
+    shift: bool,
+    ctrl: bool,
+    current: ColorFormat,
+) -> ColorPickerKeyAction {
+    match key.to_ascii_lowercase().as_str() {
+        "escape" => ColorPickerKeyAction::Cancel,
+        "enter" if !ctrl => ColorPickerKeyAction::Pick(current),
+        "c" if !ctrl => {
+            if shift {
+                ColorPickerKeyAction::Pick(ColorFormat::Rgb)
+            } else {
+                ColorPickerKeyAction::Pick(current)
+            }
+        }
+        "tab" | "space" if !ctrl => ColorPickerKeyAction::ToggleFormat,
+        _ => ColorPickerKeyAction::Ignore,
+    }
+}
+
+/// 纯函数：截图模式放大镜可见时，按单键 `C` 取 `#RRGGBB`、按 `Shift+C` 取 `rgb(r, g, b)`。
+pub fn resolve_screenshot_color_pick_key(
+    key: &str,
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    magnifier_visible: bool,
+) -> Option<ColorFormat> {
+    if !magnifier_visible || ctrl || alt {
+        return None;
+    }
+    if key.eq_ignore_ascii_case("c") {
+        Some(if shift {
+            ColorFormat::Rgb
+        } else {
+            ColorFormat::Hex
+        })
+    } else {
+        None
+    }
+}
+
 pub const MAX_ANNOTATIONS: usize = 96;
 pub const MAX_POINTS: usize = 2048;
 pub const MIN_POINT_STEP: f32 = 0.75;
@@ -333,6 +420,9 @@ pub struct ScreenshotCopy {
     pub pin_limit_reached: &'static str,
     pub working: &'static str,
     pub finish_failed: &'static str,
+    pub magnifier_pick_hint: &'static str,
+    pub color_picker_hint: &'static str,
+    pub color_pick_failed: &'static str,
 }
 
 impl ScreenshotCopy {
@@ -359,6 +449,9 @@ impl ScreenshotCopy {
                 pin_limit_reached: "Pin limit reached (max 3 pins / 64 MiB total).",
                 working: "Exporting PNG…",
                 finish_failed: "Could not complete screenshot. Try again.",
+                magnifier_pick_hint: "C pick",
+                color_picker_hint: "Click to copy · Shift HEX/RGB · Esc cancel",
+                color_pick_failed: "Could not copy picked color. Try again.",
             }
         } else {
             Self {
@@ -382,6 +475,9 @@ impl ScreenshotCopy {
                 pin_limit_reached: "钉图已达上限（最多 3 个窗口 / 64 MiB 总内存预算）。",
                 working: "正在合成 PNG…",
                 finish_failed: "未能完成截图，请重试。",
+                magnifier_pick_hint: "C 取色",
+                color_picker_hint: "左键取色 · Shift 切换 HEX/RGB · Esc 取消",
+                color_pick_failed: "未能复制颜色值，请重试。",
             }
         }
     }
@@ -444,5 +540,71 @@ mod tests {
         assert!(!rect.is_usable());
         rect.add_point(PixelPoint::new(40.0, 30.0));
         assert!(rect.is_usable());
+    }
+
+    #[test]
+    fn color_format_and_picker_key_state_machine() {
+        assert_eq!(ColorFormat::Hex.format([0xf2, 0x8c, 0x69]), "#F28C69");
+        assert_eq!(ColorFormat::Hex.format([0, 5, 15]), "#00050F");
+        assert_eq!(
+            ColorFormat::Rgb.format([242, 140, 105]),
+            "rgb(242, 140, 105)"
+        );
+        assert_eq!(ColorFormat::Hex.toggle(), ColorFormat::Rgb);
+        assert_eq!(ColorFormat::Rgb.toggle(), ColorFormat::Hex);
+
+        // 独立取色模式键盘交互
+        assert_eq!(
+            resolve_color_picker_key("escape", false, false, ColorFormat::Hex),
+            ColorPickerKeyAction::Cancel
+        );
+        assert_eq!(
+            resolve_color_picker_key("enter", false, false, ColorFormat::Hex),
+            ColorPickerKeyAction::Pick(ColorFormat::Hex)
+        );
+        assert_eq!(
+            resolve_color_picker_key("enter", false, false, ColorFormat::Rgb),
+            ColorPickerKeyAction::Pick(ColorFormat::Rgb)
+        );
+        assert_eq!(
+            resolve_color_picker_key("c", false, false, ColorFormat::Hex),
+            ColorPickerKeyAction::Pick(ColorFormat::Hex)
+        );
+        assert_eq!(
+            resolve_color_picker_key("c", true, false, ColorFormat::Hex),
+            ColorPickerKeyAction::Pick(ColorFormat::Rgb)
+        );
+        assert_eq!(
+            resolve_color_picker_key("tab", false, false, ColorFormat::Hex),
+            ColorPickerKeyAction::ToggleFormat
+        );
+        assert_eq!(
+            resolve_color_picker_key("space", false, false, ColorFormat::Rgb),
+            ColorPickerKeyAction::ToggleFormat
+        );
+        assert_eq!(
+            resolve_color_picker_key("c", false, true, ColorFormat::Hex),
+            ColorPickerKeyAction::Ignore
+        );
+
+        // 截图模式放大镜内按 C / Shift+C
+        assert_eq!(
+            resolve_screenshot_color_pick_key("c", false, false, false, true),
+            Some(ColorFormat::Hex)
+        );
+        assert_eq!(
+            resolve_screenshot_color_pick_key("C", true, false, false, true),
+            Some(ColorFormat::Rgb)
+        );
+        // Ctrl+C 仍走截图复制，不触发取色
+        assert_eq!(
+            resolve_screenshot_color_pick_key("c", false, true, false, true),
+            None
+        );
+        // 放大镜不可见时不触发取色
+        assert_eq!(
+            resolve_screenshot_color_pick_key("c", false, false, false, false),
+            None
+        );
     }
 }

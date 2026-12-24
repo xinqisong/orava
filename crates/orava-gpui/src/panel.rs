@@ -714,6 +714,25 @@ impl Panel {
         );
     }
 
+    fn launch_color_picker(&mut self, trigger: CaptureTrigger, cx: &mut Context<Self>) {
+        if trigger != CaptureTrigger::GlobalHotkey {
+            self.lifecycle.hide_immediate();
+            self.stop_idle_animations();
+            self.kind_menu_open = false;
+            self.drawer_pinned = false;
+            self.opened_at = None;
+            native::set_drawer_open(false);
+        }
+        crate::screenshot::start_color_picker(
+            self.actions.clone(),
+            self.events.clone(),
+            self.settings.clone(),
+            trigger,
+            self.view,
+            cx,
+        );
+    }
+
     fn is_list(&self) -> bool {
         self.settings.panel_layout == PanelLayout::CenteredList
     }
@@ -781,11 +800,25 @@ impl Panel {
             Event::ScreenshotHotkey => {
                 self.launch_screenshot(CaptureTrigger::GlobalHotkey, cx);
             }
+            Event::ColorPickerHotkey => {
+                self.launch_color_picker(CaptureTrigger::GlobalHotkey, cx);
+            }
             Event::StartScreenshot { trigger } => {
                 self.launch_screenshot(trigger, cx);
             }
+            Event::StartColorPicker { trigger } => {
+                self.launch_color_picker(trigger, cx);
+            }
             Event::ScreenshotCopied => {
                 let msg = tr(self.en(), "已复制截图", "Screenshot copied");
+                self.show_toast(msg, w, cx);
+            }
+            Event::ColorPicked(color) => {
+                let msg = if self.en() {
+                    format!("Picked {color}")
+                } else {
+                    format!("已取色 {color}")
+                };
                 self.show_toast(msg, w, cx);
             }
             Event::SettingsLoaded(s) | Event::SettingsSaved(Ok(s)) => {
@@ -875,6 +908,9 @@ impl Panel {
                 let _ = native::update_panel_hotkey(&self.settings.shortcut);
                 let _ =
                     native::update_screenshot_hotkey(self.settings.screenshot_shortcut.as_deref());
+                let _ = native::update_color_picker_hotkey(
+                    self.settings.color_picker_shortcut.as_deref(),
+                );
                 native::set_dock_enabled(self.settings.edge_dock_enabled);
                 native::set_dock_style(self.settings.edge_dock_style);
                 native::set_dock_edge(self.settings.edge_dock_edge);
@@ -1620,12 +1656,42 @@ impl Panel {
         };
         let resume_tip = tr(en, "恢复记录", "Resume recording");
         let paused_text = tr(en, "已暂停", "Paused");
+        let pick_color_text = tr(en, "取色", "Pick");
+        let pick_color_tip = tr(en, "屏幕取色", "Pick color from screen");
         let shot_tip = tr(en, "开始截图 · F8", "Start screenshot · F8");
         let settings_tip = tr(en, "Orava 设置", "Orava Settings");
 
         let status = row()
             .flex_none()
             .gap(px(8.))
+            .when(self.tab == 5 && count > 0, |v| {
+                v.child(
+                    row()
+                        .id("panel-color-pick")
+                        .flex_none()
+                        .h(px(FILTER_H))
+                        .px(px(if collapsed { 8. } else { 10. }))
+                        .gap(px(4.))
+                        .rounded_full()
+                        .bg(p.card)
+                        .border_1()
+                        .border_color(p.line)
+                        .shadow(vec![p.shadow()])
+                        .cursor_pointer()
+                        .text_size(px(SMALL))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.ink)
+                        .hover(move |s| s.bg(p.hover).border_color(p.brand).text_color(p.brand))
+                        .active(move |s| s.bg(p.pressed).mt(px(0.5)).opacity(0.92))
+                        .tooltip(move |w, cx| Tooltip::new(pick_color_tip).build(w, cx))
+                        .child(icon(COLORPICKER, 13.).text_color(p.brand))
+                        .when(!collapsed, |s| s.child(pick_color_text))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.launch_color_picker(CaptureTrigger::PanelButton, cx);
+                        })),
+                )
+            })
             .when((!collapsed || is_list) && count > 0, |v| {
                 v.child(
                     div()
@@ -1713,6 +1779,7 @@ impl Panel {
         let labels = [
             tr(en, "打开完整面板", "Open full panel"),
             tr(en, "截图", "Screenshot"),
+            tr(en, "屏幕取色", "Pick color"),
             tr(en, "设置", "Settings"),
             if self.paused {
                 tr(en, "恢复记录", "Resume recording")
@@ -1734,7 +1801,7 @@ impl Panel {
         let items: Vec<(usize, &str)> = labels
             .into_iter()
             .enumerate()
-            .filter(|(i, _)| !tray || !matches!(i, 3 | 4))
+            .filter(|(i, _)| !tray || !matches!(i, 4 | 5))
             .collect();
         let last_pos = items.len().saturating_sub(1);
         // §5.2.1：父菜单壳体 R=16、s=1、p=8 => d=9，首项上两角与末项下两角按公式匹配
@@ -1774,10 +1841,20 @@ impl Panel {
                             return;
                         }
                         if i == 2 {
+                            this.dismiss_window_immediate(w, cx);
+                            let trigger = if tray {
+                                CaptureTrigger::TrayMenu
+                            } else {
+                                CaptureTrigger::PanelButton
+                            };
+                            this.launch_color_picker(trigger, cx);
+                            return;
+                        }
+                        if i == 3 {
                             this.open_settings_window(SettingsTab::General, w, cx);
                             return;
                         }
-                        if i >= 6 {
+                        if i >= 7 {
                             this.dismiss_window_immediate(w, cx);
                             native::quit(w);
                             cx.quit();
@@ -1785,8 +1862,8 @@ impl Panel {
                         }
                         this.dismiss_window(w, cx);
                         match i {
-                            3 => this.set_paused(!this.paused, cx),
-                            4 => {
+                            4 => this.set_paused(!this.paused, cx),
+                            5 => {
                                 let next_dark = !this.dark;
                                 this.set_dark(next_dark, w, cx);
                                 let mut next = this.settings.clone();
@@ -2676,6 +2753,7 @@ impl Panel {
         } else {
             format!("按下 {} 随时呼出或隐藏面板", self.settings.shortcut)
         };
+        let is_color_empty = self.tab == 5 && !self.failed;
         col()
             .size_full()
             .items_center()
@@ -2683,6 +2761,29 @@ impl Panel {
             .gap(px(8.))
             .child(img(self.images[if filtered { 2 } else { 1 }].clone()).size(px(64.)))
             .child(div().text_size(px(15.)).truncate().child(text))
+            .when(is_color_empty, |v| {
+                v.child(
+                    row()
+                        .id("empty-color-pick")
+                        .h(px(30.))
+                        .px(px(14.))
+                        .gap(px(6.))
+                        .rounded_full()
+                        .bg(p.brand)
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.switch_fg)
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.92))
+                        .active(|s| s.opacity(0.84).mt(px(0.5)))
+                        .child(icon(COLORPICKER, 14.).text_color(p.switch_fg))
+                        .child(tr(en, "屏幕取色", "Pick color"))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.launch_color_picker(CaptureTrigger::PanelButton, cx);
+                        })),
+                )
+            })
             .child(
                 div()
                     .id("clear-filters")

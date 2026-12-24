@@ -11,7 +11,7 @@ pub mod render;
 use crate::{
     cards::{Action, CaptureTrigger, Event, Events},
     native,
-    screenshot::{editor::ScreenshotEditor, geometry::PixelRect},
+    screenshot::{editor::ScreenshotEditor, geometry::PixelRect, model::CaptureMode},
     settings_model::GpuiSettings,
     settings_window,
 };
@@ -114,6 +114,46 @@ pub fn start_capture(
     view: crate::cards::View,
     cx: &mut App,
 ) {
+    start_capture_with_mode(
+        actions,
+        events,
+        settings,
+        trigger,
+        view,
+        CaptureMode::Screenshot,
+        cx,
+    );
+}
+
+/// 启动独立轻量「屏幕取色（吸管）」模式：复用屏幕定格、多屏光标采集与 5 秒超时守卫。
+pub fn start_color_picker(
+    actions: Sender<Action>,
+    events: Events,
+    settings: GpuiSettings,
+    trigger: CaptureTrigger,
+    view: crate::cards::View,
+    cx: &mut App,
+) {
+    start_capture_with_mode(
+        actions,
+        events,
+        settings,
+        trigger,
+        view,
+        CaptureMode::ColorPicker,
+        cx,
+    );
+}
+
+fn start_capture_with_mode(
+    actions: Sender<Action>,
+    events: Events,
+    settings: GpuiSettings,
+    trigger: CaptureTrigger,
+    view: crate::cards::View,
+    mode: CaptureMode,
+    cx: &mut App,
+) {
     if is_busy() {
         return;
     }
@@ -192,17 +232,22 @@ pub fn start_capture(
                 if policy.hide_settings && settings_hwnd.is_some_and(native::is_hwnd_visible) {
                     anyhow::bail!("settings window reappeared");
                 }
-                let initial_suggestion = before
-                    .filter(|b| Some(*b) == target.and_then(WindowTarget::bounds))
-                    .and_then(|b| b.relative_to(frame.rect))
-                    .and_then(PixelRect::from_screen_rect);
-                let mut candidates =
-                    native::enumerate_window_candidates(frame.rect, policy.include_own_windows);
-                if let Some(sug) = initial_suggestion
-                    && !candidates.contains(&sug)
-                {
-                    candidates.insert(0, sug);
-                }
+                let (candidates, initial_suggestion) = if mode == CaptureMode::Screenshot {
+                    let initial_suggestion = before
+                        .filter(|b| Some(*b) == target.and_then(WindowTarget::bounds))
+                        .and_then(|b| b.relative_to(frame.rect))
+                        .and_then(PixelRect::from_screen_rect);
+                    let mut candidates =
+                        native::enumerate_window_candidates(frame.rect, policy.include_own_windows);
+                    if let Some(sug) = initial_suggestion
+                        && !candidates.contains(&sug)
+                    {
+                        candidates.insert(0, sug);
+                    }
+                    (candidates, initial_suggestion)
+                } else {
+                    (Vec::new(), None)
+                };
                 let (source_rgba, base_render) = decode_frame_pair(&frame)?;
                 Ok::<_, anyhow::Error>((
                     frame.rect,
@@ -227,6 +272,7 @@ pub fn start_capture(
         let opened = cx.update(|cx| {
             open_overlay_window(
                 actions,
+                mode,
                 monitor_rect,
                 source_rgba,
                 base_render,
@@ -251,6 +297,7 @@ pub fn start_capture(
 #[allow(clippy::too_many_arguments)]
 fn open_overlay_window(
     actions: Sender<Action>,
+    mode: CaptureMode,
     monitor_rect: ScreenRect,
     source_rgba: Arc<RgbaImage>,
     base_render: Arc<RenderImage>,
@@ -284,11 +331,16 @@ fn open_overlay_window(
         move |window, cx| {
             EDITOR_WINDOW.with(|slot| slot.set(Some(window.window_handle().window_id())));
             OPENING.with(|f| f.set(false));
-            window.set_window_title("Orava · Screenshot");
+            window.set_window_title(if mode == CaptureMode::ColorPicker {
+                "Orava · Color Picker"
+            } else {
+                "Orava · Screenshot"
+            });
             native::configure_screenshot_overlay(window, monitor_rect);
             let view = cx.new(|cx| {
                 ScreenshotEditor::new(
                     actions,
+                    mode,
                     monitor_rect,
                     source_rgba,
                     base_render,

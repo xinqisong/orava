@@ -236,6 +236,7 @@ fn occupied_shortcut_leaves_old_registration_intact() {
 
 const HOTKEY_PANEL: i32 = 0x4f56;
 const HOTKEY_SCREENSHOT: i32 = 0x4f57;
+const HOTKEY_COLOR_PICKER: i32 = 0x4f5a;
 const SETTINGS_SUBCLASS_ID: usize = 0x4f58;
 const PIN_SUBCLASS_ID: usize = 0x4f59;
 const DOCK_ANIM_TIMER_ID: usize = 0x4f60;
@@ -390,6 +391,7 @@ struct Dock {
     dark: bool,
     panel_hotkey: (i32, Option<ParsedHotkey>),
     screenshot_hotkey: (i32, Option<ParsedHotkey>),
+    color_picker_hotkey: (i32, Option<ParsedHotkey>),
     dock_hooks: [HWINEVENTHOOK; 2],
     outside_hook: HHOOK,
     outside_opened_at: Option<std::time::Instant>,
@@ -687,6 +689,13 @@ pub fn register(
             .filter(|hk| {
                 RegisterHotKey(Some(panel), HOTKEY_SCREENSHOT, hotkey_mods(*hk), hk.vk).is_ok()
             });
+        let registered_picker = settings
+            .color_picker_shortcut
+            .as_deref()
+            .and_then(parse_hotkey)
+            .filter(|hk| {
+                RegisterHotKey(Some(panel), HOTKEY_COLOR_PICKER, hotkey_mods(*hk), hk.vk).is_ok()
+            });
         let dock = Dock {
             panel_hwnd: panel,
             hwnd,
@@ -715,6 +724,7 @@ pub fn register(
             dark,
             panel_hotkey: (HOTKEY_PANEL, registered_panel),
             screenshot_hotkey: (HOTKEY_SCREENSHOT, registered_shot),
+            color_picker_hotkey: (HOTKEY_COLOR_PICKER, registered_picker),
             dock_hooks: [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_LOCATIONCHANGE].map(|event| {
                 let hook = SetWinEventHook(
                     event,
@@ -765,18 +775,25 @@ fn replace_hotkey(
     Ok(())
 }
 
-fn bind_shortcut(panel: bool, chord: Option<&str>) -> Result<(), String> {
+#[derive(Clone, Copy)]
+enum HotkeySlot {
+    Panel,
+    Screenshot,
+    ColorPicker,
+}
+
+fn bind_shortcut(target: HotkeySlot, chord: Option<&str>) -> Result<(), String> {
     let next = chord
         .map(|s| parse_hotkey(s).ok_or_else(|| "快捷键格式无效".to_owned()))
         .transpose()?;
     let mut result = Err("主窗口尚未初始化".into());
     with_dock(|d| {
-        let slot = if panel {
-            &mut d.panel_hotkey
-        } else {
-            &mut d.screenshot_hotkey
+        let slot = match target {
+            HotkeySlot::Panel => &mut d.panel_hotkey,
+            HotkeySlot::Screenshot => &mut d.screenshot_hotkey,
+            HotkeySlot::ColorPicker => &mut d.color_picker_hotkey,
         };
-        // SAFETY: HWND 由本 UI 线程持有，ID 只使用两组互不重叠的固定值。
+        // SAFETY: HWND 由本 UI 线程持有，ID 只使用三组互不重叠的固定值（0x4f56/54, 0x4f57/55, 0x4f5a/58）。
         result = replace_hotkey(slot, next, |id, key| unsafe {
             match key {
                 Some(hk) => RegisterHotKey(Some(d.panel_hwnd), id, hotkey_mods(hk), hk.vk).is_ok(),
@@ -787,10 +804,13 @@ fn bind_shortcut(panel: bool, chord: Option<&str>) -> Result<(), String> {
     result
 }
 pub fn update_panel_hotkey(chord: &str) -> Result<(), String> {
-    bind_shortcut(true, Some(chord))
+    bind_shortcut(HotkeySlot::Panel, Some(chord))
 }
 pub fn update_screenshot_hotkey(chord: Option<&str>) -> Result<(), String> {
-    bind_shortcut(false, chord)
+    bind_shortcut(HotkeySlot::Screenshot, chord)
+}
+pub fn update_color_picker_hotkey(chord: Option<&str>) -> Result<(), String> {
+    bind_shortcut(HotkeySlot::ColorPicker, chord)
 }
 
 /// 读取 Windows 系统浅/深色应用主题（`AppsUseLightTheme == 0` 表示深色）。
@@ -1301,7 +1321,7 @@ impl Anchor {
                 (x, y, w, h)
             }
             View::Menu | View::Tray => {
-                let base_h = if view == View::Menu { 264. } else { 192. };
+                let base_h = menu_window_base_height(view);
                 let w = px(252. + 2. * theme::MENU_SHADOW_INSET).min((a.right - a.left).max(1));
                 let h = px(base_h + 2. * theme::MENU_SHADOW_INSET).min((a.bottom - a.top).max(1));
                 let vx = if at.right + px(8.) + (w - 2 * menu_inset) <= a.right {
@@ -1578,6 +1598,10 @@ unsafe extern "system" fn messages(
                         && d.screenshot_hotkey.1.is_some()
                     {
                         let _ = d.events.send(Event::ScreenshotHotkey);
+                    } else if wp.0 == d.color_picker_hotkey.0 as usize
+                        && d.color_picker_hotkey.1.is_some()
+                    {
+                        let _ = d.events.send(Event::ColorPickerHotkey);
                     }
                 });
                 return LRESULT(0);
@@ -1619,7 +1643,7 @@ fn cleanup(panel: HWND) {
                     let _ = UnhookWinEvent(hook);
                 }
             }
-            for (id, key) in [d.panel_hotkey, d.screenshot_hotkey] {
+            for (id, key) in [d.panel_hotkey, d.screenshot_hotkey, d.color_picker_hotkey] {
                 if key.is_some() {
                     let _ = UnregisterHotKey(Some(panel), id);
                 }
@@ -2872,6 +2896,39 @@ fn single_instance_guard_blocks_duplicate_and_releases_on_drop() {
     let third = SingleInstanceGuard::acquire_named(&unique)
         .unwrap_or_else(|e| panic!("third acquire after drop failed: {e}"));
     assert!(third.is_some());
+}
+
+/// 纯函数：计算悬浮红松鼠右键菜单（8 项）与托盘右键菜单（6 项）的内容高度（不含外部阴影边距），确保新增项不被裁切。
+pub(crate) const fn menu_window_base_height(view: View) -> f32 {
+    let items: usize = match view {
+        View::Menu => 8,
+        View::Tray => 6,
+        _ => 0,
+    };
+    if items == 0 {
+        return 0.0;
+    }
+    // 16px 上下内边距 + N*32px 行高 + (N-1)*4px 行间距 + 2px 壳体描边
+    16.0 + (items as f32) * theme::TAB + ((items - 1) as f32) * 4.0 + 2.0
+}
+
+#[test]
+fn menu_and_tray_heights_fit_all_rows_without_clipping() {
+    assert_eq!(menu_window_base_height(View::Menu), 302.0);
+    assert_eq!(menu_window_base_height(View::Tray), 230.0);
+    assert!(menu_window_base_height(View::Menu) >= 8.0 * theme::TAB + 7.0 * 4.0 + 16.0);
+    assert!(menu_window_base_height(View::Tray) >= 6.0 * theme::TAB + 5.0 * 4.0 + 16.0);
+    // 三组交替热键 ID 互不重叠
+    let ids = [
+        HOTKEY_PANEL,
+        HOTKEY_PANEL ^ 2,
+        HOTKEY_SCREENSHOT,
+        HOTKEY_SCREENSHOT ^ 2,
+        HOTKEY_COLOR_PICKER,
+        HOTKEY_COLOR_PICKER ^ 2,
+    ];
+    let unique: std::collections::HashSet<i32> = ids.into_iter().collect();
+    assert_eq!(unique.len(), 6);
 }
 
 #[test]

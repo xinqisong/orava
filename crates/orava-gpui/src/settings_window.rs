@@ -154,6 +154,7 @@ pub fn open_or_focus(
 pub enum RecorderTarget {
     Panel,
     Screenshot,
+    ColorPicker,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -294,6 +295,8 @@ pub struct SettingsWindow {
     pub panel_shortcut_error: Option<String>,
     pub screenshot_shortcut_draft: Option<String>,
     pub screenshot_shortcut_error: Option<String>,
+    pub color_picker_shortcut_draft: Option<String>,
+    pub color_picker_shortcut_error: Option<String>,
 
     // Privacy: 文本输入框与确认/备份弹窗
     pub max_items_input: Entity<InputState>,
@@ -523,6 +526,8 @@ impl SettingsWindow {
             panel_shortcut_error: None,
             screenshot_shortcut_draft: None,
             screenshot_shortcut_error: None,
+            color_picker_shortcut_draft: None,
+            color_picker_shortcut_error: None,
             max_items_input,
             max_age_input,
             ignored_app_input,
@@ -699,6 +704,13 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    pub fn launch_color_picker(&mut self, cx: &mut Context<Self>) {
+        let _ = self.actions.send(Action::StartColorPicker {
+            trigger: CaptureTrigger::SettingsButton,
+        });
+        cx.notify();
+    }
+
     pub fn render_feedback(&self, p: Palette) -> Div {
         let en = self.settings.is_english();
         if self.saving {
@@ -757,6 +769,7 @@ impl SettingsWindow {
         match target {
             RecorderTarget::Panel => self.panel_shortcut_draft = None,
             RecorderTarget::Screenshot => self.screenshot_shortcut_draft = None,
+            RecorderTarget::ColorPicker => self.color_picker_shortcut_draft = None,
         }
         if self.recording_target == Some(target) {
             self.recording_target = None;
@@ -766,6 +779,7 @@ impl SettingsWindow {
             match target {
                 RecorderTarget::Panel => self.panel_shortcut_error = None,
                 RecorderTarget::Screenshot => self.screenshot_shortcut_error = None,
+                RecorderTarget::ColorPicker => self.color_picker_shortcut_error = None,
             }
         }
         cx.notify();
@@ -784,15 +798,34 @@ impl SettingsWindow {
         cx.stop_propagation();
         match format_gpui_keystroke(&event.keystroke) {
             Ok(chord) => {
-                // 检查与另一项功能是否冲突
+                // 检查与其余两项功能是否冲突
                 let conflict = match target {
-                    RecorderTarget::Panel => self
-                        .settings
-                        .screenshot_shortcut
-                        .as_deref()
-                        .is_some_and(|other| shortcuts_conflict(&chord, other)),
+                    RecorderTarget::Panel => {
+                        self.settings
+                            .screenshot_shortcut
+                            .as_deref()
+                            .is_some_and(|other| shortcuts_conflict(&chord, other))
+                            || self
+                                .settings
+                                .color_picker_shortcut
+                                .as_deref()
+                                .is_some_and(|other| shortcuts_conflict(&chord, other))
+                    }
                     RecorderTarget::Screenshot => {
                         shortcuts_conflict(&chord, &self.settings.shortcut)
+                            || self
+                                .settings
+                                .color_picker_shortcut
+                                .as_deref()
+                                .is_some_and(|other| shortcuts_conflict(&chord, other))
+                    }
+                    RecorderTarget::ColorPicker => {
+                        shortcuts_conflict(&chord, &self.settings.shortcut)
+                            || self
+                                .settings
+                                .screenshot_shortcut
+                                .as_deref()
+                                .is_some_and(|other| shortcuts_conflict(&chord, other))
                     }
                 };
                 if conflict {
@@ -800,6 +833,7 @@ impl SettingsWindow {
                     match target {
                         RecorderTarget::Panel => self.panel_shortcut_error = Some(msg),
                         RecorderTarget::Screenshot => self.screenshot_shortcut_error = Some(msg),
+                        RecorderTarget::ColorPicker => self.color_picker_shortcut_error = Some(msg),
                     }
                     cx.notify();
                     return;
@@ -813,6 +847,10 @@ impl SettingsWindow {
                         self.screenshot_shortcut_draft = Some(chord);
                         self.screenshot_shortcut_error = None;
                     }
+                    RecorderTarget::ColorPicker => {
+                        self.color_picker_shortcut_draft = Some(chord);
+                        self.color_picker_shortcut_error = None;
+                    }
                 }
                 self.recording_target = None;
                 cx.notify();
@@ -823,6 +861,7 @@ impl SettingsWindow {
                 match target {
                     RecorderTarget::Panel => self.panel_shortcut_error = Some(msg),
                     RecorderTarget::Screenshot => self.screenshot_shortcut_error = Some(msg),
+                    RecorderTarget::ColorPicker => self.color_picker_shortcut_error = Some(msg),
                 }
                 cx.notify();
             }
@@ -831,6 +870,7 @@ impl SettingsWindow {
                 match target {
                     RecorderTarget::Panel => self.panel_shortcut_error = Some(msg),
                     RecorderTarget::Screenshot => self.screenshot_shortcut_error = Some(msg),
+                    RecorderTarget::ColorPicker => self.color_picker_shortcut_error = Some(msg),
                 }
                 cx.notify();
             }
@@ -887,6 +927,30 @@ impl SettingsWindow {
         self.screenshot_shortcut_draft = None;
         self.screenshot_shortcut_error = None;
         self.update_settings(window, cx, |s| s.screenshot_shortcut = None);
+    }
+
+    pub fn apply_color_picker_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.color_picker_shortcut_draft.clone() else {
+            return;
+        };
+        if let Err(err) = native::update_color_picker_hotkey(Some(&draft)) {
+            self.color_picker_shortcut_error = Some(err.clone());
+            self.set_feedback_err(err, cx);
+            return;
+        }
+        self.color_picker_shortcut_draft = None;
+        self.color_picker_shortcut_error = None;
+        self.update_settings(window, cx, |s| s.color_picker_shortcut = Some(draft));
+    }
+
+    pub fn remove_color_picker_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(err) = native::update_color_picker_hotkey(None) {
+            self.set_feedback_err(err, cx);
+            return;
+        }
+        self.color_picker_shortcut_draft = None;
+        self.color_picker_shortcut_error = None;
+        self.update_settings(window, cx, |s| s.color_picker_shortcut = None);
     }
 
     // ===== Privacy: 保留上限、忽略应用、备份 =====

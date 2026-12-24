@@ -1,6 +1,6 @@
 //! 快捷键标签页（对齐 Settings.tsx shortcuts + ShortcutRecorder + ScreenshotSettings）。
 use crate::{
-    icons::CROP,
+    icons::{COLORPICKER, CROP},
     settings::{ButtonVariant, col, glass_button, glass_card, glass_icon_button, row, tr},
     settings_model::{PanelLayout, current_default_shortcut},
     settings_window::{RecorderTarget, SettingsWindow},
@@ -309,7 +309,173 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
                 }),
         );
 
-    // 3. 面板内常用快捷键一览
+    // 3. 屏幕取色（吸管）与可选全局快捷键卡片
+    let picker_recording = this.recording_target == Some(RecorderTarget::ColorPicker);
+    let picker_current = this.settings.color_picker_shortcut.as_deref();
+    let picker_draft = this.color_picker_shortcut_draft.as_deref();
+    let picker_changed = picker_draft.is_some() && picker_draft != picker_current;
+    let picker_display = if picker_recording {
+        tr(en, "请按组合键…", "Press keys…").to_owned()
+    } else if let Some(val) = picker_draft.or(picker_current) {
+        val.to_owned()
+    } else {
+        tr(en, "未设置", "Not set").to_owned()
+    };
+
+    let color_picker_card = glass_card(p)
+        .child(
+            row()
+                .w_full()
+                .p(px(16.))
+                .gap(px(12.))
+                .justify_between()
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_size(px(BASE))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.ink)
+                                .child(tr(en, "屏幕取色", "Screen color picker")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(16.))
+                                .text_color(p.muted)
+                                .child(tr(
+                                    en,
+                                    "11×11 像素放大镜实时吸色，支持 Shift 切换 HEX / RGB 并自动收录到颜色分类。",
+                                    "11×11 pixel magnifier with live Shift HEX/RGB toggle; saves directly into Colors.",
+                                )),
+                        ),
+                )
+                .child(
+                    glass_icon_button(
+                        "sc-picker-start",
+                        COLORPICKER,
+                        tr(en, "开始取色", "Pick color"),
+                        ButtonVariant::Secondary,
+                        false,
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.launch_color_picker(cx);
+                    })),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .p(px(16.))
+                .gap(px(10.))
+                .border_t_1()
+                .border_color(p.line)
+                .child(
+                    col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_size(px(BASE))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.ink)
+                                .child(tr(en, "取色快捷键", "Color picker shortcut")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(16.))
+                                .text_color(p.muted)
+                                .child(if picker_recording {
+                                    tr(
+                                        en,
+                                        "正在录制取色组合键（按 Esc 取消）…",
+                                        "Recording color picker shortcut (Esc to cancel)…",
+                                    )
+                                } else {
+                                    tr(
+                                        en,
+                                        "默认未设置。绑定后可全局一键吸色（保留当前界面不隐藏），也可在截图放大镜中按 C 快速取色。",
+                                        "Unassigned by default. Also press C inside the screenshot magnifier to pick colors.",
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .child(
+                            row()
+                                .id("sc-picker-record")
+                                .h(px(32.))
+                                .px(px(12.))
+                                .gap(px(10.))
+                                .rounded_full()
+                                .bg(p.card)
+                                .border_1()
+                                .border_color(if picker_recording { p.focus } else { p.line })
+                                .shadow(vec![p.shadow()])
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.hover))
+                                .active(move |s| s.bg(p.pressed).mt(px(0.5)).opacity(0.92))
+                                .child(
+                                    div()
+                                        .font(code_font())
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if picker_recording { p.brand } else { p.ink })
+                                        .child(picker_display),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(p.muted)
+                                        .child(if picker_recording {
+                                            tr(en, "取消", "Cancel")
+                                        } else {
+                                            tr(en, "录制", "Record")
+                                        }),
+                                )
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.toggle_recording(RecorderTarget::ColorPicker, w, cx);
+                                })),
+                        )
+                        .child(
+                            glass_button(
+                                "sc-picker-apply",
+                                tr(en, "应用", "Apply"),
+                                ButtonVariant::Primary,
+                                picker_recording || !picker_changed,
+                                p,
+                            )
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.apply_color_picker_shortcut(w, cx);
+                            })),
+                        )
+                        .child(
+                            glass_button(
+                                "sc-picker-remove",
+                                tr(en, "移除取色快捷键", "Remove"),
+                                ButtonVariant::Ghost,
+                                picker_recording
+                                    || (this.settings.color_picker_shortcut.is_none()
+                                        && this.color_picker_shortcut_draft.is_none()),
+                                p,
+                            )
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.remove_color_picker_shortcut(w, cx);
+                            })),
+                        ),
+                )
+                .when_some(this.color_picker_shortcut_error.clone(), |v, err| {
+                    v.child(div().text_size(px(12.)).text_color(p.danger).child(err))
+                }),
+        );
+
+    // 4. 面板内常用快捷键一览
     let nav_keys = if this.settings.panel_layout == PanelLayout::CenteredList {
         "↑ / ↓ / Home / End"
     } else {
@@ -381,5 +547,6 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
         .gap(px(12.))
         .child(panel_card)
         .child(screenshot_card)
+        .child(color_picker_card)
         .child(panel_keys_card)
 }
