@@ -91,6 +91,21 @@ pub enum Event {
     Failed,
     Copied,
     CopiedOnly,
+    Toast {
+        message: String,
+        #[allow(dead_code)] // 供第 2 棒 UI 层区分错误轻提示样式
+        is_error: bool,
+    },
+    #[allow(dead_code)] // 供第 2 棒全文查看与编辑弹层消费
+    ClipTextLoaded {
+        id: ClipId,
+        text: String,
+    },
+    PinImageReady {
+        #[allow(dead_code)] // 供第 2 棒按需关联来源卡片
+        clip_id: ClipId,
+        png: Vec<u8>,
+    },
     SettingsLoaded(GpuiSettings),
     SettingsAck(u64, GpuiSettings),
     SettingsSaved(Result<GpuiSettings, String>),
@@ -120,6 +135,44 @@ pub enum Action {
     Copy(ClipId),
     CopyPlainText(ClipId),
     CopyOnly(ClipId),
+    #[allow(dead_code)] // 供第 2 棒 UI 层对接使用
+    OcrClip(ClipId),
+    #[allow(dead_code)] // 供第 2 棒截图/钉图离线 OCR 入口对接使用
+    OcrRgba {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    #[allow(dead_code)] // 供第 2 棒图片卡右键「钉到桌面」对接使用
+    PinImageClip(ClipId),
+    #[allow(dead_code)] // 供第 2 棒图片卡右键「另存为 PNG」对接使用
+    SaveImageClip(ClipId),
+    #[allow(dead_code)] // 供第 2 棒链接卡高频图标/右键打开对接使用
+    OpenLink(ClipId),
+    #[allow(dead_code)] // 供第 2 棒颜色切换/JSON/去空白/全文编辑 2A 保存对接使用
+    CopyTextDirect {
+        text: String,
+        paste: bool,
+        toast: Option<String>,
+    },
+    #[allow(dead_code)] // 供第 2 棒全文查看与编辑弹层加载完整正文对接使用
+    LoadClipText(ClipId),
+    #[allow(dead_code)] // 供第 2 棒「编辑备注与分组」弹层对接使用
+    UpdateClipMeta {
+        id: ClipId,
+        title: Option<String>,
+        board: Option<String>,
+        pin: Option<bool>,
+    },
+    #[allow(dead_code)] // 供第 2 棒「自定义」标签「+ 新建分组」对接使用
+    AddGroup(String),
+    #[allow(dead_code)] // 供第 2 棒分组胶囊右键「重命名」对接使用
+    RenameGroup {
+        from: String,
+        to: String,
+    },
+    #[allow(dead_code)] // 供第 2 棒分组胶囊右键「删除分组」对接使用
+    DeleteGroup(String),
     PublishScreenshot {
         png: Vec<u8>,
         owner_hwnd: isize,

@@ -5,13 +5,16 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::str::FromStr;
 
-use orava_core::{ClipId, ClipSummary, ContentHash, DeviceId, Hlc, Kind, compare_lww};
+use orava_core::{
+    ClipId, ClipSummary, ContentHash, DeviceId, Hlc, Kind, compare_lww, normalize_clip_board,
+    normalize_clip_title,
+};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
 use crate::blobs;
 use crate::error::StoreError;
-use crate::{parse_clip_id, parse_hash, row_to_summary};
+use crate::{decode_meta_text, parse_clip_id, parse_hash, row_to_summary};
 
 /// 单台设备的同步方向模式（见 sync-design.md §2.2）。
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Serialize, Deserialize, Default)]
@@ -272,10 +275,13 @@ pub(crate) fn exec_apply_remote_op(
             let existing: Option<ClipSummary> = tx
                 .query_row(
                     "SELECT c.id, c.kind, c.preview_text, c.source_app, c.created_hlc, c.sort_hlc, c.total_size,
-                            CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned, c.sensitive
+                            CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned, c.sensitive,
+                            tm.value, bm.value
                      FROM classified_clips c
                      LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
                      LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
+                     LEFT JOIN clip_meta tm ON tm.clip_id = c.id AND tm.field = 'title'
+                     LEFT JOIN clip_meta bm ON bm.clip_id = c.id AND bm.field = 'board'
                      WHERE c.content_hash = ?1 AND (dm.value IS NULL OR dm.value != X'01')
                      ORDER BY c.sort_hlc DESC
                      LIMIT 1",
@@ -380,6 +386,20 @@ pub(crate) fn exec_apply_remote_op(
                     )
                     .optional()?
                     .is_some_and(|v| v.as_slice() == [1u8]);
+                let title_raw = tx
+                    .query_row(
+                        "SELECT value FROM clip_meta WHERE clip_id = ?1 AND field = 'title'",
+                        params![id.as_bytes().as_slice()],
+                        |row| row.get::<_, Vec<u8>>(0),
+                    )
+                    .optional()?;
+                let board_raw = tx
+                    .query_row(
+                        "SELECT value FROM clip_meta WHERE clip_id = ?1 AND field = 'board'",
+                        params![id.as_bytes().as_slice()],
+                        |row| row.get::<_, Vec<u8>>(0),
+                    )
+                    .optional()?;
 
                 AppliedRemoteOp::ClipInserted {
                     summary: ClipSummary {
@@ -391,6 +411,8 @@ pub(crate) fn exec_apply_remote_op(
                         sort_hlc,
                         total_size,
                         pinned,
+                        title: decode_meta_text(title_raw, normalize_clip_title),
+                        board: decode_meta_text(board_raw, normalize_clip_board),
                         sensitive: false,
                     },
                     missing_blobs,

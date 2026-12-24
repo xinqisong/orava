@@ -11,6 +11,8 @@ mod motion;
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
+mod ocr;
+#[cfg(windows)]
 mod panel;
 #[cfg(windows)]
 mod runtime;
@@ -26,6 +28,8 @@ mod settings;
 mod settings_model;
 #[cfg(windows)]
 mod settings_window;
+#[cfg(windows)]
+mod smart_actions;
 #[cfg(windows)]
 mod theme;
 #[cfg(windows)]

@@ -27,6 +27,7 @@ use std::thread::{self, JoinHandle};
 
 use orava_core::{
     ClipId, ClipSummary, ContentHash, DeviceId, Format, Hlc, Kind, PreparedClip, RetentionPolicy,
+    normalize_clip_board, normalize_clip_title,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -117,10 +118,48 @@ pub type ClipEncoder<T> =
 pub type OpEncoder<T> = Box<dyn FnOnce(u64) -> Result<(Vec<u8>, T), StoreError> + Send>;
 type LocalWrite = Box<dyn FnOnce(&mut Connection, &Path) + Send>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum LocalMeta {
     Pinned(bool),
     Deleted,
+    Title(Option<String>),
+    Board(Option<String>),
+}
+
+impl fmt::Debug for LocalMeta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pinned(p) => f.debug_tuple("Pinned").field(p).finish(),
+            Self::Deleted => f.write_str("Deleted"),
+            Self::Title(v) => f
+                .debug_tuple("Title")
+                .field(&v.as_ref().map(|s| s.chars().count()))
+                .finish(),
+            Self::Board(v) => f
+                .debug_tuple("Board")
+                .field(&v.as_ref().map(|s| s.chars().count()))
+                .finish(),
+        }
+    }
+}
+
+fn encode_local_meta(change: &LocalMeta) -> (&'static str, Vec<u8>) {
+    match change {
+        LocalMeta::Pinned(p) => ("pinned", vec![u8::from(*p)]),
+        LocalMeta::Deleted => ("deleted", vec![1]),
+        LocalMeta::Title(raw) => (
+            "title",
+            normalize_clip_title(raw.as_deref())
+                .map(String::into_bytes)
+                .unwrap_or_default(),
+        ),
+        LocalMeta::Board(raw) => (
+            "board",
+            normalize_clip_board(raw.as_deref())
+                .map(String::into_bytes)
+                .unwrap_or_default(),
+        ),
+    }
 }
 
 enum WriteCmd {
@@ -372,7 +411,7 @@ impl Store {
         .await
     }
 
-    /// 本地置顶与墓碑共享远端 LWW 判定。返回是否胜出及实际追加的日志。
+    /// 本地元数据（置顶、墓碑、备注名、自定义分组）共享远端 LWW 判定。返回是否胜出及实际追加的日志。
     pub async fn change_local_meta<T: Send + 'static>(
         &self,
         id: ClipId,
@@ -383,11 +422,8 @@ impl Store {
     ) -> Result<(bool, Option<T>), StoreError> {
         self.local_transaction(move |tx, _| {
             let private = backup_local(tx, id)?;
-            let (field, value) = match change {
-                LocalMeta::Pinned(p) => ("pinned", u8::from(p)),
-                LocalMeta::Deleted => ("deleted", 1),
-            };
-            let won = sync::apply_meta(tx, id, field, &[value], hlc, device, Hlc::MAX)?;
+            let (field, value) = encode_local_meta(&change);
+            let won = sync::apply_meta(tx, id, field, &value, hlc, device, Hlc::MAX)?;
             let op = if let Some(encode) = encode
                 && won
                 && !private
@@ -533,6 +569,102 @@ impl Store {
         self.change_local_meta::<()>(id, LocalMeta::Pinned(pinned), hlc, device, None)
             .await
             .map(|_| ())
+    }
+
+    /// 设置或清空剪贴记录备注名（规范化并截断至 40 字符，`None`/空白清空）。
+    pub async fn set_title(
+        &self,
+        id: ClipId,
+        title: Option<&str>,
+        hlc: Hlc,
+        device: DeviceId,
+    ) -> Result<(), StoreError> {
+        let normalized = normalize_clip_title(title);
+        self.change_local_meta::<()>(id, LocalMeta::Title(normalized), hlc, device, None)
+            .await
+            .map(|_| ())
+    }
+
+    /// 设置或清空剪贴记录所属自定义分组（规范化并截断至 20 字符，`None`/空白清空）。
+    pub async fn set_board(
+        &self,
+        id: ClipId,
+        board: Option<&str>,
+        hlc: Hlc,
+        device: DeviceId,
+    ) -> Result<(), StoreError> {
+        let normalized = normalize_clip_board(board);
+        self.change_local_meta::<()>(id, LocalMeta::Board(normalized), hlc, device, None)
+            .await
+            .map(|_| ())
+    }
+
+    /// 查询指定自定义分组下所有未删除的剪贴记录 ID。
+    pub async fn clip_ids_in_board(&self, board: &str) -> Result<Vec<ClipId>, StoreError> {
+        let Some(normalized) = normalize_clip_board(Some(board)) else {
+            return Ok(Vec::new());
+        };
+        let pool = Arc::clone(&self.inner.read_pool);
+        spawn_read(move || pool.with_conn(|conn| query_clip_ids_in_board(conn, &normalized))).await
+    }
+
+    /// 列出所有未删除剪贴记录中非空的自定义分组名称（去重并按字典序排序）。
+    pub async fn list_boards(&self) -> Result<Vec<String>, StoreError> {
+        let pool = Arc::clone(&self.inner.read_pool);
+        spawn_read(move || pool.with_conn(query_list_boards)).await
+    }
+
+    /// 本地批量重命名分组（不写 `oplog`；需要同步时请调用 `SyncEngine::rename_board`）。
+    pub async fn rename_board(
+        &self,
+        from: &str,
+        to: &str,
+        hlc: Hlc,
+        device: DeviceId,
+    ) -> Result<Vec<ClipId>, StoreError> {
+        let Some(from_norm) = normalize_clip_board(Some(from)) else {
+            return Ok(Vec::new());
+        };
+        let Some(to_norm) = normalize_clip_board(Some(to)) else {
+            return Ok(Vec::new());
+        };
+        if from_norm == to_norm {
+            return Ok(Vec::new());
+        }
+        self.local_transaction(move |tx, _| {
+            let ids = query_clip_ids_in_board(tx, &from_norm)?;
+            let mut updated = Vec::with_capacity(ids.len());
+            for id in ids {
+                if sync::apply_meta(tx, id, "board", to_norm.as_bytes(), hlc, device, Hlc::MAX)? {
+                    updated.push(id);
+                }
+            }
+            Ok(updated)
+        })
+        .await
+    }
+
+    /// 本地批量清空分组（只清空卡片 `board`，绝不删除卡片；需要同步时请调用 `SyncEngine::clear_board`）。
+    pub async fn clear_board(
+        &self,
+        board: &str,
+        hlc: Hlc,
+        device: DeviceId,
+    ) -> Result<Vec<ClipId>, StoreError> {
+        let Some(board_norm) = normalize_clip_board(Some(board)) else {
+            return Ok(Vec::new());
+        };
+        self.local_transaction(move |tx, _| {
+            let ids = query_clip_ids_in_board(tx, &board_norm)?;
+            let mut updated = Vec::with_capacity(ids.len());
+            for id in ids {
+                if sync::apply_meta(tx, id, "board", b"", hlc, device, Hlc::MAX)? {
+                    updated.push(id);
+                }
+            }
+            Ok(updated)
+        })
+        .await
     }
 
     /// 按保留策略淘汰超期或超量的非置顶记录，返回淘汰条数。
@@ -1115,10 +1247,13 @@ fn exec_insert(
     let existing: Option<ClipSummary> = tx
         .query_row(
             "SELECT c.id, c.kind, c.preview_text, c.source_app, c.created_hlc, c.sort_hlc, c.total_size,
-                    CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned, c.sensitive
+                    CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned, c.sensitive,
+                    tm.value, bm.value
              FROM classified_clips c
              LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
              LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
+             LEFT JOIN clip_meta tm ON tm.clip_id = c.id AND tm.field = 'title'
+             LEFT JOIN clip_meta bm ON bm.clip_id = c.id AND bm.field = 'board'
              WHERE c.content_hash = ?1 AND (dm.value IS NULL OR dm.value != X'01')
              ORDER BY c.sort_hlc DESC
              LIMIT 1",
@@ -1243,6 +1378,8 @@ fn exec_insert(
                 sort_hlc: clip.created_hlc,
                 total_size: clip.total_size,
                 pinned: false,
+                title: None,
+                board: None,
                 sensitive: false,
             },
             deduped: false,
@@ -1416,10 +1553,13 @@ macro_rules! page_sql {
             "SELECT c.id, c.kind,
                 CASE WHEN c.sensitive = 0 OR (?6 AND c.kind != 'image') THEN c.preview_text ELSE '' END,
                 CASE WHEN c.sensitive = 0 THEN c.source_app END, c.created_hlc, c.sort_hlc, c.total_size,
-                CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned, c.sensitive
+                CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned, c.sensitive,
+                tm.value, bm.value
          FROM classified_clips c
          LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
          LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
+         LEFT JOIN clip_meta tm ON tm.clip_id = c.id AND tm.field = 'title'
+         LEFT JOIN clip_meta bm ON bm.clip_id = c.id AND bm.field = 'board'
          WHERE (dm.value IS NULL OR dm.value != X'01')
            AND (?1 IS NULL OR c.kind = ?1)
            AND (?2 = 0 OR pm.value = X'01')",
@@ -1504,15 +1644,23 @@ fn query_search(
     };
     let sql = format!(
         "SELECT c.id, c.kind, c.preview_text, c.source_app, c.created_hlc, c.sort_hlc, c.total_size,
-                CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned, c.sensitive
+                CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned, c.sensitive,
+                tm.value, bm.value
          FROM classified_clips c
          {join_pinned}
          LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
+         LEFT JOIN clip_meta tm ON tm.clip_id = c.id AND tm.field = 'title'
+         LEFT JOIN clip_meta bm ON bm.clip_id = c.id AND bm.field = 'board'
          WHERE c.sensitive = 0
            AND (?1 IS NULL OR c.kind = ?1)
-           AND orava_search_candidate(c.preview_text, c.source_app, ?3)
+           AND orava_search_candidate(c.preview_text, c.source_app, tm.value, bm.value, ?3)
            AND (dm.value IS NULL OR dm.value != X'01')
-           AND (c.preview_text LIKE ?2 ESCAPE '\\' OR COALESCE(c.source_app, '') LIKE ?2 ESCAPE '\\')
+           AND (
+                c.preview_text LIKE ?2 ESCAPE '\\'
+             OR COALESCE(c.source_app, '') LIKE ?2 ESCAPE '\\'
+             OR COALESCE(CAST(tm.value AS TEXT), '') LIKE ?2 ESCAPE '\\'
+             OR COALESCE(CAST(bm.value AS TEXT), '') LIKE ?2 ESCAPE '\\'
+           )
          ORDER BY c.sort_hlc DESC, c.id DESC
          LIMIT ?4"
     );
@@ -1603,13 +1751,16 @@ fn query_get(
                     CASE WHEN c.sensitive = 0 OR ?3 OR (?2 AND c.kind != 'image') THEN c.preview_text ELSE '' END,
                     CASE WHEN c.sensitive = 0 OR ?3 THEN c.source_app END, c.created_hlc, c.sort_hlc, c.total_size,
                     CASE WHEN pm.value = X'01' THEN 1 ELSE 0 END AS pinned, c.sensitive,
+                    tm.value, bm.value,
                     c.content_hash
              FROM classified_clips c
              LEFT JOIN clip_meta pm ON pm.clip_id = c.id AND pm.field = 'pinned'
              LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
+             LEFT JOIN clip_meta tm ON tm.clip_id = c.id AND tm.field = 'title'
+             LEFT JOIN clip_meta bm ON bm.clip_id = c.id AND bm.field = 'board'
              WHERE c.id = ?1 AND (dm.value IS NULL OR dm.value != X'01')",
             params![id.as_bytes().as_slice(), show_preview, full],
-            |row| Ok((row_to_summary(row)?, row.get(9)?)),
+            |row| Ok((row_to_summary(row)?, row.get(11)?)),
         )
         .optional()?
         .ok_or(StoreError::NotFound)?;
@@ -1705,6 +1856,57 @@ fn query_count(conn: &Connection) -> Result<u64, StoreError> {
     Ok(u64::try_from(count).unwrap_or(0))
 }
 
+fn query_clip_ids_in_board(conn: &Connection, board: &str) -> Result<Vec<ClipId>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT c.id
+         FROM clips c
+         JOIN clip_meta bm ON bm.clip_id = c.id AND bm.field = 'board'
+         LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
+         WHERE bm.value = ?1 AND (dm.value IS NULL OR dm.value != X'01')
+         ORDER BY c.sort_hlc DESC, c.id DESC",
+    )?;
+    let rows = stmt.query_map(params![board.as_bytes()], |row| row.get::<_, Vec<u8>>(0))?;
+    let mut ids = Vec::new();
+    for raw in rows {
+        ids.push(parse_clip_id(&raw?)?);
+    }
+    Ok(ids)
+}
+
+fn query_list_boards(conn: &Connection) -> Result<Vec<String>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT bm.value
+         FROM clips c
+         JOIN clip_meta bm ON bm.clip_id = c.id AND bm.field = 'board'
+         LEFT JOIN clip_meta dm ON dm.clip_id = c.id AND dm.field = 'deleted'
+         WHERE length(bm.value) > 0 AND (dm.value IS NULL OR dm.value != X'01')",
+    )?;
+    let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+    let mut boards = Vec::new();
+    for raw in rows {
+        if let Some(name) = decode_meta_text(Some(raw?), normalize_clip_board)
+            && !boards.contains(&name)
+        {
+            boards.push(name);
+        }
+    }
+    boards.sort();
+    Ok(boards)
+}
+
+pub(crate) fn decode_meta_text(
+    raw: Option<Vec<u8>>,
+    normalizer: fn(Option<&str>) -> Option<String>,
+) -> Option<String> {
+    let bytes = raw?;
+    if bytes.is_empty() {
+        return None;
+    }
+    std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|s| normalizer(Some(s)))
+}
+
 fn row_to_summary(row: &Row<'_>) -> rusqlite::Result<ClipSummary> {
     let id_raw: Vec<u8> = row.get(0)?;
     let kind_str: String = row.get(1)?;
@@ -1714,6 +1916,9 @@ fn row_to_summary(row: &Row<'_>) -> rusqlite::Result<ClipSummary> {
     let sort_raw: i64 = row.get(5)?;
     let total_size: i64 = row.get(6)?;
     let pinned: i64 = row.get(7)?;
+    let sensitive: bool = row.get(8)?;
+    let title_raw: Option<Vec<u8>> = row.get(9)?;
+    let board_raw: Option<Vec<u8>> = row.get(10)?;
 
     let id_bytes = <[u8; 16]>::try_from(id_raw.as_slice()).map_err(|_| {
         rusqlite::Error::FromSqlConversionFailure(
@@ -1741,7 +1946,9 @@ fn row_to_summary(row: &Row<'_>) -> rusqlite::Result<ClipSummary> {
         sort_hlc,
         total_size: u64::try_from(total_size).unwrap_or(0),
         pinned: pinned != 0,
-        sensitive: row.get(8)?,
+        title: decode_meta_text(title_raw, normalize_clip_title),
+        board: decode_meta_text(board_raw, normalize_clip_board),
+        sensitive,
     })
 }
 

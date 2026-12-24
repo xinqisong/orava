@@ -302,6 +302,38 @@ impl fmt::Debug for PreparedClip {
     }
 }
 
+/// 剪贴记录备注名（`title`）最大 Unicode 字符数。
+pub const MAX_CLIP_TITLE_CHARS: usize = 40;
+/// 剪贴记录自定义分组名（`board`）最大 Unicode 字符数。
+pub const MAX_CLIP_BOARD_CHARS: usize = 20;
+
+/// 规范化剪贴备注名：去除首尾空白、将控制字符折叠为空格并截断至 40 字符；空字符串返回 `None`。
+pub fn normalize_clip_title(raw: Option<&str>) -> Option<String> {
+    normalize_bounded_meta_text(raw, MAX_CLIP_TITLE_CHARS)
+}
+
+/// 规范化自定义分组名：去除首尾空白、将控制字符折叠为空格并截断至 20 字符；空字符串返回 `None`。
+pub fn normalize_clip_board(raw: Option<&str>) -> Option<String> {
+    normalize_bounded_meta_text(raw, MAX_CLIP_BOARD_CHARS)
+}
+
+fn normalize_bounded_meta_text(raw: Option<&str>, max_chars: usize) -> Option<String> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut cleaned = String::with_capacity(raw.len().min(max_chars * 4));
+    for ch in raw.chars().take(max_chars) {
+        if ch.is_control() {
+            cleaned.push(' ');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 /// 列表展示用的剪贴记录摘要。
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ClipSummary {
@@ -313,6 +345,10 @@ pub struct ClipSummary {
     pub sort_hlc: Hlc,
     pub total_size: u64,
     pub pinned: bool,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub board: Option<String>,
     /// Local-only display preference; never serialized into the sync protocol.
     #[serde(skip)]
     pub sensitive: bool,
@@ -329,6 +365,14 @@ impl fmt::Debug for ClipSummary {
             .field("sort_hlc", &self.sort_hlc)
             .field("total_size", &self.total_size)
             .field("pinned", &self.pinned)
+            .field(
+                "title_chars",
+                &self.title.as_ref().map(|s| s.chars().count()),
+            )
+            .field(
+                "board_chars",
+                &self.board.as_ref().map(|s| s.chars().count()),
+            )
             .finish()
     }
 }
@@ -363,5 +407,51 @@ fn hex_nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_title_and_board_enforce_trim_and_char_limits() {
+        assert_eq!(normalize_clip_title(None), None);
+        assert_eq!(normalize_clip_title(Some("   \n\t  ")), None);
+        assert_eq!(
+            normalize_clip_title(Some("  项目\n备注  ")),
+            Some("项目 备注".to_owned())
+        );
+
+        let long_title = "松".repeat(55);
+        let norm_title = normalize_clip_title(Some(&long_title)).unwrap_or_default();
+        assert_eq!(norm_title.chars().count(), MAX_CLIP_TITLE_CHARS);
+
+        let long_board = "分".repeat(30);
+        let norm_board = normalize_clip_board(Some(&long_board)).unwrap_or_default();
+        assert_eq!(norm_board.chars().count(), MAX_CLIP_BOARD_CHARS);
+    }
+
+    #[test]
+    fn clip_summary_debug_redacts_preview_title_and_board() {
+        let summary = ClipSummary {
+            id: ClipId::new_v7(1_700_000_000_000),
+            kind: Kind::Text,
+            preview_text: "SECRET_BODY_TEXT".to_owned(),
+            source_app: Some("notepad.exe".to_owned()),
+            created_hlc: Hlc::ZERO,
+            sort_hlc: Hlc::ZERO,
+            total_size: 16,
+            pinned: true,
+            title: Some("SECRET_TITLE_NOTE".to_owned()),
+            board: Some("SECRET_GROUP_NAME".to_owned()),
+            sensitive: false,
+        };
+        let rendered = format!("{summary:?}");
+        assert!(!rendered.contains("SECRET_BODY_TEXT"));
+        assert!(!rendered.contains("SECRET_TITLE_NOTE"));
+        assert!(!rendered.contains("SECRET_GROUP_NAME"));
+        assert!(rendered.contains("title_chars: Some(17)"));
+        assert!(rendered.contains("board_chars: Some(17)"));
     }
 }

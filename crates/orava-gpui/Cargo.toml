@@ -37,6 +37,11 @@ gpui-component = "=1.1.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 raw-window-handle = "0.6"
 windows = { workspace = true, features = [
+    "Foundation",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_UI_Accessibility",

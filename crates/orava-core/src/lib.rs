@@ -25,7 +25,9 @@ pub use hlc::{
     DEFAULT_MAX_DRIFT_MS, Hlc, HlcClock, HlcError, MAX_LOGICAL, MAX_PHYSICAL_MS, compare_lww,
 };
 pub use model::{
-    ClipId, ClipSummary, ContentHash, DeviceId, Format, Kind, ParseKindError, PreparedClip, RawClip,
+    ClipId, ClipSummary, ContentHash, DeviceId, Format, Kind, MAX_CLIP_BOARD_CHARS,
+    MAX_CLIP_TITLE_CHARS, ParseKindError, PreparedClip, RawClip, normalize_clip_board,
+    normalize_clip_title,
 };
 pub use port::{ClipboardSink, ClipboardSource, Paster, PlatformError, WatchHandle};
 pub use retention::{

@@ -11,7 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use orava_core::{ClipId, ClipSummary, ContentHash, DeviceId, Format, Hlc, HlcClock, PreparedClip};
+use orava_core::{
+    ClipId, ClipSummary, ContentHash, DeviceId, Format, Hlc, HlcClock, PreparedClip,
+    normalize_clip_board, normalize_clip_title,
+};
 use orava_store::{
     AppliedRemoteOp, ClipEncoder, DeviceRecord, INLINE_THRESHOLD_BYTES, Inserted, LocalMeta,
     OpEncoder, RemoteFormat, RemoteOpMutation, Store, StoreError, SyncMode,
@@ -1331,7 +1334,7 @@ impl SyncEngine {
         Ok(LocalClipCommit { inserted, synced })
     }
 
-    /// 与远端接收共用时钟，避免本机物理时钟落后导致取消置顶失效。
+    /// 与远端接收共用时钟，避免本机物理时钟落后导致取消置顶或元数据清空失效。
     pub async fn change_meta(
         &self,
         id: ClipId,
@@ -1347,11 +1350,24 @@ impl SyncEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .tick(now_ms)
             .map_err(|e| SyncError::Clock(e.to_string()))?;
+        let normalized = match change {
+            LocalMeta::Title(raw) => LocalMeta::Title(normalize_clip_title(raw.as_deref())),
+            LocalMeta::Board(raw) => LocalMeta::Board(normalize_clip_board(raw.as_deref())),
+            other => other,
+        };
+        let (field, value) = match &normalized {
+            LocalMeta::Pinned(p) => (MetaField::Pinned, vec![u8::from(*p)]),
+            LocalMeta::Deleted => (MetaField::Deleted, vec![1]),
+            LocalMeta::Title(t) => (
+                MetaField::Title,
+                t.as_deref().unwrap_or("").as_bytes().to_vec(),
+            ),
+            LocalMeta::Board(b) => (
+                MetaField::Board,
+                b.as_deref().unwrap_or("").as_bytes().to_vec(),
+            ),
+        };
         let encode: OpEncoder<OpEnvelope> = Box::new(move |seq| {
-            let (field, value) = match change {
-                LocalMeta::Pinned(p) => (MetaField::Pinned, u8::from(p)),
-                LocalMeta::Deleted => (MetaField::Deleted, 1),
-            };
             Self::encode_local(
                 origin,
                 seq,
@@ -1359,7 +1375,7 @@ impl SyncEngine {
                 Op::MetaSet {
                     clip_id: id,
                     field,
-                    value: vec![value],
+                    value,
                 },
             )
         });
@@ -1368,7 +1384,7 @@ impl SyncEngine {
             .store
             .change_local_meta(
                 id,
-                change,
+                normalized,
                 hlc,
                 origin,
                 self.config().enabled.then_some(encode),
@@ -1379,6 +1395,77 @@ impl SyncEngine {
             self.broadcast_committed(env);
         }
         Ok(LocalMetaCommit { won, synced })
+    }
+
+    /// 设置或清空备注名并同步写入 `MetaField::Title`。
+    pub async fn set_title(
+        &self,
+        id: ClipId,
+        title: Option<&str>,
+        now_ms: u64,
+    ) -> Result<LocalMetaCommit, SyncError> {
+        self.change_meta(id, LocalMeta::Title(normalize_clip_title(title)), now_ms)
+            .await
+    }
+
+    /// 设置或清空所属自定义分组并同步写入 `MetaField::Board`。
+    pub async fn set_board(
+        &self,
+        id: ClipId,
+        board: Option<&str>,
+        now_ms: u64,
+    ) -> Result<LocalMetaCommit, SyncError> {
+        self.change_meta(id, LocalMeta::Board(normalize_clip_board(board)), now_ms)
+            .await
+    }
+
+    /// 批量重命名分组：为原分组下每条活跃记录逐条写入 `MetaSet { field: Board, value: to }`，确保多设备最终一致。
+    pub async fn rename_board(
+        &self,
+        from: &str,
+        to: &str,
+        now_ms: u64,
+    ) -> Result<usize, SyncError> {
+        let Some(from_norm) = normalize_clip_board(Some(from)) else {
+            return Ok(0);
+        };
+        let Some(to_norm) = normalize_clip_board(Some(to)) else {
+            return Ok(0);
+        };
+        if from_norm == to_norm {
+            return Ok(0);
+        }
+        let ids = self.inner.store.clip_ids_in_board(&from_norm).await?;
+        let mut updated = 0usize;
+        for id in ids {
+            if self
+                .change_meta(id, LocalMeta::Board(Some(to_norm.clone())), now_ms)
+                .await?
+                .won
+            {
+                updated += 1;
+            }
+        }
+        Ok(updated)
+    }
+
+    /// 批量删除分组：仅清空受影响记录的 `board`（逐条写 `MetaSet { field: Board, value: [] }`），绝不删除卡片。
+    pub async fn clear_board(&self, board: &str, now_ms: u64) -> Result<usize, SyncError> {
+        let Some(board_norm) = normalize_clip_board(Some(board)) else {
+            return Ok(0);
+        };
+        let ids = self.inner.store.clip_ids_in_board(&board_norm).await?;
+        let mut updated = 0usize;
+        for id in ids {
+            if self
+                .change_meta(id, LocalMeta::Board(None), now_ms)
+                .await?
+                .won
+            {
+                updated += 1;
+            }
+        }
+        Ok(updated)
     }
 
     /// 将一条本机新入库的剪贴记录写入 `oplog` 并广播给在线对端。

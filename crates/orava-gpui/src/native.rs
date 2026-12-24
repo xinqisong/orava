@@ -936,6 +936,37 @@ pub fn open_url(url: &str) -> bool {
     (res.0 as isize) > 32
 }
 
+/// 在严格校验为 `http://` 或 `https://` 链接后，调用系统默认浏览器打开。
+pub fn open_external_url(url: &str) -> bool {
+    let Some(safe_url) = crate::smart_actions::validate_openable_url(url) else {
+        return false;
+    };
+    let wide = HSTRING::from(safe_url.as_str());
+    // SAFETY: 仅在 `validate_openable_url` 确认 scheme 为 http/https 且 host 非空后调用 ShellExecuteW。
+    let res = unsafe { ShellExecuteW(None, w!("open"), &wide, None, None, SW_SHOWNORMAL) };
+    (res.0 as isize) > 32
+}
+
+/// 在当前后台线程内安全初始化 WinRT/COM MTA（如已初始化 STA 则不强行反初始化），供离线 OCR 调用。
+pub fn run_in_winrt_mta<T>(f: impl FnOnce() -> T) -> T {
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+
+    struct ComMtaGuard(bool);
+    impl Drop for ComMtaGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: 仅在与本次 `CoInitializeEx` 成功配对时调用 `CoUninitialize`。
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    // SAFETY: 在专用后台线程中按 Win32 规范初始化 COM MTA；返回 S_OK/S_FALSE 时由 RAII 守卫释放。
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _guard = ComMtaGuard(hr.is_ok());
+    f()
+}
+
 pub fn hide(window: &gpui::Window) {
     if let Ok(hwnd) = handle(window) {
         with_dock(|d| {

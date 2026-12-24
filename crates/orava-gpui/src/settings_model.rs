@@ -271,6 +271,8 @@ pub struct GpuiSettings {
 
     #[serde(default)]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub custom_groups: Vec<String>,
 }
 
 impl Default for GpuiSettings {
@@ -320,6 +322,7 @@ impl GpuiSettings {
             mailbox_sync_config: false,
             mailbox_version: None,
             auto_check_updates: false,
+            custom_groups: Vec::new(),
         }
     }
 
@@ -386,6 +389,7 @@ impl GpuiSettings {
                     .as_deref()
                     .is_some_and(|shot| shortcuts_conflict(key, shot))
         });
+        s.custom_groups = normalize_group_list(&s.custom_groups);
 
         s
     }
@@ -423,8 +427,64 @@ impl GpuiSettings {
             universal_clipboard,
             universal_clipboard_window_secs,
             auto_fetch_image_max_mb,
-            auto_check_updates
+            auto_check_updates,
+            custom_groups
         );
+    }
+
+    /// 新增自定义分组（自动规范化、去重并保序）；名称无效或已存在时返回 `None`。
+    pub fn add_custom_group(&mut self, name: &str) -> Option<String> {
+        let normalized = orava_core::normalize_clip_board(Some(name))?;
+        if self.custom_groups.contains(&normalized) {
+            return None;
+        }
+        self.custom_groups.push(normalized.clone());
+        Some(normalized)
+    }
+
+    /// 重命名自定义分组并去重；返回列表是否发生变化。
+    pub fn rename_custom_group(&mut self, from: &str, to: &str) -> bool {
+        let Some(from_norm) = orava_core::normalize_clip_board(Some(from)) else {
+            return false;
+        };
+        let Some(to_norm) = orava_core::normalize_clip_board(Some(to)) else {
+            return false;
+        };
+        if from_norm == to_norm {
+            return false;
+        }
+        let mut found = false;
+        let mut next = Vec::with_capacity(self.custom_groups.len() + 1);
+        for item in &self.custom_groups {
+            let candidate = if item == &from_norm {
+                found = true;
+                &to_norm
+            } else {
+                item
+            };
+            if !next.contains(candidate) {
+                next.push(candidate.clone());
+            }
+        }
+        if !found && !next.contains(&to_norm) {
+            next.push(to_norm);
+        }
+        if next != self.custom_groups {
+            self.custom_groups = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 从配置中删除指定自定义分组（不涉及剪贴板记录本身）；返回是否实际移除。
+    pub fn delete_custom_group(&mut self, name: &str) -> bool {
+        let Some(norm) = orava_core::normalize_clip_board(Some(name)) else {
+            return false;
+        };
+        let before = self.custom_groups.len();
+        self.custom_groups.retain(|g| g != &norm);
+        self.custom_groups.len() != before
     }
 
     pub fn is_english(&self) -> bool {
@@ -800,6 +860,40 @@ pub fn shortcuts_conflict(a: &str, b: &str) -> bool {
     }
 }
 
+/// 规范化自定义分组列表：逐项应用 `normalize_clip_board` 并保序去重。
+pub fn normalize_group_list(groups: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(groups.len());
+    for raw in groups {
+        if let Some(norm) = orava_core::normalize_clip_board(Some(raw))
+            && !out.contains(&norm)
+        {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+/// 合并配置中的空分组与当前卡片中实际出现的 `board` 列表，保序去重供「自定义」胶囊条展示。
+#[allow(dead_code)] // 供第 2 棒「自定义」标签胶囊条渲染对接使用
+pub fn merge_visible_groups<'a>(
+    configured: &[String],
+    card_boards: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let mut out = normalize_group_list(configured);
+    let mut extra = Vec::new();
+    for raw in card_boards {
+        if let Some(norm) = orava_core::normalize_clip_board(Some(raw))
+            && !out.contains(&norm)
+            && !extra.contains(&norm)
+        {
+            extra.push(norm);
+        }
+    }
+    extra.sort();
+    out.extend(extra);
+    out
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
@@ -1045,5 +1139,48 @@ mod tests {
             false,
         );
         assert_eq!(valid.color_picker_shortcut.as_deref(), Some("Ctrl+Shift+C"));
+    }
+
+    #[test]
+    fn custom_groups_legacy_compat_normalization_rename_delete_and_merge() {
+        // 旧版 v0.1.5 / v0.1.6 / v0.1.7 缺少 customGroups 时无损默认空数组
+        let legacy = GpuiSettings::from_disk_for(r#"{"shortcut":"Alt+V"}"#, false);
+        assert!(legacy.custom_groups.is_empty());
+
+        // 磁盘加载自动规范化与去重
+        let loaded = GpuiSettings::from_disk_for(
+            r#"{"customGroups":["  工作  ","","工作","开发\n常用","超长分组名称一二三四五六七八九十甲乙丙丁戊"]}"#,
+            false,
+        );
+        assert_eq!(loaded.custom_groups.len(), 3);
+        assert_eq!(loaded.custom_groups[0], "工作");
+        assert_eq!(loaded.custom_groups[1], "开发 常用");
+        assert_eq!(
+            loaded.custom_groups[2].chars().count(),
+            orava_core::MAX_CLIP_BOARD_CHARS
+        );
+
+        let mut s = GpuiSettings::default();
+        assert_eq!(s.add_custom_group("  模板  ").as_deref(), Some("模板"));
+        assert_eq!(s.add_custom_group("模板"), None);
+        assert_eq!(s.add_custom_group("   "), None);
+        assert_eq!(s.add_custom_group("报销").as_deref(), Some("报销"));
+
+        assert!(s.rename_custom_group("模板", "常用模板"));
+        assert_eq!(s.custom_groups, vec!["常用模板", "报销"]);
+        // 重命名到已有分组名时自动合并去重
+        assert!(s.rename_custom_group("报销", "常用模板"));
+        assert_eq!(s.custom_groups, vec!["常用模板"]);
+
+        assert!(s.delete_custom_group("常用模板"));
+        assert!(s.custom_groups.is_empty());
+        assert!(!s.delete_custom_group("不存在"));
+
+        // 合并配置分组与卡片实际 board（保序 + 去重 + 远端新增分组排序追加）
+        let merged = merge_visible_groups(
+            &["工作".to_owned(), "灵感".to_owned()],
+            ["灵感", "代码片段", "  ", "DevOps"],
+        );
+        assert_eq!(merged, vec!["工作", "灵感", "DevOps", "代码片段"]);
     }
 }

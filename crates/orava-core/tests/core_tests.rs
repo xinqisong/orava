@@ -362,9 +362,14 @@ fn debug_formatting_redacts_clipboard_payloads() {
         sort_hlc: prepared.created_hlc,
         total_size: prepared.total_size,
         pinned: false,
+        title: Some("SECRET_TITLE_999".to_owned()),
+        board: Some("SECRET_BOARD_999".to_owned()),
         sensitive: false,
     };
-    assert!(!format!("{summary:?}").contains(secret));
+    let summary_dbg = format!("{summary:?}");
+    assert!(!summary_dbg.contains(secret));
+    assert!(!summary_dbg.contains("SECRET_TITLE_999"));
+    assert!(!summary_dbg.contains("SECRET_BOARD_999"));
 }
 
 #[test]

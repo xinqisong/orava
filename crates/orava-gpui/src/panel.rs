@@ -986,6 +986,37 @@ impl Panel {
                 let msg = tr(self.en(), "已复制", "Copied");
                 self.show_toast(msg, w, cx);
             }
+            Event::Toast { message, .. } => {
+                self.show_toast(message, w, cx);
+            }
+            Event::PinImageReady { png, .. } => {
+                let en = self.en();
+                let dark = self.dark;
+                let actions = self.actions.clone();
+                match crate::screenshot_pin::prepare_pin(png) {
+                    Ok(prepared) => {
+                        let (cx_pos, cy_pos) = native::cursor_physical_pos();
+                        let source_rect = orava_platform::screenshot::ScreenRect {
+                            x: cx_pos.saturating_sub(160),
+                            y: cy_pos.saturating_sub(120),
+                            width: 320,
+                            height: 240,
+                        };
+                        match crate::screenshot_pin::open_pin(
+                            actions,
+                            source_rect,
+                            prepared,
+                            dark,
+                            en,
+                            cx,
+                        ) {
+                            Ok(task) => task.detach(),
+                            Err(err) => self.show_toast(err.message(en), w, cx),
+                        }
+                    }
+                    Err(err) => self.show_toast(err.message(en), w, cx),
+                }
+            }
             _ => return,
         }
         cx.notify();

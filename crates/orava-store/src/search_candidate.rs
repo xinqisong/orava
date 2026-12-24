@@ -8,24 +8,24 @@ use rusqlite::{Connection, Result};
 pub(super) fn register(conn: &Connection) -> Result<()> {
     conn.create_scalar_function(
         "orava_search_candidate",
-        3,
+        5,
         FunctionFlags::SQLITE_UTF8
             | FunctionFlags::SQLITE_DETERMINISTIC
             | FunctionFlags::SQLITE_DIRECTONLY,
         |ctx| {
             let needle =
-                ctx.get_or_create_aux(2, |value| Ok::<_, Infallible>(Needle::new(text(value))))?;
-            Ok(
-                needle.contains_in(text(ctx.get_raw(0)))
-                    || needle.contains_in(text(ctx.get_raw(1))),
-            )
+                ctx.get_or_create_aux(4, |value| Ok::<_, Infallible>(Needle::new(text(value))))?;
+            Ok(needle.contains_in(text(ctx.get_raw(0)))
+                || needle.contains_in(text(ctx.get_raw(1)))
+                || needle.contains_in(text(ctx.get_raw(2)))
+                || needle.contains_in(text(ctx.get_raw(3))))
         },
     )
 }
 
 fn text(value: ValueRef<'_>) -> &[u8] {
     match value {
-        ValueRef::Text(bytes) => bytes,
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes,
         _ => &[],
     }
 }

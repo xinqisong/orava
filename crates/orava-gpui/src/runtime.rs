@@ -6,17 +6,19 @@
 use crate::{
     backup,
     cards::{self, Action, BackupFeedback, Card, Event, Events},
+    ocr::{self, OcrError},
     secrets,
     settings_model::{
         AutostartSnapshot, BackupPreviewInfo, GpuiSettings, MailboxFormSubmission, MailboxRunPhase,
         MailboxStatusSnapshot, RelayModeSetting, SETTINGS_KEY, StorageStats, SyncDeviceSnapshot,
         SyncStatusSnapshot, UpdateCheckState,
     },
-    updater,
+    smart_actions, updater,
 };
 use orava_core::{
     CaptureContext, CaptureOutcome, ClipId, ClipboardSink, ContentHash, DeviceId, Format, Kind,
-    PreparedClip, compute_primary_hash, prepare, source_is_ignored,
+    PreparedClip, compute_primary_hash, normalize_clip_board, normalize_clip_title, prepare,
+    source_is_ignored,
 };
 use orava_mailbox::{
     MailboxConfig, MailboxCredentials, MailboxEngine, MailboxError, MailboxRunState, S3ObjectStore,
@@ -233,6 +235,7 @@ pub struct Runtime {
     mailbox_jobs: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     mailbox_epoch: std::sync::atomic::AtomicU64,
     cards_writer: tokio::sync::Mutex<()>,
+    own_capture_allowlist: Arc<Mutex<std::collections::HashMap<ContentHash, (u64, &'static str)>>>,
     update_lock: Arc<tokio::sync::Mutex<()>>,
     update_state: Mutex<UpdateCheckState>,
     events: Events,
@@ -379,6 +382,7 @@ impl Runtime {
             mailbox_jobs: Default::default(),
             mailbox_epoch: Default::default(),
             cards_writer: Default::default(),
+            own_capture_allowlist: Default::default(),
             update_lock: Arc::new(tokio::sync::Mutex::new(())),
             update_state: Mutex::new(UpdateCheckState::Idle),
             events,
@@ -397,6 +401,44 @@ impl Runtime {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    fn emit_toast(&self, zh: &str, en: &str, is_error: bool) {
+        let message = if self.settings_snapshot().is_english() {
+            en.to_owned()
+        } else {
+            zh.to_owned()
+        };
+        self.emit(Event::Toast { message, is_error });
+    }
+
+    fn register_own_capture(&self, hash: ContentHash, source_label: &'static str) {
+        const OWN_CAPTURE_TTL_MS: u64 = 5_000;
+        const OWN_CAPTURE_MAX_ENTRIES: usize = 32;
+        let now_ms = cards::now();
+        let mut map = self
+            .own_capture_allowlist
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.retain(|_, (expires_at, _)| *expires_at >= now_ms);
+        if map.len() >= OWN_CAPTURE_MAX_ENTRIES {
+            map.clear();
+        }
+        map.insert(
+            hash,
+            (now_ms.saturating_add(OWN_CAPTURE_TTL_MS), source_label),
+        );
+    }
+
+    fn consume_own_capture(&self, raw: &orava_core::RawClip) -> Option<&'static str> {
+        let hash = compute_primary_hash(&raw.formats)?;
+        let now_ms = cards::now();
+        let mut map = self
+            .own_capture_allowlist
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.retain(|_, (expires_at, _)| *expires_at >= now_ms);
+        map.remove(&hash).map(|(_, label)| label)
     }
 
     async fn start_background_services(self: &Arc<Self>) {
@@ -742,10 +784,17 @@ impl Runtime {
                 next.paused = paused;
                 self.save_settings(next).await;
             }
-            Action::Capture(raw) => {
+            Action::Capture(mut raw) => {
                 let s = self.settings_snapshot();
-                if s.paused || raw.source_app.as_deref().is_some_and(is_own_process_name) {
+                if s.paused {
                     return;
+                }
+                if raw.source_app.as_deref().is_some_and(is_own_process_name) {
+                    if let Some(label) = self.consume_own_capture(&raw) {
+                        raw.source_app = Some(label.to_owned());
+                    } else {
+                        return;
+                    }
                 }
                 let prepared = {
                     let mut cap = self
@@ -802,6 +851,66 @@ impl Runtime {
                 } else {
                     self.emit(Event::Failed);
                 }
+            }
+            Action::OcrClip(id) => {
+                let this = Arc::clone(self);
+                tokio::spawn(async move {
+                    this.run_ocr_clip(id).await;
+                });
+            }
+            Action::OcrRgba {
+                width,
+                height,
+                rgba,
+            } => {
+                let this = Arc::clone(self);
+                tokio::spawn(async move {
+                    this.run_ocr_rgba(width, height, rgba).await;
+                });
+            }
+            Action::PinImageClip(id) => {
+                let this = Arc::clone(self);
+                tokio::spawn(async move {
+                    this.run_pin_image_clip(id).await;
+                });
+            }
+            Action::SaveImageClip(id) => {
+                let this = Arc::clone(self);
+                tokio::spawn(async move {
+                    this.run_save_image_clip(id).await;
+                });
+            }
+            Action::OpenLink(id) => {
+                let this = Arc::clone(self);
+                tokio::spawn(async move {
+                    this.run_open_link(id).await;
+                });
+            }
+            Action::CopyTextDirect { text, paste, toast } => {
+                self.run_copy_text_direct(text, paste, toast).await;
+            }
+            Action::LoadClipText(id) => {
+                self.run_load_clip_text(id).await;
+            }
+            Action::UpdateClipMeta {
+                id,
+                title,
+                board,
+                pin,
+            } => {
+                self.run_update_clip_meta(id, title, board, pin).await;
+            }
+            Action::AddGroup(name) => {
+                let mut next = self.settings_snapshot();
+                if next.add_custom_group(&name).is_some() {
+                    self.save_settings(next).await;
+                }
+            }
+            Action::RenameGroup { from, to } => {
+                self.run_rename_group(&from, &to).await;
+            }
+            Action::DeleteGroup(name) => {
+                self.run_delete_group(&name).await;
             }
             Action::PublishScreenshot {
                 png,
@@ -1331,6 +1440,361 @@ impl Runtime {
         }
         tokio::task::spawn_blocking(move || orava_platform::clipboard()?.write(&formats)).await??;
         Ok(())
+    }
+
+    async fn run_ocr_clip(&self, id: ClipId) {
+        let detail = match self.store.get(id).await {
+            Ok(detail) => detail,
+            Err(_) => {
+                self.emit_toast("未找到图片记录", "Image clip not found", true);
+                return;
+            }
+        };
+        if detail.summary.sensitive {
+            self.emit_toast(
+                "敏感图片不可直接提取文字",
+                "Sensitive image cannot run OCR",
+                true,
+            );
+            return;
+        }
+        let Some(img_bytes) = detail
+            .formats
+            .iter()
+            .find(|f| f.normalized_mime() == "image/png")
+            .or_else(|| {
+                detail
+                    .formats
+                    .iter()
+                    .find(|f| f.normalized_mime().starts_with("image/"))
+            })
+            .map(|f| f.bytes.clone())
+        else {
+            self.emit_toast("当前记录不包含图片数据", "Clip has no image data", true);
+            return;
+        };
+
+        let result = tokio::task::spawn_blocking(move || ocr::recognize_png(&img_bytes)).await;
+        self.finish_ocr_result(result).await;
+    }
+
+    async fn run_ocr_rgba(&self, width: u32, height: u32, rgba: Vec<u8>) {
+        let result =
+            tokio::task::spawn_blocking(move || ocr::recognize_rgba(width, height, &rgba)).await;
+        self.finish_ocr_result(result).await;
+    }
+
+    async fn finish_ocr_result(
+        &self,
+        result: Result<Result<String, OcrError>, tokio::task::JoinError>,
+    ) {
+        match result {
+            Ok(Ok(text)) => {
+                // 不写入 EchoGuard，让运行中的剪贴板监听自然记入历史；
+                // 同时放行 5 秒内的同哈希自身进程捕获，防止 Orava 在前台时被自身进程过滤误丢弃。
+                let formats = vec![Format::text(&text)];
+                if let Some(hash) = compute_primary_hash(&formats) {
+                    self.register_own_capture(hash, "Orava OCR");
+                }
+                let write_res = tokio::task::spawn_blocking(move || {
+                    orava_platform::clipboard()?.write(&formats)
+                })
+                .await;
+                if matches!(write_res, Ok(Ok(()))) {
+                    self.emit_toast("已复制识别文字", "Copied recognized text", false);
+                } else {
+                    tracing::warn!("failed to write OCR text to system clipboard");
+                    self.emit_toast(
+                        "写入识别文字到剪贴板失败",
+                        "Failed to copy recognized text",
+                        true,
+                    );
+                }
+            }
+            Ok(Err(OcrError::NoText)) => {
+                self.emit_toast("未识别到文字", "No text found", false);
+            }
+            Ok(Err(OcrError::NoLanguagePack)) => {
+                self.emit_toast(
+                    "系统未安装 OCR 语言包",
+                    "Windows OCR language pack not installed",
+                    true,
+                );
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(%err, "offline OCR failed");
+                self.emit_toast("文字识别失败", "Text recognition failed", true);
+            }
+            Err(_) => {
+                tracing::warn!("offline OCR worker task panicked");
+                self.emit_toast("文字识别失败", "Text recognition failed", true);
+            }
+        }
+    }
+
+    async fn run_pin_image_clip(&self, id: ClipId) {
+        let detail = match self.store.get(id).await {
+            Ok(detail) => detail,
+            Err(_) => {
+                self.emit_toast("未找到图片记录", "Image clip not found", true);
+                return;
+            }
+        };
+        if detail.summary.sensitive {
+            self.emit_toast(
+                "敏感图片不可钉到桌面",
+                "Sensitive image cannot be pinned",
+                true,
+            );
+            return;
+        }
+        let formats = detail.formats;
+        let png = tokio::task::spawn_blocking(move || extract_clip_png_bytes(&formats))
+            .await
+            .ok()
+            .flatten();
+        match png {
+            Some(png) => self.emit(Event::PinImageReady { clip_id: id, png }),
+            None => self.emit_toast("无法解析图片数据", "Could not decode image data", true),
+        }
+    }
+
+    async fn run_save_image_clip(&self, id: ClipId) {
+        let detail = match self.store.get(id).await {
+            Ok(detail) => detail,
+            Err(_) => {
+                self.emit_toast("未找到图片记录", "Image clip not found", true);
+                return;
+            }
+        };
+        if detail.summary.sensitive {
+            self.emit_toast(
+                "敏感图片不可直接导出",
+                "Sensitive image cannot be saved",
+                true,
+            );
+            return;
+        }
+        let formats = detail.formats;
+        let png = tokio::task::spawn_blocking(move || extract_clip_png_bytes(&formats))
+            .await
+            .ok()
+            .flatten();
+        let Some(png) = png else {
+            self.emit_toast("无法解析图片数据", "Could not decode image data", true);
+            return;
+        };
+
+        let owner_hwnd = crate::native::panel_hwnd();
+        let default_name = format!(
+            "Orava-clip-{}.png",
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        );
+        let res = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
+            let Some(path) = crate::native::pick_png_save_path(owner_hwnd, &default_name) else {
+                return Ok(false);
+            };
+            std::fs::write(&path, &png)?;
+            Ok(true)
+        })
+        .await;
+        match res {
+            Ok(Ok(true)) => self.emit_toast("已保存 PNG", "Saved PNG", false),
+            Ok(Ok(false)) => {}
+            _ => self.emit_toast("保存 PNG 失败", "Failed to save PNG", true),
+        }
+    }
+
+    async fn run_open_link(&self, id: ClipId) {
+        let detail = match self.store.get(id).await {
+            Ok(detail) => detail,
+            Err(_) => {
+                self.emit_toast("未找到链接记录", "Link clip not found", true);
+                return;
+            }
+        };
+        if detail.summary.sensitive {
+            self.emit_toast(
+                "敏感记录不可直接打开",
+                "Sensitive clip cannot be opened",
+                true,
+            );
+            return;
+        }
+        let full_text = extract_clip_full_text(&detail);
+        let Some(safe_url) = smart_actions::validate_openable_url(&full_text) else {
+            self.emit_toast(
+                "仅支持打开 http/https 链接",
+                "Only http/https links can be opened",
+                true,
+            );
+            return;
+        };
+        let opened =
+            tokio::task::spawn_blocking(move || crate::native::open_external_url(&safe_url))
+                .await
+                .unwrap_or(false);
+        if !opened {
+            self.emit_toast("打开链接失败", "Failed to open link", true);
+        }
+    }
+
+    async fn run_copy_text_direct(&self, text: String, paste: bool, toast: Option<String>) {
+        if text.is_empty() {
+            self.emit_toast("内容为空，未复制", "Nothing to copy", true);
+            return;
+        }
+        // 2A 策略：写入系统剪贴板时不写 EchoGuard，同时放行 5 秒内自身进程捕获，
+        // 保留原记录不变并由监听管线自然记为新记录（兼顾多设备不可变同步模型）。
+        let formats = vec![Format::text(&text)];
+        if let Some(hash) = compute_primary_hash(&formats) {
+            self.register_own_capture(hash, "Orava");
+        }
+        let write_res =
+            tokio::task::spawn_blocking(move || orava_platform::clipboard()?.write(&formats)).await;
+        if !matches!(write_res, Ok(Ok(()))) {
+            tracing::warn!("failed to write direct text to system clipboard");
+            self.emit_toast("写入剪贴板失败", "Failed to write clipboard", true);
+            return;
+        }
+        if paste {
+            self.emit(Event::Copied);
+        } else if let Some(message) = toast {
+            self.emit(Event::Toast {
+                message,
+                is_error: false,
+            });
+        } else {
+            self.emit(Event::CopiedOnly);
+        }
+    }
+
+    async fn run_load_clip_text(&self, id: ClipId) {
+        let detail = match self.store.get(id).await {
+            Ok(detail) => detail,
+            Err(_) => {
+                self.emit_toast("未找到剪贴记录", "Clip not found", true);
+                return;
+            }
+        };
+        if detail.summary.sensitive {
+            self.emit_toast(
+                "敏感记录暂不支持全文编辑",
+                "Sensitive clip cannot be edited here",
+                true,
+            );
+            return;
+        }
+        let text = extract_clip_full_text(&detail);
+        self.emit(Event::ClipTextLoaded { id, text });
+    }
+
+    async fn run_update_clip_meta(
+        self: &Arc<Self>,
+        id: ClipId,
+        title: Option<String>,
+        board: Option<String>,
+        pin: Option<bool>,
+    ) {
+        let existing = match self.store.get(id).await {
+            Ok(detail) => detail.summary,
+            Err(_) => {
+                self.emit_toast("未找到剪贴记录", "Clip not found", true);
+                return;
+            }
+        };
+
+        let norm_title = normalize_clip_title(title.as_deref());
+        let norm_board = normalize_clip_board(board.as_deref());
+        let now_ms = cards::now();
+
+        if existing.title != norm_title
+            && let Err(err) = self
+                .sync_engine
+                .set_title(id, norm_title.as_deref(), now_ms)
+                .await
+        {
+            tracing::warn!(%err, "failed to update clip title");
+            self.emit_toast("保存备注失败", "Failed to save note", true);
+            return;
+        }
+
+        if existing.board != norm_board
+            && let Err(err) = self
+                .sync_engine
+                .set_board(id, norm_board.as_deref(), now_ms)
+                .await
+        {
+            tracing::warn!(%err, "failed to update clip board");
+            self.emit_toast("保存分组失败", "Failed to save group", true);
+            return;
+        }
+
+        if let Some(pinned) = pin
+            && existing.pinned != pinned
+            && let Err(err) = self
+                .sync_engine
+                .change_meta(id, orava_store::LocalMeta::Pinned(pinned), now_ms)
+                .await
+        {
+            tracing::warn!(%err, "failed to update clip pin state");
+            self.emit_toast("更新置顶状态失败", "Failed to update pin state", true);
+            return;
+        }
+
+        if let Some(ref group_name) = norm_board {
+            let mut next = self.settings_snapshot();
+            if next.add_custom_group(group_name).is_some() {
+                self.save_settings(next).await;
+            }
+        }
+
+        let _ = self.publish_cards().await;
+    }
+
+    async fn run_rename_group(self: &Arc<Self>, from: &str, to: &str) {
+        let Some(from_norm) = normalize_clip_board(Some(from)) else {
+            return;
+        };
+        let Some(to_norm) = normalize_clip_board(Some(to)) else {
+            self.emit_toast("分组名称不能为空", "Group name cannot be empty", true);
+            return;
+        };
+        if from_norm == to_norm {
+            return;
+        }
+
+        let mut next = self.settings_snapshot();
+        if next.rename_custom_group(&from_norm, &to_norm) {
+            self.save_settings(next).await;
+        }
+        if let Err(err) = self
+            .sync_engine
+            .rename_board(&from_norm, &to_norm, cards::now())
+            .await
+        {
+            tracing::warn!(%err, "failed to rename board across clips");
+            self.emit_toast("重命名分组失败", "Failed to rename group", true);
+            return;
+        }
+        let _ = self.publish_cards().await;
+    }
+
+    async fn run_delete_group(self: &Arc<Self>, name: &str) {
+        let Some(norm) = normalize_clip_board(Some(name)) else {
+            return;
+        };
+
+        let mut next = self.settings_snapshot();
+        if next.delete_custom_group(&norm) {
+            self.save_settings(next).await;
+        }
+        if let Err(err) = self.sync_engine.clear_board(&norm, cards::now()).await {
+            tracing::warn!(%err, "failed to clear board across clips");
+            self.emit_toast("删除分组失败", "Failed to delete group", true);
+            return;
+        }
+        let _ = self.publish_cards().await;
     }
 
     async fn run_publish_screenshot(
@@ -2175,6 +2639,41 @@ impl Runtime {
     }
 }
 
+fn extract_clip_png_bytes(formats: &[Format]) -> Option<Vec<u8>> {
+    if let Some(png) = formats.iter().find(|f| f.normalized_mime() == "image/png") {
+        return Some(png.bytes.clone());
+    }
+    let img_fmt = formats
+        .iter()
+        .find(|f| f.normalized_mime().starts_with("image/"))?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&img_fmt.bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    decoded.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}
+
+fn extract_clip_full_text(detail: &orava_store::ClipDetail) -> String {
+    detail
+        .formats
+        .iter()
+        .find(|f| f.normalized_mime() == "text/plain")
+        .or_else(|| {
+            detail
+                .formats
+                .iter()
+                .find(|f| f.normalized_mime().starts_with("text/"))
+        })
+        .map(|f| String::from_utf8_lossy(&f.bytes).into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| detail.summary.preview_text.clone())
+}
+
 fn detect_device_name_for(is_dev: bool) -> String {
     let host = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
@@ -2708,6 +3207,149 @@ mod tests {
             })?;
         assert!(paused_res.is_none());
         assert_eq!(store.count().await?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn runtime_handles_clip_meta_groups_load_text_and_own_capture_allowlist()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (bus, _) = broadcast::channel(32);
+        let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (commands, _) = tokio::sync::mpsc::unbounded_channel();
+        let identity = orava_sync::DeviceIdentity::generate();
+        let origin = identity.device_id();
+        let (rt, _) = Runtime::init(
+            dir.path().into(),
+            events,
+            bus,
+            commands,
+            identity,
+            GroupKey::generate(),
+        )
+        .await?;
+        let rt = Arc::new(rt);
+
+        // 插入一条超过预览长度的长文本，验证 LoadClipText 返回完整正文而非截断预览
+        let long_body = format!("{{\"key\":\"{}\"}}", "a".repeat(800));
+        let raw_long = RawClip {
+            formats: vec![Format::text(&long_body)],
+            source_app: Some("editor.exe".to_owned()),
+            is_sensitive: false,
+            captured_at_ms: cards::now(),
+        };
+        rt.handle_action(Action::Capture(raw_long)).await;
+        let page = rt
+            .store
+            .page(PageQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .await?;
+        let id = page.items[0].id;
+        assert!(page.items[0].preview_text.len() < long_body.len());
+
+        rt.handle_action(Action::LoadClipText(id)).await;
+        let mut loaded_text = None;
+        while let Ok(ev) = inbox.try_recv() {
+            if let Event::ClipTextLoaded { id: got_id, text } = ev
+                && got_id == id
+            {
+                loaded_text = Some(text);
+            }
+        }
+        assert_eq!(loaded_text.as_deref(), Some(long_body.as_str()));
+
+        // UpdateClipMeta 同步写入 title / board / pin，并自动补齐 settings.custom_groups
+        rt.handle_action(Action::UpdateClipMeta {
+            id,
+            title: Some("  配置 JSON  ".to_owned()),
+            board: Some("  研发  ".to_owned()),
+            pin: Some(true),
+        })
+        .await;
+        let updated = rt.store.get(id).await?.summary;
+        assert_eq!(updated.title.as_deref(), Some("配置 JSON"));
+        assert_eq!(updated.board.as_deref(), Some("研发"));
+        assert!(updated.pinned);
+        assert!(
+            rt.settings_snapshot()
+                .custom_groups
+                .contains(&"研发".to_owned())
+        );
+
+        // RenameGroup 同步更新 settings.custom_groups 与卡片 board
+        rt.handle_action(Action::RenameGroup {
+            from: "研发".to_owned(),
+            to: "常用片段".to_owned(),
+        })
+        .await;
+        assert_eq!(rt.settings_snapshot().custom_groups, vec!["常用片段"]);
+        assert_eq!(
+            rt.store.get(id).await?.summary.board.as_deref(),
+            Some("常用片段")
+        );
+
+        // DeleteGroup 仅清空卡片 board，绝不删卡
+        rt.handle_action(Action::DeleteGroup("常用片段".to_owned()))
+            .await;
+        assert!(rt.settings_snapshot().custom_groups.is_empty());
+        assert_eq!(rt.store.get(id).await?.summary.board, None);
+        assert_eq!(
+            rt.store.get(id).await?.summary.title.as_deref(),
+            Some("配置 JSON")
+        );
+        assert!(rt.store.count_ops_since_origin(origin, 0).await? >= 6);
+
+        // 自身进程回采放行表：仅放行精确登记哈希一次，未登记的自有复制仍被拦截
+        let ocr_text = "识别出的文本内容";
+        let ocr_formats = vec![Format::text(ocr_text)];
+        let ocr_hash = compute_primary_hash(&ocr_formats).unwrap();
+        rt.register_own_capture(ocr_hash, "Orava OCR");
+        rt.handle_action(Action::Capture(RawClip {
+            formats: ocr_formats,
+            source_app: Some("Orava.exe".to_owned()),
+            is_sensitive: false,
+            captured_at_ms: cards::now(),
+        }))
+        .await;
+        let after = rt
+            .store
+            .page(PageQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .await?;
+        let captured_ocr = after
+            .items
+            .iter()
+            .find(|c| c.preview_text == ocr_text)
+            .expect("registered own capture should be recorded");
+        assert_eq!(captured_ocr.source_app.as_deref(), Some("Orava OCR"));
+
+        // 未登记的 Orava.exe 复制仍被安全拦截
+        rt.handle_action(Action::Capture(RawClip {
+            formats: vec![Format::text("orava-pair:v1:secret")],
+            source_app: Some("Orava.exe".to_owned()),
+            is_sensitive: false,
+            captured_at_ms: cards::now(),
+        }))
+        .await;
+        let check = rt
+            .store
+            .page(PageQuery {
+                limit: 20,
+                ..Default::default()
+            })
+            .await?;
+        assert!(
+            !check
+                .items
+                .iter()
+                .any(|c| c.preview_text.contains("orava-pair"))
+        );
+
+        rt.shutdown().await;
         Ok(())
     }
 }
