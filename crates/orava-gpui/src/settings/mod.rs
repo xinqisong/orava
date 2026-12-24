@@ -7,9 +7,11 @@ pub mod sync;
 
 use crate::{
     icons::*,
+    motion::lerp_rgba,
     theme::{BASE, CARD_RADIUS, CONTROL, Palette, SMALL},
 };
 use gpui::{prelude::*, *};
+use std::{cell::Cell, rc::Rc};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum SettingsTab {
@@ -155,22 +157,19 @@ pub fn section_title(text: impl Into<SharedString>, p: Palette) -> Div {
         .child(text.into())
 }
 
-/// 对应 `GlassSwitch`（50×22 px 胶囊 + 18 px 滑块）
-pub fn glass_switch(
+/// 对应 `GlassSwitch`（50×22 px 胶囊 + 18 px 滑块，支持连续 `progress: 0.0..=1.0` 平滑插值）
+pub fn glass_switch_animated(
     id: impl Into<ElementId>,
-    checked: bool,
+    progress: f32,
     disabled: bool,
     p: Palette,
 ) -> Stateful<Div> {
-    let track_bg = if checked { p.brand } else { p.track };
-    let knob_x = if checked { 30. } else { 2. };
-    let knob_bg = if checked {
-        p.switch_fg
-    } else if p.dark {
-        rgb(0xb8b5ae)
-    } else {
-        p.card
-    };
+    let t = progress.clamp(0.0, 1.0);
+    let track_bg = lerp_rgba(p.track, p.brand, t);
+    let border_col = lerp_rgba(p.line, p.brand, t);
+    let knob_x = 2.0 + 28.0 * t;
+    let off_knob = if p.dark { rgb(0xb8b5ae) } else { p.card };
+    let knob_bg = lerp_rgba(off_knob, p.switch_fg, t);
     div()
         .id(id)
         .relative()
@@ -180,9 +179,11 @@ pub fn glass_switch(
         .rounded_full()
         .bg(track_bg)
         .border_1()
-        .border_color(if checked { p.brand } else { p.line })
+        .border_color(border_col)
         .when(disabled, |v| v.opacity(0.5))
-        .when(!disabled, |v| v.cursor_pointer())
+        .when(!disabled, |v| {
+            v.cursor_pointer().active(|s| s.opacity(0.88))
+        })
         .child(
             div()
                 .absolute()
@@ -228,14 +229,22 @@ pub fn glass_button(
         })
         .when(disabled, |v| v.opacity(0.5))
         .when(!disabled, |v| {
-            v.cursor_pointer().hover(move |s| {
-                let s = s.bg(hover_bg);
-                if variant == ButtonVariant::Primary || variant == ButtonVariant::Destructive {
-                    s.opacity(0.9)
-                } else {
-                    s
-                }
-            })
+            v.cursor_pointer()
+                .hover(move |s| {
+                    let s = s.bg(hover_bg);
+                    if variant == ButtonVariant::Primary || variant == ButtonVariant::Destructive {
+                        s.opacity(0.9)
+                    } else {
+                        s
+                    }
+                })
+                .active(move |s| {
+                    if variant == ButtonVariant::Primary || variant == ButtonVariant::Destructive {
+                        s.opacity(0.82).mt(px(0.5))
+                    } else {
+                        s.bg(p.pressed).mt(px(0.5))
+                    }
+                })
         })
         .child(label.into())
 }
@@ -280,7 +289,15 @@ pub fn glass_icon_button(
         })
         .when(disabled, |v| v.opacity(0.5))
         .when(!disabled, |v| {
-            v.cursor_pointer().hover(move |s| s.bg(hover_bg))
+            v.cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .active(move |s| {
+                    if variant == ButtonVariant::Primary || variant == ButtonVariant::Destructive {
+                        s.opacity(0.82).mt(px(0.5))
+                    } else {
+                        s.bg(p.pressed).mt(px(0.5))
+                    }
+                })
         })
         .child(svg_icon(icon_data, 14.).text_color(fg))
         .child(label.into())
@@ -294,6 +311,100 @@ pub fn segmented_rail(p: Palette) -> Div {
         .gap(px(2.))
         .rounded_full()
         .bg(p.track)
+}
+
+/// 带连续滑行胶囊的分段选择轨道容器
+pub fn animated_segmented_rail(
+    track_slot: Rc<Cell<Option<Bounds<Pixels>>>>,
+    lens: Option<(f32, f32)>,
+    item_h: f32,
+    p: Palette,
+) -> Div {
+    row()
+        .relative()
+        .flex_none()
+        .p(px(3.))
+        .gap(px(2.))
+        .rounded_full()
+        .bg(p.track)
+        .child(
+            canvas(
+                move |bounds, _, _| {
+                    track_slot.set(Some(bounds));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0()
+            .size_full(),
+        )
+        .when_some(lens, |v, (lx, lw)| {
+            v.child(
+                div()
+                    .absolute()
+                    .top(px(3.))
+                    .left(px(lx))
+                    .w(px(lw))
+                    .h(px(item_h))
+                    .rounded_full()
+                    .bg(p.card)
+                    .border_1()
+                    .border_color(p.line)
+                    .shadow(vec![p.shadow()]),
+            )
+        })
+}
+
+/// 带实测边界回调的分段选择单选项（配合 `animated_segmented_rail` 实现 180ms 滑行过渡）
+pub fn animated_segmented_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    has_lens: bool,
+    disabled: bool,
+    item_slot: Rc<Cell<Option<Bounds<Pixels>>>>,
+    p: Palette,
+) -> Stateful<Div> {
+    row()
+        .id(id)
+        .relative()
+        .h(px(26.))
+        .px(px(12.))
+        .gap(px(6.))
+        .rounded_full()
+        .justify_center()
+        .whitespace_nowrap()
+        .text_size(px(12.))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if active { p.brand } else { p.muted })
+        .when(active && !has_lens, |v| {
+            v.bg(p.card)
+                .border_1()
+                .border_color(p.line)
+                .shadow(vec![p.shadow()])
+        })
+        .when(disabled, |v| v.opacity(0.5))
+        .when(!disabled, |v| {
+            v.cursor_pointer()
+                .hover(move |s| s.text_color(p.brand))
+                .active(move |s| s.opacity(0.86))
+        })
+        .child(
+            canvas(
+                move |bounds, _, _| {
+                    item_slot.set(Some(bounds));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0()
+            .size_full(),
+        )
+        .child(label.into())
 }
 
 /// 分段选择单选项
@@ -322,7 +433,9 @@ pub fn segmented_item(
         .when(active, |v| v.bg(p.card).shadow(vec![p.shadow()]))
         .when(disabled, |v| v.opacity(0.5))
         .when(!disabled, |v| {
-            v.cursor_pointer().hover(move |s| s.text_color(p.brand))
+            v.cursor_pointer()
+                .hover(move |s| s.text_color(p.brand))
+                .active(move |s| s.bg(p.pressed).opacity(0.92))
         })
         .child(label.into())
 }

@@ -7,6 +7,8 @@ mod cards;
 #[cfg(windows)]
 mod icons;
 #[cfg(windows)]
+mod motion;
+#[cfg(windows)]
 mod native;
 #[cfg(windows)]
 mod panel;
@@ -90,6 +92,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     native::refresh_system_theme();
+    native::refresh_reduced_motion();
     let writer = actions.clone();
     let pump = std::thread::spawn(move || {
         for clip in raw {

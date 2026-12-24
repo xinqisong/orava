@@ -2,8 +2,8 @@
 use crate::{
     icons::{LAYOUT_CARDS_PREVIEW, LAYOUT_LIST_PREVIEW},
     settings::{
-        ButtonVariant, col, glass_button, glass_card, glass_switch, row, segmented_item,
-        segmented_rail, setting_row, svg_icon, tr,
+        ButtonVariant, animated_segmented_item, animated_segmented_rail, col, glass_button,
+        glass_card, row, setting_row, svg_icon, tr,
     },
     settings_model::{
         DOCK_SIZE_DEFAULT, DOCK_SIZE_MAX, DOCK_SIZE_MIN, DensityMode, EdgeDockEdge, EdgeDockStyle,
@@ -14,7 +14,7 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 
-pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow>) -> Div {
+pub fn render(this: &mut SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow>) -> Div {
     let en = this.settings.is_english();
 
     // 1. 开机自动启动（正式构建开放真实读写 HKCU\...\Run\Orava；开发构建锁定只读保护，绝不写正式注册表）
@@ -81,7 +81,14 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
         )
     };
 
-    let autostart_switch = glass_switch("gen-autostart", autostart_checked, autostart_disabled, p)
+    let autostart_switch = this
+        .render_animated_switch(
+            "gen-autostart",
+            autostart_checked,
+            autostart_disabled,
+            p,
+            cx,
+        )
         .when(!autostart_disabled, |sw| {
             sw.on_click(cx.listener(|this, _, _, cx| {
                 this.toggle_autostart(cx);
@@ -96,14 +103,24 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
         p,
     );
 
-    // 2. 外观主题
-    let theme_ctrl = segmented_rail(p)
+    // 2. 外观主题（180ms 滑行选中胶囊）
+    let theme_idx = match this.settings.theme {
+        ThemeMode::System => 0,
+        ThemeMode::Light => 1,
+        ThemeMode::Dark => 2,
+    };
+    let (theme_track, theme_slots, theme_lens) =
+        this.prepare_segmented_lens("gen-theme", 3, theme_idx, cx);
+    let theme_has_lens = theme_lens.is_some();
+    let theme_ctrl = animated_segmented_rail(theme_track, theme_lens, 26., p)
         .child(
-            segmented_item(
+            animated_segmented_item(
                 "gen-theme-system",
                 tr(en, "跟随系统", "System"),
-                this.settings.theme == ThemeMode::System,
+                theme_idx == 0,
+                theme_has_lens,
                 false,
+                theme_slots[0].clone(),
                 p,
             )
             .on_click(cx.listener(|this, _, w, cx| {
@@ -111,11 +128,13 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
             })),
         )
         .child(
-            segmented_item(
+            animated_segmented_item(
                 "gen-theme-light",
                 tr(en, "浅色", "Light"),
-                this.settings.theme == ThemeMode::Light,
+                theme_idx == 1,
+                theme_has_lens,
                 false,
+                theme_slots[1].clone(),
                 p,
             )
             .on_click(cx.listener(|this, _, w, cx| {
@@ -123,11 +142,13 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
             })),
         )
         .child(
-            segmented_item(
+            animated_segmented_item(
                 "gen-theme-dark",
                 tr(en, "深色", "Dark"),
-                this.settings.theme == ThemeMode::Dark,
+                theme_idx == 2,
+                theme_has_lens,
                 false,
+                theme_slots[2].clone(),
                 p,
             )
             .on_click(cx.listener(|this, _, w, cx| {
@@ -150,12 +171,18 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
         p,
     );
 
-    // 3. 面板布局（带 SVG 缩略示意）
+    // 3. 面板布局（带 SVG 缩略示意 + 180ms 滑行选中胶囊）
     let is_list = this.settings.panel_layout == PanelLayout::CenteredList;
-    let layout_ctrl = segmented_rail(p)
+    let (layout_track, layout_slots, layout_lens) =
+        this.prepare_segmented_lens("gen-layout", 2, usize::from(is_list), cx);
+    let layout_has_lens = layout_lens.is_some();
+    let layout_slot_0 = layout_slots[0].clone();
+    let layout_slot_1 = layout_slots[1].clone();
+    let layout_ctrl = animated_segmented_rail(layout_track, layout_lens, 36., p)
         .child(
             row()
                 .id("gen-layout-cards")
+                .relative()
                 .h(px(36.))
                 .px(px(12.))
                 .gap(px(8.))
@@ -168,8 +195,25 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
                     FontWeight::NORMAL
                 })
                 .text_color(if !is_list { p.brand } else { p.muted })
-                .when(!is_list, |v| v.bg(p.card).shadow(vec![p.shadow()]))
+                .when(!is_list && !layout_has_lens, |v| {
+                    v.bg(p.card)
+                        .border_1()
+                        .border_color(p.line)
+                        .shadow(vec![p.shadow()])
+                })
                 .hover(move |s| s.text_color(p.brand))
+                .active(move |s| s.opacity(0.86))
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            layout_slot_0.set(Some(bounds));
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+                )
                 .child(
                     svg_icon(LAYOUT_CARDS_PREVIEW, 28.)
                         .w(px(32.))
@@ -184,6 +228,7 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
         .child(
             row()
                 .id("gen-layout-list")
+                .relative()
                 .h(px(36.))
                 .px(px(12.))
                 .gap(px(8.))
@@ -196,8 +241,25 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
                     FontWeight::NORMAL
                 })
                 .text_color(if is_list { p.brand } else { p.muted })
-                .when(is_list, |v| v.bg(p.card).shadow(vec![p.shadow()]))
+                .when(is_list && !layout_has_lens, |v| {
+                    v.bg(p.card)
+                        .border_1()
+                        .border_color(p.line)
+                        .shadow(vec![p.shadow()])
+                })
                 .hover(move |s| s.text_color(p.brand))
+                .active(move |s| s.opacity(0.86))
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            layout_slot_1.set(Some(bounds));
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+                )
                 .child(
                     svg_icon(LAYOUT_LIST_PREVIEW, 28.)
                         .w(px(32.))
@@ -233,14 +295,24 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
         p,
     );
 
-    // 4. 界面密度（紧凑 / 默认 / 宽松）
-    let density_ctrl = segmented_rail(p)
+    // 4. 界面密度（紧凑 / 默认 / 宽松 + 180ms 滑行选中胶囊）
+    let density_idx = match this.settings.density {
+        DensityMode::Compact => 0,
+        DensityMode::Default => 1,
+        DensityMode::Comfortable => 2,
+    };
+    let (density_track, density_slots, density_lens) =
+        this.prepare_segmented_lens("gen-density", 3, density_idx, cx);
+    let density_has_lens = density_lens.is_some();
+    let density_ctrl = animated_segmented_rail(density_track, density_lens, 26., p)
         .child(
-            segmented_item(
+            animated_segmented_item(
                 "gen-density-compact",
                 tr(en, "紧凑", "Compact"),
-                this.settings.density == DensityMode::Compact,
+                density_idx == 0,
+                density_has_lens,
                 false,
+                density_slots[0].clone(),
                 p,
             )
             .on_click(cx.listener(|this, _, w, cx| {
@@ -248,11 +320,13 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
             })),
         )
         .child(
-            segmented_item(
+            animated_segmented_item(
                 "gen-density-default",
                 tr(en, "默认", "Default"),
-                this.settings.density == DensityMode::Default,
+                density_idx == 1,
+                density_has_lens,
                 false,
+                density_slots[1].clone(),
                 p,
             )
             .on_click(cx.listener(|this, _, w, cx| {
@@ -260,11 +334,13 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
             })),
         )
         .child(
-            segmented_item(
+            animated_segmented_item(
                 "gen-density-comfortable",
                 tr(en, "宽松", "Comfortable"),
-                this.settings.density == DensityMode::Comfortable,
+                density_idx == 2,
+                density_has_lens,
                 false,
+                density_slots[2].clone(),
                 p,
             )
             .on_click(cx.listener(|this, _, w, cx| {
@@ -287,14 +363,24 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
         p,
     );
 
-    // 5. 界面语言（跟随系统 / 简体中文 / English）
-    let lang_ctrl = segmented_rail(p)
+    // 5. 界面语言（跟随系统 / 简体中文 / English + 180ms 滑行选中胶囊）
+    let lang_idx = match this.settings.language.as_str() {
+        "zh-CN" => 1,
+        "en" => 2,
+        _ => 0,
+    };
+    let (lang_track, lang_slots, lang_lens) =
+        this.prepare_segmented_lens("gen-lang", 3, lang_idx, cx);
+    let lang_has_lens = lang_lens.is_some();
+    let lang_ctrl = animated_segmented_rail(lang_track, lang_lens, 26., p)
         .child(
-            segmented_item(
+            animated_segmented_item(
                 "gen-lang-system",
                 tr(en, "跟随系统", "System"),
-                this.settings.language == "system",
+                lang_idx == 0,
+                lang_has_lens,
                 false,
+                lang_slots[0].clone(),
                 p,
             )
             .on_click(cx.listener(|this, _, w, cx| {
@@ -302,11 +388,13 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
             })),
         )
         .child(
-            segmented_item(
+            animated_segmented_item(
                 "gen-lang-zh",
                 "简体中文",
-                this.settings.language == "zh-CN",
+                lang_idx == 1,
+                lang_has_lens,
                 false,
+                lang_slots[1].clone(),
                 p,
             )
             .on_click(cx.listener(|this, _, w, cx| {
@@ -314,11 +402,13 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
             })),
         )
         .child(
-            segmented_item(
+            animated_segmented_item(
                 "gen-lang-en",
                 "English",
-                this.settings.language == "en",
+                lang_idx == 2,
+                lang_has_lens,
                 false,
+                lang_slots[2].clone(),
                 p,
             )
             .on_click(cx.listener(|this, _, w, cx| {
@@ -380,11 +470,12 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
                 ),
         )
         .child(
-            glass_switch(
+            this.render_animated_switch(
                 "gen-dock-enabled",
                 this.settings.edge_dock_enabled,
                 false,
                 p,
+                cx,
             )
             .on_click(cx.listener(|this, _, w, cx| {
                 let next = !this.settings.edge_dock_enabled;
@@ -392,13 +483,19 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
             })),
         );
 
-    let dock_style_ctrl = segmented_rail(p)
+    let dock_style_idx = usize::from(this.settings.edge_dock_style == EdgeDockStyle::Minimal);
+    let (dock_style_track, dock_style_slots, dock_style_lens) =
+        this.prepare_segmented_lens("gen-dock-style", 2, dock_style_idx, cx);
+    let dock_style_has_lens = dock_style_lens.is_some();
+    let dock_style_ctrl = animated_segmented_rail(dock_style_track, dock_style_lens, 26., p)
         .child(
-            segmented_item(
+            animated_segmented_item(
                 "gen-dock-squirrel",
                 tr(en, "红松鼠", "Squirrel"),
-                this.settings.edge_dock_style == EdgeDockStyle::Squirrel,
+                dock_style_idx == 0,
+                dock_style_has_lens,
                 false,
+                dock_style_slots[0].clone(),
                 p,
             )
             .on_click(cx.listener(|this, _, w, cx| {
@@ -406,11 +503,13 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
             })),
         )
         .child(
-            segmented_item(
+            animated_segmented_item(
                 "gen-dock-minimal",
                 tr(en, "极简", "Minimal"),
-                this.settings.edge_dock_style == EdgeDockStyle::Minimal,
+                dock_style_idx == 1,
+                dock_style_has_lens,
                 false,
+                dock_style_slots[1].clone(),
                 p,
             )
             .on_click(cx.listener(|this, _, w, cx| {
@@ -441,6 +540,7 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
                 .text_color(p.ink)
                 .cursor_pointer()
                 .hover(move |s| s.bg(p.hover))
+                .active(move |s| s.bg(p.pressed).mt(px(0.5)).opacity(0.92))
                 .child("−")
                 .on_click(cx.listener(|this, _, w, cx| {
                     let next = this
@@ -515,6 +615,7 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
                 .text_color(p.ink)
                 .cursor_pointer()
                 .hover(move |s| s.bg(p.hover))
+                .active(move |s| s.bg(p.pressed).mt(px(0.5)).opacity(0.92))
                 .child("+")
                 .on_click(cx.listener(|this, _, w, cx| {
                     let next = (this.settings.edge_dock_size + 2).min(DOCK_SIZE_MAX);
@@ -558,13 +659,19 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
         p,
     );
 
-    let dock_edge_ctrl = segmented_rail(p)
+    let dock_edge_idx = usize::from(this.settings.edge_dock_edge == EdgeDockEdge::Right);
+    let (dock_edge_track, dock_edge_slots, dock_edge_lens) =
+        this.prepare_segmented_lens("gen-dock-edge", 2, dock_edge_idx, cx);
+    let dock_edge_has_lens = dock_edge_lens.is_some();
+    let dock_edge_ctrl = animated_segmented_rail(dock_edge_track, dock_edge_lens, 26., p)
         .child(
-            segmented_item(
+            animated_segmented_item(
                 "gen-dock-left",
                 tr(en, "左侧", "Left"),
-                this.settings.edge_dock_edge == EdgeDockEdge::Left,
+                dock_edge_idx == 0,
+                dock_edge_has_lens,
                 false,
+                dock_edge_slots[0].clone(),
                 p,
             )
             .on_click(cx.listener(|this, _, w, cx| {
@@ -572,11 +679,13 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
             })),
         )
         .child(
-            segmented_item(
+            animated_segmented_item(
                 "gen-dock-right",
                 tr(en, "右侧", "Right"),
-                this.settings.edge_dock_edge == EdgeDockEdge::Right,
+                dock_edge_idx == 1,
+                dock_edge_has_lens,
                 false,
+                dock_edge_slots[1].clone(),
                 p,
             )
             .on_click(cx.listener(|this, _, w, cx| {
@@ -609,11 +718,12 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
             )
             .into(),
         ),
-        glass_switch(
+        this.render_animated_switch(
             "gen-dock-fullscreen",
             this.settings.edge_dock_hide_fullscreen,
             false,
             p,
+            cx,
         )
         .on_click(cx.listener(|this, _, w, cx| {
             let next = !this.settings.edge_dock_hide_fullscreen;

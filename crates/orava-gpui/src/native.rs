@@ -238,6 +238,7 @@ const HOTKEY_PANEL: i32 = 0x4f56;
 const HOTKEY_SCREENSHOT: i32 = 0x4f57;
 const SETTINGS_SUBCLASS_ID: usize = 0x4f58;
 const PIN_SUBCLASS_ID: usize = 0x4f59;
+const DOCK_ANIM_TIMER_ID: usize = 0x4f60;
 /// 主应用图标资源 ID，与 `build.rs` 中 `tauri_winres::WindowsResource::set_icon` 默认写入的 ID 一致。
 const APP_ICON_RES_ID: u16 = 32512;
 const APP_ICON_ICO: &[u8] = include_bytes!("../assets/icon.ico");
@@ -380,6 +381,11 @@ struct Dock {
     drag: Option<(POINT, RECT)>,
     moved: bool,
     hover: bool,
+    hover_progress: f32,
+    hover_from: f32,
+    hover_target: f32,
+    hover_started: Option<std::time::Instant>,
+    hover_timer_active: bool,
     close: bool,
     dark: bool,
     panel_hotkey: (i32, Option<ParsedHotkey>),
@@ -700,6 +706,11 @@ pub fn register(
             drag: None,
             moved: false,
             hover: false,
+            hover_progress: 0.0,
+            hover_from: 0.0,
+            hover_target: 0.0,
+            hover_started: None,
+            hover_timer_active: false,
             close: false,
             dark,
             panel_hotkey: (HOTKEY_PANEL, registered_panel),
@@ -787,6 +798,30 @@ pub fn system_prefers_dark() -> bool {
     SYSTEM_DARK.load(std::sync::atomic::Ordering::Acquire)
 }
 static SYSTEM_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 读取 Windows 系统「减少动态效果」设置（`SPI_GETCLIENTAREAANIMATION == FALSE` 表示关闭动画）。
+pub fn prefers_reduced_motion() -> bool {
+    REDUCED_MOTION.load(std::sync::atomic::Ordering::Acquire)
+}
+static REDUCED_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn refresh_reduced_motion() {
+    let mut client_area_animation = BOOL(1);
+    // SAFETY: 只读查询系统客户区动画开关，输出指向栈上 BOOL。
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut client_area_animation).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    REDUCED_MOTION.store(
+        ok && !client_area_animation.as_bool(),
+        std::sync::atomic::Ordering::Release,
+    );
+}
 
 pub fn refresh_system_theme() {
     let mut val: u32 = 1;
@@ -978,6 +1013,9 @@ pub fn refresh_dock() {
             crate::screenshot::is_busy(),
             d.hide_fullscreen && orava_platform::dock::foreground_fullscreen(),
         );
+        if !show {
+            d.snap_hover(false, false);
+        }
         // SAFETY: 前台事件在注册线程派发，更新自有悬浮窗且不抢焦点。
         unsafe {
             if IsWindowVisible(d.hwnd).as_bool() != show {
@@ -1586,6 +1624,9 @@ fn cleanup(panel: HWND) {
                     let _ = UnregisterHotKey(Some(panel), id);
                 }
             }
+            if d.hover_timer_active {
+                let _ = KillTimer(Some(d.hwnd), DOCK_ANIM_TIMER_ID);
+            }
             let _ = Shell_NotifyIconW(NIM_DELETE, &tray(panel, d.icon));
             let _ = DestroyIcon(d.icon);
             let _ = DestroyWindow(d.hwnd);
@@ -1673,6 +1714,10 @@ unsafe extern "system" fn squirrel(
                 SetCursor(Some(hand));
             }
             return LRESULT(result);
+        }
+        if msg == WM_TIMER && wp.0 == DOCK_ANIM_TIMER_ID {
+            with_dock(|d| d.tick_hover_anim());
+            return LRESULT(0);
         }
         if matches!(
             msg,
@@ -1767,11 +1812,11 @@ impl Dock {
                 self.size,
                 self.edge,
                 self.docked,
-                self.hover,
+                self.hover_progress,
             ),
             EdgeDockStyle::Minimal => self.base.clone(),
         };
-        if self.hover {
+        if self.hover_progress > 0.02 {
             let (cx, cy) = bitmap::close_badge_center(
                 self.size,
                 self.scale,
@@ -1779,17 +1824,89 @@ impl Dock {
                 self.edge,
                 self.docked,
             );
-            bitmap::badge(
-                &mut frame, self.size, self.scale, self.dark, self.close, cx, cy,
+            bitmap::badge_with_opacity(
+                &mut frame,
+                self.size,
+                self.scale,
+                self.dark,
+                self.close,
+                cx,
+                cy,
+                self.hover_progress,
             );
         }
         if bitmap::draw(self.hwnd, self.size, &frame).is_err() {
             eprintln!("Dock render failed")
         }
     }
+
+    fn stop_hover_timer(&mut self) {
+        if self.hover_timer_active {
+            self.hover_timer_active = false;
+            self.hover_started = None;
+            // SAFETY: 仅销毁本线程自有悬浮窗上此前创建的动画定时器。
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), DOCK_ANIM_TIMER_ID);
+            }
+        }
+    }
+
+    fn snap_hover(&mut self, hover: bool, close: bool) {
+        self.stop_hover_timer();
+        let target = if hover { 1.0 } else { 0.0 };
+        let changed = self.hover != hover
+            || self.close != close
+            || (self.hover_progress - target).abs() > 1e-4;
+        self.hover = hover;
+        self.close = close;
+        self.hover_from = target;
+        self.hover_target = target;
+        self.hover_progress = target;
+        if changed {
+            self.paint();
+        }
+    }
+
+    fn tick_hover_anim(&mut self) {
+        let Some(started) = self.hover_started else {
+            self.stop_hover_timer();
+            return;
+        };
+        let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
+        let raw_t = (elapsed_ms / crate::motion::DURATION_BASE_MS).clamp(0.0, 1.0);
+        let eased = crate::motion::ease_standard(raw_t);
+        self.hover_progress = self.hover_from + (self.hover_target - self.hover_from) * eased;
+        if raw_t >= 1.0 {
+            self.hover_progress = self.hover_target;
+            self.stop_hover_timer();
+        }
+        self.paint();
+    }
+
     fn hover(&mut self, hover: bool, close: bool) {
-        if (self.hover, self.close) != (hover, close) {
+        if prefers_reduced_motion() {
+            self.snap_hover(hover, close);
+            return;
+        }
+        let target = if hover { 1.0 } else { 0.0 };
+        if self.hover != hover {
             self.hover = hover;
+            self.close = close;
+            self.hover_from = self.hover_progress;
+            self.hover_target = target;
+            self.hover_started = Some(std::time::Instant::now());
+            if !self.hover_timer_active {
+                // SAFETY: 挂在自有红松鼠分层窗上的轻量 16ms 动画定时器，到达目标、隐藏、拖动或销毁时立即 KillTimer。
+                let id = unsafe { SetTimer(Some(self.hwnd), DOCK_ANIM_TIMER_ID, 16, None) };
+                if id != 0 {
+                    self.hover_timer_active = true;
+                } else {
+                    self.snap_hover(hover, close);
+                    return;
+                }
+            }
+            self.paint();
+        } else if self.close != close {
             self.close = close;
             self.paint();
         }
@@ -1815,7 +1932,7 @@ impl Dock {
                         let (dx, dy) = (pt.x - start.x, pt.y - start.y);
                         if self.moved || dx.abs().max(dy.abs()) > 3 {
                             self.moved = true;
-                            self.hover(false, false);
+                            self.snap_hover(false, false);
                             let (a, s) = screen(pt);
                             let mut x = r.left + dx;
                             let y = (r.top + dy).clamp(a.top, (a.bottom - self.size).max(a.top));
@@ -1875,12 +1992,12 @@ impl Dock {
                 WM_LBUTTONUP => {
                     if self.drag.take().is_some() && !self.moved {
                         if self.close && close {
-                            self.hover(false, false);
+                            self.snap_hover(false, false);
                             self.enabled = false;
                             let _ = ShowWindow(self.hwnd, SW_HIDE);
                             let _ = self.events.send(Event::DockHidden);
                         } else {
-                            self.hover(false, false);
+                            self.snap_hover(false, false);
                             self.drawer_open = true;
                             let _ = AllowSetForegroundWindow(GetCurrentProcessId());
                             let _ = ShowWindow(self.hwnd, SW_HIDE);

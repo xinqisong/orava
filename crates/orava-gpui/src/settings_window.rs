@@ -8,10 +8,11 @@
 use crate::{
     cards::{self, Action, BackupFeedback, CaptureTrigger, Event},
     icons::*,
+    motion::{self, DURATION_BASE_MS, Easing, Tween},
     native,
     settings::{
-        self, ButtonVariant, SettingsTab, col, field_box, glass_button, row, segmented_item,
-        segmented_rail, svg_icon, tr,
+        self, ButtonVariant, SettingsTab, col, field_box, glass_button, glass_switch_animated, row,
+        segmented_item, segmented_rail, svg_icon, tr,
     },
     settings_model::{
         APP_VERSION, AutostartSnapshot, BackupPreviewInfo, DOCK_SIZE_MAX, DOCK_SIZE_MIN,
@@ -30,9 +31,11 @@ use gpui_component::{
 use orava_store::BackupScope;
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     path::PathBuf,
     rc::Rc,
     sync::{Arc, mpsc::Sender},
+    time::Instant,
 };
 use tokio::sync::broadcast;
 
@@ -166,6 +169,92 @@ pub enum BackupModal {
     RestorePreview(BackupPreviewInfo),
 }
 
+fn nav_item_top(tab: SettingsTab) -> f32 {
+    4.0 + (tab as usize) as f32 * (SETTINGS_NAV_H + 2.0)
+}
+
+pub(crate) struct SegmentedLens {
+    track_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    item_bounds: Vec<Rc<Cell<Option<Bounds<Pixels>>>>>,
+    x: Tween,
+    w: Tween,
+    initialized: bool,
+    last_active: usize,
+}
+
+impl SegmentedLens {
+    fn new(count: usize) -> Self {
+        Self {
+            track_bounds: Rc::new(Cell::new(None)),
+            item_bounds: (0..count).map(|_| Rc::new(Cell::new(None))).collect(),
+            x: Tween::settled(0.0),
+            w: Tween::settled(0.0),
+            initialized: false,
+            last_active: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.track_bounds.set(None);
+        for slot in &self.item_bounds {
+            slot.set(None);
+        }
+        self.initialized = false;
+    }
+
+    fn measure(&self, idx: usize) -> Option<(f32, f32)> {
+        let track = self.track_bounds.get()?;
+        let item = self.item_bounds.get(idx)?.get()?;
+        let width = f32::from(item.size.width);
+        if width <= 1.0 {
+            return None;
+        }
+        let left = (f32::from(item.origin.x) - f32::from(track.origin.x)).max(0.0);
+        Some((left, width))
+    }
+
+    fn sync_and_sample(
+        &mut self,
+        active: usize,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> (Option<(f32, f32)>, bool) {
+        let Some((target_x, target_w)) = self.measure(active) else {
+            self.last_active = active;
+            return (None, false);
+        };
+        if !self.initialized {
+            self.x.snap(target_x);
+            self.w.snap(target_w);
+            self.initialized = true;
+            self.last_active = active;
+            return (Some((target_x, target_w)), false);
+        }
+        if self.last_active != active {
+            self.last_active = active;
+            let dur = if reduce_motion { 0.0 } else { DURATION_BASE_MS };
+            self.x.retarget(target_x, now, dur, Easing::Standard);
+            self.w.retarget(target_w, now, dur, Easing::Standard);
+        } else if !self.x.is_active(now)
+            && !self.w.is_active(now)
+            && ((self.x.target() - target_x).abs() > 0.5
+                || (self.w.target() - target_w).abs() > 0.5)
+        {
+            self.x.snap(target_x);
+            self.w.snap(target_w);
+        }
+        let (x, ax) = self.x.sample(now);
+        let (w, aw) = self.w.sample(now);
+        (Some((x, w)), ax || aw)
+    }
+}
+
+pub type SegmentedLensPrep = (
+    Rc<Cell<Option<Bounds<Pixels>>>>,
+    Vec<Rc<Cell<Option<Bounds<Pixels>>>>>,
+    Option<(f32, f32)>,
+);
+
 impl Drop for SettingsWindow {
     fn drop(&mut self) {
         let _ = self.actions.send(Action::CancelRestoreBackup);
@@ -188,6 +277,12 @@ pub struct SettingsWindow {
     pub sync_status: SyncStatusSnapshot,
     pub mailbox_status: MailboxStatusSnapshot,
     pub update_state: UpdateCheckState,
+
+    // Motion state（设置窗侧栏滑行胶囊、开关渐变滑动、分段单选胶囊，动画结束立即停帧）
+    nav_lens_y: Tween,
+    switch_tweens: HashMap<&'static str, Tween>,
+    segmented_lenses: HashMap<&'static str, SegmentedLens>,
+    any_frame_anim: bool,
 
     // General: 悬浮红松鼠尺寸滑块拖动
     pub slider_dragging: bool,
@@ -417,6 +512,10 @@ impl SettingsWindow {
             sync_status: SyncStatusSnapshot::default(),
             mailbox_status: MailboxStatusSnapshot::default(),
             update_state: UpdateCheckState::Idle,
+            nav_lens_y: Tween::settled(nav_item_top(initial_tab)),
+            switch_tweens: HashMap::new(),
+            segmented_lenses: HashMap::new(),
+            any_frame_anim: false,
             slider_dragging: false,
             dock_slider_bounds: Rc::new(Cell::new(None)),
             recording_target: None,
@@ -465,6 +564,57 @@ impl SettingsWindow {
         }
     }
 
+    /// 公共设置开关渲染：180ms `ease_standard` 滑块滑动 + `lerp_rgba(p.track, p.brand, t)` 轨道渐变，完成即停帧。
+    pub fn render_animated_switch(
+        &mut self,
+        id: &'static str,
+        checked: bool,
+        disabled: bool,
+        p: Palette,
+        cx: &App,
+    ) -> Stateful<Div> {
+        let target = if checked { 1.0 } else { 0.0 };
+        let now = Instant::now();
+        let reduce = motion::should_reduce_motion(cx);
+        let dur = if reduce { 0.0 } else { DURATION_BASE_MS };
+        let tw = self
+            .switch_tweens
+            .entry(id)
+            .or_insert_with(|| Tween::settled(target));
+        if (tw.target() - target).abs() > 1e-4 {
+            tw.retarget(target, now, dur, Easing::Standard);
+        }
+        let (t, active) = tw.sample(now);
+        if active {
+            self.any_frame_anim = true;
+        }
+        glass_switch_animated(id, t, disabled, p)
+    }
+
+    /// 通用页分段单选滑行胶囊状态准备（180ms `ease_standard`）。
+    pub fn prepare_segmented_lens(
+        &mut self,
+        group_id: &'static str,
+        count: usize,
+        active_idx: usize,
+        cx: &App,
+    ) -> SegmentedLensPrep {
+        let now = Instant::now();
+        let reduce = motion::should_reduce_motion(cx);
+        let lens = self
+            .segmented_lenses
+            .entry(group_id)
+            .or_insert_with(|| SegmentedLens::new(count));
+        if lens.item_bounds.len() != count {
+            *lens = SegmentedLens::new(count);
+        }
+        let (rect, active) = lens.sync_and_sample(active_idx, now, reduce);
+        if active {
+            self.any_frame_anim = true;
+        }
+        (lens.track_bounds.clone(), lens.item_bounds.clone(), rect)
+    }
+
     pub fn update_settings(
         &mut self,
         window: &mut Window,
@@ -473,6 +623,11 @@ impl SettingsWindow {
     ) {
         let mut next = self.settings.clone();
         mutate(&mut next);
+        if next.is_english() != self.settings.is_english() {
+            for lens in self.segmented_lenses.values_mut() {
+                lens.reset();
+            }
+        }
         self.apply_live_ui_effects(&next, window, cx);
         let previous = std::mem::replace(&mut self.settings, next.clone());
         self.saving = true;
@@ -1266,6 +1421,13 @@ impl SettingsWindow {
                         s.bg(p.caption_hover)
                     }
                 })
+                .active(move |s| {
+                    if is_close {
+                        s.bg(p.danger).opacity(0.84)
+                    } else {
+                        s.bg(p.pressed)
+                    }
+                })
                 .child(svg_icon(glyph, 14.).text_color(p.ink).when(is_close, |v| {
                     v.group_hover("win-close", move |s| s.text_color(close_hover_fg))
                 }))
@@ -1316,7 +1478,7 @@ impl SettingsWindow {
             )
     }
 
-    fn render_sidebar(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+    fn render_sidebar(&self, nav_y: f32, p: Palette, cx: &mut Context<Self>) -> Div {
         let en = self.settings.is_english();
         col()
             .flex_none()
@@ -1332,15 +1494,28 @@ impl SettingsWindow {
             .justify_between()
             .child(
                 col()
+                    .relative()
                     .w_full()
                     .p(px(4.))
                     .gap(px(2.))
                     .rounded(px(SETTINGS_NAV_H / 2. + 4.))
                     .bg(p.nav_track)
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(4.))
+                            .right(px(4.))
+                            .top(px(nav_y))
+                            .h(px(SETTINGS_NAV_H))
+                            .rounded_full()
+                            .bg(p.nav_active)
+                            .shadow(vec![p.shadow()]),
+                    )
                     .children(SettingsTab::ALL.into_iter().map(|tab| {
                         let active = self.tab == tab;
                         row()
                             .id(("nav-tab", tab as usize))
+                            .relative()
                             .w_full()
                             .h(px(SETTINGS_NAV_H))
                             .px(px(10.))
@@ -1354,8 +1529,8 @@ impl SettingsWindow {
                                 FontWeight::NORMAL
                             })
                             .text_color(if active { p.brand } else { p.ink })
-                            .when(active, |v| v.bg(p.nav_active).shadow(vec![p.shadow()]))
                             .hover(move |s| s.text_color(p.brand))
+                            .active(move |s| s.opacity(0.86))
                             .child(svg_icon(tab.icon(), 16.).text_color(if active {
                                 p.brand
                             } else {
@@ -1364,6 +1539,18 @@ impl SettingsWindow {
                             .child(tab.label(en))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.tab = tab;
+                                let target_y = nav_item_top(tab);
+                                let dur = if motion::should_reduce_motion(cx) {
+                                    0.0
+                                } else {
+                                    DURATION_BASE_MS
+                                };
+                                this.nav_lens_y.retarget(
+                                    target_y,
+                                    Instant::now(),
+                                    dur,
+                                    Easing::Standard,
+                                );
                                 this.feedback = None;
                                 this.recording_target = None;
                                 this.scroll.set_offset(Point::default());
@@ -1803,6 +1990,12 @@ pub fn resolve_dark(mode: ThemeMode) -> bool {
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         native::set_settings_modal_open(self.confirm_clear_modal || self.backup_modal.is_some());
+        let now = Instant::now();
+        self.any_frame_anim = false;
+        let (nav_y, nav_active) = self.nav_lens_y.sample(now);
+        if nav_active {
+            self.any_frame_anim = true;
+        }
         let dark = resolve_dark(self.settings.theme);
         let p = Palette::new(dark);
         let en = self.settings.is_english();
@@ -1814,6 +2007,10 @@ impl Render for SettingsWindow {
             SettingsTab::Sync => settings::sync::render(self, p, cx),
             SettingsTab::About => settings::about::render(self, p, cx),
         };
+
+        if self.any_frame_anim {
+            window.request_animation_frame();
+        }
 
         let content = col()
             .w_full()
@@ -1893,7 +2090,7 @@ impl Render for SettingsWindow {
                     .px(px(12.))
                     .pb(px(12.))
                     .items_stretch()
-                    .child(self.render_sidebar(p, cx))
+                    .child(self.render_sidebar(nav_y, p, cx))
                     .child(main_scroll),
             )
             .when(self.confirm_clear_modal, |v| {

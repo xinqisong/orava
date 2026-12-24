@@ -4,8 +4,8 @@ use crate::{
     icons::{DELETE02, VIEW_ICON, VIEW_OFF},
     settings::{
         BadgeTone, ButtonVariant, alert_banner, badge, col, field_box, glass_button, glass_card,
-        glass_icon_button, glass_switch, row, section_title, segmented_item, segmented_rail,
-        setting_row, svg_icon, tr,
+        glass_icon_button, row, section_title, segmented_item, segmented_rail, setting_row,
+        svg_icon, tr,
     },
     settings_model::{
         ALLOWED_IMAGE_MAX_MB, ALLOWED_MAILBOX_POLL_SECS, ALLOWED_MAILBOX_RETENTION_DAYS,
@@ -60,10 +60,10 @@ fn mailbox_error_text(code: &str, en: bool) -> &'static str {
     }
 }
 
-pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow>) -> Div {
+pub fn render(this: &mut SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow>) -> Div {
     let en = this.settings.is_english();
-    let sync = &this.sync_status;
-    let mb = &this.mailbox_status;
+    let sync = this.sync_status.clone();
+    let mb = this.mailbox_status.clone();
 
     let (status_pill_text, status_pill_tone) = if !this.settings.sync_enabled {
         (tr(en, "已暂停", "Paused").to_owned(), BadgeTone::Neutral)
@@ -116,12 +116,11 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
                 )
                 .into(),
             ),
-            glass_switch("sync-enabled", this.settings.sync_enabled, false, p).on_click(
-                cx.listener(|this, _, w, cx| {
+            this.render_animated_switch("sync-enabled", this.settings.sync_enabled, false, p, cx)
+                .on_click(cx.listener(|this, _, w, cx| {
                     let next = !this.settings.sync_enabled;
                     this.update_settings(w, cx, |s| s.sync_enabled = next);
-                }),
-            ),
+                })),
             true,
             p,
         ))
@@ -566,12 +565,17 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
                 )
                 .into(),
             ),
-            glass_switch("sync-ucb", this.settings.universal_clipboard, false, p).on_click(
-                cx.listener(|this, _, w, cx| {
-                    let next = !this.settings.universal_clipboard;
-                    this.update_settings(w, cx, |s| s.universal_clipboard = next);
-                }),
-            ),
+            this.render_animated_switch(
+                "sync-ucb",
+                this.settings.universal_clipboard,
+                false,
+                p,
+                cx,
+            )
+            .on_click(cx.listener(|this, _, w, cx| {
+                let next = !this.settings.universal_clipboard;
+                this.update_settings(w, cx, |s| s.universal_clipboard = next);
+            })),
             true,
             p,
         ))
@@ -756,12 +760,11 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
         .child(setting_row(
             tr(en, "局域网自动发现", "LAN auto-discovery"),
             Some(tr(en, "在同局域网内自动发现已配对设备并优先建立直连。", "Discover paired peers on local network.").into()),
-            glass_switch("sync-lan", this.settings.lan_discovery, false, p).on_click(cx.listener(
-                |this, _, w, cx| {
+            this.render_animated_switch("sync-lan", this.settings.lan_discovery, false, p, cx)
+                .on_click(cx.listener(|this, _, w, cx| {
                     let next = !this.settings.lan_discovery;
                     this.update_settings(w, cx, |s| s.lan_discovery = next);
-                },
-            )),
+                })),
             false,
             p,
         ))
@@ -932,6 +935,7 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
                             .border_color(p.edge)
                             .cursor_pointer()
                             .hover(move |s| s.bg(p.hover).border_color(p.brand))
+                            .active(move |s| s.bg(p.pressed).mt(px(0.5)).opacity(0.92))
                             .child(
                                 svg_icon(if shown { VIEW_OFF } else { VIEW_ICON }, 15.)
                                     .text_color(p.ink),
@@ -1044,16 +1048,22 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
                             })),
                         )
                         .child(
-                            glass_switch("mb-enabled-sw", this.settings.mailbox_enabled, this.mb_busy, p)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if this.settings.mailbox_enabled {
-                                        this.mb_busy = true;
-                                        let _ = this.actions.send(crate::cards::Action::MailboxDisable);
-                                        cx.notify();
-                                    } else {
-                                        this.submit_mailbox_save(cx);
-                                    }
-                                })),
+                            this.render_animated_switch(
+                                "mb-enabled-sw",
+                                this.settings.mailbox_enabled,
+                                this.mb_busy,
+                                p,
+                                cx,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.settings.mailbox_enabled {
+                                    this.mb_busy = true;
+                                    let _ = this.actions.send(crate::cards::Action::MailboxDisable);
+                                    cx.notify();
+                                } else {
+                                    this.submit_mailbox_save(cx);
+                                }
+                            })),
                         ),
                 ),
         )
@@ -1188,12 +1198,11 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
         .child(setting_row(
             tr(en, "将信箱配置加密同步到已配对设备", "Sync mailbox config to paired devices"),
             Some(tr(en, "保存后与在线受信设备双向加密同步配置、凭据和启停状态。", "After saving, exchange settings, credentials and status with online trusted peers over E2E encryption.").into()),
-            glass_switch("mb-sync-cfg", this.mb_sync_config, false, p).on_click(cx.listener(
-                |this, _, _, cx| {
+            this.render_animated_switch("mb-sync-cfg", this.mb_sync_config, false, p, cx)
+                .on_click(cx.listener(|this, _, _, cx| {
                     this.mb_sync_config = !this.mb_sync_config;
                     cx.notify();
-                },
-            )),
+                })),
             false,
             p,
         ))

@@ -4,7 +4,7 @@ use crate::{
     native,
     settings::{
         BadgeTone, ButtonVariant, alert_banner, badge, col, detail_row, glass_button, glass_card,
-        glass_icon_button, glass_switch, row, setting_row, tr,
+        glass_icon_button, row, setting_row, tr,
     },
     settings_model::{
         APP_VERSION, ChecksumVerification, UpdateCheckState, UpdateInstallPhase, format_bytes,
@@ -37,7 +37,7 @@ fn checksum_badge(status: ChecksumVerification, en: bool, p: Palette) -> Div {
     }
 }
 
-pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow>) -> Div {
+pub fn render(this: &mut SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow>) -> Div {
     let en = this.settings.is_english();
     let is_dev = crate::is_dev_build();
     let busy = matches!(
@@ -389,11 +389,17 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
                 )
                 .into(),
             ),
-            glass_switch("about-auto-update", this.settings.auto_check_updates, false, p)
-                .on_click(cx.listener(|this, _, w, cx| {
-                    let next = !this.settings.auto_check_updates;
-                    this.update_settings(w, cx, |s| s.auto_check_updates = next);
-                })),
+            this.render_animated_switch(
+                "about-auto-update",
+                this.settings.auto_check_updates,
+                false,
+                p,
+                cx,
+            )
+            .on_click(cx.listener(|this, _, w, cx| {
+                let next = !this.settings.auto_check_updates;
+                this.update_settings(w, cx, |s| s.auto_check_updates = next);
+            })),
             false,
             p,
         ));

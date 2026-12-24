@@ -4,35 +4,37 @@ use crate::settings_model::{EdgeDockEdge, EdgeDockStyle};
 
 pub(crate) const DOCKED_IDLE_OPACITY: f32 = 0.68;
 
-/// 贴边半藏态单侧裁切像素数：
-/// - 常态藏入约 45%（外露 ~55%，对齐 `dock.css` `--dock-tab / --dock-ear = 32 / 56 ≈ 57%` 与 4px 内缩）
-/// - 悬停向屏幕内侧多探出约 9%（外露 ~64%，灵动探头）
-pub(crate) fn docked_squirrel_hide_px(n: i32, hover: bool) -> i32 {
+/// 贴边半藏态单侧裁切像素数（支持连续 `hover_t: 0.0..=1.0` 插值）：
+/// - `hover_t = 0.0`：常态藏入约 45%（外露 ~55%，对齐 `dock.css`）
+/// - `hover_t = 1.0`：悬停向屏幕内侧探出至藏入 36%（外露 ~64%，灵动探头）
+pub(crate) fn docked_squirrel_hide_px(n: i32, hover_t: f32) -> i32 {
     if n <= 0 {
         return 0;
     }
-    let ratio = if hover { 0.36 } else { 0.45 };
+    let t = hover_t.clamp(0.0, 1.0);
+    let ratio = 0.45 + (0.36 - 0.45) * t;
     ((n as f32) * ratio)
         .round()
         .clamp(1.0, (n - 4).max(1) as f32) as i32
 }
 
-/// 根据贴边/悬浮状态、停靠方向与悬停态合成松鼠分层位图（预乘 BGRA）：
-/// - 贴边态：窗内半藏裁切 + 水平镜像面向屏幕内侧（贴右朝左、贴左朝右）+ 常态 0.68 半透明 / 悬停 1.0 探出
+/// 根据贴边/悬浮状态、停靠方向与连续悬停进度 `hover_t`（`0.0..=1.0`）合成松鼠分层位图（预乘 BGRA）：
+/// - 贴边态：窗内半藏裁切 + 水平镜像面向屏幕内侧（贴右朝左、贴左朝右）+ `0.68 -> 1.0` 平滑不透明度与探出位移
 /// - 自由悬浮态：100% 完整绘制，不半藏裁切，不透明度 1.0
 pub(crate) fn compose_squirrel_frame(
     base: &[u8],
     n: i32,
     edge: EdgeDockEdge,
     docked: bool,
-    hover: bool,
+    hover_t: f32,
 ) -> Vec<u8> {
     if !docked || n <= 0 {
         return base.to_vec();
     }
+    let t = hover_t.clamp(0.0, 1.0);
     let mut dst = vec![0u8; (n * n * 4) as usize];
-    let hide = docked_squirrel_hide_px(n, hover);
-    let opacity = if hover { 1.0 } else { DOCKED_IDLE_OPACITY };
+    let hide = docked_squirrel_hide_px(n, t);
+    let opacity = DOCKED_IDLE_OPACITY + (1.0 - DOCKED_IDLE_OPACITY) * t;
     let flip_x = edge == EdgeDockEdge::Right;
     for y in 0..n {
         for x in 0..n {
@@ -88,7 +90,7 @@ pub(crate) fn close_badge_center(
             EdgeDockEdge::Right => (nf - tab_w - 4.0 * scale).clamp(pad, max_pos),
         }
     } else {
-        let hide_px = docked_squirrel_hide_px(n, true) as f32;
+        let hide_px = docked_squirrel_hide_px(n, 1.0) as f32;
         match edge {
             EdgeDockEdge::Left => ((nf - hide_px) - 4.0 * scale).clamp(pad, max_pos),
             EdgeDockEdge::Right => (hide_px + 4.0 * scale).clamp(pad, max_pos),
@@ -268,7 +270,26 @@ pub(crate) fn minimal_edge_pixels(n: i32, edge: EdgeDockEdge, dark: bool) -> Vec
     dst
 }
 
+#[cfg(test)]
 pub(super) fn badge(buf: &mut [u8], n: i32, scale: f32, dark: bool, hot: bool, cx: f32, cy: f32) {
+    badge_with_opacity(buf, n, scale, dark, hot, cx, cy, 1.0);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn badge_with_opacity(
+    buf: &mut [u8],
+    n: i32,
+    scale: f32,
+    dark: bool,
+    hot: bool,
+    cx: f32,
+    cy: f32,
+    opacity: f32,
+) {
+    let op = opacity.clamp(0.0, 1.0);
+    if op <= 0.001 {
+        return;
+    }
     let (bg, fg, rim) = theme::badge(dark, hot);
     for (i, p) in buf.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let x = (i as i32 % n) as f32 + 0.5 - cx;
@@ -278,7 +299,7 @@ pub(super) fn badge(buf: &mut [u8], n: i32, scale: f32, dark: bool, hot: bool, c
             continue;
         }
         let mut over = |color: [u8; 4], cover: f32| {
-            let a = cover.clamp(0., 1.) * color[3] as f32 / 255.;
+            let a = cover.clamp(0., 1.) * op * color[3] as f32 / 255.;
             for (out, c) in p.iter_mut().zip([color[2], color[1], color[0], 255]) {
                 *out = (*out as f32 * (1. - a) + c as f32 * a).round() as u8;
             }
@@ -482,8 +503,8 @@ mod tests {
         );
 
         // 1. 贴右半藏态：最左侧大块全透明（click-through），最右侧贴边非空且常态 alpha ≈ 0.68
-        let right_idle = compose_squirrel_frame(&base, n, EdgeDockEdge::Right, true, false);
-        let right_hide = docked_squirrel_hide_px(n, false);
+        let right_idle = compose_squirrel_frame(&base, n, EdgeDockEdge::Right, true, 0.0);
+        let right_hide = docked_squirrel_hide_px(n, 0.0);
         for x in 0..right_hide {
             assert!(
                 !col_has_ink(&right_idle, x),
@@ -502,7 +523,7 @@ mod tests {
         );
 
         // 2. 贴左半藏态对称：最右侧大块全透明，最左侧贴边非空且常态 alpha ≈ 0.68
-        let left_idle = compose_squirrel_frame(&base, n, EdgeDockEdge::Left, true, false);
+        let left_idle = compose_squirrel_frame(&base, n, EdgeDockEdge::Left, true, 0.0);
         for x in (n - right_hide)..n {
             assert!(
                 !col_has_ink(&left_idle, x),
@@ -516,8 +537,8 @@ mod tests {
         assert!(max_alpha(&left_idle).abs_diff(expected_idle) <= 2);
 
         // 3. 悬停态：alpha 恢复 1.0（与原图峰值一致），且向屏幕内侧多探出一截
-        let right_hover = compose_squirrel_frame(&base, n, EdgeDockEdge::Right, true, true);
-        let left_hover = compose_squirrel_frame(&base, n, EdgeDockEdge::Left, true, true);
+        let right_hover = compose_squirrel_frame(&base, n, EdgeDockEdge::Right, true, 1.0);
+        let left_hover = compose_squirrel_frame(&base, n, EdgeDockEdge::Left, true, 1.0);
         assert_eq!(max_alpha(&right_hover), base_peak);
         assert_eq!(max_alpha(&left_hover), base_peak);
         assert!(
@@ -529,8 +550,38 @@ mod tests {
             "left hover must peek further right into screen"
         );
 
+        // 3b. 连续 hover_t 插值单调性：0.0 -> 0.5 -> 1.0 期间外露位移与不透明度严格平滑过渡且满足预乘不变量
+        let right_mid = compose_squirrel_frame(&base, n, EdgeDockEdge::Right, true, 0.5);
+        let mid_peak = max_alpha(&right_mid);
+        let expected_mid = (base_peak as f32 * ((DOCKED_IDLE_OPACITY + 1.0) * 0.5)).round() as u8;
+        assert!(
+            mid_peak.abs_diff(expected_mid) <= 2,
+            "expected mid alpha ~{expected_mid}, got {mid_peak}"
+        );
+        assert!(first_ink_col(&right_hover) <= first_ink_col(&right_mid));
+        assert!(first_ink_col(&right_mid) <= first_ink_col(&right_idle));
+        assert!(
+            right_mid
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[..3].iter().all(|c| *c <= p[3])),
+            "intermediate hover_t frame must remain premultiplied"
+        );
+        assert!(docked_squirrel_hide_px(n, 0.0) > docked_squirrel_hide_px(n, 0.5));
+        assert!(docked_squirrel_hide_px(n, 0.5) > docked_squirrel_hide_px(n, 1.0));
+        // 越界 hover_t 安全钳制
+        assert_eq!(
+            docked_squirrel_hide_px(n, -0.5),
+            docked_squirrel_hide_px(n, 0.0)
+        );
+        assert_eq!(
+            docked_squirrel_hide_px(n, 1.8),
+            docked_squirrel_hide_px(n, 1.0)
+        );
+
         // 4. 自由悬浮态：100% 完整绘制，无半藏裁切且不透明度 1.0
-        let floating = compose_squirrel_frame(&base, n, EdgeDockEdge::Right, false, false);
+        let floating = compose_squirrel_frame(&base, n, EdgeDockEdge::Right, false, 0.0);
         assert_eq!(floating, base);
         assert_eq!(max_alpha(&floating), base_peak);
         assert!(first_ink_col(&floating) < first_ink_col(&right_hover));

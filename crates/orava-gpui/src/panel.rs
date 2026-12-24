@@ -1,6 +1,10 @@
 use crate::{
     cards::{self, Action, CaptureTrigger, Card, Event, Events, View, tab_labels},
     icons::*,
+    motion::{
+        self, DURATION_BASE_MS, DURATION_FAST_MS, DURATION_INSTANT_MS, DURATION_PANEL_WIDTH_MS,
+        Easing, SmoothScroller, Tween, lerp_rgba,
+    },
     native::{self, Anchor},
     settings::{SettingsTab, tr},
     settings_model::{GpuiSettings, PanelLayout},
@@ -130,6 +134,240 @@ pub(crate) fn kind_popover_anchor(
     (fallback_left, fallback_top)
 }
 
+/// 悬浮面板显隐动效阶段（呼出 180ms / 收起 120ms / 静止零刷新）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VisibilityPhase {
+    Hidden,
+    Entering,
+    Visible,
+    Exiting,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExitDecision {
+    HideImmediate,
+    AlreadyExiting,
+    Started(u64),
+}
+
+/// 纯 Rust 面板显隐生命周期状态机，以单调递增 `generation` 守卫退出回调，防止快速重开被过期退出隐藏。
+pub(crate) struct PanelLifecycle {
+    pub phase: VisibilityPhase,
+    pub generation: u64,
+    pub opacity: Tween,
+    pub offset_y: Tween,
+}
+
+impl PanelLifecycle {
+    pub fn new() -> Self {
+        Self {
+            phase: VisibilityPhase::Hidden,
+            generation: 0,
+            opacity: Tween::settled(0.0),
+            offset_y: Tween::settled(0.0),
+        }
+    }
+
+    pub fn begin_open(&mut self, start_offset_y: f32, now: Instant, reduce_motion: bool) -> u64 {
+        let was_exiting = self.phase == VisibilityPhase::Exiting;
+        let from_opacity = if was_exiting {
+            self.opacity.value(now).clamp(0.60, 1.0)
+        } else {
+            0.60
+        };
+        let from_offset = if reduce_motion {
+            0.0
+        } else if was_exiting {
+            self.offset_y.value(now).clamp(0.0, start_offset_y.max(8.0))
+        } else {
+            start_offset_y
+        };
+        let dur = if reduce_motion {
+            DURATION_INSTANT_MS
+        } else {
+            DURATION_BASE_MS
+        };
+        self.generation = self.generation.wrapping_add(1);
+        self.opacity = Tween::new(from_opacity, 1.0, now, dur, Easing::Standard);
+        self.offset_y = if reduce_motion {
+            Tween::settled(0.0)
+        } else {
+            Tween::new(from_offset, 0.0, now, dur, Easing::Standard)
+        };
+        self.phase = VisibilityPhase::Entering;
+        self.generation
+    }
+
+    pub fn begin_exit(&mut self, now: Instant, reduce_motion: bool) -> ExitDecision {
+        if reduce_motion || self.phase == VisibilityPhase::Hidden {
+            self.hide_immediate();
+            return ExitDecision::HideImmediate;
+        }
+        if self.phase == VisibilityPhase::Exiting {
+            return ExitDecision::AlreadyExiting;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.opacity
+            .retarget(0.0, now, DURATION_FAST_MS, Easing::Exit);
+        self.offset_y
+            .retarget(8.0, now, DURATION_FAST_MS, Easing::Exit);
+        self.phase = VisibilityPhase::Exiting;
+        ExitDecision::Started(self.generation)
+    }
+
+    pub fn hide_immediate(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.phase = VisibilityPhase::Hidden;
+        self.opacity.snap(0.0);
+        self.offset_y.snap(0.0);
+        self.generation
+    }
+
+    pub fn should_finish_exit(&self, expected_gen: u64) -> bool {
+        self.generation == expected_gen && self.phase == VisibilityPhase::Exiting
+    }
+
+    pub fn can_toggle_close(&self, window_visible: bool) -> bool {
+        window_visible
+            && !matches!(
+                self.phase,
+                VisibilityPhase::Hidden | VisibilityPhase::Exiting
+            )
+    }
+
+    pub fn sample(&mut self, now: Instant) -> (f32, f32, bool, Option<u64>) {
+        match self.phase {
+            VisibilityPhase::Hidden => (0.0, 0.0, false, None),
+            VisibilityPhase::Visible => (1.0, 0.0, false, None),
+            VisibilityPhase::Entering => {
+                let (op, a1) = self.opacity.sample(now);
+                let (dy, a2) = self.offset_y.sample(now);
+                if !a1 && !a2 {
+                    self.phase = VisibilityPhase::Visible;
+                }
+                (op.clamp(0.60, 1.0), dy, a1 || a2, None)
+            }
+            VisibilityPhase::Exiting => {
+                let (op, a1) = self.opacity.sample(now);
+                let (dy, a2) = self.offset_y.sample(now);
+                if !a1 && !a2 {
+                    (0.0, 8.0, false, Some(self.generation))
+                } else {
+                    (op.clamp(0.0, 1.0), dy, true, None)
+                }
+            }
+        }
+    }
+}
+
+struct TabLens<const N: usize> {
+    track_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    item_bounds: [Rc<Cell<Option<Bounds<Pixels>>>>; N],
+    x: Tween,
+    w: Tween,
+    initialized: bool,
+    last_active: usize,
+}
+
+impl<const N: usize> TabLens<N> {
+    fn new() -> Self {
+        Self {
+            track_bounds: Rc::new(Cell::new(None)),
+            item_bounds: std::array::from_fn(|_| Rc::new(Cell::new(None))),
+            x: Tween::settled(0.0),
+            w: Tween::settled(0.0),
+            initialized: false,
+            last_active: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.track_bounds.set(None);
+        for slot in &self.item_bounds {
+            slot.set(None);
+        }
+        self.initialized = false;
+        self.x.snap(self.x.target());
+        self.w.snap(self.w.target());
+    }
+
+    fn stop(&mut self) {
+        self.x.snap(self.x.target());
+        self.w.snap(self.w.target());
+    }
+
+    fn measure(&self, idx: usize) -> Option<(f32, f32)> {
+        let track = self.track_bounds.get()?;
+        let item = self.item_bounds.get(idx)?.get()?;
+        let width = f32::from(item.size.width);
+        if width <= 1.0 {
+            return None;
+        }
+        let left = (f32::from(item.origin.x) - f32::from(track.origin.x)).max(0.0);
+        Some((left, width))
+    }
+
+    fn sync_and_sample(
+        &mut self,
+        active: usize,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> (Option<(f32, f32)>, bool) {
+        let Some((target_x, target_w)) = self.measure(active) else {
+            self.last_active = active;
+            return (None, false);
+        };
+        if !self.initialized {
+            self.x.snap(target_x);
+            self.w.snap(target_w);
+            self.initialized = true;
+            self.last_active = active;
+            return (Some((target_x, target_w)), false);
+        }
+        if self.last_active != active {
+            self.last_active = active;
+            let dur = if reduce_motion { 0.0 } else { DURATION_BASE_MS };
+            self.x.retarget(target_x, now, dur, Easing::Standard);
+            self.w.retarget(target_w, now, dur, Easing::Standard);
+        } else if !self.x.is_active(now)
+            && !self.w.is_active(now)
+            && ((self.x.target() - target_x).abs() > 0.5
+                || (self.w.target() - target_w).abs() > 0.5)
+        {
+            self.x.snap(target_x);
+            self.w.snap(target_w);
+        }
+        let (x, ax) = self.x.sample(now);
+        let (w, aw) = self.w.sample(now);
+        (Some((x, w)), ax || aw)
+    }
+}
+
+fn lerp_shadow(a: BoxShadow, b: BoxShadow, t: f32) -> BoxShadow {
+    let t = t.clamp(0.0, 1.0);
+    let ca: Rgba = a.color.into();
+    let cb: Rgba = b.color.into();
+    BoxShadow {
+        color: lerp_rgba(ca, cb, t).into(),
+        offset: point(
+            px(f32::from(a.offset.x) + (f32::from(b.offset.x) - f32::from(a.offset.x)) * t),
+            px(f32::from(a.offset.y) + (f32::from(b.offset.y) - f32::from(a.offset.y)) * t),
+        ),
+        blur_radius: px(
+            f32::from(a.blur_radius) + (f32::from(b.blur_radius) - f32::from(a.blur_radius)) * t
+        ),
+        spread_radius: px(f32::from(a.spread_radius)
+            + (f32::from(b.spread_radius) - f32::from(a.spread_radius)) * t),
+        inset: a.inset,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FrameMotion {
+    now: Instant,
+    reduce_motion: bool,
+}
+
 pub struct Panel {
     input: Entity<InputState>,
     actions: Sender<Action>,
@@ -149,8 +387,13 @@ pub struct Panel {
     toast_seq: u64,
     tab: usize,
     dock_tab: usize,
+    panel_tab_lens: TabLens<7>,
+    dock_tab_lens: TabLens<3>,
+    hovered_clip: Option<orava_core::ClipId>,
+    card_hover_tweens: std::collections::HashMap<orava_core::ClipId, Tween>,
     selected: usize,
     scroll: ScrollHandle,
+    smooth_scroll: SmoothScroller,
     drag: Option<(Pixels, Pixels)>,
     moved: bool,
     dark: bool,
@@ -161,7 +404,8 @@ pub struct Panel {
     ready: bool,
     failed: bool,
     width: f32,
-    transition: Option<(Instant, f32, f32)>,
+    width_tween: Tween,
+    lifecycle: PanelLifecycle,
     images: [Arc<Image>; 3],
     focus: FocusHandle,
 }
@@ -207,6 +451,7 @@ fn icon_button(
             v.bg(if size > ACTION { p.hover } else { p.track })
                 .text_color(hover_color)
         })
+        .active(move |v| v.bg(p.pressed).mt(px(0.5)).opacity(0.92))
         .child(icon(data, glyph_size).text_color(base_color))
 }
 
@@ -259,7 +504,7 @@ impl Panel {
         cx.observe_window_activation(window, |this, w, cx| {
             if w.is_window_active() {
                 this.focus(w, cx)
-            } else if native::visible(w) {
+            } else if native::visible(w) && this.lifecycle.phase != VisibilityPhase::Exiting {
                 let elapsed = this.opened_at.map(|t| t.elapsed().as_millis() as u64);
                 let composing = this.view == View::Panel && this.input.read(cx).is_composing();
                 if should_dismiss_on_deactivate(
@@ -305,8 +550,13 @@ impl Panel {
             toast_seq: 0,
             tab: 0,
             dock_tab: 0,
+            panel_tab_lens: TabLens::new(),
+            dock_tab_lens: TabLens::new(),
+            hovered_clip: None,
+            card_hover_tweens: Default::default(),
             selected: 0,
             scroll: ScrollHandle::new(),
+            smooth_scroll: SmoothScroller::new(),
             drag: None,
             moved: false,
             dark,
@@ -317,7 +567,8 @@ impl Panel {
             ready: false,
             failed: false,
             width: 0.,
-            transition: None,
+            width_tween: Tween::settled(0.0),
+            lifecycle: PanelLifecycle::new(),
             images: [cards::MASCOT, cards::EMPTY, cards::MISS].map(|b| cards::png(b.to_vec())),
             focus: cx.focus_handle(),
         }
@@ -327,7 +578,23 @@ impl Panel {
         self.view == View::Drawer && self.drawer_pinned
     }
 
-    fn dismiss_window(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    fn stop_idle_animations(&mut self) {
+        self.width_tween.snap(self.width);
+        self.smooth_scroll.snap(if self.is_list() {
+            f32::from(self.scroll.offset().y)
+        } else {
+            f32::from(self.scroll.offset().x)
+        });
+        self.panel_tab_lens.stop();
+        self.dock_tab_lens.stop();
+        self.hovered_clip = None;
+        self.card_hover_tweens.clear();
+    }
+
+    /// 0ms 立即隐藏（用于粘贴、打开设置窗、启动截图或开启减少动态效果时，绝不留残影）。
+    fn dismiss_window_immediate(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.lifecycle.hide_immediate();
+        self.stop_idle_animations();
         self.kind_menu_open = false;
         self.drawer_pinned = false;
         self.opened_at = None;
@@ -339,9 +606,58 @@ impl Panel {
         cx.notify();
     }
 
+    fn finish_exit(&mut self, expected_gen: u64, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.lifecycle.should_finish_exit(expected_gen) {
+            return;
+        }
+        self.lifecycle.phase = VisibilityPhase::Hidden;
+        self.stop_idle_animations();
+        native::set_outside_click_watch(false);
+        native::hide(w);
+        native::set_drawer_open(false);
+        cx.notify();
+    }
+
+    /// 常规交互收起：播 120ms `ease_exit` 退出动画后隐藏；减少动态或已隐藏时直接 0ms 收起。
+    fn dismiss_window(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !native::visible(w) {
+            self.dismiss_window_immediate(w, cx);
+            return;
+        }
+        let reduce = motion::should_reduce_motion(cx);
+        match self.lifecycle.begin_exit(Instant::now(), reduce) {
+            ExitDecision::HideImmediate => {
+                self.dismiss_window_immediate(w, cx);
+            }
+            ExitDecision::AlreadyExiting => {}
+            ExitDecision::Started(exit_gen) => {
+                self.kind_menu_open = false;
+                self.drawer_pinned = false;
+                self.opened_at = None;
+                self.drag = None;
+                self.seeking = false;
+                self.hovered_clip = None;
+                native::set_outside_click_watch(false);
+                cx.notify();
+                // 兜底定时器：防止失焦时桌面合成器跳过帧回调导致窗口滞留，受 `lifecycle.generation` 严格守卫。
+                cx.spawn_in(w, async move |weak, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(
+                            (DURATION_FAST_MS as u64) + 40,
+                        ))
+                        .await;
+                    let _ = weak.update_in(cx, |this, w, cx| {
+                        this.finish_exit(exit_gen, w, cx);
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
     fn open_settings_window(&mut self, tab: SettingsTab, w: &mut Window, cx: &mut Context<Self>) {
         if should_hide_floating_on_open_settings(self.view) {
-            self.dismiss_window(w, cx);
+            self.dismiss_window_immediate(w, cx);
         }
         settings_window::open_or_focus(
             self.actions.clone(),
@@ -381,6 +697,8 @@ impl Panel {
 
     fn launch_screenshot(&mut self, trigger: CaptureTrigger, cx: &mut Context<Self>) {
         if trigger != CaptureTrigger::GlobalHotkey {
+            self.lifecycle.hide_immediate();
+            self.stop_idle_animations();
             self.kind_menu_open = false;
             self.drawer_pinned = false;
             self.opened_at = None;
@@ -425,6 +743,7 @@ impl Panel {
                     cx.background_executor()
                         .spawn(async {
                             native::refresh_system_theme();
+                            native::refresh_reduced_motion();
                         })
                         .await;
                     let _ = weak.update_in(cx, |this, w, cx| {
@@ -436,7 +755,7 @@ impl Panel {
             }
             Event::DockHidden => self.change_dock(false),
             Event::DismissOutside => {
-                if native::visible(w) {
+                if native::visible(w) && self.lifecycle.phase != VisibilityPhase::Exiting {
                     let elapsed = self.opened_at.map(|t| t.elapsed().as_millis() as u64);
                     let composing = self.view == View::Panel && self.input.read(cx).is_composing();
                     if should_dismiss_on_deactivate(
@@ -451,7 +770,10 @@ impl Panel {
                 }
             }
             Event::Toggle | Event::Show(_) if crate::screenshot::is_busy() => return,
-            Event::Toggle if self.view == View::Panel && native::visible(w) => {
+            Event::Toggle
+                if self.view == View::Panel
+                    && self.lifecycle.can_toggle_close(native::visible(w)) =>
+            {
                 self.dismiss_window(w, cx);
             }
             Event::Toggle => self.open(View::Panel, w, cx),
@@ -485,15 +807,19 @@ impl Panel {
                     let placeholder = tr(self.en(), "搜索剪贴历史", "Search clipboard");
                     self.input
                         .update(cx, |inp, cx| inp.set_placeholder(placeholder, w, cx));
+                    self.panel_tab_lens.reset();
+                    self.dock_tab_lens.reset();
                 }
                 if layout_changed {
                     self.kind_menu_open = false;
                     self.scroll.set_offset(Point::default());
-                    self.transition = None;
+                    self.smooth_scroll.snap(0.0);
+                    self.panel_tab_lens.reset();
                     if self.view == View::Panel && self.ready {
                         self.width = self
                             .anchor
                             .limit(self.metrics().panel(self.filtered(cx).len()));
+                        self.width_tween.snap(self.width);
                         self.anchor.fit(
                             w,
                             self.view,
@@ -572,7 +898,7 @@ impl Panel {
             }
             Event::Copied => {
                 if should_dismiss_after_copy(self.view, self.drawer_pinned) {
-                    self.dismiss_window(w, cx);
+                    self.dismiss_window_immediate(w, cx);
                 } else {
                     self.show_toast(tr(self.en(), "已粘贴", "Pasted"), w, cx);
                 }
@@ -598,17 +924,32 @@ impl Panel {
             self.paster.remember_target();
             native::remember_foreground();
         }
+        let view_changed = self.view != view;
         self.view = view;
         self.drawer_pinned = false;
         self.kind_menu_open = false;
         self.opened_at = Some(Instant::now());
         self.anchor = Anchor::new(view);
+        self.hovered_clip = None;
+        self.card_hover_tweens.clear();
+        if view_changed {
+            self.panel_tab_lens.reset();
+            self.dock_tab_lens.reset();
+        }
         native::set_drawer_open(view == View::Drawer);
         native::set_outside_click_watch(true);
-        self.transition = None;
         self.width = self
             .anchor
             .limit(self.metrics().panel(self.filtered(cx).len()));
+        self.width_tween.snap(self.width);
+        let start_offset_y = if view == View::Panel && !self.is_list() {
+            14.0
+        } else {
+            10.0
+        };
+        let reduce = motion::should_reduce_motion(cx);
+        self.lifecycle
+            .begin_open(start_offset_y, Instant::now(), reduce);
         self.anchor.fit(
             w,
             view,
@@ -628,10 +969,40 @@ impl Panel {
     fn reset(&mut self, cx: &mut Context<Self>) {
         self.selected = 0;
         self.scroll.set_offset(Point::default());
+        self.smooth_scroll.snap(0.0);
         self.drag = None;
         self.seeking = false;
         self.moved = false;
         cx.notify()
+    }
+
+    fn set_card_hovered(&mut self, id: orava_core::ClipId, hovered: bool, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let reduce = motion::should_reduce_motion(cx);
+        let dur = if reduce { 0.0 } else { DURATION_INSTANT_MS };
+        if hovered {
+            if let Some(prev) = self.hovered_clip
+                && prev != id
+                && let Some(tw) = self.card_hover_tweens.get_mut(&prev)
+            {
+                tw.retarget(0.0, now, dur, Easing::Standard);
+            }
+            self.hovered_clip = Some(id);
+            let tw = self
+                .card_hover_tweens
+                .entry(id)
+                .or_insert_with(|| Tween::settled(0.0));
+            tw.retarget(1.0, now, dur, Easing::Standard);
+            cx.notify();
+        } else {
+            if self.hovered_clip == Some(id) {
+                self.hovered_clip = None;
+            }
+            if let Some(tw) = self.card_hover_tweens.get_mut(&id) {
+                tw.retarget(0.0, now, dur, Easing::Standard);
+                cx.notify();
+            }
+        }
     }
 
     fn filtered(&self, cx: &App) -> Vec<usize> {
@@ -795,24 +1166,44 @@ impl Panel {
 
     fn scroll_selected_into_view(&mut self, count: usize, w: &Window, cx: &mut Context<Self>) {
         let m = self.metrics();
-        let max_s = px(self.max_scroll_for(count, w));
+        let max_s = self.max_scroll_for(count, w);
+        let reduce = motion::should_reduce_motion(cx);
+        let now = Instant::now();
         if self.is_list() {
-            let start = px((m.list_row + ROW_GAP) * self.selected as f32);
+            let start = (m.list_row + ROW_GAP) * self.selected as f32;
             let list_h = (self.shell_height(w) - 24. - SEARCH - 8. - 12.).max(0.);
-            let room = px((list_h - m.list_row).max(0.));
-            self.shift_y_with_max(
-                self.scroll.offset().y.clamp(-start, room - start),
-                max_s,
-                cx,
-            );
+            let room = (list_h - m.list_row).max(0.);
+            let bound = f32::from(self.scroll.max_offset().y).max(max_s);
+            let cur = if self.smooth_scroll.is_active() {
+                self.smooth_scroll.target()
+            } else {
+                let actual = f32::from(self.scroll.offset().y);
+                self.smooth_scroll.snap(actual);
+                actual
+            };
+            let target = cur.clamp(-start, room - start).clamp(-bound, 0.0);
+            self.smooth_scroll.set_target(target, now, reduce);
+            if reduce {
+                self.scroll.set_offset(point(px(0.), px(target)));
+            }
+            cx.notify();
         } else {
-            let start = px((m.width + m.gap) * self.selected as f32);
-            let room = (self.scroll.bounds().size.width - px(m.width)).max(px(0.));
-            self.shift_with_max(
-                self.scroll.offset().x.clamp(-start, room - start),
-                max_s,
-                cx,
-            );
+            let start = (m.width + m.gap) * self.selected as f32;
+            let room = (f32::from(self.scroll.bounds().size.width) - m.width).max(0.0);
+            let bound = f32::from(self.scroll.max_offset().x).max(max_s);
+            let cur = if self.smooth_scroll.is_active() {
+                self.smooth_scroll.target()
+            } else {
+                let actual = f32::from(self.scroll.offset().x);
+                self.smooth_scroll.snap(actual);
+                actual
+            };
+            let target = cur.clamp(-start, room - start).clamp(-bound, 0.0);
+            self.smooth_scroll.set_target(target, now, reduce);
+            if reduce {
+                self.scroll.set_offset(point(px(target), px(0.)));
+            }
+            cx.notify();
         }
     }
 
@@ -923,7 +1314,14 @@ impl Panel {
         cx.notify();
     }
 
-    fn tabs(&self, tab_px: f32, tab_gap: f32, p: Palette, cx: &Context<Self>) -> Div {
+    fn tabs(
+        &self,
+        tab_px: f32,
+        tab_gap: f32,
+        lens: Option<(f32, f32)>,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
         let dock = self.view == View::Drawer;
         let en = self.en();
         let dock_labels: [&str; 3] = if en {
@@ -932,7 +1330,14 @@ impl Panel {
             ["最近", "已置顶", "图片"]
         };
         let labels: &[&str] = if dock { &dock_labels } else { tab_labels(en) };
+        let track_slot = if dock {
+            self.dock_tab_lens.track_bounds.clone()
+        } else {
+            self.panel_tab_lens.track_bounds.clone()
+        };
+        let has_lens = lens.is_some();
         row()
+            .relative()
             .min_w_0()
             .overflow_hidden()
             .when(dock, |v| v.w_full())
@@ -942,10 +1347,42 @@ impl Panel {
             .rounded_full()
             .bg(p.track)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        track_slot.set(Some(bounds));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
+            .when_some(lens, |v, (lx, lw)| {
+                v.child(
+                    div()
+                        .absolute()
+                        .top(px(4.))
+                        .left(px(lx))
+                        .w(px(lw))
+                        .h(px(TAB))
+                        .rounded_full()
+                        .bg(p.card)
+                        .border_1()
+                        .border_color(p.line)
+                        .shadow(vec![p.shadow()]),
+                )
+            })
             .children(labels.iter().enumerate().map(|(i, &label)| {
                 let active = i == if dock { self.dock_tab } else { self.tab };
+                let item_slot = if dock {
+                    self.dock_tab_lens.item_bounds[i].clone()
+                } else {
+                    self.panel_tab_lens.item_bounds[i].clone()
+                };
                 row()
                     .id(("tab", i))
+                    .relative()
                     .justify_center()
                     .h(px(TAB))
                     .px(px(if dock { 8. } else { tab_px }))
@@ -956,8 +1393,25 @@ impl Panel {
                     .text_size(px(if dock { 12. } else { BASE }))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(if active { p.brand } else { p.muted })
-                    .when(active, |v| v.bg(p.card).shadow(vec![p.shadow()]))
+                    .when(active && !has_lens, |v| {
+                        v.bg(p.card)
+                            .border_1()
+                            .border_color(p.line)
+                            .shadow(vec![p.shadow()])
+                    })
                     .hover(move |v| v.text_color(p.brand))
+                    .active(move |v| v.opacity(0.86))
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                item_slot.set(Some(bounds));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    )
                     .child(label)
                     .on_click(cx.listener(move |this, _, w, cx| {
                         if dock {
@@ -997,6 +1451,7 @@ impl Panel {
             .shadow(vec![p.shadow()])
             .cursor_pointer()
             .hover(move |s| s.bg(p.hover))
+            .active(move |s| s.bg(p.pressed).opacity(0.92))
             .child(
                 canvas(
                     move |bounds, _, _| {
@@ -1078,6 +1533,7 @@ impl Panel {
                     .text_color(if active { p.brand } else { p.ink })
                     .when(active, |v| v.bg(p.nav_active))
                     .hover(move |s| s.bg(p.hover).text_color(p.brand))
+                    .active(move |s| s.bg(p.pressed))
                     .child(label)
                     .when(active, |v| v.child(icon(TICK02, 12.).text_color(p.brand)))
                     .on_click(cx.listener(move |this, _, w, cx| {
@@ -1093,7 +1549,14 @@ impl Panel {
     /// 横卡模式采用三栏等权居中（左 flex-1 占位 | 中间 SearchBox + 7 类 KindFilter | 右 flex-1 靠右状态区）；
     /// 居中列表模式采用 SearchBox(flex-1) + KindSelect + 右状态区；
     /// 顶栏空白区域（含顶部留白、控件间隙、左右留白与计数标签）支持原生拖动，所有交互控件独立阻断冒泡不误拖。
-    fn header(&self, count: usize, p: Palette, w: &Window, cx: &Context<Self>) -> Stateful<Div> {
+    fn header(
+        &self,
+        count: usize,
+        tab_lens: Option<(f32, f32)>,
+        p: Palette,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let en = self.en();
         let is_list = self.is_list();
         let compact = self.anchor.compact;
@@ -1145,7 +1608,7 @@ impl Panel {
             .gap(px(8.))
             .child(search_box)
             .when(!is_list, |v| {
-                v.child(self.tabs(geom.tab_px, geom.tab_gap, p, cx))
+                v.child(self.tabs(geom.tab_px, geom.tab_gap, tab_lens, p, cx))
             })
             .when(is_list, |v| v.child(self.kind_select(p, cx)));
 
@@ -1190,6 +1653,7 @@ impl Panel {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.warning)
                         .hover(move |s| s.bg(p.hover))
+                        .active(move |s| s.bg(p.pressed).mt(px(0.5)).opacity(0.92))
                         .tooltip(move |w, cx| Tooltip::new(resume_tip).build(w, cx))
                         .child(icon(PAUSE, 12.).text_color(p.warning))
                         .when(!collapsed, |s| s.child(paused_text))
@@ -1292,6 +1756,7 @@ impl Panel {
                     .text_size(px(12.))
                     .cursor_pointer()
                     .hover(move |v| v.bg(p.card).text_color(p.brand))
+                    .active(move |v| v.bg(p.pressed).opacity(0.92))
                     .child(label)
                     .on_click(cx.listener(move |this, _, w, cx| {
                         if i == 0 {
@@ -1299,7 +1764,7 @@ impl Panel {
                             return;
                         }
                         if i == 1 {
-                            this.dismiss_window(w, cx);
+                            this.dismiss_window_immediate(w, cx);
                             let trigger = if tray {
                                 CaptureTrigger::TrayMenu
                             } else {
@@ -1310,6 +1775,12 @@ impl Panel {
                         }
                         if i == 2 {
                             this.open_settings_window(SettingsTab::General, w, cx);
+                            return;
+                        }
+                        if i >= 6 {
+                            this.dismiss_window_immediate(w, cx);
+                            native::quit(w);
+                            cx.quit();
                             return;
                         }
                         this.dismiss_window(w, cx);
@@ -1329,17 +1800,20 @@ impl Panel {
                                     0,
                                 ));
                             }
-                            5 => this.change_dock(!native::dock_visible()),
-                            _ => {
-                                native::quit(w);
-                                cx.quit();
-                            }
+                            _ => this.change_dock(!native::dock_visible()),
                         }
                     }))
             }))
     }
 
-    fn drawer(&self, ids: &[usize], p: Palette, cx: &Context<Self>) -> Div {
+    fn drawer(
+        &self,
+        ids: &[usize],
+        dock_lens: Option<(f32, f32)>,
+        frame: FrameMotion,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
         let en = self.en();
         let pin_tip = if self.drawer_pinned {
             tr(en, "取消固定", "Unpin drawer")
@@ -1408,7 +1882,7 @@ impl Panel {
             .p(px(12.))
             .gap(px(8.))
             .child(bar)
-            .child(self.tabs(8., 4., p, cx))
+            .child(self.tabs(8., 4., dock_lens, p, cx))
             .child(
                 col()
                     .id("drawer")
@@ -1419,20 +1893,9 @@ impl Panel {
                     .when(ids.is_empty(), |v| {
                         v.child(tr(en, "暂无记录", "No clips yet"))
                     })
-                    .children(ids.iter().map(|&i| self.card(i, None, p, cx))),
+                    .children(ids.iter().map(|&i| self.card(i, None, frame, p, cx))),
             )
     }
-}
-
-// tokens.css: cubic-bezier(0.22,1,0.36,1)
-fn ease_width(x: f32) -> f32 {
-    let (mut lo, mut hi) = (0., 1.);
-    for _ in 0..12 {
-        let t = (lo + hi) * 0.5;
-        let v = 3. * (1. - t) * (1. - t) * t * 0.22 + 3. * (1. - t) * t * t * 0.36 + t * t * t;
-        if v < x { lo = t } else { hi = t }
-    }
-    1. - (1. - lo).powi(3)
 }
 
 fn format_relative_time(ms: u64, en: bool) -> String {
@@ -1715,10 +2178,17 @@ fn body(card: &Card, dock: bool, p: Palette, m: Metrics) -> Div {
 }
 
 impl Panel {
+    fn card_hover_t(&self, id: orava_core::ClipId, now: Instant) -> f32 {
+        self.card_hover_tweens
+            .get(&id)
+            .map_or(0.0, |tw| tw.value(now).clamp(0.0, 1.0))
+    }
+
     fn card(
         &self,
         i: usize,
         index: Option<usize>,
+        frame: FrameMotion,
         p: Palette,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -1728,6 +2198,8 @@ impl Panel {
         let id = c.id;
         let en = self.en();
         let pinned = c.pinned;
+        let hover_t = self.card_hover_t(id, frame.now);
+        let show_actions = hover_t > 0.01 || self.hovered_clip == Some(id);
         let (glyph, color, label) = p.kind_localized(c.kind, en);
         let m = self.metrics();
         let dock = self.view == View::Drawer;
@@ -1774,39 +2246,44 @@ impl Panel {
                     row()
                         .flex_none()
                         .gap(px(4.))
-                        .group_hover("clip", |v| v.opacity(0.))
+                        .opacity(1.0 - hover_t)
                         .when(pinned, |v| v.child(icon(PIN, 13.).text_color(p.brand)))
                         .child(div().whitespace_nowrap().child(rel_time.clone())),
                 )
-                .child(
-                    row()
-                        .absolute()
-                        .right_0()
-                        .top_0()
-                        .gap(px(2.))
-                        .bg(p.card)
-                        .rounded_full()
-                        .opacity(0.)
-                        .group_hover("clip", |v| v.opacity(1.))
-                        .child(
-                            icon_button(("dock-copy", i), COPY01, ACTION, 14., false, false, p)
-                                .tooltip(move |w, cx| Tooltip::new(copy_tip).build(w, cx))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    let _ = this.actions.send(Action::CopyOnly(id));
-                                })),
-                        )
-                        .child(
-                            icon_button(("dock-pin", i), PIN, ACTION, 14., pinned, false, p)
-                                .tooltip(move |w, cx| Tooltip::new(pin_tip).build(w, cx))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    let _ = this.actions.send(Action::Pin(id, !pinned));
-                                })),
-                        ),
-                )
+                .when(show_actions, |v| {
+                    v.child(
+                        row()
+                            .absolute()
+                            .right_0()
+                            .top_0()
+                            .gap(px(2.))
+                            .bg(p.card)
+                            .rounded_full()
+                            .opacity(hover_t)
+                            .child(
+                                icon_button(("dock-copy", i), COPY01, ACTION, 14., false, false, p)
+                                    .tooltip(move |w, cx| Tooltip::new(copy_tip).build(w, cx))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = this.actions.send(Action::CopyOnly(id));
+                                    })),
+                            )
+                            .child(
+                                icon_button(("dock-pin", i), PIN, ACTION, 14., pinned, false, p)
+                                    .tooltip(move |w, cx| Tooltip::new(pin_tip).build(w, cx))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = this.actions.send(Action::Pin(id, !pinned));
+                                    })),
+                            ),
+                    )
+                })
         } else {
             row()
                 .relative()
@@ -1826,7 +2303,7 @@ impl Panel {
                         .flex_none()
                         .gap(px(4.))
                         .text_color(p.brand)
-                        .group_hover("clip", |v| v.opacity(0.))
+                        .opacity(1.0 - hover_t)
                         .when(pinned, |v| v.child(icon(PIN, 14.).text_color(p.brand)))
                         .when(selected, |v| {
                             v.child(
@@ -1838,45 +2315,45 @@ impl Panel {
                             )
                         }),
                 )
-                .child(
-                    row()
-                        .absolute()
-                        .right_0()
-                        .top(px((HEAD - ACTION) / 2.))
-                        .gap(px(2.))
-                        .bg(p.card)
-                        .rounded_full()
-                        .opacity(0.)
-                        .group_hover("clip", |v| v.opacity(1.))
-                        .child(
-                            icon_button(("pin", i), PIN, ACTION, 14., pinned, false, p).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if !this.moved {
-                                        let _ = this.actions.send(Action::Pin(id, !pinned));
-                                    }
-                                }),
+                .when(show_actions, |v| {
+                    v.child(
+                        row()
+                            .absolute()
+                            .right_0()
+                            .top(px((HEAD - ACTION) / 2.))
+                            .gap(px(2.))
+                            .bg(p.card)
+                            .rounded_full()
+                            .opacity(hover_t)
+                            .child(
+                                icon_button(("pin", i), PIN, ACTION, 14., pinned, false, p)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if !this.moved {
+                                            let _ = this.actions.send(Action::Pin(id, !pinned));
+                                        }
+                                    })),
+                            )
+                            .child(
+                                icon_button(("copy", i), COPY01, ACTION, 14., false, false, p)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if !this.moved {
+                                            let _ = this.actions.send(Action::CopyOnly(id));
+                                        }
+                                    })),
+                            )
+                            .child(
+                                icon_button(("delete", i), DELETE02, ACTION, 14., false, true, p)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if !this.moved {
+                                            let _ = this.actions.send(Action::Delete(id));
+                                        }
+                                    })),
                             ),
-                        )
-                        .child(
-                            icon_button(("copy", i), COPY01, ACTION, 14., false, false, p)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if !this.moved {
-                                        let _ = this.actions.send(Action::CopyOnly(id));
-                                    }
-                                })),
-                        )
-                        .child(
-                            icon_button(("delete", i), DELETE02, ACTION, 14., false, true, p)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if !this.moved {
-                                        let _ = this.actions.send(Action::Delete(id));
-                                    }
-                                })),
-                        ),
-                )
+                    )
+                })
         };
 
         let foot = row()
@@ -1911,27 +2388,38 @@ impl Panel {
                 )
             });
 
+        let border_col = if selected {
+            p.brand
+        } else {
+            lerp_rgba(p.line, p.muted, hover_t)
+        };
+        let card_shadow = lerp_shadow(p.shadow(), p.hover_shadow(), hover_t);
+        let lift_y = if dock || frame.reduce_motion {
+            0.0
+        } else {
+            -2.5 * hover_t
+        };
+
         col()
             .id(("clip", i))
-            .group("clip")
+            .relative()
+            .top(px(lift_y))
             .flex_none()
             .rounded(px(CARD_RADIUS))
             .bg(p.card)
             .border_1()
-            .border_color(p.line)
-            .shadow(vec![p.shadow()])
+            .border_color(border_col)
+            .shadow(vec![card_shadow])
             .cursor_pointer()
             .when(!dock, |v| v.w(px(m.width)).h(px(m.height)).px(px(m.pad)))
             .when(dock, |v| v.w_full().py(px(8.)).px(px(12.)).gap(px(4.)))
             .when(selected, |v| {
                 v.border_2().border_color(p.brand).px(px(m.pad - 1.))
             })
-            .hover(move |v| {
-                v.border_color(if selected { p.brand } else { p.muted })
-                    .relative()
-                    .top(px(if dock { 0. } else { -2. }))
-                    .shadow(vec![p.hover_shadow()])
-            })
+            .active(move |v| v.bg(p.pressed))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.set_card_hovered(id, *hovered, cx);
+            }))
             .child(head)
             .child(body(card, dock, p, m))
             .when(!dock, |v| v.child(foot))
@@ -1950,13 +2438,22 @@ impl Panel {
 
     /// 居中列表单行条目（对齐 `panel.css` `.clip-list .clip-card`）：
     /// 左侧 32×32 类型图标/缩略图/色块 + 中间首行主内容与次级来源/时间 + 右侧快捷键角标与悬停快捷按钮。
-    fn list_row(&self, i: usize, slot: usize, p: Palette, cx: &Context<Self>) -> Stateful<Div> {
+    fn list_row(
+        &self,
+        i: usize,
+        slot: usize,
+        now: Instant,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let en = self.en();
         let selected = slot == self.selected;
         let card = &self.cards[i];
         let c = &card.clip;
         let id = c.id;
         let pinned = c.pinned;
+        let hover_t = self.card_hover_t(id, now);
+        let show_actions = hover_t > 0.01 || self.hovered_clip == Some(id);
         let (glyph, color, label) = p.kind_localized(c.kind, en);
         let m = self.metrics();
         let app = c
@@ -2025,9 +2522,19 @@ impl Panel {
                 .to_owned(),
         };
 
+        let row_bg = if selected {
+            p.nav_active
+        } else {
+            lerp_rgba(p.card, p.hover, hover_t)
+        };
+        let row_border = if selected {
+            p.brand
+        } else {
+            lerp_rgba(p.line, p.muted, hover_t)
+        };
+
         row()
             .id(("list-clip", i))
-            .group("list-clip")
             .relative()
             .flex_none()
             .w_full()
@@ -2035,15 +2542,15 @@ impl Panel {
             .px(px(12.))
             .gap(px(10.))
             .rounded(px(CARD_RADIUS))
-            .bg(if selected { p.nav_active } else { p.card })
+            .bg(row_bg)
             .border_1()
-            .border_color(if selected { p.brand } else { p.line })
+            .border_color(row_border)
             .shadow(vec![p.shadow()])
             .cursor_pointer()
-            .hover(move |v| {
-                v.border_color(if selected { p.brand } else { p.muted })
-                    .bg(if selected { p.nav_active } else { p.hover })
-            })
+            .active(move |v| v.bg(p.pressed))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.set_card_hovered(id, *hovered, cx);
+            }))
             .child(leading)
             .child(
                 col()
@@ -2073,7 +2580,7 @@ impl Panel {
                 row()
                     .flex_none()
                     .gap(px(6.))
-                    .group_hover("list-clip", |v| v.opacity(0.))
+                    .opacity(1.0 - hover_t)
                     .when(pinned, |v| v.child(icon(PIN, 13.).text_color(p.brand)))
                     .when(slot < 9, |v| {
                         v.child(
@@ -2091,41 +2598,40 @@ impl Panel {
                         )
                     }),
             )
-            .child(
-                row()
-                    .absolute()
-                    .right(px(10.))
-                    .top(px((m.list_row - ACTION) / 2.))
-                    .gap(px(2.))
-                    .bg(if selected { p.nav_active } else { p.card })
-                    .rounded_full()
-                    .opacity(0.)
-                    .group_hover("list-clip", |v| v.opacity(1.))
-                    .child(
-                        icon_button(("lpin", i), PIN, ACTION, 14., pinned, false, p).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                let _ = this.actions.send(Action::Pin(id, !pinned));
-                            }),
+            .when(show_actions, |v| {
+                v.child(
+                    row()
+                        .absolute()
+                        .right(px(10.))
+                        .top(px((m.list_row - ACTION) / 2.))
+                        .gap(px(2.))
+                        .bg(row_bg)
+                        .rounded_full()
+                        .opacity(hover_t)
+                        .child(
+                            icon_button(("lpin", i), PIN, ACTION, 14., pinned, false, p).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = this.actions.send(Action::Pin(id, !pinned));
+                                }),
+                            ),
+                        )
+                        .child(
+                            icon_button(("lcopy", i), COPY01, ACTION, 14., false, false, p)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = this.actions.send(Action::CopyOnly(id));
+                                })),
+                        )
+                        .child(
+                            icon_button(("ldel", i), DELETE02, ACTION, 14., false, true, p)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = this.actions.send(Action::Delete(id));
+                                })),
                         ),
-                    )
-                    .child(
-                        icon_button(("lcopy", i), COPY01, ACTION, 14., false, false, p).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                let _ = this.actions.send(Action::CopyOnly(id));
-                            }),
-                        ),
-                    )
-                    .child(
-                        icon_button(("ldel", i), DELETE02, ACTION, 14., false, true, p).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                let _ = this.actions.send(Action::Delete(id));
-                            }),
-                        ),
-                    ),
-            )
+                )
+            })
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                 this.kind_menu_open = false;
                 if e.click_count() >= 2 {
@@ -2197,15 +2703,17 @@ impl Panel {
 
     fn shift_with_max(&mut self, x: Pixels, max_scroll: Pixels, cx: &mut Context<Self>) {
         let bound = self.scroll.max_offset().x.max(max_scroll);
-        self.scroll
-            .set_offset(point(x.clamp(-bound, px(0.)), px(0.)));
+        let clamped = x.clamp(-bound, px(0.));
+        self.smooth_scroll.snap(f32::from(clamped));
+        self.scroll.set_offset(point(clamped, px(0.)));
         cx.notify();
     }
 
     fn shift_y_with_max(&mut self, y: Pixels, max_scroll: Pixels, cx: &mut Context<Self>) {
         let bound = self.scroll.max_offset().y.max(max_scroll);
-        self.scroll
-            .set_offset(point(px(0.), y.clamp(-bound, px(0.))));
+        let clamped = y.clamp(-bound, px(0.));
+        self.smooth_scroll.snap(f32::from(clamped));
+        self.scroll.set_offset(point(px(0.), clamped));
         cx.notify();
     }
 
@@ -2259,6 +2767,7 @@ impl Panel {
         ids: &[usize],
         range: std::ops::Range<usize>,
         max_scroll: f32,
+        frame: FrameMotion,
         p: Palette,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -2279,22 +2788,37 @@ impl Panel {
             .on_scroll(cx.listener(move |this, e: &ScrollEvent, _, cx| {
                 let d = e.delta.pixel_delta(px(48.));
                 cx.stop_propagation();
-                this.shift_with_max(
-                    this.scroll.offset().x + if d.y.abs() > d.x.abs() { d.y } else { d.x },
-                    px(max_scroll),
-                    cx,
-                )
+                let delta = f32::from(if d.y.abs() > d.x.abs() { d.y } else { d.x });
+                let bound = f32::from(this.scroll.max_offset().x).max(max_scroll);
+                let reduce = motion::should_reduce_motion(cx);
+                let now = Instant::now();
+                if !this.smooth_scroll.is_active() {
+                    this.smooth_scroll.snap(f32::from(this.scroll.offset().x));
+                }
+                this.smooth_scroll
+                    .add_delta(delta, -bound, 0.0, now, reduce);
+                if reduce {
+                    this.scroll
+                        .set_offset(point(px(this.smooth_scroll.current()), px(0.)));
+                }
+                cx.notify();
             }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, _, _| {
-                    this.drag = Some((e.position.x, this.scroll.offset().x));
+                    let cur_x = this.scroll.offset().x;
+                    this.smooth_scroll.snap(f32::from(cur_x));
+                    this.drag = Some((e.position.x, cur_x));
                     this.moved = false;
                 }),
             )
             .when(ids.is_empty(), |v| v.child(self.empty(p, cx)))
             .when(range.start > 0, |v| v.child(blank(range.start)))
-            .children(range.clone().map(|n| self.card(ids[n], Some(n), p, cx)))
+            .children(
+                range
+                    .clone()
+                    .map(|n| self.card(ids[n], Some(n), frame, p, cx)),
+            )
             .when(range.end < ids.len(), |v| {
                 v.child(blank(ids.len() - range.end))
             })
@@ -2305,6 +2829,7 @@ impl Panel {
         ids: &[usize],
         range: std::ops::Range<usize>,
         max_scroll: f32,
+        now: Instant,
         p: Palette,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -2326,11 +2851,24 @@ impl Panel {
             .on_scroll(cx.listener(move |this, e: &ScrollEvent, _, cx| {
                 let d = e.delta.pixel_delta(px(48.));
                 cx.stop_propagation();
-                this.shift_y_with_max(this.scroll.offset().y + d.y, px(max_scroll), cx);
+                let delta = f32::from(d.y);
+                let bound = f32::from(this.scroll.max_offset().y).max(max_scroll);
+                let reduce = motion::should_reduce_motion(cx);
+                let now = Instant::now();
+                if !this.smooth_scroll.is_active() {
+                    this.smooth_scroll.snap(f32::from(this.scroll.offset().y));
+                }
+                this.smooth_scroll
+                    .add_delta(delta, -bound, 0.0, now, reduce);
+                if reduce {
+                    this.scroll
+                        .set_offset(point(px(0.), px(this.smooth_scroll.current())));
+                }
+                cx.notify();
             }))
             .when(ids.is_empty(), |v| v.child(self.empty(p, cx)))
             .when(range.start > 0, |v| v.child(blank(range.start)))
-            .children(range.clone().map(|n| self.list_row(ids[n], n, p, cx)))
+            .children(range.clone().map(|n| self.list_row(ids[n], n, now, p, cx)))
             .when(range.end < ids.len(), |v| {
                 v.child(blank(ids.len() - range.end))
             })
@@ -2695,33 +3233,137 @@ impl Panel {
 
 impl Render for Panel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
+        let reduce_motion = motion::should_reduce_motion(cx);
         let p = Palette::new(self.dark);
         let ids = self.filtered(cx);
         self.selected = self.selected.min(ids.len().saturating_sub(1));
+        let is_list = self.is_list();
+        let win_visible = native::visible(w);
+        let can_animate = win_visible
+            || matches!(
+                self.lifecycle.phase,
+                VisibilityPhase::Entering | VisibilityPhase::Exiting
+            );
+
+        let mut any_anim_active = false;
+
+        // 1. 呼出 / 收起动效采样（退出动画结束时在同帧收口隐藏窗口）
+        let (shell_opacity, shell_offset_y, vis_active, finished_exit) = self.lifecycle.sample(now);
+        if let Some(done_gen) = finished_exit {
+            self.finish_exit(done_gen, w, cx);
+        } else if vis_active {
+            any_anim_active = true;
+        }
+
+        // 2. 面板宽度伸缩（220ms ease_panel_width，减少动态或隐藏态直接落位）
+        let target_w = self.anchor.limit(self.metrics().panel(ids.len()));
+        if self.view == View::Panel && self.ready && !is_list {
+            if !can_animate || reduce_motion {
+                self.width_tween.snap(target_w);
+                self.width = target_w;
+            } else {
+                if (self.width_tween.target() - target_w).abs() > 0.5 {
+                    self.width_tween.retarget(
+                        target_w,
+                        now,
+                        DURATION_PANEL_WIDTH_MS,
+                        Easing::PanelWidth,
+                    );
+                }
+                let (w_val, w_active) = self.width_tween.sample(now);
+                self.width = w_val;
+                if w_active {
+                    any_anim_active = true;
+                }
+            }
+        }
+
+        // 3. 滚轮 / 键盘选中平滑阻尼滚动（拖动卡片条或时间轴时已 snap 停帧）
+        let max_scroll = self.max_scroll_for(ids.len(), w);
+        if self.view == View::Panel && self.smooth_scroll.is_active() {
+            let bound = if is_list {
+                f32::from(self.scroll.max_offset().y).max(max_scroll)
+            } else {
+                f32::from(self.scroll.max_offset().x).max(max_scroll)
+            };
+            self.smooth_scroll.clamp_bounds(-bound, 0.0);
+            if !can_animate || reduce_motion {
+                let target_pos = self.smooth_scroll.target();
+                self.smooth_scroll.snap(target_pos);
+                if is_list {
+                    self.scroll.set_offset(point(px(0.), px(target_pos)));
+                } else {
+                    self.scroll.set_offset(point(px(target_pos), px(0.)));
+                }
+            } else {
+                let (pos, scroll_active) = self.smooth_scroll.step(now);
+                if is_list {
+                    self.scroll.set_offset(point(px(0.), px(pos)));
+                } else {
+                    self.scroll.set_offset(point(px(pos), px(0.)));
+                }
+                if scroll_active {
+                    any_anim_active = true;
+                }
+            }
+        }
+
+        // 4. 筛选药丸滑行胶囊（180ms ease_standard）
+        let panel_lens = if self.view == View::Panel && !is_list {
+            let (lens, active) =
+                self.panel_tab_lens
+                    .sync_and_sample(self.tab, now, reduce_motion || !can_animate);
+            if active {
+                any_anim_active = true;
+            }
+            lens
+        } else {
+            None
+        };
+        let dock_lens = if self.view == View::Drawer {
+            let (lens, active) = self.dock_tab_lens.sync_and_sample(
+                self.dock_tab,
+                now,
+                reduce_motion || !can_animate,
+            );
+            if active {
+                any_anim_active = true;
+            }
+            lens
+        } else {
+            None
+        };
+
+        // 5. 卡片悬停微抬与操作按钮淡入（80ms ease_standard，结束且归零自动清理）
+        if !can_animate {
+            self.hovered_clip = None;
+            self.card_hover_tweens.clear();
+        } else {
+            let mut stale = Vec::new();
+            for (&clip_id, tw) in &mut self.card_hover_tweens {
+                let (val, active) = tw.sample(now);
+                if active {
+                    any_anim_active = true;
+                } else if val <= 0.001 && self.hovered_clip != Some(clip_id) {
+                    stale.push(clip_id);
+                }
+            }
+            for clip_id in stale {
+                self.card_hover_tweens.remove(&clip_id);
+            }
+        }
+
+        if any_anim_active && can_animate {
+            w.request_animation_frame();
+        }
+
         let range = self.visible_range(ids.len(), w);
         match self.view {
             View::Panel => self.previews(&ids[range.clone()]),
             View::Drawer => self.previews(&ids),
             _ => {}
         }
-        let is_list = self.is_list();
-        let target = self.anchor.limit(self.metrics().panel(ids.len()));
-        if self.view == View::Panel && self.ready && !is_list {
-            if self.transition.map_or(self.width, |t| t.2) != target {
-                self.transition = Some((Instant::now(), self.width, target));
-            }
-            if let Some((start, from, to)) = self.transition {
-                let t = start.elapsed().as_secs_f32() / 0.220;
-                if t >= 1. || !native::visible(w) {
-                    self.transition = None;
-                    self.width = to;
-                } else {
-                    self.width = from + (to - from) * ease_width(t);
-                    w.request_animation_frame();
-                }
-            }
-        }
-        let max_scroll = self.max_scroll_for(ids.len(), w);
         let rail = self.rail_length(w);
         let h_origin_x = self.horizontal_track_origin_x(w);
         let v_origin_y = self.vertical_track_origin_y();
@@ -2813,8 +3455,11 @@ impl Render for Panel {
 
         let is_menu = matches!(self.view, View::Menu | View::Tray);
         let shell_radius = if is_menu { 16. } else { RADIUS };
+        let frame = FrameMotion { now, reduce_motion };
         let shell_base = col()
             .relative()
+            .top(px(shell_offset_y))
+            .opacity(shell_opacity)
             .overflow_hidden()
             .rounded(px(shell_radius))
             .border_1()
@@ -2860,7 +3505,7 @@ impl Render for Panel {
                         .inset_0()
                         .size_full(),
                     )
-                    .child(self.header(ids.len(), p, w, cx));
+                    .child(self.header(ids.len(), panel_lens, p, w, cx));
                 let shell = if is_list {
                     shell.child(
                         row()
@@ -2869,14 +3514,14 @@ impl Render for Panel {
                             .w_full()
                             .gap(px(6.))
                             .items_stretch()
-                            .child(self.list_strip(&ids, range, max_scroll, p, cx))
+                            .child(self.list_strip(&ids, range, max_scroll, now, p, cx))
                             .when(ids.len() > 1 && max_scroll > 1.0, |v| {
                                 v.child(self.vertical_timeline(&model, max_scroll, p, w, cx))
                             }),
                     )
                 } else {
                     shell
-                        .child(self.strip(&ids, range, max_scroll, p, cx))
+                        .child(self.strip(&ids, range, max_scroll, frame, p, cx))
                         .child(self.timeline(&model, max_scroll, p, w, cx))
                 };
                 let shell = shell
@@ -2915,7 +3560,7 @@ impl Render for Panel {
             View::Drawer => backdrop.p(px(SHELL_SHADOW_INSET)).child(
                 shell_base
                     .size_full()
-                    .child(self.drawer(&ids, p, cx))
+                    .child(self.drawer(&ids, dock_lens, frame, p, cx))
                     .when_some(self.toast.as_ref().map(|(_, t)| t.clone()), |v, msg| {
                         v.child(
                             div()
@@ -3120,5 +3765,66 @@ mod tests {
         assert!(!should_show_panel_on_startup(true, true));
         assert!(!should_show_panel_on_startup(false, true));
         assert!(should_show_panel_on_startup(false, false));
+    }
+
+    #[test]
+    fn exit_animation_interruption_guards_against_stale_hide_and_allows_reopen() {
+        use super::{ExitDecision, PanelLifecycle, VisibilityPhase};
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut life = PanelLifecycle::new();
+
+        // 1. 正常呼出：首帧透明度 >= 0.60，180ms 后进入 Visible 并停帧
+        life.begin_open(14.0, t0, false);
+        assert_eq!(life.phase, VisibilityPhase::Entering);
+        let (op0, dy0, active0, done0) = life.sample(t0);
+        assert!((0.60..=1.0).contains(&op0));
+        assert!((dy0 - 14.0).abs() < 0.1);
+        assert!(active0);
+        assert!(done0.is_none());
+
+        let t_vis = t0 + Duration::from_millis(200);
+        let (op1, dy1, active1, _) = life.sample(t_vis);
+        assert_eq!(op1, 1.0);
+        assert_eq!(dy1, 0.0);
+        assert!(!active1);
+        assert_eq!(life.phase, VisibilityPhase::Visible);
+        assert!(life.can_toggle_close(true));
+
+        // 2. 启动 120ms 退出动画
+        let t_exit = t_vis + Duration::from_millis(10);
+        let exit_gen = match life.begin_exit(t_exit, false) {
+            ExitDecision::Started(g) => g,
+            other => panic!("expected Started, got {other:?}"),
+        };
+        assert_eq!(life.phase, VisibilityPhase::Exiting);
+        assert!(life.should_finish_exit(exit_gen));
+        // 退出途中再次触发 Toggle 应当走重开，而非关闭
+        assert!(!life.can_toggle_close(true));
+
+        // 3. 退出中途（50ms）立即重开：必须立即取消退出并使旧 exit_gen 失效，防止闪回隐藏
+        let t_reopen = t_exit + Duration::from_millis(50);
+        let reopen_gen = life.begin_open(14.0, t_reopen, false);
+        assert_ne!(reopen_gen, exit_gen);
+        assert_eq!(life.phase, VisibilityPhase::Entering);
+        assert!(!life.should_finish_exit(exit_gen));
+        let (reopen_op, _, reopen_active, _) = life.sample(t_reopen);
+        assert!(reopen_op >= 0.60);
+        assert!(reopen_active);
+
+        // 4. 减少动态效果：呼出无位移、80ms 淡入；退出 0ms 立即隐藏
+        let mut rm = PanelLifecycle::new();
+        rm.begin_open(14.0, t0, true);
+        let (rm_op, rm_dy, _, _) = rm.sample(t0);
+        assert!(rm_op >= 0.60);
+        assert_eq!(rm_dy, 0.0);
+        let (_, _, rm_active_after, _) = rm.sample(t0 + Duration::from_millis(100));
+        assert!(!rm_active_after);
+        assert_eq!(
+            rm.begin_exit(t0 + Duration::from_millis(120), true),
+            ExitDecision::HideImmediate
+        );
+        assert_eq!(rm.phase, VisibilityPhase::Hidden);
     }
 }

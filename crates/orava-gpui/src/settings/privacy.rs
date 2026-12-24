@@ -3,7 +3,7 @@ use crate::{
     icons::{DELETE02, DOWNLOAD01, UPLOAD01},
     settings::{
         ButtonVariant, col, detail_row, field_box, glass_button, glass_card, glass_icon_button,
-        glass_switch, row, setting_row, tr,
+        row, setting_row, tr,
     },
     settings_model::format_bytes,
     settings_window::SettingsWindow,
@@ -12,7 +12,7 @@ use crate::{
 use gpui::{prelude::*, *};
 use gpui_component::input::Input;
 
-pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow>) -> Div {
+pub fn render(this: &mut SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow>) -> Div {
     let en = this.settings.is_english();
 
     // 1. 隐私与捕获策略卡片
@@ -26,12 +26,11 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
             )
             .into(),
         ),
-        glass_switch("priv-paused", this.settings.paused, false, p).on_click(cx.listener(
-            |this, _, w, cx| {
+        this.render_animated_switch("priv-paused", this.settings.paused, false, p, cx)
+            .on_click(cx.listener(|this, _, w, cx| {
                 let next = !this.settings.paused;
                 this.update_settings(w, cx, |s| s.paused = next);
-            },
-        )),
+            })),
         true,
         p,
     );
@@ -46,11 +45,12 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
             )
             .into(),
         ),
-        glass_switch(
+        this.render_animated_switch(
             "priv-sensitive",
             this.settings.show_sensitive_previews,
             false,
             p,
+            cx,
         )
         .on_click(cx.listener(|this, _, w, cx| {
             let next = !this.settings.show_sensitive_previews;

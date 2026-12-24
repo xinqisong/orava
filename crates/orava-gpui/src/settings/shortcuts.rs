@@ -78,6 +78,7 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
                             .shadow(vec![p.shadow()])
                             .cursor_pointer()
                             .hover(move |s| s.bg(p.hover))
+                            .active(move |s| s.bg(p.pressed).mt(px(0.5)).opacity(0.92))
                             .child(
                                 div()
                                     .font(code_font())
@@ -248,6 +249,7 @@ pub fn render(this: &SettingsWindow, p: Palette, cx: &mut Context<SettingsWindow
                                 .shadow(vec![p.shadow()])
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(p.hover))
+                                .active(move |s| s.bg(p.pressed).mt(px(0.5)).opacity(0.92))
                                 .child(
                                     div()
                                         .font(code_font())
