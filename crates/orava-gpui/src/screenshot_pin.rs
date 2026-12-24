@@ -589,6 +589,49 @@ impl ScreenshotPinView {
         .detach();
     }
 
+    fn extract_text_ocr(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(ref bytes) = self.png_bytes else {
+            return;
+        };
+        let png = Arc::clone(bytes);
+        let actions = self.actions.clone();
+        self.context_menu = None;
+        cx.notify();
+        cx.spawn_in(w, async move |weak, cx| {
+            let decoded = cx
+                .background_executor()
+                .spawn(async move {
+                    image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+                        .ok()
+                        .map(|img| {
+                            let rgba = img.into_rgba8();
+                            (rgba.width(), rgba.height(), rgba.into_raw())
+                        })
+                })
+                .await;
+            if let Some((width, height, rgba)) = decoded {
+                let _ = actions.send(Action::OcrRgba {
+                    width,
+                    height,
+                    rgba,
+                });
+            } else {
+                let _ = weak.update_in(cx, |this, w, cx| {
+                    this.flash_hud(
+                        if this.en {
+                            "Text recognition failed"
+                        } else {
+                            "文字识别失败"
+                        },
+                        w,
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+    }
+
     fn save_as_png(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(ref bytes) = self.png_bytes else {
             return;
@@ -830,7 +873,7 @@ impl Render for ScreenshotPinView {
 
         let context_menu_el = self.context_menu.map(|pos| {
             let menu_w = 164.0f32;
-            let menu_h = 188.0f32;
+            let menu_h = 218.0f32;
             let mx =
                 (f32::from(pos.x) - PIN_SHADOW_INSET).clamp(6.0, (frame_w - menu_w - 6.0).max(6.0));
             let my =
@@ -892,6 +935,16 @@ impl Render for ScreenshotPinView {
                         false,
                     )
                     .on_click(cx.listener(|this, _, w, cx| this.copy_to_clipboard(w, cx))),
+                )
+                .child(
+                    menu_item(
+                        "pin-ctx-ocr",
+                        if en { "Extract text" } else { "提取文字" },
+                        false,
+                        false,
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, w, cx| this.extract_text_ocr(w, cx))),
                 )
                 .child(
                     menu_item(

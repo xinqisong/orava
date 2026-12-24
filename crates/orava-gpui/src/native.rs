@@ -2364,6 +2364,35 @@ fn schedule_pin_bounds_inner(hwnd: HWND, rect: ScreenRect, show_and_focus: bool)
     }
 }
 
+/// 配置独立全局轻提示窗口：无边框、置顶、不抢焦点、不进任务栏、点击穿透且无 DWM 阴影残影。
+pub fn configure_toast_window(window: &gpui::Window) {
+    let Ok(hwnd) = handle(window) else { return };
+    orava_platform::disable_window_transitions(hwnd.0 as isize);
+    // SAFETY: 仅设置本进程自建轻提示窗口的样式并无激活展示（SWP_NOSIZE/SWP_NOMOVE 不触发 WM_SIZE 重入）。
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let strip = (WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME).0 as isize;
+        let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !strip) | (WS_POPUP.0 as isize));
+
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let add =
+            (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT).0 as isize;
+        let remove = (WS_EX_APPWINDOW | WS_EX_LAYERED).0 as isize;
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !remove) | add);
+
+        disable_dwm_frame_artifacts(hwnd);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+        );
+    }
+}
+
 /// 配置桌面钉图窗口：无边框、置顶、不进任务栏、纯 DirectComposition 透明圆角（延后到消息循环对齐物理尺寸避免重入 WM_SIZE）。
 pub fn configure_pin_window(window: &gpui::Window, rect: ScreenRect, _opacity: f32) {
     let Ok(hwnd) = handle(window) else { return };

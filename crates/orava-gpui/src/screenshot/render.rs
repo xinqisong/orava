@@ -67,6 +67,31 @@ pub fn encode_png(image: &RgbaImage) -> Result<Vec<u8>> {
     Ok(out.into_inner())
 }
 
+/// 从原始定格截图底图中裁剪选区纯 RGBA 像素（不含暗遮罩、选框线条或标注）。
+pub fn extract_crop_rgba(source: &RgbaImage, crop: PixelRect) -> Option<(u32, u32, Vec<u8>)> {
+    let src_w = source.width() as i32;
+    let src_h = source.height() as i32;
+    if src_w <= 0 || src_h <= 0 {
+        return None;
+    }
+    let cx = crop.x.max(0);
+    let cy = crop.y.max(0);
+    let cw = crop.right().min(src_w).saturating_sub(cx);
+    let ch = crop.bottom().min(src_h).saturating_sub(cy);
+    if cw <= 0 || ch <= 0 {
+        return None;
+    }
+    let w = cw as u32;
+    let h = ch as u32;
+    let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for y in 0..ch {
+        for x in 0..cw {
+            rgba.extend_from_slice(&source.get_pixel((cx + x) as u32, (cy + y) as u32).0);
+        }
+    }
+    Some((w, h, rgba))
+}
+
 /// 将源图像裁剪到 `crop` 并叠加所有标注后合成输出 `RgbaImage`。
 pub fn composite_annotations(
     source: &RgbaImage,

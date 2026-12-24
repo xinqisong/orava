@@ -21,7 +21,8 @@ use crate::{
             Annotation, CaptureMode, ColorFormat, ColorPickerKeyAction, EditorTool, FONT_DEFAULT,
             FONT_MAX, FONT_MIN, InkColor, MOSAIC_DEFAULT, MOSAIC_MAX, MOSAIC_MIN, MarkHistory,
             STROKE_DEFAULT, STROKE_MAX, STROKE_MIN, ScreenshotCopy, resolve_color_picker_key,
-            resolve_screenshot_color_pick_key, step_shift_format_toggle,
+            resolve_screenshot_color_pick_key, should_trigger_ocr_shortcut,
+            step_shift_format_toggle,
         },
         render,
     },
@@ -358,6 +359,23 @@ impl ScreenshotEditor {
         }
     }
 
+    fn trigger_ocr(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.text_draft.is_some() || self.drag.is_some() || self.drawing.is_some() {
+            return;
+        }
+        let Some(crop) = self.crop else {
+            return;
+        };
+        if let Some((width, height, rgba)) = render::extract_crop_rgba(&self.source_rgba, crop) {
+            let _ = self.actions.send(Action::OcrRgba {
+                width,
+                height,
+                rgba,
+            });
+        }
+        self.close_editor(w, cx);
+    }
+
     fn trigger_export(&mut self, target: ExportTarget, w: &mut Window, cx: &mut Context<Self>) {
         self.commit_text_draft(cx);
         let Some(crop) = self.crop else {
@@ -615,6 +633,19 @@ impl ScreenshotEditor {
         }
 
         if ctrl {
+            if should_trigger_ocr_shortcut(
+                &lower,
+                ctrl,
+                mods.alt,
+                self.crop.is_some(),
+                self.text_draft.is_some(),
+                self.busy,
+            ) {
+                cx.stop_propagation();
+                self.trigger_ocr(w, cx);
+                return;
+            }
+
             match lower.as_str() {
                 "z" => {
                     cx.stop_propagation();
@@ -642,6 +673,19 @@ impl ScreenshotEditor {
                 }
                 _ => {}
             }
+            return;
+        }
+
+        if should_trigger_ocr_shortcut(
+            &lower,
+            ctrl,
+            mods.alt,
+            self.crop.is_some(),
+            self.text_draft.is_some(),
+            self.busy,
+        ) {
+            cx.stop_propagation();
+            self.trigger_ocr(w, cx);
             return;
         }
 
@@ -1745,6 +1789,30 @@ impl ScreenshotEditor {
                 .on_click(cx.listener(|this, _, _, cx| this.redo(cx))),
             )
             .child(divider())
+            .child(
+                div()
+                    .id("cap-ocr")
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(30.))
+                    .px(px(8.))
+                    .rounded(px(7.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.ink)
+                    .when(busy, |v| v.opacity(0.4))
+                    .when(!busy, |v| {
+                        v.cursor_pointer()
+                            .hover(move |s| s.bg(p.hover).text_color(p.brand))
+                    })
+                    .tooltip(move |w, cx| Tooltip::new(copy.ocr_tip).build(w, cx))
+                    .child(svg().data(OCR_SCAN).size(px(16.)).text_color(p.ink))
+                    .child(copy.ocr_short)
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.trigger_ocr(w, cx);
+                    })),
+            )
             .child(
                 div()
                     .id("cap-pin")

@@ -3,6 +3,8 @@
 #[cfg(windows)]
 mod backup;
 #[cfg(windows)]
+mod card_actions;
+#[cfg(windows)]
 mod cards;
 #[cfg(windows)]
 mod icons;
@@ -34,6 +36,8 @@ mod smart_actions;
 mod theme;
 #[cfg(windows)]
 mod timeline;
+#[cfg(windows)]
+mod toast_window;
 #[cfg(windows)]
 mod updater;
 
@@ -164,6 +168,7 @@ fn main() -> anyhow::Result<()> {
                     settings_window::clear_if_settings_window(id);
                     screenshot::clear_if_editor_window(id);
                     screenshot_pin::clear_if_pin_window(id);
+                    toast_window::clear_if_toast_window(id);
                 })
                 .detach();
                 window.set_window_title(window_title);

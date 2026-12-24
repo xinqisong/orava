@@ -1,4 +1,8 @@
 use crate::{
+    card_actions::{
+        CardMenuAction, CardMenuEntry, CustomGroupFilter, QuickCardAction, build_card_menu,
+        clamp_menu_position, estimate_menu_height, matches_custom_filter, matches_search_query,
+    },
     cards::{self, Action, CaptureTrigger, Card, Event, Events, View, tab_labels},
     icons::*,
     motion::{
@@ -7,15 +11,16 @@ use crate::{
     },
     native::{self, Anchor},
     settings::{SettingsTab, tr},
-    settings_model::{GpuiSettings, PanelLayout},
-    settings_window,
+    settings_model::{GpuiSettings, PanelLayout, merge_visible_groups},
+    settings_window, smart_actions,
     theme::*,
     timeline::{self, SNAP_RADIUS, Tier, TimelineModel},
+    toast_window,
 };
 use chrono::{Datelike, Local, TimeZone, Timelike};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
     tooltip::Tooltip,
 };
 use orava_core::{Kind, Paster};
@@ -29,6 +34,9 @@ use tokio::sync::{broadcast, mpsc::UnboundedReceiver};
 
 pub(crate) const DEACTIVATE_GRACE_MS: u64 = 180;
 const KIND_POPOVER_W: f32 = 138.;
+const CARD_MENU_W: f32 = 184.;
+const GROUP_MENU_W: f32 = 176.;
+const GROUP_BAR_H: f32 = 28.;
 
 /// 纯函数：判定窗口失焦或窗外点击时是否应自动关闭悬浮面板/抽屉（保护刚呼出瞬间、IME 组合态、窗口拖动中、截图流程中与固定抽屉绝不误关）。
 pub(crate) fn should_dismiss_on_deactivate(
@@ -382,6 +390,39 @@ struct FrameMotion {
     reduce_motion: bool,
 }
 
+struct CardContextMenu {
+    clip_id: orava_core::ClipId,
+    pos: Point<Pixels>,
+}
+
+struct GroupContextMenu {
+    group: String,
+    pos: Point<Pixels>,
+}
+
+struct TextEditorOverlay {
+    #[allow(dead_code)]
+    clip_id: orava_core::ClipId,
+    textarea: Entity<TextareaState>,
+}
+
+struct MetaEditorOverlay {
+    clip_id: orava_core::ClipId,
+    title_input: Entity<InputState>,
+    board_input: Entity<InputState>,
+    keep_pinned: bool,
+}
+
+enum GroupPromptKind {
+    Create,
+    Rename { from: String },
+}
+
+struct GroupPromptOverlay {
+    kind: GroupPromptKind,
+    input: Entity<InputState>,
+}
+
 pub struct Panel {
     input: Entity<InputState>,
     actions: Sender<Action>,
@@ -397,10 +438,17 @@ pub struct Panel {
     kind_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     shell_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     opened_at: Option<Instant>,
-    toast: Option<(u64, SharedString)>,
+    toast: Option<(u64, SharedString, bool)>,
     toast_seq: u64,
     tab: usize,
     dock_tab: usize,
+    custom_group_filter: CustomGroupFilter,
+    color_cycle: std::collections::HashMap<orava_core::ClipId, smart_actions::ColorFormat>,
+    card_menu: Option<CardContextMenu>,
+    group_menu: Option<GroupContextMenu>,
+    text_editor: Option<TextEditorOverlay>,
+    meta_editor: Option<MetaEditorOverlay>,
+    group_prompt: Option<GroupPromptOverlay>,
     panel_tab_lens: TabLens<7>,
     dock_tab_lens: TabLens<3>,
     last_tab_px: f32,
@@ -521,7 +569,7 @@ impl Panel {
                 this.focus(w, cx)
             } else if native::visible(w) && this.lifecycle.phase != VisibilityPhase::Exiting {
                 let elapsed = this.opened_at.map(|t| t.elapsed().as_millis() as u64);
-                let composing = this.view == View::Panel && this.input.read(cx).is_composing();
+                let composing = this.is_any_input_composing(cx);
                 if should_dismiss_on_deactivate(
                     elapsed,
                     composing,
@@ -565,6 +613,13 @@ impl Panel {
             toast_seq: 0,
             tab: 0,
             dock_tab: 0,
+            custom_group_filter: CustomGroupFilter::All,
+            color_cycle: Default::default(),
+            card_menu: None,
+            group_menu: None,
+            text_editor: None,
+            meta_editor: None,
+            group_prompt: None,
             panel_tab_lens: TabLens::new(),
             dock_tab_lens: TabLens::new(),
             last_tab_px: 0.0,
@@ -594,6 +649,62 @@ impl Panel {
         self.view == View::Drawer && self.drawer_pinned
     }
 
+    fn is_custom_tab(&self) -> bool {
+        (self.view == View::Panel && self.tab == 6)
+            || (self.view == View::Drawer && self.dock_tab == 2)
+    }
+
+    fn group_bar_offset(&self) -> f32 {
+        if self.is_custom_tab() {
+            GROUP_BAR_H + 4.0
+        } else {
+            0.0
+        }
+    }
+
+    fn close_popovers(&mut self) {
+        self.kind_menu_open = false;
+        self.card_menu = None;
+        self.group_menu = None;
+    }
+
+    fn close_all_overlays(&mut self) {
+        self.close_popovers();
+        self.text_editor = None;
+        self.meta_editor = None;
+        self.group_prompt = None;
+    }
+
+    fn is_any_input_composing(&self, cx: &App) -> bool {
+        if self.view == View::Panel && self.input.read(cx).is_composing() {
+            return true;
+        }
+        if let Some(ref ed) = self.text_editor
+            && ed.textarea.read(cx).is_composing()
+        {
+            return true;
+        }
+        if let Some(ref meta) = self.meta_editor
+            && (meta.title_input.read(cx).is_composing()
+                || meta.board_input.read(cx).is_composing())
+        {
+            return true;
+        }
+        if let Some(ref gp) = self.group_prompt
+            && gp.input.read(cx).is_composing()
+        {
+            return true;
+        }
+        false
+    }
+
+    fn visible_groups(&self) -> Vec<String> {
+        merge_visible_groups(
+            &self.settings.custom_groups,
+            self.cards.iter().filter_map(|c| c.clip.board.as_deref()),
+        )
+    }
+
     fn stop_idle_animations(&mut self) {
         self.width_tween.snap(self.width);
         self.smooth_scroll.snap(if self.is_list() {
@@ -611,7 +722,7 @@ impl Panel {
     fn dismiss_window_immediate(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.lifecycle.hide_immediate();
         self.stop_idle_animations();
-        self.kind_menu_open = false;
+        self.close_all_overlays();
         self.drawer_pinned = false;
         self.opened_at = None;
         self.drag = None;
@@ -647,7 +758,7 @@ impl Panel {
             }
             ExitDecision::AlreadyExiting => {}
             ExitDecision::Started(exit_gen) => {
-                self.kind_menu_open = false;
+                self.close_all_overlays();
                 self.drawer_pinned = false;
                 self.opened_at = None;
                 self.drag = None;
@@ -685,16 +796,31 @@ impl Panel {
     }
 
     fn show_toast(&mut self, msg: impl Into<SharedString>, w: &mut Window, cx: &mut Context<Self>) {
+        self.show_toast_styled(msg, false, w, cx);
+    }
+
+    fn show_toast_styled(
+        &mut self,
+        msg: impl Into<SharedString>,
+        is_error: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let msg: SharedString = msg.into();
+        if !native::visible(w) {
+            toast_window::show_global_toast(msg, is_error, self.dark, cx);
+            return;
+        }
         self.toast_seq = self.toast_seq.wrapping_add(1);
         let seq = self.toast_seq;
-        self.toast = Some((seq, msg.into()));
+        self.toast = Some((seq, msg, is_error));
         cx.notify();
         cx.spawn_in(w, async move |weak, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(2600))
                 .await;
             let _ = weak.update_in(cx, |this, _, cx| {
-                if this.toast.as_ref().is_some_and(|(id, _)| *id == seq) {
+                if this.toast.as_ref().is_some_and(|(id, _, _)| *id == seq) {
                     this.toast = None;
                     cx.notify();
                 }
@@ -802,7 +928,7 @@ impl Panel {
             Event::DismissOutside => {
                 if native::visible(w) && self.lifecycle.phase != VisibilityPhase::Exiting {
                     let elapsed = self.opened_at.map(|t| t.elapsed().as_millis() as u64);
-                    let composing = self.view == View::Panel && self.input.read(cx).is_composing();
+                    let composing = self.is_any_input_composing(cx);
                     if should_dismiss_on_deactivate(
                         elapsed,
                         composing,
@@ -913,10 +1039,11 @@ impl Panel {
                 {
                     self.hovered_clip = None;
                 }
-                if !self.card_hover_tweens.is_empty() {
+                if !self.card_hover_tweens.is_empty() || !self.color_cycle.is_empty() {
                     let live: std::collections::HashSet<_> =
                         self.cards.iter().map(|c| c.clip.id).collect();
                     self.card_hover_tweens.retain(|id, _| live.contains(id));
+                    self.color_cycle.retain(|id, _| live.contains(id));
                 }
                 if !self.ready {
                     self.ready = true;
@@ -986,8 +1113,11 @@ impl Panel {
                 let msg = tr(self.en(), "已复制", "Copied");
                 self.show_toast(msg, w, cx);
             }
-            Event::Toast { message, .. } => {
-                self.show_toast(message, w, cx);
+            Event::Toast { message, is_error } => {
+                self.show_toast_styled(message, is_error, w, cx);
+            }
+            Event::ClipTextLoaded { id, text } => {
+                self.open_text_editor(id, text, w, cx);
             }
             Event::PinImageReady { png, .. } => {
                 let en = self.en();
@@ -1030,7 +1160,7 @@ impl Panel {
         let view_changed = self.view != view;
         self.view = view;
         self.drawer_pinned = false;
-        self.kind_menu_open = false;
+        self.close_all_overlays();
         self.opened_at = Some(Instant::now());
         self.anchor = Anchor::new(view);
         self.hovered_clip = None;
@@ -1119,8 +1249,8 @@ impl Panel {
                 let c = &card.clip;
                 if self.view == View::Drawer {
                     return match self.dock_tab {
-                        1 => c.pinned,
-                        2 => c.kind == Kind::Image,
+                        1 => c.kind == Kind::Image,
+                        2 => matches_custom_filter(c, &self.custom_group_filter),
                         _ => true,
                     };
                 }
@@ -1130,14 +1260,10 @@ impl Panel {
                     3 => c.kind == Kind::Link,
                     4 => c.kind == Kind::Code,
                     5 => c.kind == Kind::Color,
-                    6 => c.pinned,
+                    6 => matches_custom_filter(c, &self.custom_group_filter),
                     _ => true,
                 };
-                kind && (q.is_empty()
-                    || c.preview_text.to_lowercase().contains(&q)
-                    || c.source_app
-                        .as_ref()
-                        .is_some_and(|a| a.to_lowercase().contains(&q)))
+                kind && matches_search_query(c, &q)
             })
             .map(|(i, _)| i)
             .take(if self.view == View::Drawer {
@@ -1191,7 +1317,8 @@ impl Panel {
     fn max_scroll_for(&self, count: usize, w: &Window) -> f32 {
         let m = self.metrics();
         if self.is_list() {
-            let list_h = (self.shell_height(w) - 24. - SEARCH - 8. - 12.).max(0.);
+            let list_h =
+                (self.shell_height(w) - 24. - SEARCH - 8. - 12. - self.group_bar_offset()).max(0.);
             let content_h = if count == 0 {
                 0.
             } else {
@@ -1211,14 +1338,14 @@ impl Panel {
 
     fn rail_length(&self, w: &Window) -> f32 {
         if self.is_list() {
-            (self.shell_height(w) - 24. - SEARCH - 8. - 24.).max(1.)
+            (self.shell_height(w) - 24. - SEARCH - 8. - 24. - self.group_bar_offset()).max(1.)
         } else {
             (self.shell_width(w) - 2. * TRACK_OFFSET_X).max(1.)
         }
     }
 
     fn vertical_track_origin_y(&self) -> f32 {
-        SHELL_SHADOW_INSET + 12. + 1. + SEARCH + 8. + 12.
+        SHELL_SHADOW_INSET + 12. + 1. + SEARCH + 8. + 12. + self.group_bar_offset()
     }
 
     fn set_timeline_position(
@@ -1276,7 +1403,8 @@ impl Panel {
         let now = Instant::now();
         if self.is_list() {
             let start = (m.list_row + ROW_GAP) * self.selected as f32;
-            let list_h = (self.shell_height(w) - 24. - SEARCH - 8. - 12.).max(0.);
+            let list_h =
+                (self.shell_height(w) - 24. - SEARCH - 8. - 12. - self.group_bar_offset()).max(0.);
             let room = (list_h - m.list_row).max(0.);
             let bound = f32::from(self.scroll.max_offset().y).max(max_s);
             let cur = if self.smooth_scroll.is_active() {
@@ -1313,14 +1441,54 @@ impl Panel {
     }
 
     fn key(&mut self, event: &KeystrokeEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+
+        // 弹层开启时：仅拦截 Esc 关闭弹层（尊重输入法组合态），其余按键交由弹层内输入框自由消费
+        if let Some(ref ed) = self.text_editor {
+            if ed.textarea.read(cx).is_composing() {
+                return;
+            }
+            if key == "escape" {
+                self.text_editor = None;
+                self.focus(w, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(ref meta) = self.meta_editor {
+            if meta.title_input.read(cx).is_composing() || meta.board_input.read(cx).is_composing()
+            {
+                return;
+            }
+            if key == "escape" {
+                self.meta_editor = None;
+                self.focus(w, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(ref gp) = self.group_prompt {
+            if gp.input.read(cx).is_composing() {
+                return;
+            }
+            if key == "escape" {
+                self.group_prompt = None;
+                self.focus(w, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
+
         if self.view == View::Panel && self.input.read(cx).is_composing() {
             return;
         }
-        let key = event.keystroke.key.as_str();
-        let mods = event.keystroke.modifiers;
         if key == "escape" {
-            if self.kind_menu_open {
-                self.kind_menu_open = false;
+            if self.kind_menu_open || self.card_menu.is_some() || self.group_menu.is_some() {
+                self.close_popovers();
                 cx.notify();
             } else {
                 self.dismiss_window(w, cx);
@@ -1343,20 +1511,28 @@ impl Panel {
             }
             let ids = self.filtered(cx);
             if let Some(&idx) = ids.get(self.selected) {
-                let c = &self.cards[idx].clip;
+                let clip_id = self.cards[idx].clip.id;
+                let clip_kind = self.cards[idx].clip.kind;
+                let clip_pinned = self.cards[idx].clip.pinned;
                 match key {
                     "c" if self.input.read(cx).value().is_empty() => {
-                        let _ = self.actions.send(Action::CopyOnly(c.id));
+                        let _ = self.actions.send(Action::CopyOnly(clip_id));
+                        cx.stop_propagation();
+                        return;
+                    }
+                    "e" if matches!(clip_kind, Kind::Text | Kind::Code | Kind::RichText) => {
+                        self.close_popovers();
+                        let _ = self.actions.send(Action::LoadClipText(clip_id));
                         cx.stop_propagation();
                         return;
                     }
                     "p" => {
-                        let _ = self.actions.send(Action::Pin(c.id, !c.pinned));
+                        let _ = self.actions.send(Action::Pin(clip_id, !clip_pinned));
                         cx.stop_propagation();
                         return;
                     }
                     "backspace" => {
-                        let _ = self.actions.send(Action::Delete(c.id));
+                        let _ = self.actions.send(Action::Delete(clip_id));
                         cx.stop_propagation();
                         return;
                     }
@@ -1372,7 +1548,9 @@ impl Panel {
         let Some(&idx) = ids.get(self.selected) else {
             return;
         };
-        let c = &self.cards[idx].clip;
+        let clip_id = self.cards[idx].clip.id;
+        let clip_kind = self.cards[idx].clip.kind;
+        let clip_pinned = self.cards[idx].clip.pinned;
         let is_list = self.is_list();
         match key {
             "left" | "right" if !is_list => {
@@ -1399,19 +1577,26 @@ impl Panel {
                 self.selected = ids.len().saturating_sub(1);
                 self.scroll_selected_into_view(ids.len(), w, cx);
             }
+            "space"
+                if self.input.read(cx).value().is_empty()
+                    && matches!(clip_kind, Kind::Text | Kind::Code | Kind::RichText) =>
+            {
+                self.close_popovers();
+                let _ = self.actions.send(Action::LoadClipText(clip_id));
+            }
             "enter" => {
                 if mods.shift {
-                    let _ = self.actions.send(Action::CopyPlainText(c.id));
+                    let _ = self.actions.send(Action::CopyPlainText(clip_id));
                 } else {
-                    let _ = self.actions.send(Action::Copy(c.id));
+                    let _ = self.actions.send(Action::Copy(clip_id));
                 }
             }
             "delete" => {
-                let _ = self.actions.send(Action::Delete(c.id));
+                let _ = self.actions.send(Action::Delete(clip_id));
             }
             "p" if self.input.read(cx).value().is_empty() => {
                 native::consume_pin_key();
-                let _ = self.actions.send(Action::Pin(c.id, !c.pinned));
+                let _ = self.actions.send(Action::Pin(clip_id, !clip_pinned));
             }
             _ => return,
         }
@@ -1430,9 +1615,9 @@ impl Panel {
         let dock = self.view == View::Drawer;
         let en = self.en();
         let dock_labels: [&str; 3] = if en {
-            ["Recent", "Pinned", "Images"]
+            ["All", "Image", "Custom"]
         } else {
-            ["最近", "已置顶", "图片"]
+            ["全部", "图片", "自定义"]
         };
         let labels: &[&str] = if dock { &dock_labels } else { tab_labels(en) };
         let track_slot = if dock {
@@ -1650,6 +1835,1205 @@ impl Panel {
             }))
     }
 
+    fn run_quick_action(&mut self, id: orava_core::ClipId, w: &mut Window, cx: &mut Context<Self>) {
+        self.close_popovers();
+        let Some(card) = self.cards.iter().find(|c| c.clip.id == id) else {
+            return;
+        };
+        let kind = card.clip.kind;
+        let preview = card.clip.preview_text.clone();
+        let en = self.en();
+        match QuickCardAction::for_kind(kind) {
+            Some(QuickCardAction::OcrImage) => {
+                let _ = self.actions.send(Action::OcrClip(id));
+            }
+            Some(QuickCardAction::OpenLink) => {
+                let _ = self.actions.send(Action::OpenLink(id));
+            }
+            Some(QuickCardAction::CycleColorFormat) => {
+                if let Some(rgb_val) = smart_actions::parse_color_rgb(&preview) {
+                    let cur = self
+                        .color_cycle
+                        .get(&id)
+                        .copied()
+                        .or_else(|| smart_actions::detect_color_format(&preview))
+                        .unwrap_or(smart_actions::ColorFormat::Hex);
+                    let (next_fmt, formatted) = smart_actions::cycle_color_format(rgb_val, cur);
+                    self.color_cycle.insert(id, next_fmt);
+                    let toast = if en {
+                        format!("Copied {}: {formatted}", next_fmt.label())
+                    } else {
+                        format!("已复制 {}：{formatted}", next_fmt.label())
+                    };
+                    let _ = self.actions.send(Action::CopyTextDirect {
+                        text: formatted,
+                        paste: false,
+                        toast: Some(toast),
+                    });
+                } else {
+                    self.show_toast_styled(
+                        tr(en, "无法解析该色值", "Could not parse color value"),
+                        true,
+                        w,
+                        cx,
+                    );
+                }
+            }
+            Some(QuickCardAction::EditFullText) => {
+                let _ = self.actions.send(Action::LoadClipText(id));
+            }
+            None => {}
+        }
+        cx.notify();
+    }
+
+    fn run_card_menu_action(
+        &mut self,
+        id: orava_core::ClipId,
+        action: CardMenuAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_popovers();
+        let Some(card) = self.cards.iter().find(|c| c.clip.id == id) else {
+            return;
+        };
+        let pinned = card.clip.pinned;
+        let preview = card.clip.preview_text.clone();
+        let en = self.en();
+
+        match action {
+            CardMenuAction::OcrClip => {
+                let _ = self.actions.send(Action::OcrClip(id));
+            }
+            CardMenuAction::PinImageClip => {
+                let _ = self.actions.send(Action::PinImageClip(id));
+            }
+            CardMenuAction::SaveImageClip => {
+                let _ = self.actions.send(Action::SaveImageClip(id));
+            }
+            CardMenuAction::OpenLink => {
+                let _ = self.actions.send(Action::OpenLink(id));
+            }
+            CardMenuAction::CopyPlainLink => {
+                let _ = self.actions.send(Action::CopyTextDirect {
+                    text: preview.trim().to_owned(),
+                    paste: false,
+                    toast: Some(tr(en, "已复制纯链接", "Copied plain link").into()),
+                });
+            }
+            CardMenuAction::CopyColorHex
+            | CardMenuAction::CopyColorRgb
+            | CardMenuAction::CopyColorHsl => {
+                let fmt = match action {
+                    CardMenuAction::CopyColorHex => smart_actions::ColorFormat::Hex,
+                    CardMenuAction::CopyColorRgb => smart_actions::ColorFormat::Rgb,
+                    _ => smart_actions::ColorFormat::Hsl,
+                };
+                if let Some(rgb_val) = smart_actions::parse_color_rgb(&preview) {
+                    let formatted = smart_actions::format_color(rgb_val, fmt);
+                    self.color_cycle.insert(id, fmt);
+                    let toast = if en {
+                        format!("Copied {}: {formatted}", fmt.label())
+                    } else {
+                        format!("已复制 {}：{formatted}", fmt.label())
+                    };
+                    let _ = self.actions.send(Action::CopyTextDirect {
+                        text: formatted,
+                        paste: false,
+                        toast: Some(toast),
+                    });
+                } else {
+                    self.show_toast_styled(
+                        tr(en, "无法解析该色值", "Could not parse color value"),
+                        true,
+                        w,
+                        cx,
+                    );
+                }
+            }
+            CardMenuAction::EditFullText => {
+                let _ = self.actions.send(Action::LoadClipText(id));
+            }
+            CardMenuAction::FormatJsonCopy => match smart_actions::format_json_pretty(&preview) {
+                Ok(pretty) => {
+                    let _ = self.actions.send(Action::CopyTextDirect {
+                        text: pretty,
+                        paste: false,
+                        toast: Some(tr(en, "已格式化 JSON 并复制", "Formatted JSON copied").into()),
+                    });
+                }
+                Err(_) => {
+                    self.show_toast_styled(
+                        tr(en, "内容不是合法的 JSON", "Content is not valid JSON"),
+                        true,
+                        w,
+                        cx,
+                    );
+                }
+            },
+            CardMenuAction::TrimAndPaste => {
+                let trimmed = smart_actions::trim_clip_text(&preview);
+                let _ = self.actions.send(Action::CopyTextDirect {
+                    text: trimmed,
+                    paste: true,
+                    toast: None,
+                });
+            }
+            CardMenuAction::TogglePin => {
+                let _ = self.actions.send(Action::Pin(id, !pinned));
+            }
+            CardMenuAction::EditMeta => {
+                self.open_meta_editor(id, w, cx);
+                return;
+            }
+            CardMenuAction::Delete => {
+                let _ = self.actions.send(Action::Delete(id));
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_text_editor(
+        &mut self,
+        id: orava_core::ClipId,
+        text: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all_overlays();
+        let textarea = cx.new(|cx| TextareaState::new(w, cx));
+        textarea.update(cx, |state, cx| {
+            state.set_value(text, w, cx);
+            state.focus(w, cx);
+        });
+        self.text_editor = Some(TextEditorOverlay {
+            clip_id: id,
+            textarea,
+        });
+        cx.notify();
+    }
+
+    fn open_meta_editor(&mut self, id: orava_core::ClipId, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(card) = self.cards.iter().find(|c| c.clip.id == id) else {
+            return;
+        };
+        let cur_title = card.clip.title.clone().unwrap_or_default();
+        let cur_board = card.clip.board.clone().unwrap_or_default();
+        let en = self.en();
+        self.close_all_overlays();
+
+        let title_input = cx.new(|cx| {
+            InputState::new(w, cx).placeholder(tr(
+                en,
+                "输入备注名（最多 40 字）",
+                "Note title (up to 40 chars)",
+            ))
+        });
+        title_input.update(cx, |inp, cx| {
+            inp.set_value(cur_title, w, cx);
+            inp.focus(w, cx);
+        });
+
+        let board_input = cx.new(|cx| {
+            InputState::new(w, cx).placeholder(tr(
+                en,
+                "输入或点选分组（最多 20 字）",
+                "Group name (up to 20 chars)",
+            ))
+        });
+        board_input.update(cx, |inp, cx| {
+            inp.set_value(cur_board, w, cx);
+        });
+
+        // 未置顶卡片默认勾选「同时保持置顶（存入自定义）」，已置顶卡片默认保持置顶
+        self.meta_editor = Some(MetaEditorOverlay {
+            clip_id: id,
+            title_input,
+            board_input,
+            keep_pinned: true,
+        });
+        cx.notify();
+    }
+
+    fn open_group_prompt(&mut self, kind: GroupPromptKind, w: &mut Window, cx: &mut Context<Self>) {
+        let en = self.en();
+        self.close_all_overlays();
+        let initial = match &kind {
+            GroupPromptKind::Create => String::new(),
+            GroupPromptKind::Rename { from } => from.clone(),
+        };
+        let input = cx.new(|cx| {
+            InputState::new(w, cx).placeholder(tr(
+                en,
+                "输入分组名（最多 20 字）",
+                "Group name (up to 20 chars)",
+            ))
+        });
+        input.update(cx, |inp, cx| {
+            inp.set_value(initial, w, cx);
+            inp.focus(w, cx);
+        });
+        cx.subscribe_in(&input, w, |this, _, event: &InputEvent, w, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit_group_prompt(w, cx);
+            }
+        })
+        .detach();
+        self.group_prompt = Some(GroupPromptOverlay { kind, input });
+        cx.notify();
+    }
+
+    fn submit_group_prompt(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.group_prompt.take() else {
+            return;
+        };
+        let raw = prompt.input.read(cx).value().to_string();
+        let Some(norm) = orava_core::normalize_clip_board(Some(&raw)) else {
+            self.show_toast_styled(
+                tr(self.en(), "分组名称不能为空", "Group name cannot be empty"),
+                true,
+                w,
+                cx,
+            );
+            self.focus(w, cx);
+            cx.notify();
+            return;
+        };
+        match prompt.kind {
+            GroupPromptKind::Create => {
+                let _ = self.actions.send(Action::AddGroup(norm.clone()));
+                self.custom_group_filter = CustomGroupFilter::Group(norm);
+            }
+            GroupPromptKind::Rename { from } => {
+                if from != norm {
+                    let _ = self.actions.send(Action::RenameGroup {
+                        from: from.clone(),
+                        to: norm.clone(),
+                    });
+                    if self.custom_group_filter == CustomGroupFilter::Group(from) {
+                        self.custom_group_filter = CustomGroupFilter::Group(norm);
+                    }
+                }
+            }
+        }
+        self.focus(w, cx);
+        cx.notify();
+    }
+
+    /// 仅在选中「自定义」标签时在顶栏正下方展开的紧凑分组胶囊条。
+    fn group_bar(&self, p: Palette, cx: &Context<Self>) -> Stateful<Div> {
+        let en = self.en();
+        let groups = self.visible_groups();
+        let pill = |id: ElementId, label: String, active: bool| {
+            row()
+                .id(id)
+                .flex_none()
+                .h(px(24.))
+                .px(px(10.))
+                .rounded_full()
+                .cursor_pointer()
+                .text_size(px(SMALL))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .bg(if active { p.nav_active } else { p.card })
+                .border_1()
+                .border_color(if active { p.brand } else { p.line })
+                .text_color(if active { p.brand } else { p.muted })
+                .hover(move |s| s.bg(p.hover).text_color(p.brand))
+                .active(move |s| s.bg(p.pressed))
+                .whitespace_nowrap()
+                .child(label)
+        };
+
+        row()
+            .id("custom-group-bar")
+            .w_full()
+            .h(px(GROUP_BAR_H))
+            .mb(px(4.))
+            .flex_none()
+            .gap(px(6.))
+            .overflow_x_scroll()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                pill(
+                    "grp-all".into(),
+                    tr(en, "全部", "All").to_owned(),
+                    self.custom_group_filter == CustomGroupFilter::All,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.custom_group_filter = CustomGroupFilter::All;
+                    this.reset(cx);
+                })),
+            )
+            .child(
+                pill(
+                    "grp-ungrouped".into(),
+                    tr(en, "未分组", "Ungrouped").to_owned(),
+                    self.custom_group_filter == CustomGroupFilter::Ungrouped,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.custom_group_filter = CustomGroupFilter::Ungrouped;
+                    this.reset(cx);
+                })),
+            )
+            .children(groups.into_iter().enumerate().map(|(idx, g)| {
+                let active = self.custom_group_filter == CustomGroupFilter::Group(g.clone());
+                let g_click = g.clone();
+                let g_right = g.clone();
+                pill(("grp-item", idx).into(), g, active)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.custom_group_filter = CustomGroupFilter::Group(g_click.clone());
+                        this.reset(cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.close_popovers();
+                            this.group_menu = Some(GroupContextMenu {
+                                group: g_right.clone(),
+                                pos: e.position,
+                            });
+                            cx.notify();
+                        }),
+                    )
+            }))
+            .child(
+                row()
+                    .id("grp-add")
+                    .flex_none()
+                    .h(px(24.))
+                    .px(px(9.))
+                    .gap(px(4.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(p.track)
+                    .border_1()
+                    .border_color(p.line)
+                    .text_size(px(SMALL))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.muted)
+                    .hover(move |s| s.bg(p.hover).border_color(p.brand).text_color(p.brand))
+                    .active(move |s| s.bg(p.pressed))
+                    .whitespace_nowrap()
+                    .child(icon(PLUS_SIGN, 11.).text_color(p.brand))
+                    .child(tr(en, "新建分组", "New group"))
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.open_group_prompt(GroupPromptKind::Create, w, cx);
+                    })),
+            )
+    }
+
+    fn card_context_menu_el(
+        &self,
+        menu: &CardContextMenu,
+        shell_w: f32,
+        shell_h: f32,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let card = self.cards.iter().find(|c| c.clip.id == menu.clip_id)?;
+        let entries = build_card_menu(
+            card.clip.kind,
+            &card.clip.preview_text,
+            card.clip.pinned,
+            self.en(),
+        );
+        let menu_h = estimate_menu_height(&entries);
+        let (raw_x, raw_y) = if let Some(shell) = self.shell_bounds.get() {
+            (
+                f32::from(menu.pos.x - shell.origin.x),
+                f32::from(menu.pos.y - shell.origin.y),
+            )
+        } else {
+            (
+                f32::from(menu.pos.x) - SHELL_SHADOW_INSET,
+                f32::from(menu.pos.y) - SHELL_SHADOW_INSET,
+            )
+        };
+        let (left, top) =
+            clamp_menu_position(raw_x, raw_y, CARD_MENU_W, menu_h, shell_w, shell_h, 8.0);
+        // §5.2.1：父容器 R=14、s=1、p=6 => d=7，仅首项上两角与末项下两角按公式匹配
+        let end_r = nested_corner_radius(CARD_RADIUS, CONTROL, 7.0, 28.0);
+        let last_idx = entries.len().saturating_sub(1);
+        let clip_id = menu.clip_id;
+
+        Some(
+            col()
+                .id("card-ctx-menu")
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(CARD_MENU_W))
+                .p(px(6.))
+                .gap(px(2.))
+                .rounded(px(CARD_RADIUS))
+                .bg(p.card)
+                .border_1()
+                .border_color(p.line)
+                .shadow(vec![p.popover_shadow()])
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .children(
+                    entries
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, entry)| match entry {
+                            CardMenuEntry::Separator => {
+                                div().h(px(1.)).my(px(2.)).bg(p.line).into_any_element()
+                            }
+                            CardMenuEntry::Action {
+                                action,
+                                label,
+                                danger,
+                            } => {
+                                let top_r = if idx == 0 { end_r } else { CONTROL };
+                                let bot_r = if idx == last_idx { end_r } else { CONTROL };
+                                row()
+                                    .id(("card-ctx-item", idx))
+                                    .h(px(28.))
+                                    .px(px(10.))
+                                    .rounded_tl(px(top_r))
+                                    .rounded_tr(px(top_r))
+                                    .rounded_bl(px(bot_r))
+                                    .rounded_br(px(bot_r))
+                                    .cursor_pointer()
+                                    .text_size(px(12.))
+                                    .text_color(if danger { p.danger } else { p.ink })
+                                    .hover(move |s| {
+                                        s.bg(p.hover).text_color(if danger {
+                                            p.danger
+                                        } else {
+                                            p.brand
+                                        })
+                                    })
+                                    .active(move |s| s.bg(p.pressed))
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        cx.stop_propagation();
+                                        this.run_card_menu_action(clip_id, action, w, cx);
+                                    }))
+                                    .into_any_element()
+                            }
+                        }),
+                ),
+        )
+    }
+
+    fn group_context_menu_el(
+        &self,
+        menu: &GroupContextMenu,
+        shell_w: f32,
+        shell_h: f32,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let en = self.en();
+        let menu_h = 84.0f32;
+        let (raw_x, raw_y) = if let Some(shell) = self.shell_bounds.get() {
+            (
+                f32::from(menu.pos.x - shell.origin.x),
+                f32::from(menu.pos.y - shell.origin.y),
+            )
+        } else {
+            (
+                f32::from(menu.pos.x) - SHELL_SHADOW_INSET,
+                f32::from(menu.pos.y) - SHELL_SHADOW_INSET,
+            )
+        };
+        let (left, top) =
+            clamp_menu_position(raw_x, raw_y, GROUP_MENU_W, menu_h, shell_w, shell_h, 8.0);
+        let end_r = nested_corner_radius(CARD_RADIUS, CONTROL, 7.0, 28.0);
+        let group_rename = menu.group.clone();
+        let group_delete = menu.group.clone();
+
+        col()
+            .id("group-ctx-menu")
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(GROUP_MENU_W))
+            .p(px(6.))
+            .gap(px(2.))
+            .rounded(px(CARD_RADIUS))
+            .bg(p.card)
+            .border_1()
+            .border_color(p.line)
+            .shadow(vec![p.popover_shadow()])
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                row()
+                    .id("grp-ctx-rename")
+                    .h(px(28.))
+                    .px(px(10.))
+                    .rounded_tl(px(end_r))
+                    .rounded_tr(px(end_r))
+                    .rounded_bl(px(CONTROL))
+                    .rounded_br(px(CONTROL))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(p.ink)
+                    .hover(move |s| s.bg(p.hover).text_color(p.brand))
+                    .child(tr(en, "重命名分组", "Rename group"))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        cx.stop_propagation();
+                        this.open_group_prompt(
+                            GroupPromptKind::Rename {
+                                from: group_rename.clone(),
+                            },
+                            w,
+                            cx,
+                        );
+                    })),
+            )
+            .child(
+                col()
+                    .id("grp-ctx-delete")
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded_tl(px(CONTROL))
+                    .rounded_tr(px(CONTROL))
+                    .rounded_bl(px(end_r))
+                    .rounded_br(px(end_r))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.hover))
+                    .child(div().text_size(px(12.)).text_color(p.danger).child(tr(
+                        en,
+                        "删除分组",
+                        "Delete group",
+                    )))
+                    .child(div().text_size(px(10.)).text_color(p.muted).child(tr(
+                        en,
+                        "不删除卡片，归入未分组",
+                        "Cards move to Ungrouped",
+                    )))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.close_popovers();
+                        let _ = this.actions.send(Action::DeleteGroup(group_delete.clone()));
+                        if this.custom_group_filter
+                            == CustomGroupFilter::Group(group_delete.clone())
+                        {
+                            this.custom_group_filter = CustomGroupFilter::All;
+                        }
+                        cx.notify();
+                    })),
+            )
+    }
+
+    fn text_editor_overlay_el(
+        &self,
+        ed: &TextEditorOverlay,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let en = self.en();
+        let textarea_for_pretty = ed.textarea.clone();
+        let textarea_for_minify = ed.textarea.clone();
+        let textarea_for_trim = ed.textarea.clone();
+        let textarea_for_copy = ed.textarea.clone();
+        let textarea_for_paste = ed.textarea.clone();
+
+        let tool_btn = |id: &'static str, label: &'static str| {
+            row()
+                .id(id)
+                .h(px(24.))
+                .px(px(8.))
+                .rounded(px(CONTROL))
+                .bg(p.track)
+                .border_1()
+                .border_color(p.line)
+                .text_size(px(SMALL))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.ink)
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.hover).border_color(p.brand).text_color(p.brand))
+                .active(move |s| s.bg(p.pressed))
+                .child(label)
+        };
+
+        div()
+            .id("text-editor-backdrop")
+            .absolute()
+            .inset_0()
+            .p(px(10.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(if p.dark { 0x161514b8 } else { 0x26252144 }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, w, cx| {
+                    cx.stop_propagation();
+                    this.text_editor = None;
+                    this.focus(w, cx);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                col()
+                    .id("text-editor-modal")
+                    .w_full()
+                    .max_w(px(580.))
+                    .h_full()
+                    .max_h(px(440.))
+                    .p(px(12.))
+                    .gap(px(8.))
+                    .rounded(px(CARD_RADIUS))
+                    .bg(p.card)
+                    .border_1()
+                    .border_color(p.line)
+                    .shadow(vec![p.popover_shadow()])
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        row()
+                            .flex_none()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(BASE))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.ink)
+                                    .child(tr(en, "查看与编辑全文", "View & edit text")),
+                            )
+                            .child(
+                                row()
+                                    .gap(px(4.))
+                                    .child(
+                                        tool_btn(
+                                            "ed-json-pretty",
+                                            tr(en, "格式化 JSON", "Format JSON"),
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, w, cx| {
+                                                let cur = textarea_for_pretty
+                                                    .read(cx)
+                                                    .value()
+                                                    .to_string();
+                                                match smart_actions::format_json_pretty(&cur) {
+                                                    Ok(pretty) => {
+                                                        textarea_for_pretty.update(cx, |s, cx| {
+                                                            s.set_value(pretty, w, cx);
+                                                        });
+                                                    }
+                                                    Err(_) => {
+                                                        this.show_toast_styled(
+                                                            tr(
+                                                                this.en(),
+                                                                "内容不是合法的 JSON",
+                                                                "Content is not valid JSON",
+                                                            ),
+                                                            true,
+                                                            w,
+                                                            cx,
+                                                        );
+                                                    }
+                                                }
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        tool_btn(
+                                            "ed-json-minify",
+                                            tr(en, "压缩 JSON", "Minify JSON"),
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, w, cx| {
+                                                let cur = textarea_for_minify
+                                                    .read(cx)
+                                                    .value()
+                                                    .to_string();
+                                                match smart_actions::minify_json(&cur) {
+                                                    Ok(compact) => {
+                                                        textarea_for_minify.update(cx, |s, cx| {
+                                                            s.set_value(compact, w, cx);
+                                                        });
+                                                    }
+                                                    Err(_) => {
+                                                        this.show_toast_styled(
+                                                            tr(
+                                                                this.en(),
+                                                                "内容不是合法的 JSON",
+                                                                "Content is not valid JSON",
+                                                            ),
+                                                            true,
+                                                            w,
+                                                            cx,
+                                                        );
+                                                    }
+                                                }
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        tool_btn("ed-trim", tr(en, "去首尾空白", "Trim")).on_click(
+                                            cx.listener(move |_, _, w, cx| {
+                                                let cur =
+                                                    textarea_for_trim.read(cx).value().to_string();
+                                                let trimmed = smart_actions::trim_clip_text(&cur);
+                                                textarea_for_trim.update(cx, |s, cx| {
+                                                    s.set_value(trimmed, w, cx);
+                                                });
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .rounded(px(CONTROL))
+                            .bg(p.solid)
+                            .border_1()
+                            .border_color(p.line)
+                            .overflow_hidden()
+                            .child(
+                                Textarea::new(&ed.textarea)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .h_full()
+                                    .font(code_font())
+                                    .text_size(px(12.)),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .flex_none()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                row()
+                                    .id("ed-cancel")
+                                    .h(px(28.))
+                                    .px(px(12.))
+                                    .rounded(px(CONTROL))
+                                    .bg(p.track)
+                                    .text_size(px(12.))
+                                    .text_color(p.ink)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.hover))
+                                    .child(tr(en, "取消", "Cancel"))
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.text_editor = None;
+                                        this.focus(w, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                row()
+                                    .id("ed-copy-only")
+                                    .h(px(28.))
+                                    .px(px(12.))
+                                    .rounded(px(CONTROL))
+                                    .bg(p.card)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.ink)
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(p.hover).border_color(p.brand).text_color(p.brand)
+                                    })
+                                    .child(tr(en, "仅复制", "Copy only"))
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        let text = textarea_for_copy.read(cx).value().to_string();
+                                        let msg =
+                                            tr(this.en(), "已复制编辑后文本", "Copied edited text");
+                                        let _ = this.actions.send(Action::CopyTextDirect {
+                                            text,
+                                            paste: false,
+                                            toast: Some(msg.into()),
+                                        });
+                                        this.text_editor = None;
+                                        this.focus(w, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                row()
+                                    .id("ed-save-paste")
+                                    .h(px(28.))
+                                    .px(px(14.))
+                                    .rounded(px(CONTROL))
+                                    .bg(p.brand)
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.switch_fg)
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.92))
+                                    .child(tr(en, "保存并粘贴", "Save & paste"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let text = textarea_for_paste.read(cx).value().to_string();
+                                        this.text_editor = None;
+                                        let _ = this.actions.send(Action::CopyTextDirect {
+                                            text,
+                                            paste: true,
+                                            toast: None,
+                                        });
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    fn meta_editor_overlay_el(
+        &self,
+        meta: &MetaEditorOverlay,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let en = self.en();
+        let groups = self.visible_groups();
+        let clip_id = meta.clip_id;
+        let title_input = meta.title_input.clone();
+        let board_input = meta.board_input.clone();
+        let board_clear = meta.board_input.clone();
+        let keep_pinned = meta.keep_pinned;
+
+        div()
+            .id("meta-editor-backdrop")
+            .absolute()
+            .inset_0()
+            .p(px(10.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(if p.dark { 0x161514b8 } else { 0x26252144 }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, w, cx| {
+                    cx.stop_propagation();
+                    this.meta_editor = None;
+                    this.focus(w, cx);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                col()
+                    .id("meta-editor-modal")
+                    .w_full()
+                    .max_w(px(390.))
+                    .p(px(12.))
+                    .gap(px(8.))
+                    .rounded(px(CARD_RADIUS))
+                    .bg(p.card)
+                    .border_1()
+                    .border_color(p.line)
+                    .shadow(vec![p.popover_shadow()])
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_size(px(BASE))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.ink)
+                            .child(tr(en, "编辑备注与分组", "Edit note & group")),
+                    )
+                    .child(
+                        row()
+                            .h(px(32.))
+                            .px(px(10.))
+                            .rounded(px(CONTROL))
+                            .bg(p.solid)
+                            .border_1()
+                            .border_color(p.line)
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&meta.title_input)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .text_size(px(12.)),
+                                ),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .child(
+                                row()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(32.))
+                                    .px(px(10.))
+                                    .rounded(px(CONTROL))
+                                    .bg(p.solid)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Input::new(&meta.board_input)
+                                                .appearance(false)
+                                                .bordered(false)
+                                                .text_size(px(12.)),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .id("meta-clear-board")
+                                    .flex_none()
+                                    .h(px(32.))
+                                    .px(px(10.))
+                                    .rounded(px(CONTROL))
+                                    .bg(p.track)
+                                    .text_size(px(SMALL))
+                                    .text_color(p.muted)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.hover).text_color(p.ink))
+                                    .child(tr(en, "清除分组", "Clear"))
+                                    .on_click(cx.listener(move |_, _, w, cx| {
+                                        board_clear.update(cx, |inp, cx| inp.set_value("", w, cx));
+                                    })),
+                            ),
+                    )
+                    .when(!groups.is_empty(), |v| {
+                        let board_pick = meta.board_input.clone();
+                        v.child(
+                            row()
+                                .id("meta-grp-scroll")
+                                .w_full()
+                                .gap(px(4.))
+                                .overflow_x_scroll()
+                                .children(groups.into_iter().enumerate().map(move |(idx, g)| {
+                                    let b_inp = board_pick.clone();
+                                    let g_val = g.clone();
+                                    row()
+                                        .id(("meta-grp-pick", idx))
+                                        .flex_none()
+                                        .h(px(22.))
+                                        .px(px(8.))
+                                        .rounded_full()
+                                        .bg(p.track)
+                                        .border_1()
+                                        .border_color(p.line)
+                                        .text_size(px(10.))
+                                        .text_color(p.muted)
+                                        .cursor_pointer()
+                                        .hover(move |s| {
+                                            s.bg(p.hover).border_color(p.brand).text_color(p.brand)
+                                        })
+                                        .child(g)
+                                        .on_click(cx.listener(move |_, _, w, cx| {
+                                            b_inp.update(cx, |inp, cx| {
+                                                inp.set_value(g_val.clone(), w, cx);
+                                            });
+                                        }))
+                                })),
+                        )
+                    })
+                    .child(
+                        row()
+                            .id("meta-keep-pin")
+                            .gap(px(6.))
+                            .cursor_pointer()
+                            .child(
+                                row()
+                                    .size(px(14.))
+                                    .justify_center()
+                                    .rounded(px(3.))
+                                    .border_1()
+                                    .border_color(if keep_pinned {
+                                        p.brand
+                                    } else {
+                                        p.border_strong
+                                    })
+                                    .when(keep_pinned, |v| {
+                                        v.bg(p.brand)
+                                            .child(icon(TICK02, 10.).text_color(p.switch_fg))
+                                    }),
+                            )
+                            .child(div().text_size(px(11.)).text_color(p.muted).child(tr(
+                                en,
+                                "同时保持置顶（存入自定义）",
+                                "Keep pinned (in Custom)",
+                            )))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(ref mut m) = this.meta_editor {
+                                    m.keep_pinned = !m.keep_pinned;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        row()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                row()
+                                    .id("meta-cancel")
+                                    .h(px(28.))
+                                    .px(px(12.))
+                                    .rounded(px(CONTROL))
+                                    .bg(p.track)
+                                    .text_size(px(12.))
+                                    .text_color(p.ink)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.hover))
+                                    .child(tr(en, "取消", "Cancel"))
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.meta_editor = None;
+                                        this.focus(w, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                row()
+                                    .id("meta-save")
+                                    .h(px(28.))
+                                    .px(px(14.))
+                                    .rounded(px(CONTROL))
+                                    .bg(p.brand)
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.switch_fg)
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.92))
+                                    .child(tr(en, "保存", "Save"))
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        let raw_title = title_input.read(cx).value().to_string();
+                                        let raw_board = board_input.read(cx).value().to_string();
+                                        let title =
+                                            orava_core::normalize_clip_title(Some(&raw_title));
+                                        let board =
+                                            orava_core::normalize_clip_board(Some(&raw_board));
+                                        let pin_opt =
+                                            this.meta_editor.as_ref().map(|m| m.keep_pinned);
+                                        this.meta_editor = None;
+                                        let _ = this.actions.send(Action::UpdateClipMeta {
+                                            id: clip_id,
+                                            title,
+                                            board,
+                                            pin: pin_opt,
+                                        });
+                                        this.focus(w, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    fn group_prompt_overlay_el(
+        &self,
+        prompt: &GroupPromptOverlay,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let en = self.en();
+        let title = match &prompt.kind {
+            GroupPromptKind::Create => tr(en, "新建分组", "New group"),
+            GroupPromptKind::Rename { .. } => tr(en, "重命名分组", "Rename group"),
+        };
+        div()
+            .id("group-prompt-backdrop")
+            .absolute()
+            .inset_0()
+            .p(px(10.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(if p.dark { 0x161514b8 } else { 0x26252144 }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, w, cx| {
+                    cx.stop_propagation();
+                    this.group_prompt = None;
+                    this.focus(w, cx);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                col()
+                    .id("group-prompt-modal")
+                    .w_full()
+                    .max_w(px(320.))
+                    .p(px(12.))
+                    .gap(px(8.))
+                    .rounded(px(CARD_RADIUS))
+                    .bg(p.card)
+                    .border_1()
+                    .border_color(p.line)
+                    .shadow(vec![p.popover_shadow()])
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_size(px(BASE))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.ink)
+                            .child(title),
+                    )
+                    .child(
+                        row()
+                            .h(px(32.))
+                            .px(px(10.))
+                            .rounded(px(CONTROL))
+                            .bg(p.solid)
+                            .border_1()
+                            .border_color(p.line)
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&prompt.input)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .text_size(px(12.)),
+                                ),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                row()
+                                    .id("gp-cancel")
+                                    .h(px(28.))
+                                    .px(px(12.))
+                                    .rounded(px(CONTROL))
+                                    .bg(p.track)
+                                    .text_size(px(12.))
+                                    .text_color(p.ink)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.hover))
+                                    .child(tr(en, "取消", "Cancel"))
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.group_prompt = None;
+                                        this.focus(w, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                row()
+                                    .id("gp-confirm")
+                                    .h(px(28.))
+                                    .px(px(14.))
+                                    .rounded(px(CONTROL))
+                                    .bg(p.brand)
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.switch_fg)
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.92))
+                                    .child(tr(en, "确定", "Confirm"))
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.submit_group_prompt(w, cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
     /// 严格对齐 app/src/windows/panel/Panel.tsx & panel.css (84-97)：
     /// 横卡模式采用三栏等权居中（左 flex-1 占位 | 中间 SearchBox + 7 类 KindFilter | 右 flex-1 靠右状态区）；
     /// 居中列表模式采用 SearchBox(flex-1) + KindSelect + 右状态区；
@@ -1813,11 +3197,12 @@ impl Panel {
                     })),
             );
 
+        let compact_hdr = !is_list && self.is_custom_tab();
         let bar = row()
             .id("panel-header-drag")
             .w_full()
-            .pt(px(12.))
-            .pb(px(8.))
+            .pt(px(if compact_hdr { 8. } else { 12. }))
+            .pb(px(if compact_hdr { 4. } else { 8. }))
             .gap(px(8.))
             .flex_none()
             .cursor_grab()
@@ -1825,8 +3210,9 @@ impl Panel {
                 MouseButton::Left,
                 cx.listener(|this, _, w, cx| {
                     cx.stop_propagation();
-                    if this.kind_menu_open {
-                        this.kind_menu_open = false;
+                    if this.kind_menu_open || this.card_menu.is_some() || this.group_menu.is_some()
+                    {
+                        this.close_popovers();
                         cx.notify();
                     }
                     native::start_window_drag(w);
@@ -2029,6 +3415,7 @@ impl Panel {
             .gap(px(8.))
             .child(bar)
             .child(self.tabs(8., 4., dock_lens, p, cx))
+            .when(self.is_custom_tab(), |v| v.child(self.group_bar(p, cx)))
             .child(
                 col()
                     .id("drawer")
@@ -2190,13 +3577,50 @@ fn swatch(value: &str) -> Option<Rgba> {
 fn body(card: &Card, dock: bool, p: Palette, m: Metrics) -> Div {
     let c = &card.clip;
     let value = c.preview_text.trim();
+    let has_meta = c.title.is_some() || c.board.is_some();
+    let meta_row = has_meta.then(|| {
+        row()
+            .flex_none()
+            .w_full()
+            .gap(px(4.))
+            .mb(px(2.))
+            .when_some(c.title.as_ref(), |v, title_str| {
+                v.child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_size(px(if dock { 11. } else { SMALL + 1.0 }))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.ink)
+                        .child(title_str.clone()),
+                )
+            })
+            .when_some(c.board.as_ref(), |v, board_str| {
+                v.child(
+                    div()
+                        .flex_none()
+                        .max_w(px(if dock { 88. } else { 96. }))
+                        .truncate()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded_full()
+                        .bg(p.nav_active)
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.brand)
+                        .child(board_str.clone()),
+                )
+            })
+    });
     let body = col()
         .w_full()
         .min_h_0()
         .overflow_hidden()
         .text_size(px(if dock { 12. } else { m.text }))
         .line_height(px(if dock { 16. } else { m.line }))
-        .when(!dock, |v| v.flex_1().py(px(8.)));
+        .when(!dock, |v| v.flex_1().py(px(if has_meta { 5. } else { 8. })))
+        .when_some(meta_row, |v, mr| v.child(mr));
     let title = |s: String| {
         div()
             .truncate()
@@ -2371,13 +3795,16 @@ impl Panel {
             .font_weight(FontWeight::SEMIBOLD)
             .child(source_initial(&app));
 
+        let quick_action = QuickCardAction::for_kind(c.kind);
+        let more_tip = tr(en, "更多操作", "More actions");
+        let pin_tip = if pinned {
+            tr(en, "取消置顶", "Unpin")
+        } else {
+            tr(en, "置顶", "Pin")
+        };
+        let del_tip = tr(en, "删除", "Delete");
+
         let head = if dock {
-            let copy_tip = tr(en, "复制", "Copy");
-            let pin_tip = if pinned {
-                tr(en, "取消置顶", "Unpin")
-            } else {
-                tr(en, "置顶", "Pin")
-            };
             row()
                 .relative()
                 .h(px(ACTION))
@@ -2406,17 +3833,30 @@ impl Panel {
                             .bg(p.card)
                             .rounded_full()
                             .opacity(hover_t)
-                            .child(
-                                icon_button(("dock-copy", i), COPY01, ACTION, 14., false, false, p)
-                                    .tooltip(move |w, cx| Tooltip::new(copy_tip).build(w, cx))
+                            .when_some(quick_action, |r, qa| {
+                                let q_tip = qa.tooltip(en);
+                                r.child(
+                                    icon_button(
+                                        ("dock-quick", i),
+                                        qa.icon_data(),
+                                        ACTION,
+                                        14.,
+                                        false,
+                                        false,
+                                        p,
+                                    )
+                                    .tooltip(move |w, cx| Tooltip::new(q_tip).build(w, cx))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        let _ = this.actions.send(Action::CopyOnly(id));
-                                    })),
-                            )
+                                    .on_click(cx.listener(
+                                        move |this, _, w, cx| {
+                                            cx.stop_propagation();
+                                            this.run_quick_action(id, w, cx);
+                                        },
+                                    )),
+                                )
+                            })
                             .child(
                                 icon_button(("dock-pin", i), PIN, ACTION, 14., pinned, false, p)
                                     .tooltip(move |w, cx| Tooltip::new(pin_tip).build(w, cx))
@@ -2427,6 +3867,41 @@ impl Panel {
                                         cx.stop_propagation();
                                         let _ = this.actions.send(Action::Pin(id, !pinned));
                                     })),
+                            )
+                            .child(
+                                icon_button(("dock-del", i), DELETE02, ACTION, 14., false, true, p)
+                                    .tooltip(move |w, cx| Tooltip::new(del_tip).build(w, cx))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = this.actions.send(Action::Delete(id));
+                                    })),
+                            )
+                            .child(
+                                icon_button(
+                                    ("dock-more", i),
+                                    MORE_HORIZONTAL,
+                                    ACTION,
+                                    14.,
+                                    false,
+                                    false,
+                                    p,
+                                )
+                                .tooltip(move |w, cx| Tooltip::new(more_tip).build(w, cx))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(
+                                    move |this, e: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.close_popovers();
+                                        this.card_menu = Some(CardContextMenu {
+                                            clip_id: id,
+                                            pos: e.position(),
+                                        });
+                                        cx.notify();
+                                    },
+                                )),
                             ),
                     )
                 })
@@ -2471,8 +3946,32 @@ impl Panel {
                             .bg(p.card)
                             .rounded_full()
                             .opacity(hover_t)
+                            .when_some(quick_action, |r, qa| {
+                                let q_tip = qa.tooltip(en);
+                                r.child(
+                                    icon_button(
+                                        ("quick", i),
+                                        qa.icon_data(),
+                                        ACTION,
+                                        14.,
+                                        false,
+                                        false,
+                                        p,
+                                    )
+                                    .tooltip(move |w, cx| Tooltip::new(q_tip).build(w, cx))
+                                    .on_click(cx.listener(
+                                        move |this, _, w, cx| {
+                                            cx.stop_propagation();
+                                            if !this.moved {
+                                                this.run_quick_action(id, w, cx);
+                                            }
+                                        },
+                                    )),
+                                )
+                            })
                             .child(
                                 icon_button(("pin", i), PIN, ACTION, 14., pinned, false, p)
+                                    .tooltip(move |w, cx| Tooltip::new(pin_tip).build(w, cx))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         if !this.moved {
@@ -2481,22 +3980,39 @@ impl Panel {
                                     })),
                             )
                             .child(
-                                icon_button(("copy", i), COPY01, ACTION, 14., false, false, p)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        if !this.moved {
-                                            let _ = this.actions.send(Action::CopyOnly(id));
-                                        }
-                                    })),
-                            )
-                            .child(
                                 icon_button(("delete", i), DELETE02, ACTION, 14., false, true, p)
+                                    .tooltip(move |w, cx| Tooltip::new(del_tip).build(w, cx))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         if !this.moved {
                                             let _ = this.actions.send(Action::Delete(id));
                                         }
                                     })),
+                            )
+                            .child(
+                                icon_button(
+                                    ("more", i),
+                                    MORE_HORIZONTAL,
+                                    ACTION,
+                                    14.,
+                                    false,
+                                    false,
+                                    p,
+                                )
+                                .tooltip(move |w, cx| Tooltip::new(more_tip).build(w, cx))
+                                .on_click(cx.listener(
+                                    move |this, e: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        if !this.moved {
+                                            this.close_popovers();
+                                            this.card_menu = Some(CardContextMenu {
+                                                clip_id: id,
+                                                pos: e.position(),
+                                            });
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
                             ),
                     )
                 })
@@ -2569,10 +4085,26 @@ impl Panel {
             .child(head)
             .child(body(card, dock, p, m))
             .when(!dock, |v| v.child(foot))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.close_popovers();
+                    if let Some(slot) = index {
+                        this.selected = slot;
+                    }
+                    this.card_menu = Some(CardContextMenu {
+                        clip_id: id,
+                        pos: e.position,
+                    });
+                    cx.notify();
+                }),
+            )
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                 if this.moved {
                     return;
                 }
+                this.close_popovers();
                 if dock || e.click_count() >= 2 {
                     let _ = this.actions.send(Action::Copy(id));
                 } else if let Some(slot) = index {
@@ -2599,7 +4131,16 @@ impl Panel {
         let id = c.id;
         let pinned = c.pinned;
         let hover_t = self.card_hover_t(id, now);
-        let show_actions = hover_t > 0.01 || self.hovered_clip == Some(id);
+        let action_opacity = if selected { 1.0 } else { hover_t };
+        let show_actions = selected || hover_t > 0.01 || self.hovered_clip == Some(id);
+        let quick_action = QuickCardAction::for_kind(c.kind);
+        let pin_tip = if pinned {
+            tr(en, "取消置顶", "Unpin")
+        } else {
+            tr(en, "置顶", "Pin")
+        };
+        let del_tip = tr(en, "删除", "Delete");
+        let more_tip = tr(en, "更多操作", "More actions");
         let (glyph, color, label) = p.kind_localized(c.kind, en);
         let m = self.metrics();
         let app = c
@@ -2704,15 +4245,64 @@ impl Panel {
                     .min_w_0()
                     .gap(px(2.))
                     .child(
-                        div()
-                            .truncate()
-                            .when(matches!(c.kind, Kind::Code | Kind::Color), |v| {
-                                v.font(code_font())
+                        row()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(6.))
+                            .when_some(c.title.as_ref(), |v, title_str| {
+                                v.child(
+                                    div()
+                                        .max_w(px(180.))
+                                        .truncate()
+                                        .text_size(px(BASE))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if selected { p.brand } else { p.ink })
+                                        .child(title_str.clone()),
+                                )
                             })
-                            .text_size(px(BASE))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if selected { p.brand } else { p.ink })
-                            .child(primary_text),
+                            .when_some(c.board.as_ref(), |v, board_str| {
+                                v.child(
+                                    div()
+                                        .flex_none()
+                                        .max_w(px(96.))
+                                        .truncate()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(p.nav_active)
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.brand)
+                                        .child(board_str.clone()),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .when(matches!(c.kind, Kind::Code | Kind::Color), |v| {
+                                        v.font(code_font())
+                                    })
+                                    .text_size(px(if c.title.is_some() {
+                                        SMALL + 1.0
+                                    } else {
+                                        BASE
+                                    }))
+                                    .font_weight(if c.title.is_some() {
+                                        FontWeight::NORMAL
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if c.title.is_some() {
+                                        p.muted
+                                    } else if selected {
+                                        p.brand
+                                    } else {
+                                        p.ink
+                                    })
+                                    .child(primary_text),
+                            ),
                     )
                     .child(
                         div()
@@ -2726,7 +4316,7 @@ impl Panel {
                 row()
                     .flex_none()
                     .gap(px(6.))
-                    .opacity(1.0 - hover_t)
+                    .opacity(1.0 - action_opacity)
                     .when(pinned, |v| v.child(icon(PIN, 13.).text_color(p.brand)))
                     .when(slot < 9, |v| {
                         v.child(
@@ -2753,33 +4343,85 @@ impl Panel {
                         .gap(px(2.))
                         .bg(row_bg)
                         .rounded_full()
-                        .opacity(hover_t)
+                        .opacity(action_opacity)
+                        .when_some(quick_action, |r, qa| {
+                            let q_tip = qa.tooltip(en);
+                            r.child(
+                                icon_button(
+                                    ("lquick", i),
+                                    qa.icon_data(),
+                                    ACTION,
+                                    14.,
+                                    false,
+                                    false,
+                                    p,
+                                )
+                                .tooltip(move |w, cx| Tooltip::new(q_tip).build(w, cx))
+                                .on_click(cx.listener(
+                                    move |this, _, w, cx| {
+                                        cx.stop_propagation();
+                                        this.run_quick_action(id, w, cx);
+                                    },
+                                )),
+                            )
+                        })
                         .child(
-                            icon_button(("lpin", i), PIN, ACTION, 14., pinned, false, p).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    let _ = this.actions.send(Action::Pin(id, !pinned));
-                                }),
-                            ),
-                        )
-                        .child(
-                            icon_button(("lcopy", i), COPY01, ACTION, 14., false, false, p)
+                            icon_button(("lpin", i), PIN, ACTION, 14., pinned, false, p)
+                                .tooltip(move |w, cx| Tooltip::new(pin_tip).build(w, cx))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    let _ = this.actions.send(Action::CopyOnly(id));
+                                    let _ = this.actions.send(Action::Pin(id, !pinned));
                                 })),
                         )
                         .child(
                             icon_button(("ldel", i), DELETE02, ACTION, 14., false, true, p)
+                                .tooltip(move |w, cx| Tooltip::new(del_tip).build(w, cx))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     let _ = this.actions.send(Action::Delete(id));
                                 })),
+                        )
+                        .child(
+                            icon_button(
+                                ("lmore", i),
+                                MORE_HORIZONTAL,
+                                ACTION,
+                                14.,
+                                false,
+                                false,
+                                p,
+                            )
+                            .tooltip(move |w, cx| Tooltip::new(more_tip).build(w, cx))
+                            .on_click(cx.listener(
+                                move |this, e: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_popovers();
+                                    this.selected = slot;
+                                    this.card_menu = Some(CardContextMenu {
+                                        clip_id: id,
+                                        pos: e.position(),
+                                    });
+                                    cx.notify();
+                                },
+                            )),
                         ),
                 )
             })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.close_popovers();
+                    this.selected = slot;
+                    this.card_menu = Some(CardContextMenu {
+                        clip_id: id,
+                        pos: e.position,
+                    });
+                    cx.notify();
+                }),
+            )
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
-                this.kind_menu_open = false;
+                this.close_popovers();
                 if e.click_count() >= 2 {
                     let _ = this.actions.send(Action::Copy(id));
                 } else {
@@ -2891,7 +4533,8 @@ impl Panel {
     fn visible_range(&self, count: usize, w: &Window) -> std::ops::Range<usize> {
         let m = self.metrics();
         if self.is_list() {
-            let list_h = (self.shell_height(w) - 24. - SEARCH - 8. - 12.).max(1.);
+            let list_h =
+                (self.shell_height(w) - 24. - SEARCH - 8. - 12. - self.group_bar_offset()).max(1.);
             vertical_visible_range(
                 count,
                 m.list_row + ROW_GAP,
@@ -2947,11 +4590,16 @@ impl Panel {
                 .flex_none()
                 .w(px((m.width + m.gap) * slots as f32 - m.gap))
         };
+        let strip_h = if self.is_custom_tab() {
+            m.height + 4.
+        } else {
+            m.height + 16.
+        };
         row()
             .id("history")
             .flex_none()
             .w_full()
-            .h(px(m.height + 16.))
+            .h(px(strip_h))
             .gap(px(m.gap))
             .track_scroll(&self.scroll)
             .overflow_x_scroll()
@@ -3339,10 +4987,11 @@ impl Panel {
                     .children((0..3).map(|_| div().w(px(1.)).h(px(grip_h)).bg(p.brand))),
             );
 
+        let tl_h = if self.is_custom_tab() { 24. } else { TIMELINE };
         let model_click = model.clone();
         div()
             .relative()
-            .h(px(TIMELINE))
+            .h(px(tl_h))
             .flex_none()
             .mx(px(8.))
             .when(enabled, |v| {
@@ -3651,13 +5300,64 @@ impl Render for Panel {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
-                    if this.kind_menu_open {
-                        this.kind_menu_open = false;
+                    if this.kind_menu_open || this.card_menu.is_some() || this.group_menu.is_some()
+                    {
+                        this.close_popovers();
                         cx.notify();
                     }
                 }),
             )
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+
+        let toast_el = |toast: &Option<(u64, SharedString, bool)>, right_pad: f32| {
+            toast.as_ref().map(|(_, msg, is_error)| {
+                row()
+                    .absolute()
+                    .right(px(right_pad))
+                    .bottom(px(12.))
+                    .gap(px(6.))
+                    .px(px(12.))
+                    .py(px(4.))
+                    .rounded_full()
+                    .bg(p.card)
+                    .border_1()
+                    .border_color(if *is_error { p.danger } else { p.line })
+                    .shadow(vec![p.popover_shadow()])
+                    .text_size(px(SMALL))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.ink)
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(if *is_error { p.danger } else { p.brand }),
+                    )
+                    .child(msg.clone())
+            })
+        };
+
+        let render_shell_overlays = |el: Div, sw: f32, sh: f32, cx: &Context<Self>| -> Div {
+            let mut el = el;
+            if let Some(ref menu) = self.card_menu
+                && let Some(m) = self.card_context_menu_el(menu, sw, sh, p, cx)
+            {
+                el = el.child(m);
+            }
+            if let Some(ref menu) = self.group_menu {
+                el = el.child(self.group_context_menu_el(menu, sw, sh, p, cx));
+            }
+            if let Some(ref ed) = self.text_editor {
+                el = el.child(self.text_editor_overlay_el(ed, p, cx));
+            }
+            if let Some(ref meta) = self.meta_editor {
+                el = el.child(self.meta_editor_overlay_el(meta, p, cx));
+            }
+            if let Some(ref gp) = self.group_prompt {
+                el = el.child(self.group_prompt_overlay_el(gp, p, cx));
+            }
+            el
+        };
 
         match self.view {
             View::Panel => {
@@ -3666,6 +5366,11 @@ impl Render for Panel {
                     today: Local::now().date_naive(),
                     buckets: Vec::new(),
                 });
+                let cur_shell_h = if is_list {
+                    self.shell_height(w)
+                } else {
+                    shell_h
+                };
                 let shell = shell_base
                     .when(is_list, |v| v.size_full())
                     .when(!is_list, |v| v.w(px(shell_w)).h(px(shell_h)).flex_none())
@@ -3682,7 +5387,8 @@ impl Render for Panel {
                         .inset_0()
                         .size_full(),
                     )
-                    .child(self.header(ids.len(), panel_lens, p, w, cx));
+                    .child(self.header(ids.len(), panel_lens, p, w, cx))
+                    .when(self.is_custom_tab(), |v| v.child(self.group_bar(p, cx)));
                 let shell = if is_list {
                     shell.child(
                         row()
@@ -3701,29 +5407,11 @@ impl Render for Panel {
                         .child(self.strip(&ids, range, max_scroll, frame, p, cx))
                         .child(self.timeline(&model, max_scroll, p, w, cx))
                 };
-                let shell = shell
-                    .when(is_list && self.kind_menu_open, |v| {
-                        v.child(self.kind_dropdown_popover(shell_w, p, cx))
-                    })
-                    .when_some(self.toast.as_ref().map(|(_, t)| t.clone()), |v, msg| {
-                        v.child(
-                            div()
-                                .absolute()
-                                .right(px(PAD))
-                                .bottom(px(12.))
-                                .px(px(12.))
-                                .py(px(4.))
-                                .rounded_full()
-                                .bg(p.card)
-                                .border_1()
-                                .border_color(p.line)
-                                .shadow(vec![p.popover_shadow()])
-                                .text_size(px(SMALL))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.ink)
-                                .child(msg),
-                        )
-                    });
+                let shell = shell.when(is_list && self.kind_menu_open, |v| {
+                    v.child(self.kind_dropdown_popover(shell_w, p, cx))
+                });
+                let shell = render_shell_overlays(shell, shell_w, cur_shell_h, cx)
+                    .when_some(toast_el(&self.toast, PAD), |v, t| v.child(t));
                 if is_list {
                     backdrop.p(px(SHELL_SHADOW_INSET)).child(shell)
                 } else {
@@ -3734,30 +5422,27 @@ impl Render for Panel {
                         .child(shell)
                 }
             }
-            View::Drawer => backdrop.p(px(SHELL_SHADOW_INSET)).child(
-                shell_base
+            View::Drawer => {
+                let dw = (f32::from(w.viewport_size().width) - 2. * SHELL_SHADOW_INSET).max(200.);
+                let dh = (f32::from(w.viewport_size().height) - 2. * SHELL_SHADOW_INSET).max(200.);
+                let drawer_shell = shell_base
                     .size_full()
-                    .child(self.drawer(&ids, dock_lens, frame, p, cx))
-                    .when_some(self.toast.as_ref().map(|(_, t)| t.clone()), |v, msg| {
-                        v.child(
-                            div()
-                                .absolute()
-                                .right(px(12.))
-                                .bottom(px(12.))
-                                .px(px(12.))
-                                .py(px(4.))
-                                .rounded_full()
-                                .bg(p.card)
-                                .border_1()
-                                .border_color(p.line)
-                                .shadow(vec![p.popover_shadow()])
-                                .text_size(px(SMALL))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.ink)
-                                .child(msg),
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                shell_bounds_slot.set(Some(bounds));
+                            },
+                            |_, _, _, _| {},
                         )
-                    }),
-            ),
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    )
+                    .child(self.drawer(&ids, dock_lens, frame, p, cx));
+                let drawer_shell = render_shell_overlays(drawer_shell, dw, dh, cx)
+                    .when_some(toast_el(&self.toast, 12.), |v, t| v.child(t));
+                backdrop.p(px(SHELL_SHADOW_INSET)).child(drawer_shell)
+            }
             _ => backdrop
                 .p(px(MENU_SHADOW_INSET))
                 .child(shell_base.size_full().child(self.menu(p, cx))),
@@ -3826,6 +5511,8 @@ mod tests {
         assert_eq!(format_relative_time(now_ms - 180_000, true), "3m ago");
         assert_eq!(tab_labels(false)[0], "全部");
         assert_eq!(tab_labels(true)[0], "All");
+        assert_eq!(tab_labels(false)[6], "自定义");
+        assert_eq!(tab_labels(true)[6], "Custom");
     }
 
     #[test]

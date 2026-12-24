@@ -99,6 +99,21 @@ pub fn resolve_screenshot_color_pick_key(
     }
 }
 
+/// 纯函数：截图模式选区已确定时，按单键 `O` 触发离线 OCR；文字标注输入态（`has_text_draft == true`）绝不触发。
+pub fn should_trigger_ocr_shortcut(
+    key: &str,
+    ctrl: bool,
+    alt: bool,
+    has_crop: bool,
+    has_text_draft: bool,
+    busy: bool,
+) -> bool {
+    if busy || has_text_draft || !has_crop || ctrl || alt {
+        return false;
+    }
+    key.eq_ignore_ascii_case("o")
+}
+
 pub const MAX_ANNOTATIONS: usize = 96;
 pub const MAX_POINTS: usize = 2048;
 pub const MIN_POINT_STEP: f32 = 0.75;
@@ -150,7 +165,7 @@ impl EditorTool {
         match self {
             Self::Move => "V",
             Self::Rect => "B",
-            Self::Ellipse => "O",
+            Self::Ellipse => "E",
             Self::Arrow => "A",
             Self::Pen => "P",
             Self::Line => "L",
@@ -165,7 +180,7 @@ impl EditorTool {
         match key.to_ascii_uppercase().as_str() {
             "V" => Some(Self::Move),
             "B" => Some(Self::Rect),
-            "O" => Some(Self::Ellipse),
+            "E" => Some(Self::Ellipse),
             "A" => Some(Self::Arrow),
             "P" => Some(Self::Pen),
             "L" => Some(Self::Line),
@@ -414,6 +429,8 @@ pub struct ScreenshotCopy {
     pub again: &'static str,
     pub undo: &'static str,
     pub redo: &'static str,
+    pub ocr_short: &'static str,
+    pub ocr_tip: &'static str,
     pub pin_short: &'static str,
     pub save_short: &'static str,
     pub copy_short: &'static str,
@@ -443,6 +460,8 @@ impl ScreenshotCopy {
                 again: "Reselect",
                 undo: "Undo",
                 redo: "Redo",
+                ocr_short: "OCR",
+                ocr_tip: "Extract text · O",
                 pin_short: "Pin",
                 save_short: "Save",
                 copy_short: "Copy",
@@ -469,6 +488,8 @@ impl ScreenshotCopy {
                 again: "重选",
                 undo: "撤销",
                 redo: "重做",
+                ocr_short: "提字",
+                ocr_tip: "提取文字 · O",
                 pin_short: "钉图",
                 save_short: "保存",
                 copy_short: "复制",
@@ -630,5 +651,40 @@ mod tests {
         assert!(!step_shift_format_toggle(&mut shift_down, false, false));
         assert!(!step_shift_format_toggle(&mut shift_down, true, true));
         assert!(!step_shift_format_toggle(&mut shift_down, true, false));
+    }
+
+    #[test]
+    fn ocr_shortcut_triggers_only_with_crop_and_never_during_text_draft() {
+        // 有选区且不在文字标注态：O / o 触发 OCR
+        assert!(should_trigger_ocr_shortcut(
+            "o", false, false, true, false, false
+        ));
+        assert!(should_trigger_ocr_shortcut(
+            "O", false, false, true, false, false
+        ));
+        // 文字标注输入态（text_draft.is_some()）：绝不触发 OCR，保护输入字母 o/O
+        assert!(!should_trigger_ocr_shortcut(
+            "o", false, false, true, true, false
+        ));
+        assert!(!should_trigger_ocr_shortcut(
+            "O", false, false, true, true, false
+        ));
+        // 无选区、带修饰键或忙碌态不触发
+        assert!(!should_trigger_ocr_shortcut(
+            "o", false, false, false, false, false
+        ));
+        assert!(!should_trigger_ocr_shortcut(
+            "o", true, false, true, false, false
+        ));
+        assert!(!should_trigger_ocr_shortcut(
+            "o", false, true, true, false, false
+        ));
+        assert!(!should_trigger_ocr_shortcut(
+            "o", false, false, true, false, true
+        ));
+        // 椭圆快捷键已让位于 E，不再与 O 冲突
+        assert_eq!(EditorTool::Ellipse.shortcut_key(), "E");
+        assert_eq!(EditorTool::from_shortcut("E"), Some(EditorTool::Ellipse));
+        assert_eq!(EditorTool::from_shortcut("O"), None);
     }
 }
