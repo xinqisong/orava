@@ -22,8 +22,8 @@ use crate::{
             FONT_MAX, FONT_MIN, InkColor, MOSAIC_DEFAULT, MOSAIC_MAX, MOSAIC_MIN, MarkHistory,
             STROKE_DEFAULT, STROKE_MAX, STROKE_MIN, ScreenshotCopy, resolve_color_picker_key,
             resolve_ocr_shortcut, resolve_screenshot_color_pick_key,
-            should_copy_on_selection_double_click, step_radius_for_font_size,
-            step_shift_format_toggle,
+            should_copy_on_selection_double_click, step_digit_font_size, step_halo_width,
+            step_radius_in_source, step_shift_format_toggle,
         },
         render,
     },
@@ -192,6 +192,14 @@ impl ScreenshotEditor {
         )
     }
 
+    /// 源图物理像素 / 逻辑视口像素的 DPI 缩放比（1.0 / 1.5 / 2.0 等），用于序号标注等尺寸在 HiDPI 下与预览严格 1:1 一致。
+    fn source_dpi_scale(&self, w: &Window) -> f32 {
+        let vp = Self::viewport_size(w);
+        let dx = self.source_size.width.max(1) as f32 / vp.width.max(1.0);
+        let dy = self.source_size.height.max(1) as f32 / vp.height.max(1.0);
+        ((dx + dy) * 0.5).clamp(1.0, 4.0)
+    }
+
     fn current_cursor_logical(&self, viewport: SizeF) -> Option<PixelPoint> {
         if let Some(pt) = self.cursor_logical {
             return Some(pt);
@@ -354,10 +362,15 @@ impl ScreenshotEditor {
     }
 
     fn reselect(&mut self, cx: &mut Context<Self>) {
-        if self.busy || self.drag.is_some() || self.drawing.is_some() {
+        if self.busy
+            || self.drag.is_some()
+            || self.drawing.is_some()
+            || self.dragging_step.is_some()
+        {
             return;
         }
         self.commit_text_draft(cx);
+        self.dragging_step = None;
         self.crop = None;
         self.draft_crop = None;
         self.suggestion = None;
@@ -370,6 +383,7 @@ impl ScreenshotEditor {
 
     fn undo(&mut self, cx: &mut Context<Self>) {
         self.commit_text_draft(cx);
+        self.dragging_step = None;
         if self.history.undo() {
             self.status_msg = None;
             cx.notify();
@@ -377,6 +391,7 @@ impl ScreenshotEditor {
     }
 
     fn redo(&mut self, cx: &mut Context<Self>) {
+        self.dragging_step = None;
         if self.history.redo() {
             self.status_msg = None;
             cx.notify();
@@ -616,7 +631,7 @@ impl ScreenshotEditor {
             return;
         }
 
-        if self.drag.is_some() || self.drawing.is_some() {
+        if self.drag.is_some() || self.drawing.is_some() || self.dragging_step.is_some() {
             return;
         }
 
@@ -842,7 +857,7 @@ impl ScreenshotEditor {
                         return;
                     }
                     let number = self.history.next_step_number();
-                    let radius = step_radius_for_font_size(self.font_size);
+                    let radius = step_radius_in_source(self.font_size, self.source_dpi_scale(w));
                     let mark = Annotation::new_step(src_pt, number, self.color, radius);
                     let _ = self.history.push(mark);
                     cx.notify();
@@ -1454,7 +1469,9 @@ impl ScreenshotEditor {
             .filter(|m| m.tool == EditorTool::Step && m.is_usable())
             .filter_map(|m| {
                 let center = m.step_center()?;
-                let r = (m.step_radius * scale_avg).max(8.0);
+                let r = (m.step_radius * scale_avg).max(4.0);
+                let halo = (step_halo_width(m.step_radius) * scale_avg).max(1.0);
+                let outer_r = r + halo;
                 let cx_local = center.x * sx - visible.x;
                 let cy_local = center.y * sy - visible.y;
                 let bg = Rgba {
@@ -1470,26 +1487,22 @@ impl ScreenshotEditor {
                     rgb(0xffffff)
                 };
                 let label = m.step_number.to_string();
-                let font_scale = match label.len() {
-                    1 => 1.02,
-                    2 => 0.86,
-                    _ => 0.72,
-                };
+                let font_log = step_digit_font_size(r, label.len());
                 Some(
                     div()
                         .absolute()
-                        .left(px(cx_local - r))
-                        .top(px(cy_local - r))
-                        .size(px(r * 2.0))
+                        .left(px(cx_local - outer_r))
+                        .top(px(cy_local - outer_r))
+                        .size(px(outer_r * 2.0))
                         .rounded_full()
                         .bg(bg)
-                        .border(px(1.5))
+                        .border(px(halo))
                         .border_color(rgba(0xffffffeb))
                         .flex()
                         .items_center()
                         .justify_center()
                         .font_weight(FontWeight::BOLD)
-                        .text_size(px((r * font_scale).clamp(10.0, 36.0)))
+                        .text_size(px(font_log))
                         .line_height(px(r * 2.0))
                         .text_color(fg)
                         .child(label),
@@ -2330,7 +2343,7 @@ impl Render for ScreenshotEditor {
         let show_chrome =
             self.crop.is_some() && self.draft_crop.is_none() && !self.peek && !self.chrome_hidden;
 
-        let bar_size = SizeF::new(690.0, 38.0);
+        let bar_size = SizeF::new(if self.en { 810.0 } else { 750.0 }, 38.0);
         let opt_size = SizeF::new(280.0, 34.0);
         let dock_place = if show_chrome && let Some(crop) = self.crop {
             let vis = scale_rect(crop, self.source_size, viewport);

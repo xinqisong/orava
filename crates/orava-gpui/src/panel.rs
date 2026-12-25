@@ -1073,7 +1073,7 @@ impl Panel {
             }
             Event::DismissPanelImmediate => {
                 if native::visible(w) {
-                    self.dismiss_window_immediate(w, cx);
+                    self.dismiss_for_external_card_action(w, cx);
                 }
             }
             Event::Toggle | Event::Show(_) if crate::screenshot::is_busy() => return,

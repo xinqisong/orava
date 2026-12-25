@@ -91,6 +91,35 @@ pub fn merge_ocr_newlines(raw: &str) -> String {
         .join(" ")
 }
 
+/// 纯函数：安全切换「合并换行」状态。
+/// - 开启时：先将用户当前编辑过的正文保存为未合并备份，再返回合并结果并记录快照；
+/// - 关闭时：仅当正文与合并快照完全一致（未手工改字）才恢复原分行文本；若用户在合并态修改了错字，
+///   保留其修改后的正文，绝不悄悄用旧 OCR 文本覆盖用户改动。
+pub(crate) fn toggle_ocr_merge_text(
+    current_text: &str,
+    original_text: &mut String,
+    merged_snapshot: &mut Option<String>,
+    merge_newlines: &mut bool,
+) -> Option<String> {
+    if !*merge_newlines {
+        *original_text = current_text.to_owned();
+        let merged = merge_ocr_newlines(current_text);
+        *merged_snapshot = Some(merged.clone());
+        *merge_newlines = true;
+        Some(merged)
+    } else {
+        *merge_newlines = false;
+        let unmodified_since_merge = merged_snapshot.as_deref() == Some(current_text);
+        *merged_snapshot = None;
+        if unmodified_since_merge {
+            Some(original_text.clone())
+        } else {
+            *original_text = current_text.to_owned();
+            None
+        }
+    }
+}
+
 /// 纯函数：生成识别结果字数与行数摘要（不含换行符）。
 pub fn ocr_text_stats(text: &str, en: bool) -> String {
     let chars = text.chars().filter(|c| !matches!(c, '\r' | '\n')).count();
@@ -234,6 +263,7 @@ struct OcrResultWindow {
     _keys: Subscription,
     actions: Sender<Action>,
     original_text: String,
+    merged_snapshot: Option<String>,
     merge_newlines: bool,
     textarea: Entity<TextareaState>,
     brand_icon: Arc<Image>,
@@ -272,6 +302,7 @@ impl OcrResultWindow {
             _keys: keys,
             actions,
             original_text: text,
+            merged_snapshot: None,
             merge_newlines: false,
             textarea,
             brand_icon: cards::png(cards::ICON.to_vec()),
@@ -291,6 +322,7 @@ impl OcrResultWindow {
         self.dark = dark;
         self.en = en;
         self.original_text = text.clone();
+        self.merged_snapshot = None;
         self.merge_newlines = false;
         sync_component_theme(dark, Some(w), cx);
         w.set_window_title(ocr_window_copy(en).window_title);
@@ -302,18 +334,15 @@ impl OcrResultWindow {
     }
 
     fn toggle_merge_newlines(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.merge_newlines {
-            self.original_text = self.textarea.read(cx).value().to_string();
-            let merged = merge_ocr_newlines(&self.original_text);
-            self.merge_newlines = true;
+        let current = self.textarea.read(cx).value().to_string();
+        if let Some(next_text) = toggle_ocr_merge_text(
+            &current,
+            &mut self.original_text,
+            &mut self.merged_snapshot,
+            &mut self.merge_newlines,
+        ) {
             self.textarea.update(cx, |state, cx| {
-                state.set_value(merged, w, cx);
-            });
-        } else {
-            self.merge_newlines = false;
-            let restored = self.original_text.clone();
-            self.textarea.update(cx, |state, cx| {
-                state.set_value(restored, w, cx);
+                state.set_value(next_text, w, cx);
             });
         }
         cx.notify();
@@ -321,6 +350,7 @@ impl OcrResultWindow {
 
     fn copy_all_and_close(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let text = self.textarea.read(cx).value().to_string();
+        let is_empty = text.is_empty();
         let toast = ocr_window_copy(self.en).copied_toast.to_owned();
         let _ = self.actions.send(Action::CopyTextDirect {
             text,
@@ -328,7 +358,9 @@ impl OcrResultWindow {
             toast: Some(toast),
             record_in_history: true,
         });
-        w.remove_window();
+        if !is_empty {
+            w.remove_window();
+        }
     }
 
     fn on_key(&mut self, event: &KeystrokeEvent, w: &mut Window, cx: &mut Context<Self>) {
@@ -563,7 +595,7 @@ impl Render for OcrResultWindow {
 mod tests {
     use super::{
         OCR_SHADOW_INSET, OCR_WIN_H, OCR_WIN_W, compute_ocr_window_rect, merge_ocr_newlines,
-        ocr_text_stats, ocr_window_copy,
+        ocr_text_stats, ocr_window_copy, toggle_ocr_merge_text,
     };
     use crate::theme::{CARD_RADIUS, CONTROL, Palette, RADIUS, nested_corner_radius};
     use orava_platform::screenshot::ScreenRect;
@@ -580,6 +612,43 @@ mod tests {
         );
         assert_eq!(merge_ocr_newlines("   \n\t\n  "), "");
         assert_eq!(merge_ocr_newlines("单行"), "单行");
+    }
+
+    #[test]
+    fn toggle_ocr_merge_preserves_manual_edits_and_restores_unmodified_text() {
+        let mut original = "原第一行\n原第二行".to_owned();
+        let mut snapshot = None;
+        let mut merged = false;
+
+        // 1. 先手动修正错字再开「合并换行」，应以修正后文本为基准并支持无损还原
+        let edited_before_merge = "修第一行\n原第二行";
+        let on_text = toggle_ocr_merge_text(
+            edited_before_merge,
+            &mut original,
+            &mut snapshot,
+            &mut merged,
+        );
+        assert!(merged);
+        assert_eq!(on_text.as_deref(), Some("修第一行 原第二行"));
+
+        // 未改字直接关「合并换行」，无损恢复为修正后的分行文本
+        let off_unmodified = toggle_ocr_merge_text(
+            "修第一行 原第二行",
+            &mut original,
+            &mut snapshot,
+            &mut merged,
+        );
+        assert!(!merged);
+        assert_eq!(off_unmodified.as_deref(), Some("修第一行\n原第二行"));
+
+        // 2. 开启合并后手动修改了错字，再关「合并换行」绝不覆盖用户的手工修改
+        let _ = toggle_ocr_merge_text("甲行\n乙行", &mut original, &mut snapshot, &mut merged);
+        assert!(merged);
+        let off_after_edit =
+            toggle_ocr_merge_text("甲行 已修正乙行", &mut original, &mut snapshot, &mut merged);
+        assert!(!merged);
+        assert_eq!(off_after_edit, None);
+        assert_eq!(original, "甲行 已修正乙行");
     }
 
     #[test]

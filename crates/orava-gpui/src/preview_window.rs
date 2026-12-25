@@ -27,17 +27,30 @@ use std::{
 pub const PREVIEW_ZOOM_MIN: f32 = 0.25;
 pub const PREVIEW_ZOOM_MAX: f32 = 4.0;
 const PREVIEW_ZOOM_STEP: f32 = 0.12;
-const PREVIEW_MIN_W: f32 = 460.0;
+const PREVIEW_MIN_W: f32 = 520.0;
 const PREVIEW_MIN_H: f32 = 340.0;
 const PREVIEW_HEADER_H: f32 = 42.0;
 const PREVIEW_FOOTER_H: f32 = 54.0;
 const PREVIEW_CANVAS_PAD: f32 = 12.0;
 const PREVIEW_SHADOW_INSET: f32 = SETTINGS_SHADOW_INSET;
 
+struct PendingPreview {
+    clip_id: ClipId,
+    render_image: Arc<RenderImage>,
+    width: u32,
+    height: u32,
+    title: Option<String>,
+    phys_rect: ScreenRect,
+    dark: bool,
+    en: bool,
+}
+
 thread_local! {
     static PREVIEW_HANDLE: RefCell<Option<WindowHandle<Root>>> = const { RefCell::new(None) };
     static PREVIEW_VIEW: RefCell<Option<WeakEntity<ImagePreviewWindow>>> = const { RefCell::new(None) };
     static PREVIEW_OPENING: Cell<bool> = const { Cell::new(false) };
+    static PREVIEW_GEN: Cell<u64> = const { Cell::new(0) };
+    static PENDING_PREVIEW: RefCell<Option<PendingPreview>> = const { RefCell::new(None) };
 }
 
 pub fn clear_if_preview_window(id: WindowId) -> bool {
@@ -46,6 +59,7 @@ pub fn clear_if_preview_window(id: WindowId) -> bool {
         if slot.as_ref().is_some_and(|h| h.window_id() == id) {
             *slot = None;
             PREVIEW_VIEW.with(|v| *v.borrow_mut() = None);
+            PENDING_PREVIEW.with(|p| *p.borrow_mut() = None);
             true
         } else {
             false
@@ -83,8 +97,8 @@ pub(crate) fn compute_preview_window_rect(
     let min_shell_w = PREVIEW_MIN_W.min(max_shell_w);
     let min_shell_h = PREVIEW_MIN_H.min(max_shell_h);
 
-    let chrome_w = 2.0 * PREVIEW_CANVAS_PAD + 2.0;
-    let chrome_h = PREVIEW_HEADER_H + PREVIEW_FOOTER_H + 2.0 * PREVIEW_CANVAS_PAD + 2.0;
+    let chrome_w = 2.0 * PREVIEW_CANVAS_PAD + 4.0;
+    let chrome_h = PREVIEW_HEADER_H + PREVIEW_FOOTER_H + 2.0 * PREVIEW_CANVAS_PAD + 4.0;
 
     // 图像在逻辑像素下的 1:1 尺寸（按屏幕 DPI 换算，使小图清晰 100% 展示不过度拉伸）
     let img_log_w = (img_w.max(1) as f32) / s;
@@ -114,7 +128,7 @@ pub(crate) fn compute_preview_window_rect(
     }
 }
 
-/// 纯函数：计算在给定画布尺寸下图片「适应」时的缩放倍率（小图不放大超过 100%）。
+/// 纯函数：计算在给定画布尺寸下图片「适应」时的缩放倍率（小图不放大超过 100%，超宽/超长图也不被 25% 下限裁切）。
 pub(crate) fn compute_fit_zoom(
     img_w: u32,
     img_h: u32,
@@ -128,14 +142,30 @@ pub(crate) fn compute_fit_zoom(
     let fit = (canvas_w.max(1.0) / img_log_w)
         .min(canvas_h.max(1.0) / img_log_h)
         .min(1.0);
-    clamp_preview_zoom(fit)
+    fit.clamp(0.01, 1.0)
+}
+
+/// 纯函数：计算滚轮或键盘步进缩放后的安全倍率，兼顾 `25%–400%` 手动区间与超长/超宽图的自适应下限。
+pub(crate) fn step_preview_zoom(current: f32, fit_zoom: f32, delta: f32) -> f32 {
+    let fit = fit_zoom.clamp(0.01, 1.0);
+    if fit >= PREVIEW_ZOOM_MIN {
+        clamp_preview_zoom(current + delta)
+    } else {
+        (current + delta).clamp(fit, PREVIEW_ZOOM_MAX)
+    }
 }
 
 fn decode_png_render_image(png: &[u8]) -> Option<Arc<RenderImage>> {
-    let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)
-        .ok()?
-        .into_rgba8();
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.decode().ok()?.into_rgba8();
     let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return None;
+    }
     let mut bgra = img.into_raw();
     for px in bgra.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
@@ -157,10 +187,61 @@ pub fn open_or_update(
     en: bool,
     cx: &mut App,
 ) {
-    let Some(render_image) = decode_png_render_image(&png) else {
-        return;
-    };
+    let req_gen = PREVIEW_GEN.with(|g| {
+        let next = g.get().wrapping_add(1);
+        g.set(next);
+        next
+    });
 
+    // 在后台线程解码大图 PNG 并转为 BGRA RenderImage，避免阻塞 GPUI 主线程。
+    let bg = cx.background_executor().clone();
+    cx.spawn(async move |cx| {
+        let decoded = bg.spawn(async move { decode_png_render_image(&png) }).await;
+        cx.update(|cx| {
+            if PREVIEW_GEN.with(|g| g.get()) != req_gen {
+                return;
+            }
+            let Some(render_image) = decoded else {
+                let _ = events.send(Event::Toast {
+                    message: if en {
+                        "Could not decode image data".to_owned()
+                    } else {
+                        "无法解析图片数据".to_owned()
+                    },
+                    is_error: true,
+                });
+                return;
+            };
+            present_decoded_preview(
+                actions,
+                events,
+                clip_id,
+                render_image,
+                width,
+                height,
+                title,
+                dark,
+                en,
+                cx,
+            );
+        });
+    })
+    .detach();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_decoded_preview(
+    actions: Sender<Action>,
+    events: Events,
+    clip_id: ClipId,
+    render_image: Arc<RenderImage>,
+    width: u32,
+    height: u32,
+    title: Option<String>,
+    dark: bool,
+    en: bool,
+    cx: &mut App,
+) {
     let (cx_pos, cy_pos) = native::cursor_physical_pos();
     let (work, dpi) = native::monitor_work_area_for_point(cx_pos, cy_pos);
     let phys_rect = compute_preview_window_rect(work, dpi, width, height);
@@ -179,7 +260,6 @@ pub fn open_or_update(
                             width,
                             height,
                             title.clone(),
-                            scale,
                             dark,
                             en,
                             window,
@@ -187,6 +267,7 @@ pub fn open_or_update(
                         );
                     });
                     native::schedule_tool_window_bounds(window, phys_rect);
+                    window.activate_window();
                     true
                 } else {
                     false
@@ -201,6 +282,18 @@ pub fn open_or_update(
     }
 
     if PREVIEW_OPENING.with(|f| f.replace(true)) {
+        PENDING_PREVIEW.with(|slot| {
+            *slot.borrow_mut() = Some(PendingPreview {
+                clip_id,
+                render_image,
+                width,
+                height,
+                title,
+                phys_rect,
+                dark,
+                en,
+            });
+        });
         return;
     }
 
@@ -253,7 +346,6 @@ pub fn open_or_update(
                     width,
                     height,
                     title,
-                    scale,
                     dark,
                     en,
                     window,
@@ -270,10 +362,33 @@ pub fn open_or_update(
         PREVIEW_OPENING.with(|f| f.set(false));
         if let Ok(handle) = opened {
             PREVIEW_HANDLE.with(|cell| *cell.borrow_mut() = Some(handle));
-            let _ = cx.update_window(handle.into(), |_, window, _| {
-                native::bring_to_front(window);
+            let pending = PENDING_PREVIEW.with(|slot| slot.borrow_mut().take());
+            let weak = PREVIEW_VIEW.with(|cell| cell.borrow().clone());
+            let _ = cx.update_window(handle.into(), |_, window, cx| {
+                if let Some(next) = pending
+                    && let Some(view) = weak.and_then(|w| w.upgrade())
+                {
+                    view.update(cx, |this, cx| {
+                        this.update_image(
+                            next.clip_id,
+                            next.render_image,
+                            next.width,
+                            next.height,
+                            next.title,
+                            next.dark,
+                            next.en,
+                            window,
+                            cx,
+                        );
+                    });
+                    native::schedule_tool_window_bounds(window, next.phys_rect);
+                } else {
+                    native::bring_to_front(window);
+                }
                 window.activate_window();
             });
+        } else {
+            PENDING_PREVIEW.with(|slot| *slot.borrow_mut() = None);
         }
     })
     .detach();
@@ -288,7 +403,6 @@ struct ImagePreviewWindow {
     img_w: u32,
     img_h: u32,
     title: Option<String>,
-    dpi_scale: f32,
     zoom_mode: ZoomMode,
     brand_icon: Arc<Image>,
     dark: bool,
@@ -306,7 +420,6 @@ impl ImagePreviewWindow {
         img_w: u32,
         img_h: u32,
         title: Option<String>,
-        dpi_scale: f32,
         dark: bool,
         en: bool,
         window: &mut Window,
@@ -335,7 +448,6 @@ impl ImagePreviewWindow {
             img_w,
             img_h,
             title,
-            dpi_scale,
             zoom_mode: ZoomMode::Fit,
             brand_icon: cards::png(cards::ICON.to_vec()),
             dark,
@@ -352,18 +464,19 @@ impl ImagePreviewWindow {
         img_w: u32,
         img_h: u32,
         title: Option<String>,
-        dpi_scale: f32,
         dark: bool,
         en: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(old) = self.image.take() {
+            let _ = w.drop_image(old);
+        }
         self.clip_id = clip_id;
         self.image = Some(image);
         self.img_w = img_w;
         self.img_h = img_h;
         self.title = title;
-        self.dpi_scale = dpi_scale;
         self.zoom_mode = ZoomMode::Fit;
         self.dark = dark;
         self.en = en;
@@ -377,32 +490,45 @@ impl ImagePreviewWindow {
         cx.notify();
     }
 
+    fn shell_width(w: &Window) -> f32 {
+        (f32::from(w.viewport_size().width) - 2.0 * PREVIEW_SHADOW_INSET - 2.0).max(160.0)
+    }
+
     fn canvas_size(&self, w: &Window) -> (f32, f32) {
         let vp = w.viewport_size();
-        let shell_w = (f32::from(vp.width) - 2.0 * PREVIEW_SHADOW_INSET - 2.0).max(160.0);
+        let shell_w = Self::shell_width(w);
         let shell_h = (f32::from(vp.height) - 2.0 * PREVIEW_SHADOW_INSET - 2.0).max(160.0);
-        let cw = (shell_w - 2.0 * PREVIEW_CANVAS_PAD).max(80.0);
-        let ch =
-            (shell_h - PREVIEW_HEADER_H - PREVIEW_FOOTER_H - 2.0 * PREVIEW_CANVAS_PAD).max(80.0);
+        // 扣除画布内描边 2px，避免 Fit 模式下出现 2px 幽灵滚动条
+        let cw = (shell_w - 2.0 * PREVIEW_CANVAS_PAD - 2.0).max(80.0);
+        let ch = (shell_h - PREVIEW_HEADER_H - PREVIEW_FOOTER_H - 2.0 * PREVIEW_CANVAS_PAD - 2.0)
+            .max(80.0);
         (cw, ch)
     }
 
-    fn effective_zoom(&self, w: &Window) -> f32 {
+    fn fit_zoom(&self, w: &Window) -> f32 {
         let (cw, ch) = self.canvas_size(w);
+        compute_fit_zoom(self.img_w, self.img_h, cw, ch, w.scale_factor())
+    }
+
+    fn effective_zoom(&self, w: &Window) -> f32 {
+        let fit = self.fit_zoom(w);
         match self.zoom_mode {
-            ZoomMode::Fit => compute_fit_zoom(self.img_w, self.img_h, cw, ch, self.dpi_scale),
-            ZoomMode::Manual(z) => clamp_preview_zoom(z),
+            ZoomMode::Fit => fit,
+            ZoomMode::Manual(z) => step_preview_zoom(z, fit, 0.0),
         }
     }
 
     fn step_zoom(&mut self, delta: f32, w: &Window, cx: &mut Context<Self>) {
+        let fit = self.fit_zoom(w);
         let cur = self.effective_zoom(w);
-        self.zoom_mode = ZoomMode::Manual(clamp_preview_zoom(cur + delta));
+        self.zoom_mode = ZoomMode::Manual(step_preview_zoom(cur, fit, delta));
         cx.notify();
     }
 
     fn close_preview(&mut self, w: &mut Window) {
-        self.image = None;
+        if let Some(old) = self.image.take() {
+            let _ = w.drop_image(old);
+        }
         w.remove_window();
     }
 
@@ -463,9 +589,11 @@ impl Render for ImagePreviewWindow {
             .unwrap_or_else(|| dims_label.clone());
         let show_dims_badge = self.title.as_deref().is_some_and(|t| !t.trim().is_empty());
 
-        let s = self.dpi_scale.clamp(1.0, 4.0);
-        let disp_w = ((self.img_w.max(1) as f32 / s) * zoom).max(16.0);
-        let disp_h = ((self.img_h.max(1) as f32 / s) * zoom).max(16.0);
+        let shell_w = Self::shell_width(w);
+        let show_footer_hint = shell_w >= if en { 640.0 } else { 540.0 };
+        let s = w.scale_factor().clamp(1.0, 4.0);
+        let disp_w = ((self.img_w.max(1) as f32 / s) * zoom).max(1.0);
+        let disp_h = ((self.img_h.max(1) as f32 / s) * zoom).max(1.0);
 
         // §5.2.1 嵌套圆角：父壳 R=20，1px 描边 + 12px 内边距 => d=13
         let canvas_r = nested_corner_radius(RADIUS, CARD_RADIUS, 13.0, 160.0);
@@ -689,21 +817,33 @@ impl Render for ImagePreviewWindow {
                             .pb(px(12.))
                             .flex()
                             .items_center()
-                            .justify_between()
+                            .when(show_footer_hint, |v| v.justify_between())
+                            .when(!show_footer_hint, |v| v.justify_end())
                             .gap(px(8.))
-                            .child(div().text_size(px(SMALL)).text_color(p.muted).child(if en {
-                                "Scroll to zoom · Space / Esc close"
-                            } else {
-                                "滚轮缩放 · Space / Esc 关闭"
-                            }))
+                            .when(show_footer_hint, |v| {
+                                v.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(SMALL))
+                                        .text_color(p.muted)
+                                        .child(if en {
+                                            "Scroll to zoom · Space / Esc close"
+                                        } else {
+                                            "滚轮缩放 · Space / Esc 关闭"
+                                        }),
+                                )
+                            })
                             .child(
                                 div()
+                                    .flex_none()
                                     .flex()
                                     .items_center()
                                     .gap(px(8.))
                                     .child(
                                         div()
                                             .id("preview-ocr-btn")
+                                            .flex_none()
                                             .h(px(30.))
                                             .px(px(12.))
                                             .flex()
@@ -716,6 +856,7 @@ impl Render for ImagePreviewWindow {
                                             .text_size(px(12.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.ink)
+                                            .whitespace_nowrap()
                                             .cursor_pointer()
                                             .hover(move |st| {
                                                 st.bg(p.hover)
@@ -747,6 +888,7 @@ impl Render for ImagePreviewWindow {
                                     .child(
                                         div()
                                             .id("preview-pin-btn")
+                                            .flex_none()
                                             .h(px(30.))
                                             .px(px(12.))
                                             .flex()
@@ -759,6 +901,7 @@ impl Render for ImagePreviewWindow {
                                             .text_size(px(12.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.ink)
+                                            .whitespace_nowrap()
                                             .cursor_pointer()
                                             .hover(move |st| {
                                                 st.bg(p.hover)
@@ -782,6 +925,7 @@ impl Render for ImagePreviewWindow {
                                     .child(
                                         div()
                                             .id("preview-copy-btn")
+                                            .flex_none()
                                             .h(px(30.))
                                             .px(px(14.))
                                             .flex()
@@ -792,6 +936,7 @@ impl Render for ImagePreviewWindow {
                                             .text_size(px(12.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.switch_fg)
+                                            .whitespace_nowrap()
                                             .cursor_pointer()
                                             .hover(|st| st.opacity(0.92))
                                             .active(|st| st.opacity(0.84))
@@ -819,7 +964,7 @@ impl Render for ImagePreviewWindow {
 mod tests {
     use super::{
         PREVIEW_ZOOM_MAX, PREVIEW_ZOOM_MIN, clamp_preview_zoom, compute_fit_zoom,
-        compute_preview_window_rect,
+        compute_preview_window_rect, step_preview_zoom,
     };
     use crate::theme::{CARD_RADIUS, CONTROL, Palette, RADIUS, nested_corner_radius};
     use orava_platform::screenshot::ScreenRect;
@@ -868,5 +1013,53 @@ mod tests {
         assert!(dark.frost.r >= dark.frost.b);
         assert!((nested_corner_radius(RADIUS, CARD_RADIUS, 13.0, 160.0) - 10.0).abs() < 0.01);
         assert!((nested_corner_radius(RADIUS, CONTROL, 13.0, 30.0) - 10.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn preview_window_handles_extreme_dimensions_without_overflow_or_fit_clipping() {
+        let primary = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1040,
+        };
+        let laptop = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1366,
+            height: 728,
+        };
+
+        // 超小图 16x16：不除零、不放大超过 100%，窗口保留最小安全宽高
+        let tiny = compute_preview_window_rect(primary, 2.0, 16, 16);
+        assert!(tiny.width > 0 && tiny.height > 0);
+        assert!(tiny.width <= primary.width && tiny.height <= primary.height);
+        assert!((compute_fit_zoom(16, 16, 500.0, 300.0, 2.0) - 1.0).abs() < 1e-4);
+
+        // 极端尺寸 0x0 兜底也不除零
+        let zero = compute_preview_window_rect(primary, 1.0, 0, 0);
+        assert!(zero.width > 0 && zero.height > 0);
+        assert!((compute_fit_zoom(0, 0, 500.0, 300.0, 1.0) - 1.0).abs() < 1e-4);
+
+        // 超宽条图 3840x120 与超长条图 120x3000：Fit 模式下绝不被 25% 下限强行放大裁切
+        let wide = compute_preview_window_rect(primary, 1.0, 3840, 120);
+        assert!(wide.width <= primary.width && wide.height <= primary.height);
+        let tall = compute_preview_window_rect(primary, 1.0, 120, 3000);
+        assert!(tall.width <= primary.width && tall.height <= primary.height);
+
+        let tall_fit = compute_fit_zoom(120, 3000, 500.0, 700.0, 1.0);
+        assert!(
+            tall_fit < PREVIEW_ZOOM_MIN && (tall_fit * 3000.0) <= 700.5,
+            "tall strip fit zoom must fit within canvas height, got {tall_fit}"
+        );
+        // 在 Fit < 25% 时向下滚轮缩小时不会反向跳升到 25%
+        assert!(step_preview_zoom(tall_fit, tall_fit, -0.12) <= tall_fit + 1e-4);
+        assert!(step_preview_zoom(tall_fit, tall_fit, 0.12) > tall_fit);
+
+        // 4K 大图在 768p 小屏上 Fit 也能完整落入画布
+        let four_k_laptop = compute_preview_window_rect(laptop, 1.0, 3840, 2160);
+        assert!(four_k_laptop.width <= laptop.width && four_k_laptop.height <= laptop.height);
+        let four_k_fit = compute_fit_zoom(3840, 2160, 1000.0, 480.0, 1.0);
+        assert!((four_k_fit * 2160.0) <= 480.5);
     }
 }

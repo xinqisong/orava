@@ -1568,7 +1568,7 @@ impl Runtime {
     }
 
     async fn run_load_clip_image(&self, id: ClipId) {
-        let detail = match self.store.get(id).await {
+        let detail = match self.store.get_for_preview_with_policy(id, false).await {
             Ok(detail) => detail,
             Err(_) => {
                 self.emit_toast("未找到图片记录", "Image clip not found", true);
@@ -3573,6 +3573,130 @@ mod tests {
                 .iter()
                 .any(|c| c.preview_text.contains("orava-pair"))
         );
+
+        rt.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn runtime_load_clip_image_blocks_sensitive_and_ocr_window_never_opens_empty()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (bus, _) = broadcast::channel(32);
+        let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (commands, _) = tokio::sync::mpsc::unbounded_channel();
+        let identity = orava_sync::DeviceIdentity::generate();
+        let origin = identity.device_id();
+        let (rt, _) = Runtime::init(
+            dir.path().into(),
+            events,
+            bus,
+            commands,
+            identity,
+            GroupKey::generate(),
+        )
+        .await?;
+        let rt = Arc::new(rt);
+
+        // 构造一张合法 8x6 PNG
+        let img = image::RgbaImage::from_pixel(8, 6, image::Rgba([242, 140, 105, 255]));
+        let mut png_bytes = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png_bytes, image::ImageFormat::Png)?;
+        let png_bytes = png_bytes.into_inner();
+
+        // 1. 敏感图片：即使底层存库，Action::LoadClipImage 必须拒绝并仅发错误 Toast，绝不发 ClipImageLoaded
+        let mut cap = CaptureContext::new(origin);
+        let sensitive_clip = match prepare(
+            RawClip {
+                formats: vec![Format::new("image/png", png_bytes.clone())],
+                source_app: Some("keepass.exe".to_owned()),
+                is_sensitive: false,
+                captured_at_ms: cards::now(),
+            },
+            &mut cap,
+        ) {
+            CaptureOutcome::New(clip) => clip,
+            other => panic!("expected New clip, got {other:?}"),
+        };
+        let sensitive_id = rt.store.insert(sensitive_clip).await?.summary.id;
+        rt.store.set_sensitive(sensitive_id, true).await?;
+        while inbox.try_recv().is_ok() {}
+
+        rt.run_load_clip_image(sensitive_id).await;
+        let mut saw_loaded = false;
+        let mut saw_error_toast = false;
+        while let Ok(ev) = inbox.try_recv() {
+            match ev {
+                Event::ClipImageLoaded { .. } => saw_loaded = true,
+                Event::Toast { is_error: true, .. } => saw_error_toast = true,
+                _ => {}
+            }
+        }
+        assert!(
+            !saw_loaded,
+            "sensitive image must never emit ClipImageLoaded"
+        );
+        assert!(
+            saw_error_toast,
+            "sensitive image preview must emit error toast"
+        );
+
+        // 2. 普通图片：Action::LoadClipImage 正常返回原图 PNG 与真实分辨率
+        let img2 = image::RgbaImage::from_pixel(8, 6, image::Rgba([60, 120, 200, 255]));
+        let png_bytes2 = crate::screenshot::render::encode_png(&img2)?;
+        let normal_clip = match prepare(
+            RawClip {
+                formats: vec![Format::new("image/png", png_bytes2)],
+                source_app: Some("mspaint.exe".to_owned()),
+                is_sensitive: false,
+                captured_at_ms: cards::now() + 1,
+            },
+            &mut cap,
+        ) {
+            CaptureOutcome::New(clip) => clip,
+            other => panic!("expected New clip, got {other:?}"),
+        };
+        let normal_id = rt.store.insert(normal_clip).await?.summary.id;
+        while inbox.try_recv().is_ok() {}
+
+        rt.run_load_clip_image(normal_id).await;
+        let mut loaded_dims = None;
+        while let Ok(ev) = inbox.try_recv() {
+            if let Event::ClipImageLoaded {
+                id, width, height, ..
+            } = ev
+                && id == normal_id
+            {
+                loaded_dims = Some((width, height));
+            }
+        }
+        assert_eq!(loaded_dims, Some((8, 6)));
+
+        // 3. OCR 默认路径 (silent_copy = false)：成功发 OcrReady；空结果/无语言包仅发错误 Toast，绝不开空窗
+        rt.finish_ocr_result(Ok(Ok("识别文字".to_owned())), false)
+            .await;
+        let mut got_ocr_text = None;
+        while let Ok(ev) = inbox.try_recv() {
+            if let Event::OcrReady { text } = ev {
+                got_ocr_text = Some(text);
+            }
+        }
+        assert_eq!(got_ocr_text.as_deref(), Some("识别文字"));
+
+        for err in [ocr::OcrError::NoText, ocr::OcrError::NoLanguagePack] {
+            rt.finish_ocr_result(Ok(Err(err)), false).await;
+            let mut opened_ocr = false;
+            let mut err_toast = false;
+            while let Ok(ev) = inbox.try_recv() {
+                match ev {
+                    Event::OcrReady { .. } => opened_ocr = true,
+                    Event::Toast { is_error: true, .. } => err_toast = true,
+                    _ => {}
+                }
+            }
+            assert!(!opened_ocr, "OCR failure must never open empty window");
+            assert!(err_toast, "OCR failure must emit error toast");
+        }
 
         rt.shutdown().await;
         Ok(())

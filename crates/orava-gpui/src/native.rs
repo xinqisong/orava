@@ -2746,7 +2746,7 @@ fn rasterize_text_alpha_with_weight(
     if wide.is_empty() {
         return None;
     }
-    let height_px = -(font_size.clamp(10, 72) as i32);
+    let height_px = -(font_size.clamp(8, 160) as i32);
 
     // SAFETY: 全部 GDI 句柄（内存 DC、字体、DIB）均在当前线程创建并在返回前完整释放。
     unsafe {
@@ -2770,6 +2770,10 @@ fn rasterize_text_alpha_with_weight(
             (FF_DONTCARE.0 | DEFAULT_PITCH.0) as u32,
             w!("Microsoft YaHei UI"),
         );
+        if font.0.is_null() {
+            let _ = DeleteDC(dc);
+            return None;
+        }
         let old_font = SelectObject(dc, font.into());
 
         let mut measure = RECT {

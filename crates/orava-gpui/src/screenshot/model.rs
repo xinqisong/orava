@@ -163,9 +163,33 @@ pub const fn should_copy_on_selection_double_click(
         && !busy
 }
 
-/// 按字号计算序号气泡的物理半径（接入现有字号调节，14–48px 映射约 11–34px 半径）。
+pub const STEP_RADIUS_MIN: f32 = 8.0;
+pub const STEP_RADIUS_MAX: f32 = 144.0;
+
+/// 按字号计算序号气泡的逻辑像素半径（接入现有字号调节，14–48px 映射 12–34 逻辑 px，保证两位数在最小字号下也留足边距）。
 pub fn step_radius_for_font_size(font_size: u32) -> f32 {
-    (font_size.clamp(FONT_MIN, FONT_MAX) as f32 * 0.72).clamp(11.0, 34.0)
+    (font_size.clamp(FONT_MIN, FONT_MAX) as f32 * 0.72).clamp(12.0, 34.0)
+}
+
+/// 将序号气泡逻辑半径按显示器 DPI 比例换算到源图物理像素半径，保证 100%/150%/200% 预览与离屏导出 1:1 一致。
+pub fn step_radius_in_source(font_size: u32, dpi_scale: f32) -> f32 {
+    (step_radius_for_font_size(font_size) * dpi_scale.clamp(1.0, 4.0))
+        .clamp(STEP_RADIUS_MIN, STEP_RADIUS_MAX)
+}
+
+/// 统一计算序号气泡柔白外环描边宽度（逻辑与源图空间同比例缩放，保持预览与导出视觉一致）。
+pub fn step_halo_width(radius: f32) -> f32 {
+    (radius * 0.10).clamp(1.5, 6.0)
+}
+
+/// 统一计算序号气泡内居中数字字号（同一比例驱动实时预览与离屏导出，防止两位数/三位数溢出圆边）。
+pub fn step_digit_font_size(radius: f32, digit_count: usize) -> f32 {
+    let scale = match digit_count {
+        0 | 1 => 1.16,
+        2 => 0.92,
+        _ => 0.72,
+    };
+    (radius * scale).clamp(8.0, 140.0)
 }
 
 pub const MAX_ANNOTATIONS: usize = 96;
@@ -398,7 +422,7 @@ impl Annotation {
             mosaic_size: MOSAIC_DEFAULT,
             font_size: FONT_DEFAULT,
             step_number: number,
-            step_radius: radius.clamp(8.0, 48.0),
+            step_radius: radius.clamp(STEP_RADIUS_MIN, STEP_RADIUS_MAX),
             points: vec![center],
             text: String::new(),
         }
@@ -531,11 +555,12 @@ impl MarkHistory {
             .saturating_add(1)
     }
 
-    /// 命中测试：在 `Move` 工具下反向查找鼠标命中的最上层序号气泡索引。
+    /// 命中测试：在 `Move` 工具下反向查找鼠标命中的最上层序号气泡索引（按半径比例自适应 HiDPI）。
     pub fn hit_test_step(&self, pt: PixelPoint) -> Option<usize> {
         self.marks.iter().enumerate().rev().find_map(|(idx, m)| {
             let center = m.step_center()?;
-            (center.dist(pt) <= m.step_radius + 4.0).then_some(idx)
+            let tol = (m.step_radius * 0.25).clamp(4.0, 12.0);
+            (center.dist(pt) <= m.step_radius + tol).then_some(idx)
         })
     }
 }
@@ -934,5 +959,20 @@ mod tests {
             false,
             false
         ));
+
+        // 100% / 150% / 200% DPI 缩放下源图半径与逻辑半径严格保持 1:1 比例，不被 48px 旧上限截断
+        use super::{
+            FONT_DEFAULT, FONT_MAX, FONT_MIN, step_digit_font_size, step_halo_width,
+            step_radius_for_font_size, step_radius_in_source,
+        };
+        let r_1x = step_radius_in_source(FONT_DEFAULT, 1.0);
+        let r_15x = step_radius_in_source(FONT_DEFAULT, 1.5);
+        let r_2x = step_radius_in_source(FONT_DEFAULT, 2.0);
+        assert!((r_15x / 1.5 - r_1x).abs() < 1e-4);
+        assert!((r_2x / 2.0 - r_1x).abs() < 1e-4);
+        assert!(step_radius_in_source(FONT_MAX, 2.0) > 60.0);
+        assert!(step_radius_for_font_size(FONT_MIN) >= 12.0);
+        assert!(step_digit_font_size(r_1x, 2) < step_digit_font_size(r_1x, 1));
+        assert!((step_halo_width(r_2x) / 2.0 - step_halo_width(r_1x)).abs() < 0.25);
     }
 }

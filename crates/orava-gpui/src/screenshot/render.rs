@@ -7,7 +7,10 @@ use crate::{
     native,
     screenshot::{
         geometry::{PixelPoint, PixelRect, SizePx},
-        model::{Annotation, EditorTool, InkColor},
+        model::{
+            Annotation, EditorTool, InkColor, STEP_RADIUS_MAX, STEP_RADIUS_MIN,
+            step_digit_font_size, step_halo_width,
+        },
     },
 };
 use anyhow::{Result, bail};
@@ -498,7 +501,8 @@ fn draw_text(canvas: &mut RgbaImage, crop: PixelRect, mark: &Annotation) {
     }
 }
 
-/// 离屏抗锯齿序号标注渲染：实心着色圆形气泡 + 1.5px 柔白外环 + 紧致字形像素居中高对比加粗数字。
+/// 离屏抗锯齿序号标注渲染：实心着色圆形气泡 + 按比例缩放柔白外环 + 紧致字形像素居中高对比加粗数字。
+/// 自动校验字形外接圆半径不超过内圆 `r - 1.5`，确保两位数/三位数在最小字号与高 DPI 下均完整落于圆内。
 fn draw_step(canvas: &mut RgbaImage, crop: PixelRect, mark: &Annotation) {
     let Some(center) = mark.step_center() else {
         return;
@@ -507,8 +511,8 @@ fn draw_step(canvas: &mut RgbaImage, crop: PixelRect, mark: &Annotation) {
         return;
     }
     let local = to_local(center, crop);
-    let r = mark.step_radius.clamp(8.0, 48.0);
-    let halo_r = r + 1.5;
+    let r = mark.step_radius.clamp(STEP_RADIUS_MIN, STEP_RADIUS_MAX);
+    let halo_r = r + step_halo_width(r);
     let pad = (halo_r + 2.0).ceil() as i32;
     let min_x = (local.x.floor() as i32 - pad).max(0);
     let max_x = (local.x.ceil() as i32 + pad).min(canvas.width() as i32 - 1);
@@ -539,13 +543,16 @@ fn draw_step(canvas: &mut RgbaImage, crop: PixelRect, mark: &Annotation) {
     } else {
         [255, 255, 255, 255]
     };
-    let scale_factor = match label.len() {
-        1 => 1.28,
-        2 => 1.06,
-        _ => 0.86,
-    };
-    let font_px = (r * scale_factor).round().clamp(11.0, 56.0) as u32;
-    if let Some((tw, th, alpha_mask)) = native::rasterize_bold_text_alpha(&label, font_px) {
+    let mut font_px = step_digit_font_size(r, label.len())
+        .round()
+        .clamp(8.0, 160.0) as u32;
+    let max_glyph_radius = (r - 1.5).max(4.0);
+
+    let mut fitted: Option<(u32, u32, u32, u32, u32, Vec<u8>)> = None;
+    for _ in 0..8 {
+        let Some((tw, th, alpha_mask)) = native::rasterize_bold_text_alpha(&label, font_px) else {
+            break;
+        };
         let mut gx0 = tw;
         let mut gy0 = th;
         let mut gx1 = 0u32;
@@ -560,24 +567,41 @@ fn draw_step(canvas: &mut RgbaImage, crop: PixelRect, mark: &Annotation) {
                 }
             }
         }
-        if gx0 <= gx1 && gy0 <= gy1 {
-            let glyph_cx = (gx0 + gx1) as f32 * 0.5 + 0.5;
-            let glyph_cy = (gy0 + gy1) as f32 * 0.5 + 0.5;
-            let origin_x = (local.x - glyph_cx).round() as i32;
-            let origin_y = (local.y - glyph_cy).round() as i32;
-            for y in gy0..=gy1 {
-                for x in gx0..=gx1 {
-                    let cov =
-                        alpha_mask[(y as usize) * (tw as usize) + (x as usize)] as f32 / 255.0;
-                    if cov > 0.0 {
-                        blend_pixel(
-                            canvas,
-                            origin_x + x as i32,
-                            origin_y + y as i32,
-                            text_color,
-                            cov,
-                        );
-                    }
+        if gx0 > gx1 || gy0 > gy1 {
+            break;
+        }
+        let half_w = (gx1 - gx0 + 1) as f32 * 0.5;
+        let half_h = (gy1 - gy0 + 1) as f32 * 0.5;
+        let glyph_radius = half_w.hypot(half_h);
+        fitted = Some((tw, gx0, gy0, gx1, gy1, alpha_mask));
+        if glyph_radius <= max_glyph_radius || font_px <= 8 {
+            break;
+        }
+        let next_px = ((font_px as f32 * (max_glyph_radius / glyph_radius) * 0.96).floor() as u32)
+            .min(font_px.saturating_sub(1))
+            .max(8);
+        if next_px == font_px {
+            break;
+        }
+        font_px = next_px;
+    }
+
+    if let Some((tw, gx0, gy0, gx1, gy1, alpha_mask)) = fitted {
+        let glyph_cx = (gx0 + gx1) as f32 * 0.5 + 0.5;
+        let glyph_cy = (gy0 + gy1) as f32 * 0.5 + 0.5;
+        let origin_x = (local.x - glyph_cx).round() as i32;
+        let origin_y = (local.y - glyph_cy).round() as i32;
+        for y in gy0..=gy1 {
+            for x in gx0..=gx1 {
+                let cov = alpha_mask[(y as usize) * (tw as usize) + (x as usize)] as f32 / 255.0;
+                if cov > 0.0 {
+                    blend_pixel(
+                        canvas,
+                        origin_x + x as i32,
+                        origin_y + y as i32,
+                        text_color,
+                        cov,
+                    );
                 }
             }
         }
@@ -877,5 +901,55 @@ mod tests {
             orava_platform::screenshot::validate_png(&png, 140, 100),
             Ok((140, 100))
         ));
+    }
+
+    #[test]
+    fn composite_step_two_digit_and_hidpi_digits_stay_strictly_inside_circle() {
+        use crate::screenshot::model::{FONT_DEFAULT, FONT_MIN, step_radius_in_source};
+
+        let src = make_test_source(240, 200);
+        let crop = PixelRect::new(0, 0, 240, 200);
+
+        // 最小字号 (100% DPI) 下两位数 10 / 12 / 99 与 200% HiDPI 下 99 均不溢出圆形边界
+        let cases = [
+            (10u32, step_radius_in_source(FONT_MIN, 1.0)),
+            (12u32, step_radius_in_source(FONT_MIN, 1.0)),
+            (99u32, step_radius_in_source(FONT_MIN, 1.0)),
+            (99u32, step_radius_in_source(FONT_DEFAULT, 2.0)),
+        ];
+        for (num, radius) in cases {
+            let cx = 120.0f32;
+            let cy = 100.0f32;
+            let step = Annotation::new_step(PixelPoint::new(cx, cy), num, InkColor::Red, radius);
+            let out = composite_annotations(&src, crop, &[step])
+                .unwrap_or_else(|e| panic!("composite step {num} failed: {e}"));
+
+            let mut white_inside = 0usize;
+            let mut white_on_inner_rim = 0usize;
+            let bound = (radius.ceil() as i32) + 2;
+            for y in (cy as i32 - bound)..=(cy as i32 + bound) {
+                for x in (cx as i32 - bound)..=(cx as i32 + bound) {
+                    let px = out.get_pixel(x as u32, y as u32).0;
+                    let is_white = px[0] > 235 && px[1] > 235 && px[2] > 235;
+                    if !is_white {
+                        continue;
+                    }
+                    let dist = ((x as f32 + 0.5) - cx).hypot((y as f32 + 0.5) - cy);
+                    if dist <= radius - 1.2 {
+                        white_inside += 1;
+                    } else if dist < radius - 0.4 {
+                        white_on_inner_rim += 1;
+                    }
+                }
+            }
+            assert!(
+                white_inside >= 12,
+                "step {num} (r={radius}) should render clear white digits inside circle, got {white_inside}"
+            );
+            assert_eq!(
+                white_on_inner_rim, 0,
+                "step {num} (r={radius}) digits must not bleed into circle edge"
+            );
+        }
     }
 }
