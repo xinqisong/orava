@@ -5192,7 +5192,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "orava-core"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "blake3",
  "orava-core",
@@ -5204,7 +5204,7 @@ dependencies = [
 
 [[package]]
 name = "orava-gpui"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5237,7 +5237,7 @@ dependencies = [
 
 [[package]]
 name = "orava-mailbox"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "blake3",
  "chrono",
@@ -5263,7 +5263,7 @@ dependencies = [
 
 [[package]]
 name = "orava-net"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "iroh",
  "orava-core",
@@ -5280,7 +5280,7 @@ dependencies = [
 
 [[package]]
 name = "orava-platform"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "clipboard-rs",
  "orava-core",
@@ -5290,7 +5290,7 @@ dependencies = [
 
 [[package]]
 name = "orava-store"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "orava-core",
  "rusqlite",
@@ -5304,7 +5304,7 @@ dependencies = [
 
 [[package]]
 name = "orava-sync"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "ed25519-dalek",
  "hmac",

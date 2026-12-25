@@ -1,7 +1,10 @@
 //! 截图编辑器数据模型、颜色预设、标注工具、撤销/重做栈与双语文案。
 //! 严格对齐 `app/src/features/screenshot/captureModel.ts` 与 `screenshotCopy.ts`。
 
-use crate::screenshot::geometry::{PixelPoint, PixelRect, SizePx};
+use crate::{
+    screenshot::geometry::{PixelPoint, PixelRect, SizePx},
+    smart_actions::{format_hex, format_hsl, format_rgb},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureMode {
@@ -13,13 +16,16 @@ pub enum CaptureMode {
 pub enum ColorFormat {
     Hex,
     Rgb,
+    Hsl,
 }
 
 impl ColorFormat {
+    /// 按 `HEX → RGB → HSL → HEX` 顺次循环切换。
     pub const fn toggle(self) -> Self {
         match self {
             Self::Hex => Self::Rgb,
-            Self::Rgb => Self::Hex,
+            Self::Rgb => Self::Hsl,
+            Self::Hsl => Self::Hex,
         }
     }
 
@@ -27,13 +33,16 @@ impl ColorFormat {
         match self {
             Self::Hex => "HEX",
             Self::Rgb => "RGB",
+            Self::Hsl => "HSL",
         }
     }
 
     pub fn format(self, rgb: [u8; 3]) -> String {
+        let tuple = (rgb[0], rgb[1], rgb[2]);
         match self {
-            Self::Hex => format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]),
-            Self::Rgb => format!("rgb({}, {}, {})", rgb[0], rgb[1], rgb[2]),
+            Self::Hex => format_hex(tuple),
+            Self::Rgb => format_rgb(tuple),
+            Self::Hsl => format_hsl(tuple),
         }
     }
 }
@@ -99,7 +108,25 @@ pub fn resolve_screenshot_color_pick_key(
     }
 }
 
-/// 纯函数：截图模式选区已确定时，按单键 `O` 触发离线 OCR；文字标注输入态（`has_text_draft == true`）绝不触发。
+/// 纯函数：截图模式选区已确定时，按 `O` 弹独立选字浮窗（`Some(false)`），按 `Shift+O` 直接复制（`Some(true)`）；
+/// 文字标注输入态（`has_text_draft == true`）绝不触发。
+pub fn resolve_ocr_shortcut(
+    key: &str,
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    has_crop: bool,
+    has_text_draft: bool,
+    busy: bool,
+) -> Option<bool> {
+    if busy || has_text_draft || !has_crop || ctrl || alt {
+        return None;
+    }
+    key.eq_ignore_ascii_case("o").then_some(shift)
+}
+
+/// 纯函数：兼容旧签名（判定是否触发 `O` 快捷键）。
+#[cfg(test)]
 pub fn should_trigger_ocr_shortcut(
     key: &str,
     ctrl: bool,
@@ -108,10 +135,37 @@ pub fn should_trigger_ocr_shortcut(
     has_text_draft: bool,
     busy: bool,
 ) -> bool {
-    if busy || has_text_draft || !has_crop || ctrl || alt {
-        return false;
-    }
-    key.eq_ignore_ascii_case("o")
+    resolve_ocr_shortcut(key, false, ctrl, alt, has_crop, has_text_draft, busy).is_some()
+}
+
+/// 纯函数：选区内部双击左键直接合成复制图片并关闭的条件守卫。
+/// 仅当选区已完成、处于 `EditorTool::Move`、不在控制柄/序号气泡上且未在画标注或打字时返回 `true`。
+#[allow(clippy::too_many_arguments)]
+pub const fn should_copy_on_selection_double_click(
+    tool: EditorTool,
+    has_crop: bool,
+    in_crop: bool,
+    on_handle: bool,
+    on_step: bool,
+    has_text_draft: bool,
+    is_drawing: bool,
+    just_confirmed_click: bool,
+    busy: bool,
+) -> bool {
+    matches!(tool, EditorTool::Move)
+        && has_crop
+        && in_crop
+        && !on_handle
+        && !on_step
+        && !has_text_draft
+        && !is_drawing
+        && !just_confirmed_click
+        && !busy
+}
+
+/// 按字号计算序号气泡的物理半径（接入现有字号调节，14–48px 映射约 11–34px 半径）。
+pub fn step_radius_for_font_size(font_size: u32) -> f32 {
+    (font_size.clamp(FONT_MIN, FONT_MAX) as f32 * 0.72).clamp(11.0, 34.0)
 }
 
 pub const MAX_ANNOTATIONS: usize = 96;
@@ -142,10 +196,11 @@ pub enum EditorTool {
     Mosaic,
     Cover,
     Text,
+    Step,
 }
 
 impl EditorTool {
-    pub const ANNOTATION_TOOLS: [Self; 9] = [
+    pub const ANNOTATION_TOOLS: [Self; 10] = [
         Self::Rect,
         Self::Ellipse,
         Self::Arrow,
@@ -155,6 +210,7 @@ impl EditorTool {
         Self::Mosaic,
         Self::Cover,
         Self::Text,
+        Self::Step,
     ];
 
     pub const fn has_options(self) -> bool {
@@ -173,6 +229,7 @@ impl EditorTool {
             Self::Mosaic => "M",
             Self::Cover => "R",
             Self::Text => "T",
+            Self::Step => "N",
         }
     }
 
@@ -188,6 +245,7 @@ impl EditorTool {
             "M" => Some(Self::Mosaic),
             "R" => Some(Self::Cover),
             "T" => Some(Self::Text),
+            "N" => Some(Self::Step),
             _ => None,
         }
     }
@@ -214,6 +272,8 @@ impl EditorTool {
             (Self::Cover, true) => "Solid cover",
             (Self::Text, false) => "文字标注",
             (Self::Text, true) => "Text",
+            (Self::Step, false) => "序号",
+            (Self::Step, true) => "Step",
         }
     }
 }
@@ -285,6 +345,8 @@ pub struct Annotation {
     pub line_width: u32,
     pub mosaic_size: u32,
     pub font_size: u32,
+    pub step_number: u32,
+    pub step_radius: f32,
     pub points: Vec<PixelPoint>,
     pub text: String,
 }
@@ -307,6 +369,8 @@ impl Annotation {
             line_width: line_width.clamp(STROKE_MIN, STROKE_MAX),
             mosaic_size: mosaic_size.clamp(MOSAIC_MIN, MOSAIC_MAX),
             font_size: FONT_DEFAULT,
+            step_number: 0,
+            step_radius: 0.0,
             points: vec![start],
             text: String::new(),
         }
@@ -319,8 +383,40 @@ impl Annotation {
             line_width: STROKE_DEFAULT,
             mosaic_size: MOSAIC_DEFAULT,
             font_size: font_size.clamp(FONT_MIN, FONT_MAX),
+            step_number: 0,
+            step_radius: 0.0,
             points: vec![anchor],
             text,
+        }
+    }
+
+    pub fn new_step(center: PixelPoint, number: u32, color: InkColor, radius: f32) -> Self {
+        Self {
+            tool: EditorTool::Step,
+            color: color.rgba(),
+            line_width: STROKE_DEFAULT,
+            mosaic_size: MOSAIC_DEFAULT,
+            font_size: FONT_DEFAULT,
+            step_number: number,
+            step_radius: radius.clamp(8.0, 48.0),
+            points: vec![center],
+            text: String::new(),
+        }
+    }
+
+    pub fn step_center(&self) -> Option<PixelPoint> {
+        (self.tool == EditorTool::Step)
+            .then(|| self.points.first().copied())
+            .flatten()
+    }
+
+    pub fn set_step_center(&mut self, center: PixelPoint) {
+        if self.tool == EditorTool::Step {
+            if self.points.is_empty() {
+                self.points.push(center);
+            } else {
+                self.points[0] = center;
+            }
         }
     }
 
@@ -354,6 +450,9 @@ impl Annotation {
         match self.tool {
             EditorTool::Move => false,
             EditorTool::Text => !self.text.trim().is_empty() && !self.points.is_empty(),
+            EditorTool::Step => {
+                self.step_number > 0 && self.step_radius >= 6.0 && !self.points.is_empty()
+            }
             EditorTool::Pen => !self.points.is_empty(),
             EditorTool::Rect | EditorTool::Ellipse | EditorTool::Mosaic | EditorTool::Cover => {
                 let (Some(a), Some(b)) = (self.points.first(), self.points.get(1)) else {
@@ -420,6 +519,25 @@ impl MarkHistory {
             false
         }
     }
+
+    /// 计算下一个序号标注的数字：当前画布中已有 `Step` 的最大序号 + 1（撤销最后一枚后自动回退不跳号）。
+    pub fn next_step_number(&self) -> u32 {
+        self.marks
+            .iter()
+            .filter(|m| m.tool == EditorTool::Step)
+            .map(|m| m.step_number)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
+    /// 命中测试：在 `Move` 工具下反向查找鼠标命中的最上层序号气泡索引。
+    pub fn hit_test_step(&self, pt: PixelPoint) -> Option<usize> {
+        self.marks.iter().enumerate().rev().find_map(|(idx, m)| {
+            let center = m.step_center()?;
+            (center.dist(pt) <= m.step_radius + 4.0).then_some(idx)
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -431,6 +549,8 @@ pub struct ScreenshotCopy {
     pub redo: &'static str,
     pub ocr_short: &'static str,
     pub ocr_tip: &'static str,
+    pub pick_color_short: &'static str,
+    pub pick_color_tip: &'static str,
     pub pin_short: &'static str,
     pub save_short: &'static str,
     pub copy_short: &'static str,
@@ -461,7 +581,9 @@ impl ScreenshotCopy {
                 undo: "Undo",
                 redo: "Redo",
                 ocr_short: "OCR",
-                ocr_tip: "Extract text · O",
+                ocr_tip: "Extract text · O (Shift+O copy)",
+                pick_color_short: "Pick color",
+                pick_color_tip: "Pick color",
                 pin_short: "Pin",
                 save_short: "Save",
                 copy_short: "Copy",
@@ -478,7 +600,7 @@ impl ScreenshotCopy {
                 working: "Exporting PNG…",
                 finish_failed: "Could not complete screenshot. Try again.",
                 magnifier_pick_hint: "C pick",
-                color_picker_hint: "Click to copy · Shift HEX/RGB · Esc cancel",
+                color_picker_hint: "Click to copy · Shift HEX/RGB/HSL · Esc cancel",
                 color_pick_failed: "Could not copy picked color. Try again.",
             }
         } else {
@@ -489,7 +611,9 @@ impl ScreenshotCopy {
                 undo: "撤销",
                 redo: "重做",
                 ocr_short: "提字",
-                ocr_tip: "提取文字 · O",
+                ocr_tip: "提取文字 · O（Shift+O 直接复制）",
+                pick_color_short: "取色",
+                pick_color_tip: "取色",
                 pin_short: "钉图",
                 save_short: "保存",
                 copy_short: "复制",
@@ -506,7 +630,7 @@ impl ScreenshotCopy {
                 working: "正在合成 PNG…",
                 finish_failed: "未能完成截图，请重试。",
                 magnifier_pick_hint: "C 取色",
-                color_picker_hint: "左键取色 · Shift 切换 HEX/RGB · Esc 取消",
+                color_picker_hint: "左键取色 · Shift 切换 HEX/RGB/HSL · Esc 取消",
                 color_pick_failed: "未能复制颜色值，请重试。",
             }
         }
@@ -580,8 +704,14 @@ mod tests {
             ColorFormat::Rgb.format([242, 140, 105]),
             "rgb(242, 140, 105)"
         );
+        assert_eq!(ColorFormat::Hsl.format([255, 0, 0]), "hsl(0, 100%, 50%)");
+        assert_eq!(ColorFormat::Hex.badge(), "HEX");
+        assert_eq!(ColorFormat::Rgb.badge(), "RGB");
+        assert_eq!(ColorFormat::Hsl.badge(), "HSL");
+        // HEX -> RGB -> HSL -> HEX 三格式循环
         assert_eq!(ColorFormat::Hex.toggle(), ColorFormat::Rgb);
-        assert_eq!(ColorFormat::Rgb.toggle(), ColorFormat::Hex);
+        assert_eq!(ColorFormat::Rgb.toggle(), ColorFormat::Hsl);
+        assert_eq!(ColorFormat::Hsl.toggle(), ColorFormat::Hex);
 
         // 独立取色模式键盘交互
         assert_eq!(
@@ -682,9 +812,127 @@ mod tests {
         assert!(!should_trigger_ocr_shortcut(
             "o", false, false, true, false, true
         ));
-        // 椭圆快捷键已让位于 E，不再与 O 冲突
+        assert_eq!(
+            resolve_ocr_shortcut("o", false, false, false, true, false, false),
+            Some(false)
+        );
+        assert_eq!(
+            resolve_ocr_shortcut("O", true, false, false, true, false, false),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_ocr_shortcut("o", true, false, false, true, true, false),
+            None
+        );
+        // 椭圆快捷键已让位于 E，不再与 O 冲突；序号快捷键为 N
         assert_eq!(EditorTool::Ellipse.shortcut_key(), "E");
         assert_eq!(EditorTool::from_shortcut("E"), Some(EditorTool::Ellipse));
         assert_eq!(EditorTool::from_shortcut("O"), None);
+        assert_eq!(EditorTool::Step.shortcut_key(), "N");
+        assert_eq!(EditorTool::from_shortcut("N"), Some(EditorTool::Step));
+    }
+
+    #[test]
+    fn step_numbering_increments_and_undoes_without_gaps_and_double_click_guards_hold() {
+        let mut hist = MarkHistory::default();
+        assert_eq!(hist.next_step_number(), 1);
+
+        let s1 = Annotation::new_step(
+            PixelPoint::new(50.0, 50.0),
+            hist.next_step_number(),
+            InkColor::Red,
+            14.0,
+        );
+        assert!(hist.push(s1));
+        assert_eq!(hist.next_step_number(), 2);
+
+        let s2 = Annotation::new_step(
+            PixelPoint::new(120.0, 80.0),
+            hist.next_step_number(),
+            InkColor::Blue,
+            14.0,
+        );
+        assert!(hist.push(s2));
+        assert_eq!(hist.next_step_number(), 3);
+
+        // 撤销第 2 枚后，下一枚自动回退为 2，绝不跳号；重做后完整恢复 2 且下一枚为 3
+        assert!(hist.undo());
+        assert_eq!(hist.next_step_number(), 2);
+        assert!(hist.redo());
+        assert_eq!(hist.next_step_number(), 3);
+
+        // 命中测试可精准定位对应序号气泡，供 Move 模式拖动微调
+        assert_eq!(hist.hit_test_step(PixelPoint::new(125.0, 82.0)), Some(1));
+        assert_eq!(hist.hit_test_step(PixelPoint::new(50.0, 50.0)), Some(0));
+        assert_eq!(hist.hit_test_step(PixelPoint::new(300.0, 300.0)), None);
+
+        // 选区双击条件守卫：仅 Move + 有选区 + 在选区内 + 非控制柄/气泡 + 无文本草稿/绘制 + 非首击确认 + 非忙
+        assert!(should_copy_on_selection_double_click(
+            EditorTool::Move,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false
+        ));
+        // 画标注、打字、点在控制柄/气泡或刚确认建议框时绝不误触双击复制
+        assert!(!should_copy_on_selection_double_click(
+            EditorTool::Step,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_copy_on_selection_double_click(
+            EditorTool::Move,
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_copy_on_selection_double_click(
+            EditorTool::Move,
+            true,
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_copy_on_selection_double_click(
+            EditorTool::Move,
+            true,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_copy_on_selection_double_click(
+            EditorTool::Move,
+            true,
+            true,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false
+        ));
     }
 }

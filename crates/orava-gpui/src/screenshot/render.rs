@@ -156,6 +156,7 @@ pub fn composite_annotations(
             EditorTool::Arrow => draw_arrow(&mut canvas, clamped_crop, mark),
             EditorTool::Pen => draw_pen(&mut canvas, clamped_crop, mark),
             EditorTool::Text => draw_text(&mut canvas, clamped_crop, mark),
+            EditorTool::Step => draw_step(&mut canvas, clamped_crop, mark),
         }
     }
 
@@ -497,6 +498,92 @@ fn draw_text(canvas: &mut RgbaImage, crop: PixelRect, mark: &Annotation) {
     }
 }
 
+/// 离屏抗锯齿序号标注渲染：实心着色圆形气泡 + 1.5px 柔白外环 + 紧致字形像素居中高对比加粗数字。
+fn draw_step(canvas: &mut RgbaImage, crop: PixelRect, mark: &Annotation) {
+    let Some(center) = mark.step_center() else {
+        return;
+    };
+    if mark.step_number == 0 {
+        return;
+    }
+    let local = to_local(center, crop);
+    let r = mark.step_radius.clamp(8.0, 48.0);
+    let halo_r = r + 1.5;
+    let pad = (halo_r + 2.0).ceil() as i32;
+    let min_x = (local.x.floor() as i32 - pad).max(0);
+    let max_x = (local.x.ceil() as i32 + pad).min(canvas.width() as i32 - 1);
+    let min_y = (local.y.floor() as i32 - pad).max(0);
+    let max_y = (local.y.ceil() as i32 + pad).min(canvas.height() as i32 - 1);
+
+    let white_halo = [255, 255, 255, 235];
+    for y in min_y..=max_y {
+        let py = y as f32 + 0.5;
+        for x in min_x..=max_x {
+            let px = x as f32 + 0.5;
+            let dist = (px - local.x).hypot(py - local.y);
+            let outer_cov = (halo_r + 0.5 - dist).clamp(0.0, 1.0);
+            if outer_cov > 0.0 {
+                blend_pixel(canvas, x, y, white_halo, outer_cov);
+            }
+            let inner_cov = (r + 0.5 - dist).clamp(0.0, 1.0);
+            if inner_cov > 0.0 {
+                blend_pixel(canvas, x, y, mark.color, inner_cov);
+            }
+        }
+    }
+
+    let label = mark.step_number.to_string();
+    let is_near_white = mark.color[0] > 230 && mark.color[1] > 230 && mark.color[2] > 230;
+    let text_color = if is_near_white {
+        [24, 24, 28, 255]
+    } else {
+        [255, 255, 255, 255]
+    };
+    let scale_factor = match label.len() {
+        1 => 1.28,
+        2 => 1.06,
+        _ => 0.86,
+    };
+    let font_px = (r * scale_factor).round().clamp(11.0, 56.0) as u32;
+    if let Some((tw, th, alpha_mask)) = native::rasterize_bold_text_alpha(&label, font_px) {
+        let mut gx0 = tw;
+        let mut gy0 = th;
+        let mut gx1 = 0u32;
+        let mut gy1 = 0u32;
+        for y in 0..th {
+            for x in 0..tw {
+                if alpha_mask[(y as usize) * (tw as usize) + (x as usize)] > 20 {
+                    gx0 = gx0.min(x);
+                    gy0 = gy0.min(y);
+                    gx1 = gx1.max(x);
+                    gy1 = gy1.max(y);
+                }
+            }
+        }
+        if gx0 <= gx1 && gy0 <= gy1 {
+            let glyph_cx = (gx0 + gx1) as f32 * 0.5 + 0.5;
+            let glyph_cy = (gy0 + gy1) as f32 * 0.5 + 0.5;
+            let origin_x = (local.x - glyph_cx).round() as i32;
+            let origin_y = (local.y - glyph_cy).round() as i32;
+            for y in gy0..=gy1 {
+                for x in gx0..=gx1 {
+                    let cov =
+                        alpha_mask[(y as usize) * (tw as usize) + (x as usize)] as f32 / 255.0;
+                    if cov > 0.0 {
+                        blend_pixel(
+                            canvas,
+                            origin_x + x as i32,
+                            origin_y + y as i32,
+                            text_color,
+                            cov,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -757,5 +844,38 @@ mod tests {
 
         assert!(decode_screen_bmp(b"not-a-bmp").is_err());
         assert!(decode_screen_bmp(&make_synthetic_bmp(4, 4, [1, 2, 3])[..40]).is_err());
+    }
+
+    #[test]
+    fn composite_step_annotation_renders_colored_circle_and_centered_white_digit() {
+        let src = make_test_source(160, 120);
+        let crop = PixelRect::new(10, 10, 140, 100);
+        let step = Annotation::new_step(PixelPoint::new(70.0, 60.0), 1, InkColor::Red, 16.0);
+        let out = composite_annotations(&src, crop, &[step])
+            .unwrap_or_else(|e| panic!("composite step failed: {e}"));
+
+        // 圆心在本地坐标 (60, 50)，圆内偏左区域应为朱红底色，中心附近应有高对比白色数字像素
+        let bubble_px = out.get_pixel(50, 50).0;
+        assert_eq!(bubble_px, InkColor::Red.rgba());
+
+        let mut white_digit_pixels = 0usize;
+        for y in 40..=60 {
+            for x in 52..=68 {
+                let px = out.get_pixel(x, y).0;
+                if px[0] > 235 && px[1] > 235 && px[2] > 235 {
+                    white_digit_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            white_digit_pixels > 15,
+            "expected centered white digit pixels inside step circle, got {white_digit_pixels}"
+        );
+
+        let png = encode_png(&out).unwrap_or_else(|e| panic!("encode png: {e}"));
+        assert!(matches!(
+            orava_platform::screenshot::validate_png(&png, 140, 100),
+            Ok((140, 100))
+        ));
     }
 }

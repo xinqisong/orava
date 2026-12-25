@@ -850,20 +850,21 @@ impl Runtime {
                     self.emit(Event::Failed);
                 }
             }
-            Action::OcrClip(id) => {
+            Action::OcrClip { id, silent_copy } => {
                 let this = Arc::clone(self);
                 tokio::spawn(async move {
-                    this.run_ocr_clip(id).await;
+                    this.run_ocr_clip(id, silent_copy).await;
                 });
             }
             Action::OcrRgba {
                 width,
                 height,
                 rgba,
+                silent_copy,
             } => {
                 let this = Arc::clone(self);
                 tokio::spawn(async move {
-                    this.run_ocr_rgba(width, height, rgba).await;
+                    this.run_ocr_rgba(width, height, rgba, silent_copy).await;
                 });
             }
             Action::PinImageClip(id) => {
@@ -913,6 +914,12 @@ impl Runtime {
             }
             Action::LoadClipText(id) => {
                 self.run_load_clip_text(id).await;
+            }
+            Action::LoadClipImage(id) => {
+                let this = Arc::clone(self);
+                tokio::spawn(async move {
+                    this.run_load_clip_image(id).await;
+                });
             }
             Action::UpdateClipMeta {
                 id,
@@ -1464,7 +1471,7 @@ impl Runtime {
         Ok(())
     }
 
-    async fn run_ocr_clip(&self, id: ClipId) {
+    async fn run_ocr_clip(&self, id: ClipId, silent_copy: bool) {
         let detail = match self.store.get(id).await {
             Ok(detail) => detail,
             Err(_) => {
@@ -1497,22 +1504,28 @@ impl Runtime {
         };
 
         let result = tokio::task::spawn_blocking(move || ocr::recognize_png(&img_bytes)).await;
-        self.finish_ocr_result(result).await;
+        self.finish_ocr_result(result, silent_copy).await;
     }
 
-    async fn run_ocr_rgba(&self, width: u32, height: u32, rgba: Vec<u8>) {
+    async fn run_ocr_rgba(&self, width: u32, height: u32, rgba: Vec<u8>, silent_copy: bool) {
         let result =
             tokio::task::spawn_blocking(move || ocr::recognize_rgba(width, height, &rgba)).await;
-        self.finish_ocr_result(result).await;
+        self.finish_ocr_result(result, silent_copy).await;
     }
 
     async fn finish_ocr_result(
         &self,
         result: Result<Result<String, OcrError>, tokio::task::JoinError>,
+        silent_copy: bool,
     ) {
         match result {
             Ok(Ok(text)) => {
-                // 不写入 EchoGuard，让运行中的剪贴板监听自然记入历史；
+                if !silent_copy {
+                    // 默认不预先覆盖用户当前剪贴板，交由独立 OCR「识别结果」选字浮窗展示。
+                    self.emit(Event::OcrReady { text });
+                    return;
+                }
+                // Shift+O 静默直出：不写入 EchoGuard，让剪贴板监听自然记入历史；
                 // 同时放行 5 秒内的同哈希自身进程捕获，防止 Orava 在前台时被自身进程过滤误丢弃。
                 let formats = vec![Format::text(&text)];
                 if let Some(hash) = compute_primary_hash(&formats) {
@@ -1534,7 +1547,7 @@ impl Runtime {
                 }
             }
             Ok(Err(OcrError::NoText)) => {
-                self.emit_toast("未识别到文字", "No text found", false);
+                self.emit_toast("未识别到文字", "No text found", true);
             }
             Ok(Err(OcrError::NoLanguagePack)) => {
                 self.emit_toast(
@@ -1551,6 +1564,42 @@ impl Runtime {
                 tracing::warn!("offline OCR worker task panicked");
                 self.emit_toast("文字识别失败", "Text recognition failed", true);
             }
+        }
+    }
+
+    async fn run_load_clip_image(&self, id: ClipId) {
+        let detail = match self.store.get(id).await {
+            Ok(detail) => detail,
+            Err(_) => {
+                self.emit_toast("未找到图片记录", "Image clip not found", true);
+                return;
+            }
+        };
+        if detail.summary.sensitive {
+            self.emit_toast(
+                "敏感图片不可直接预览",
+                "Sensitive image cannot be previewed",
+                true,
+            );
+            return;
+        }
+        let title = detail.summary.title.clone();
+        let formats = detail.formats;
+        let loaded = tokio::task::spawn_blocking(move || extract_clip_png_with_size(&formats))
+            .await
+            .ok()
+            .flatten();
+        match loaded {
+            Some((png, width, height)) => {
+                self.emit(Event::ClipImageLoaded {
+                    id,
+                    png,
+                    width,
+                    height,
+                    title,
+                });
+            }
+            None => self.emit_toast("无法解析图片数据", "Could not decode image data", true),
         }
     }
 
@@ -1607,7 +1656,12 @@ impl Runtime {
             return;
         };
 
-        let owner_hwnd = crate::native::panel_hwnd();
+        let panel_hwnd = crate::native::panel_hwnd();
+        let owner_hwnd = if crate::native::is_hwnd_visible(panel_hwnd) {
+            panel_hwnd
+        } else {
+            0
+        };
         let default_name = format!(
             "Orava-clip-{}.png",
             chrono::Local::now().format("%Y%m%d-%H%M%S")
@@ -2762,8 +2816,21 @@ impl Runtime {
 }
 
 fn extract_clip_png_bytes(formats: &[Format]) -> Option<Vec<u8>> {
+    extract_clip_png_with_size(formats).map(|(png, _, _)| png)
+}
+
+fn extract_clip_png_with_size(formats: &[Format]) -> Option<(Vec<u8>, u32, u32)> {
     if let Some(png) = formats.iter().find(|f| f.normalized_mime() == "image/png") {
-        return Some(png.bytes.clone());
+        let reader = image::ImageReader::with_format(
+            std::io::Cursor::new(&png.bytes),
+            image::ImageFormat::Png,
+        );
+        if let Ok((w, h)) = reader.into_dimensions()
+            && w > 0
+            && h > 0
+        {
+            return Some((png.bytes.clone(), w, h));
+        }
     }
     let img_fmt = formats
         .iter()
@@ -2775,9 +2842,13 @@ fn extract_clip_png_bytes(formats: &[Format]) -> Option<Vec<u8>> {
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
     let decoded = reader.decode().ok()?;
+    let (w, h) = (decoded.width(), decoded.height());
+    if w == 0 || h == 0 {
+        return None;
+    }
     let mut out = std::io::Cursor::new(Vec::new());
     decoded.write_to(&mut out, image::ImageFormat::Png).ok()?;
-    Some(out.into_inner())
+    Some((out.into_inner(), w, h))
 }
 
 fn extract_clip_full_text(detail: &orava_store::ClipDetail) -> String {

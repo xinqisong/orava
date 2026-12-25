@@ -69,6 +69,7 @@ pub enum Event {
     Show(View),
     Toggle,
     DismissOutside,
+    DismissPanelImmediate,
     DockHidden,
     SystemThemeChanged,
     RestoreWindows {
@@ -95,9 +96,19 @@ pub enum Event {
         message: String,
         is_error: bool,
     },
+    OcrReady {
+        text: String,
+    },
     ClipTextLoaded {
         id: ClipId,
         text: String,
+    },
+    ClipImageLoaded {
+        id: ClipId,
+        png: Vec<u8>,
+        width: u32,
+        height: u32,
+        title: Option<String>,
     },
     PinImageReady {
         #[allow(dead_code)] // 保留来源卡片 ID 供后续扩展
@@ -133,11 +144,15 @@ pub enum Action {
     Copy(ClipId),
     CopyPlainText(ClipId),
     CopyOnly(ClipId),
-    OcrClip(ClipId),
+    OcrClip {
+        id: ClipId,
+        silent_copy: bool,
+    },
     OcrRgba {
         width: u32,
         height: u32,
         rgba: Vec<u8>,
+        silent_copy: bool,
     },
     PinImageClip(ClipId),
     SaveImageClip(ClipId),
@@ -152,6 +167,7 @@ pub enum Action {
         record_in_history: bool,
     },
     LoadClipText(ClipId),
+    LoadClipImage(ClipId),
     UpdateClipMeta {
         id: ClipId,
         title: Option<String>,

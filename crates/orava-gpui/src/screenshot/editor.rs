@@ -21,7 +21,8 @@ use crate::{
             Annotation, CaptureMode, ColorFormat, ColorPickerKeyAction, EditorTool, FONT_DEFAULT,
             FONT_MAX, FONT_MIN, InkColor, MOSAIC_DEFAULT, MOSAIC_MAX, MOSAIC_MIN, MarkHistory,
             STROKE_DEFAULT, STROKE_MAX, STROKE_MIN, ScreenshotCopy, resolve_color_picker_key,
-            resolve_screenshot_color_pick_key, should_trigger_ocr_shortcut,
+            resolve_ocr_shortcut, resolve_screenshot_color_pick_key,
+            should_copy_on_selection_double_click, step_radius_for_font_size,
             step_shift_format_toggle,
         },
         render,
@@ -86,6 +87,7 @@ pub struct ScreenshotEditor {
 
     history: MarkHistory,
     drawing: Option<Annotation>,
+    dragging_step: Option<(usize, PixelPoint)>,
     text_draft: Option<TextDraft>,
 
     cursor_logical: Option<PixelPoint>,
@@ -164,6 +166,7 @@ impl ScreenshotEditor {
             just_confirmed_click: false,
             history: MarkHistory::default(),
             drawing: None,
+            dragging_step: None,
             text_draft: None,
             cursor_logical: None,
             initial_cursor_source,
@@ -281,7 +284,28 @@ impl ScreenshotEditor {
         self.text_draft = None;
         self.drawing = None;
         self.drag = None;
+        self.dragging_step = None;
         w.remove_window();
+    }
+
+    /// 0ms 原地无缝切入屏幕取色模式：直接复用已定格的画面，隐藏暗遮罩与框选工具栏，立即显示 11×11 放大镜。
+    fn enter_color_picker_mode(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.text_draft = None;
+        self.drawing = None;
+        self.drag = None;
+        self.dragging_step = None;
+        self.crop = None;
+        self.draft_crop = None;
+        self.suggestion = None;
+        self.chrome_hidden = false;
+        self.peek = false;
+        self.status_msg = None;
+        self.mode = CaptureMode::ColorPicker;
+        self.shift_was_down = native::is_shift_key_down();
+        cx.notify();
     }
 
     fn commit_text_draft(&mut self, cx: &mut Context<Self>) {
@@ -359,8 +383,13 @@ impl ScreenshotEditor {
         }
     }
 
-    fn trigger_ocr(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.text_draft.is_some() || self.drag.is_some() || self.drawing.is_some() {
+    fn trigger_ocr(&mut self, silent_copy: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy
+            || self.text_draft.is_some()
+            || self.drag.is_some()
+            || self.drawing.is_some()
+            || self.dragging_step.is_some()
+        {
             return;
         }
         let Some(crop) = self.crop else {
@@ -375,6 +404,7 @@ impl ScreenshotEditor {
                         width,
                         height,
                         rgba,
+                        silent_copy,
                     });
                 }
             })
@@ -669,8 +699,9 @@ impl ScreenshotEditor {
             return;
         }
 
-        if should_trigger_ocr_shortcut(
+        if let Some(silent_copy) = resolve_ocr_shortcut(
             &lower,
+            mods.shift,
             ctrl,
             mods.alt,
             self.crop.is_some(),
@@ -678,7 +709,7 @@ impl ScreenshotEditor {
             self.busy,
         ) {
             cx.stop_propagation();
-            self.trigger_ocr(w, cx);
+            self.trigger_ocr(silent_copy, w, cx);
             return;
         }
 
@@ -743,16 +774,33 @@ impl ScreenshotEditor {
         let src_pt = self.logical_to_source(e.position, w);
         self.status_msg = None;
 
-        // 移动模式下双击选区直接完成并复制（确认建议框的同一次单击不触发误复制）
+        let on_handle = !self.chrome_hidden
+            && !self.peek
+            && self.crop.is_some_and(|c| {
+                hit_handle(
+                    scale_rect(c, self.source_size, Self::viewport_size(w)),
+                    logical,
+                )
+                .is_some()
+            });
+        let on_step = self.history.hit_test_step(src_pt).is_some();
+
+        // 移动模式下双击选区内部直接合成复制并关闭（控制柄、序号气泡、标注绘制或打字态绝不误触）
         if e.click_count >= 2 {
-            if self.just_confirmed_click {
-                self.just_confirmed_click = false;
-                return;
-            }
-            if self.tool == EditorTool::Move
-                && let Some(crop) = self.crop
-                && crop.contains_point(src_pt)
-            {
+            let in_crop = self.crop.is_some_and(|c| c.contains_point(src_pt));
+            let allow_copy = should_copy_on_selection_double_click(
+                self.tool,
+                self.crop.is_some(),
+                in_crop,
+                on_handle,
+                on_step,
+                self.text_draft.is_some(),
+                self.drawing.is_some(),
+                self.just_confirmed_click,
+                self.busy,
+            );
+            self.just_confirmed_click = false;
+            if allow_copy {
                 self.trigger_export(ExportTarget::Clipboard, w, cx);
                 return;
             }
@@ -785,6 +833,21 @@ impl ScreenshotEditor {
                     self.start_text_draft(src_pt, w, cx);
                     return;
                 }
+                if self.tool == EditorTool::Step {
+                    self.commit_text_draft(cx);
+                    if !self.history.can_add() {
+                        let copy = ScreenshotCopy::for_lang(self.en);
+                        self.status_msg = Some((true, copy.limit_reached.into()));
+                        cx.notify();
+                        return;
+                    }
+                    let number = self.history.next_step_number();
+                    let radius = step_radius_for_font_size(self.font_size);
+                    let mark = Annotation::new_step(src_pt, number, self.color, radius);
+                    let _ = self.history.push(mark);
+                    cx.notify();
+                    return;
+                }
                 if self.tool != EditorTool::Move {
                     self.commit_text_draft(cx);
                     if !self.history.can_add() {
@@ -800,6 +863,15 @@ impl ScreenshotEditor {
                         self.mosaic_size,
                         src_pt,
                     ));
+                    cx.notify();
+                    return;
+                }
+                // Move 模式优先拖动命中的序号气泡，未命中时拖动平移整个选区
+                if let Some(step_idx) = self.history.hit_test_step(src_pt)
+                    && let Some(center) = self.history.marks[step_idx].step_center()
+                {
+                    let offset = PixelPoint::new(center.x - src_pt.x, center.y - src_pt.y);
+                    self.dragging_step = Some((step_idx, offset));
                     cx.notify();
                     return;
                 }
@@ -877,6 +949,25 @@ impl ScreenshotEditor {
         }
         let src_pt = self.logical_to_source(e.position, w);
 
+        if let Some((step_idx, offset)) = self.dragging_step {
+            if e.pressed_button != Some(MouseButton::Left) {
+                self.dragging_step = None;
+                cx.notify();
+                return;
+            }
+            let raw = PixelPoint::new(src_pt.x + offset.x, src_pt.y + offset.y);
+            let next_pt = if let Some(crop) = self.crop {
+                crop.clamp_point(raw)
+            } else {
+                raw
+            };
+            if let Some(mark) = self.history.marks.get_mut(step_idx) {
+                mark.set_step_center(next_pt);
+            }
+            cx.notify();
+            return;
+        }
+
         if let Some(mut active) = self.drag {
             if e.pressed_button != Some(MouseButton::Left) {
                 self.drag = None;
@@ -929,6 +1020,11 @@ impl ScreenshotEditor {
             return;
         }
         let src_pt = self.logical_to_source(e.position, w);
+
+        if self.dragging_step.take().is_some() {
+            cx.notify();
+            return;
+        }
 
         if let Some(active) = self.drag.take() {
             if active.click_start_logical.is_some() && !active.click_moved {
@@ -999,7 +1095,7 @@ impl ScreenshotEditor {
                     .clamp(MOSAIC_MIN as i32, MOSAIC_MAX as i32)
                     as u32;
             }
-            EditorTool::Text => {
+            EditorTool::Text | EditorTool::Step => {
                 self.font_size = (self.font_size as i32 + step * 2)
                     .clamp(FONT_MIN as i32, FONT_MAX as i32)
                     as u32;
@@ -1298,7 +1394,10 @@ impl ScreenshotEditor {
                                         }
                                     }
                                 }
-                                EditorTool::Move | EditorTool::Cover | EditorTool::Text => {}
+                                EditorTool::Move
+                                | EditorTool::Cover
+                                | EditorTool::Text
+                                | EditorTool::Step => {}
                             }
                         }
                     },
@@ -1341,6 +1440,71 @@ impl ScreenshotEditor {
                 )
             })
             .collect()
+    }
+
+    fn render_step_marks(&self, crop: PixelRect, viewport: SizeF) -> Div {
+        let visible = scale_rect(crop, self.source_size, viewport);
+        let sx = viewport.width / self.source_size.width.max(1) as f32;
+        let sy = viewport.height / self.source_size.height.max(1) as f32;
+        let scale_avg = (sx + sy) * 0.5;
+        let marks: Vec<Div> = self
+            .history
+            .marks
+            .iter()
+            .filter(|m| m.tool == EditorTool::Step && m.is_usable())
+            .filter_map(|m| {
+                let center = m.step_center()?;
+                let r = (m.step_radius * scale_avg).max(8.0);
+                let cx_local = center.x * sx - visible.x;
+                let cy_local = center.y * sy - visible.y;
+                let bg = Rgba {
+                    r: m.color[0] as f32 / 255.0,
+                    g: m.color[1] as f32 / 255.0,
+                    b: m.color[2] as f32 / 255.0,
+                    a: 1.0,
+                };
+                let is_near_white = m.color[0] > 230 && m.color[1] > 230 && m.color[2] > 230;
+                let fg = if is_near_white {
+                    rgb(0x18181c)
+                } else {
+                    rgb(0xffffff)
+                };
+                let label = m.step_number.to_string();
+                let font_scale = match label.len() {
+                    1 => 1.02,
+                    2 => 0.86,
+                    _ => 0.72,
+                };
+                Some(
+                    div()
+                        .absolute()
+                        .left(px(cx_local - r))
+                        .top(px(cy_local - r))
+                        .size(px(r * 2.0))
+                        .rounded_full()
+                        .bg(bg)
+                        .border(px(1.5))
+                        .border_color(rgba(0xffffffeb))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px((r * font_scale).clamp(10.0, 36.0)))
+                        .line_height(px(r * 2.0))
+                        .text_color(fg)
+                        .child(label),
+                )
+            })
+            .collect();
+
+        div()
+            .absolute()
+            .left(px(visible.x))
+            .top(px(visible.y))
+            .w(px(visible.width.max(1.0)))
+            .h(px(visible.height.max(1.0)))
+            .overflow_hidden()
+            .children(marks)
     }
 
     fn render_text_marks(&self, viewport: SizeF) -> Vec<Div> {
@@ -1414,7 +1578,7 @@ impl ScreenshotEditor {
         let cell = if picker_mode { 12.0f32 } else { 10.0f32 };
         let grid_px = side as f32 * cell;
         let mag_w = if picker_mode {
-            grid_px.max(264.0) + 12.0
+            grid_px.max(296.0) + 12.0
         } else {
             grid_px.max(132.0) + 10.0
         };
@@ -1645,6 +1809,7 @@ impl ScreenshotEditor {
                 EditorTool::Mosaic => GRID_MOSAIC,
                 EditorTool::Cover => VIEW_OFF,
                 EditorTool::Text => TEXT,
+                EditorTool::Step => STEP_BADGE,
             }
         };
 
@@ -1733,6 +1898,7 @@ impl ScreenshotEditor {
                 EditorTool::Mosaic => "cap-mosaic",
                 EditorTool::Cover => "cap-cover",
                 EditorTool::Text => "cap-text",
+                EditorTool::Step => "cap-step",
                 EditorTool::Move => "cap-move",
             };
             let active = self.tool == t;
@@ -1803,7 +1969,31 @@ impl ScreenshotEditor {
                     .child(svg().data(OCR_SCAN).size(px(16.)).text_color(p.ink))
                     .child(copy.ocr_short)
                     .on_click(cx.listener(|this, _, w, cx| {
-                        this.trigger_ocr(w, cx);
+                        this.trigger_ocr(false, w, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .id("cap-color-picker")
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(30.))
+                    .px(px(8.))
+                    .rounded(px(7.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.ink)
+                    .when(busy, |v| v.opacity(0.4))
+                    .when(!busy, |v| {
+                        v.cursor_pointer()
+                            .hover(move |s| s.bg(p.hover).text_color(p.brand))
+                    })
+                    .tooltip(move |w, cx| Tooltip::new(copy.pick_color_tip).build(w, cx))
+                    .child(svg().data(COLORPICKER).size(px(16.)).text_color(p.ink))
+                    .child(copy.pick_color_short)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.enter_color_picker_mode(cx);
                     })),
             )
             .child(
@@ -1889,7 +2079,9 @@ impl ScreenshotEditor {
         let options_strip = self.tool.has_options().then(|| {
             let (label, cur_val, min_v, max_v, step) = match self.tool {
                 EditorTool::Mosaic => (copy.pixels, self.mosaic_size, MOSAIC_MIN, MOSAIC_MAX, 2u32),
-                EditorTool::Text => (copy.font_size, self.font_size, FONT_MIN, FONT_MAX, 2u32),
+                EditorTool::Text | EditorTool::Step => {
+                    (copy.font_size, self.font_size, FONT_MIN, FONT_MAX, 2u32)
+                }
                 _ => (copy.stroke, self.line_width, STROKE_MIN, STROKE_MAX, 1u32),
             };
             let tool_now = self.tool;
@@ -1930,7 +2122,7 @@ impl ScreenshotEditor {
                                     this.mosaic_size =
                                         this.mosaic_size.saturating_sub(step).max(min_v);
                                 }
-                                EditorTool::Text => {
+                                EditorTool::Text | EditorTool::Step => {
                                     this.font_size = this.font_size.saturating_sub(step).max(min_v);
                                 }
                                 _ => {
@@ -1968,7 +2160,7 @@ impl ScreenshotEditor {
                                 EditorTool::Mosaic => {
                                     this.mosaic_size = (this.mosaic_size + step).min(max_v);
                                 }
-                                EditorTool::Text => {
+                                EditorTool::Text | EditorTool::Step => {
                                     this.font_size = (this.font_size + step).min(max_v);
                                 }
                                 _ => {
@@ -2138,7 +2330,7 @@ impl Render for ScreenshotEditor {
         let show_chrome =
             self.crop.is_some() && self.draft_crop.is_none() && !self.peek && !self.chrome_hidden;
 
-        let bar_size = SizeF::new(560.0, 38.0);
+        let bar_size = SizeF::new(690.0, 38.0);
         let opt_size = SizeF::new(280.0, 34.0);
         let dock_place = if show_chrome && let Some(crop) = self.crop {
             let vis = scale_rect(crop, self.source_size, viewport);
@@ -2230,6 +2422,7 @@ impl Render for ScreenshotEditor {
         if let Some(r) = region {
             stage = stage.child(self.render_annotations_canvas(r, viewport));
             stage = stage
+                .child(self.render_step_marks(r, viewport))
                 .children(self.render_text_marks(viewport))
                 .children(self.render_covers(r, viewport));
         }

@@ -15,7 +15,11 @@ mod native;
 #[cfg(windows)]
 mod ocr;
 #[cfg(windows)]
+mod ocr_window;
+#[cfg(windows)]
 mod panel;
+#[cfg(windows)]
+mod preview_window;
 #[cfg(windows)]
 mod runtime;
 #[cfg(windows)]
@@ -143,7 +147,7 @@ fn main() -> anyhow::Result<()> {
             ),
             size,
         );
-        // 关闭独立设置窗、截图编辑窗或桌面钉图窗只销毁该窗口并释放资源，不退出主进程；仅主面板关闭时退出。
+        // 关闭独立设置窗、截图编辑窗、桌面钉图窗、OCR 选字浮窗、大图预览窗或轻提示窗只销毁该窗口并释放资源，不退出主进程；仅主面板关闭时退出。
         let result = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -168,6 +172,8 @@ fn main() -> anyhow::Result<()> {
                     settings_window::clear_if_settings_window(id);
                     screenshot::clear_if_editor_window(id);
                     screenshot_pin::clear_if_pin_window(id);
+                    ocr_window::clear_if_ocr_window(id);
+                    preview_window::clear_if_preview_window(id);
                     toast_window::clear_if_toast_window(id);
                 })
                 .detach();

@@ -81,25 +81,34 @@ fn decode_frame_pair(frame: &ScreenFrame) -> anyhow::Result<(Arc<RgbaImage>, Arc
 pub struct CapturePolicy {
     pub hide_panel: bool,
     pub hide_settings: bool,
+    pub restore_panel: bool,
+    pub restore_settings: bool,
     pub include_own_windows: bool,
 }
 
-/// 纯函数：按截图触发入口决定是否隐藏主面板/设置窗，以及是否允许自动框选 Orava 自家窗口。
+/// 纯函数：按截图触发入口决定是否隐藏主面板/设置窗、结束后是否恢复以及是否允许自动框选 Orava 自家窗口。
+/// 无论正常完成还是按 Esc 取消，主面板一律不再多余弹回；仅设置页按钮触发时恢复设置窗。
 pub const fn capture_policy(trigger: CaptureTrigger) -> CapturePolicy {
     match trigger {
         CaptureTrigger::GlobalHotkey => CapturePolicy {
             hide_panel: false,
             hide_settings: false,
+            restore_panel: false,
+            restore_settings: false,
             include_own_windows: true,
         },
         CaptureTrigger::SettingsButton => CapturePolicy {
             hide_panel: true,
             hide_settings: true,
+            restore_panel: false,
+            restore_settings: true,
             include_own_windows: false,
         },
         CaptureTrigger::PanelButton | CaptureTrigger::TrayMenu => CapturePolicy {
             hide_panel: true,
             hide_settings: false,
+            restore_panel: false,
+            restore_settings: false,
             include_own_windows: false,
         },
     }
@@ -190,8 +199,8 @@ fn start_capture_with_mode(
 
     let restore = Restore(Some(Box::new(move || {
         OPENING.with(|f| f.set(false));
-        let panel = policy.hide_panel && panel_was_visible && view == crate::cards::View::Panel;
-        let settings = settings_hwnd.filter(|_| policy.hide_settings && settings_was_visible);
+        let panel = policy.restore_panel && panel_was_visible && view == crate::cards::View::Panel;
+        let settings = settings_hwnd.filter(|_| policy.restore_settings && settings_was_visible);
         let _ = events.send(Event::RestoreWindows { panel, settings });
     })));
     let restore = std::rc::Rc::new(RefCell::new(Some(restore)));
@@ -383,6 +392,8 @@ mod tests {
             CapturePolicy {
                 hide_panel: false,
                 hide_settings: false,
+                restore_panel: false,
+                restore_settings: false,
                 include_own_windows: true,
             }
         );
@@ -391,6 +402,8 @@ mod tests {
             CapturePolicy {
                 hide_panel: true,
                 hide_settings: true,
+                restore_panel: false,
+                restore_settings: true,
                 include_own_windows: false,
             }
         );
@@ -399,6 +412,8 @@ mod tests {
             CapturePolicy {
                 hide_panel: true,
                 hide_settings: false,
+                restore_panel: false,
+                restore_settings: false,
                 include_own_windows: false,
             }
         );
@@ -407,6 +422,8 @@ mod tests {
             CapturePolicy {
                 hide_panel: true,
                 hide_settings: false,
+                restore_panel: false,
+                restore_settings: false,
                 include_own_windows: false,
             }
         );

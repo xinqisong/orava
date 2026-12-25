@@ -621,6 +621,7 @@ impl ScreenshotPinView {
                     width,
                     height,
                     rgba,
+                    silent_copy: false,
                 });
             } else {
                 let _ = weak.update_in(cx, |this, w, cx| {

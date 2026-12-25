@@ -20,8 +20,8 @@ English | [简体中文](./README.zh-CN.md)
 - Sensitive content (such as passwords from password managers) is excluded from history and sync
 - Local-first P2P cross-device sync (powered by `iroh`, end-to-end encrypted, no account required) with LAN discovery, configurable relay modes (Auto / Custom Relay / Direct Only), on-demand/auto image sync and optional Universal Clipboard
 - Optional offline encrypted mailbox sync (Cloudflare R2 preset & custom public HTTPS S3-compatible storage) with OS keyring credentials, P2P-first fallback for uploaded images, least-privilege token guidance and `orava-cfg/1` peer config sync
-- Built-in Windows screenshot capture, annotation editor, always-on-top pin windows and screen color picker (11×11 pixel magnifier with HEX / RGB toggle)
-- Offline Windows OCR (from screenshot editor, pinned images and image cards), kind-aware smart card actions (browser open, color HEX/RGB/HSL cycling, JSON formatting & full-text editor) and a **Custom** tab with synced notes and custom groups
+- Built-in Windows screenshot capture, annotation editor (including numbered step badges ①②③ and double-click selection to copy), always-on-top pin windows and screen color picker (toolbar eyedropper switch, 11×11 pixel magnifier with HEX / RGB / HSL cycling)
+- Offline Windows OCR (from screenshot editor, pinned images, image preview and image cards, opening a standalone selection window without overwriting your clipboard, with merge-lines toggle and partial copy), QuickLook-style `Space` image preview, kind-aware smart card actions (browser open, color HEX/RGB/HSL cycling, JSON formatting & full-text editor) and a **Custom** tab with synced notes and custom groups
 - No telemetry
 
 ## Roadmap

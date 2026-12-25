@@ -51,6 +51,7 @@ impl QuickCardAction {
 /// 右键菜单 / `···` 更多菜单项语义动作。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CardMenuAction {
+    PreviewImage,
     OcrClip,
     PinImageClip,
     SaveImageClip,
@@ -94,6 +95,12 @@ pub fn build_card_menu(
 
     match kind {
         Kind::Image => {
+            items.push(act(
+                CardMenuAction::PreviewImage,
+                "查看大图 (Space)",
+                "View image (Space)",
+                false,
+            ));
             items.push(act(
                 CardMenuAction::OcrClip,
                 "提取文字 (OCR)",
@@ -336,6 +343,7 @@ mod tests {
         assert_eq!(
             img_menu,
             vec![
+                CardMenuAction::PreviewImage,
                 CardMenuAction::OcrClip,
                 CardMenuAction::PinImageClip,
                 CardMenuAction::SaveImageClip,

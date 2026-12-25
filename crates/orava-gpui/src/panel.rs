@@ -10,6 +10,7 @@ use crate::{
         Easing, SmoothScroller, Tween, lerp_rgba,
     },
     native::{self, Anchor},
+    ocr_window, preview_window,
     settings::{SettingsTab, tr},
     settings_model::{GpuiSettings, PanelLayout, merge_visible_groups},
     settings_window, smart_actions,
@@ -104,20 +105,43 @@ pub(crate) fn centered_list_viewport_height(shell_h: f32, has_group_bar: bool) -
     (shell_h - 2.0 - 12.0 - 12.0 - SEARCH - 8.0 - group_offset).max(0.0)
 }
 
-/// 纯函数：判定 `Space` / `Shift+Space` 是否应打开全文查看与编辑弹层。
+/// `Space` / `Shift+Space` 在面板或抽屉内可触发的快速预览动作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpaceShortcutAction {
+    FullTextEditor,
+    ImagePreview,
+}
+
+/// 纯函数：判定 `Space` / `Shift+Space` 应打开全文编辑弹层还是高清大图预览窗。
 /// - 搜索框有内容时普通 `Space` 绝不拦截，保证用户输入含空格关键词（如 `"hello world"`）；
-/// - `Shift+Space` 在搜索框有内容时也允许快速预览编辑（对齐 `docs/ui-design.md` §7.2）；
+/// - `Shift+Space` 在搜索框有内容时也允许快速预览（对齐 `docs/ui-design.md` §7.2）；
 /// - 任何右键/分类弹层打开时绝不穿透触发。
+pub(crate) fn resolve_space_shortcut(
+    search_empty: bool,
+    shift: bool,
+    popover_open: bool,
+    kind: Kind,
+) -> Option<SpaceShortcutAction> {
+    if popover_open || !(search_empty || shift) {
+        return None;
+    }
+    match kind {
+        Kind::Text | Kind::Code | Kind::RichText => Some(SpaceShortcutAction::FullTextEditor),
+        Kind::Image => Some(SpaceShortcutAction::ImagePreview),
+        _ => None,
+    }
+}
+
+/// 兼容旧名：判定 `Space` / `Shift+Space` 是否应打开全文查看与编辑弹层。
+#[cfg(test)]
 pub(crate) fn should_trigger_full_text_space_shortcut(
     search_empty: bool,
     shift: bool,
     popover_open: bool,
     kind: Kind,
 ) -> bool {
-    if popover_open || !matches!(kind, Kind::Text | Kind::Code | Kind::RichText) {
-        return false;
-    }
-    search_empty || shift
+    resolve_space_shortcut(search_empty, shift, popover_open, kind)
+        == Some(SpaceShortcutAction::FullTextEditor)
 }
 
 /// 纯函数：判定窗口失焦或窗外点击时是否应自动关闭悬浮面板/抽屉（保护刚呼出瞬间、IME 组合态、窗口拖动中、截图流程中与固定抽屉绝不误关）。
@@ -144,6 +168,15 @@ pub(crate) const fn should_dismiss_on_backdrop_click(view: View, drawer_pinned: 
 
 /// 纯函数：判定粘贴后是否应自动收起悬浮窗（固定态抽屉保持打开，便于连续粘贴）。
 pub(crate) const fn should_dismiss_after_copy(view: View, drawer_pinned: bool) -> bool {
+    !(matches!(view, View::Drawer) && drawer_pinned)
+}
+
+/// 纯函数：判定主面板/抽屉触发外跳卡片动作（提字、钉图、另存、浏览器打开）时是否应立即瞬隐收起面板。
+/// 未固定的主面板与抽屉一律立刻收起不遮挡屏幕；已固定（`drawer_pinned == true`）的红松鼠抽屉保持打开。
+pub(crate) const fn should_dismiss_on_external_card_action(
+    view: View,
+    drawer_pinned: bool,
+) -> bool {
     !(matches!(view, View::Drawer) && drawer_pinned)
 }
 
@@ -874,6 +907,12 @@ impl Panel {
         }
     }
 
+    fn dismiss_for_external_card_action(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if should_dismiss_on_external_card_action(self.view, self.drawer_pinned) {
+            self.dismiss_window_immediate(w, cx);
+        }
+    }
+
     fn open_settings_window(&mut self, tab: SettingsTab, w: &mut Window, cx: &mut Context<Self>) {
         if should_hide_floating_on_open_settings(self.view) {
             self.dismiss_window_immediate(w, cx);
@@ -1030,6 +1069,11 @@ impl Panel {
                     ) {
                         self.dismiss_window(w, cx);
                     }
+                }
+            }
+            Event::DismissPanelImmediate => {
+                if native::visible(w) {
+                    self.dismiss_window_immediate(w, cx);
                 }
             }
             Event::Toggle | Event::Show(_) if crate::screenshot::is_busy() => return,
@@ -1210,8 +1254,31 @@ impl Panel {
             Event::Toast { message, is_error } => {
                 self.show_toast_styled(message, is_error, w, cx);
             }
+            Event::OcrReady { text } => {
+                ocr_window::open_or_update(self.actions.clone(), text, self.dark, self.en(), cx);
+            }
             Event::ClipTextLoaded { id, text } => {
                 self.open_text_editor(id, text, w, cx);
+            }
+            Event::ClipImageLoaded {
+                id,
+                png,
+                width,
+                height,
+                title,
+            } => {
+                preview_window::open_or_update(
+                    self.actions.clone(),
+                    self.events.clone(),
+                    id,
+                    png,
+                    width,
+                    height,
+                    title,
+                    self.dark,
+                    self.en(),
+                    cx,
+                );
             }
             Event::PinImageReady { png, .. } => {
                 let en = self.en();
@@ -1641,6 +1708,50 @@ impl Panel {
             }
             return;
         }
+        if self.view == View::Drawer && !mods.control && !mods.alt {
+            let ids = self.filtered(cx);
+            if ids.is_empty() {
+                return;
+            }
+            match key {
+                "up" | "down" => {
+                    self.selected = if key == "up" {
+                        self.selected.saturating_sub(1)
+                    } else {
+                        (self.selected + 1).min(ids.len() - 1)
+                    };
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "space" => {
+                    let target_idx = self
+                        .hovered_clip
+                        .and_then(|hid| ids.iter().copied().find(|&i| self.cards[i].clip.id == hid))
+                        .or_else(|| ids.get(self.selected).copied());
+                    if let Some(idx) = target_idx {
+                        let clip_id = self.cards[idx].clip.id;
+                        let clip_kind = self.cards[idx].clip.kind;
+                        if let Some(action) =
+                            resolve_space_shortcut(true, mods.shift, popover_open, clip_kind)
+                        {
+                            self.close_popovers();
+                            match action {
+                                SpaceShortcutAction::FullTextEditor => {
+                                    let _ = self.actions.send(Action::LoadClipText(clip_id));
+                                }
+                                SpaceShortcutAction::ImagePreview => {
+                                    let _ = self.actions.send(Action::LoadClipImage(clip_id));
+                                }
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.view != View::Panel || mods.control || mods.alt {
             return;
         }
@@ -1678,15 +1789,29 @@ impl Panel {
                 self.scroll_selected_into_view(ids.len(), w, cx);
             }
             "space"
-                if should_trigger_full_text_space_shortcut(
+                if resolve_space_shortcut(
                     self.input.read(cx).value().is_empty(),
                     mods.shift,
                     popover_open,
                     clip_kind,
-                ) =>
+                )
+                .is_some() =>
             {
                 self.close_popovers();
-                let _ = self.actions.send(Action::LoadClipText(clip_id));
+                match resolve_space_shortcut(
+                    self.input.read(cx).value().is_empty(),
+                    mods.shift,
+                    popover_open,
+                    clip_kind,
+                ) {
+                    Some(SpaceShortcutAction::FullTextEditor) => {
+                        let _ = self.actions.send(Action::LoadClipText(clip_id));
+                    }
+                    Some(SpaceShortcutAction::ImagePreview) => {
+                        let _ = self.actions.send(Action::LoadClipImage(clip_id));
+                    }
+                    None => {}
+                }
             }
             "enter" => {
                 if mods.shift {
@@ -1949,9 +2074,14 @@ impl Panel {
         let en = self.en();
         match QuickCardAction::for_kind(kind) {
             Some(QuickCardAction::OcrImage) => {
-                let _ = self.actions.send(Action::OcrClip(id));
+                self.dismiss_for_external_card_action(w, cx);
+                let _ = self.actions.send(Action::OcrClip {
+                    id,
+                    silent_copy: false,
+                });
             }
             Some(QuickCardAction::OpenLink) => {
+                self.dismiss_for_external_card_action(w, cx);
                 let _ = self.actions.send(Action::OpenLink(id));
             }
             Some(QuickCardAction::CycleColorFormat) => {
@@ -2008,16 +2138,26 @@ impl Panel {
         let en = self.en();
 
         match action {
+            CardMenuAction::PreviewImage => {
+                let _ = self.actions.send(Action::LoadClipImage(id));
+            }
             CardMenuAction::OcrClip => {
-                let _ = self.actions.send(Action::OcrClip(id));
+                self.dismiss_for_external_card_action(w, cx);
+                let _ = self.actions.send(Action::OcrClip {
+                    id,
+                    silent_copy: false,
+                });
             }
             CardMenuAction::PinImageClip => {
+                self.dismiss_for_external_card_action(w, cx);
                 let _ = self.actions.send(Action::PinImageClip(id));
             }
             CardMenuAction::SaveImageClip => {
+                self.dismiss_for_external_card_action(w, cx);
                 let _ = self.actions.send(Action::SaveImageClip(id));
             }
             CardMenuAction::OpenLink => {
+                self.dismiss_for_external_card_action(w, cx);
                 let _ = self.actions.send(Action::OpenLink(id));
             }
             CardMenuAction::CopyPlainLink => {
@@ -5971,7 +6111,7 @@ mod tests {
             false,
             Kind::Code
         ));
-        // 弹层/右键菜单开启或图片类型绝不触发
+        // 弹层/右键菜单开启或文件/颜色/链接类型绝不触发
         assert!(!should_trigger_full_text_space_shortcut(
             true,
             false,
@@ -5984,5 +6124,30 @@ mod tests {
             false,
             Kind::Image
         ));
+
+        // 图片卡片按 Space / Shift+Space 触发高清大图预览，且搜索框非空时普通 Space 不抢输入
+        use super::{
+            SpaceShortcutAction, resolve_space_shortcut, should_dismiss_on_external_card_action,
+        };
+        assert_eq!(
+            resolve_space_shortcut(true, false, false, Kind::Image),
+            Some(SpaceShortcutAction::ImagePreview)
+        );
+        assert_eq!(
+            resolve_space_shortcut(false, false, false, Kind::Image),
+            None
+        );
+        assert_eq!(
+            resolve_space_shortcut(false, true, false, Kind::Image),
+            Some(SpaceShortcutAction::ImagePreview)
+        );
+        assert_eq!(resolve_space_shortcut(true, false, true, Kind::Image), None);
+        assert_eq!(resolve_space_shortcut(true, false, false, Kind::Link), None);
+
+        // 主面板与未固定抽屉触发外跳动作立刻收起；固定态抽屉保持打开
+        assert!(should_dismiss_on_external_card_action(View::Panel, false));
+        assert!(should_dismiss_on_external_card_action(View::Panel, true));
+        assert!(should_dismiss_on_external_card_action(View::Drawer, false));
+        assert!(!should_dismiss_on_external_card_action(View::Drawer, true));
     }
 }

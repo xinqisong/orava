@@ -241,6 +241,7 @@ const SETTINGS_SUBCLASS_ID: usize = 0x4f58;
 const PIN_SUBCLASS_ID: usize = 0x4f59;
 const DOCK_ANIM_TIMER_ID: usize = 0x4f60;
 const TOAST_SUBCLASS_ID: usize = 0x4f61;
+const TOOL_SUBCLASS_ID: usize = 0x4f62;
 /// 主应用图标资源 ID，与 `build.rs` 中 `tauri_winres::WindowsResource::set_icon` 默认写入的 ID 一致。
 const APP_ICON_RES_ID: u16 = 32512;
 const APP_ICON_ICO: &[u8] = include_bytes!("../assets/icon.ico");
@@ -255,6 +256,7 @@ const START_DRAG: u32 = WM_APP + 10;
 const DISMISS_OUTSIDE: u32 = WM_APP + 11;
 const PIN_FIT: u32 = WM_APP + 12;
 const TOAST_FIT: u32 = WM_APP + 13;
+const TOOL_FIT: u32 = WM_APP + 14;
 thread_local! {
     static DOCK: RefCell<Option<Dock>> = const { RefCell::new(None) };
     static FOCUS_HISTORY: RefCell<FocusHistory> = RefCell::new(FocusHistory::default());
@@ -2369,6 +2371,185 @@ fn schedule_pin_bounds_inner(hwnd: HWND, rect: ScreenRect, show_and_focus: bool)
 thread_local! {
     static TOAST_BOUNDS: RefCell<std::collections::HashMap<isize, ScreenRect>> =
         RefCell::new(std::collections::HashMap::new());
+    static TOOL_WINDOWS: RefCell<std::collections::HashMap<isize, ToolWindowState>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+struct ToolWindowState {
+    pending_rect: Option<ScreenRect>,
+    topmost: bool,
+    resizable: bool,
+    min_w: f32,
+    min_h: f32,
+}
+
+unsafe extern "system" fn tool_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    // SAFETY: 仅处理本进程自建独立工具浮窗（OCR 选字窗 / 大图预览窗）的无边框拖动、缩放与异步定位，绝不重入 GPUI 借用。
+    unsafe {
+        match msg {
+            WM_NCCALCSIZE => return LRESULT(0),
+            WM_GETMINMAXINFO => {
+                let bounds_cfg = TOOL_WINDOWS.with(|m| {
+                    m.borrow()
+                        .get(&(hwnd.0 as isize))
+                        .map(|s| (s.resizable, s.min_w, s.min_h))
+                });
+                if let Some((true, min_w, min_h)) = bounds_cfg {
+                    let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+                    let scale = dpi / 96.0;
+                    let info = &mut *(lparam.0 as *mut MINMAXINFO);
+                    info.ptMinTrackSize.x = (min_w * scale).round() as i32;
+                    info.ptMinTrackSize.y = (min_h * scale).round() as i32;
+                    return LRESULT(0);
+                }
+            }
+            WM_NCHITTEST => {
+                let resizable = TOOL_WINDOWS.with(|m| {
+                    m.borrow()
+                        .get(&(hwnd.0 as isize))
+                        .is_some_and(|s| s.resizable)
+                });
+                if resizable && !IsZoomed(hwnd).as_bool() {
+                    let mut rect = RECT::default();
+                    if GetWindowRect(hwnd, &mut rect).is_ok() {
+                        let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                        let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                        let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+                        let scale = dpi / 96.0;
+                        let edge = ((theme::SETTINGS_SHADOW_INSET + 6.0) * scale).round() as i32;
+                        if let Some(code) = settings_resize_hit_test(x, y, rect, edge) {
+                            return LRESULT(code as isize);
+                        }
+                    }
+                }
+            }
+            START_DRAG => {
+                if (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 {
+                    let _ = ReleaseCapture();
+                    let _ = DefWindowProcW(
+                        hwnd,
+                        WM_SYSCOMMAND,
+                        WPARAM((SC_MOVE as usize) | 0x0002),
+                        LPARAM(0),
+                    );
+                }
+                return LRESULT(0);
+            }
+            TOOL_FIT => {
+                let pending = TOOL_WINDOWS.with(|m| {
+                    let mut map = m.borrow_mut();
+                    map.get_mut(&(hwnd.0 as isize))
+                        .and_then(|s| s.pending_rect.take().map(|r| (r, s.topmost)))
+                });
+                if let Some((rect, topmost)) = pending
+                    && let (Ok(w), Ok(h)) = (i32::try_from(rect.width), i32::try_from(rect.height))
+                {
+                    let _dpi = PhysicalDpiGuard::enter();
+                    let insert_after = if topmost { Some(HWND_TOPMOST) } else { None };
+                    let _ = SetWindowPos(
+                        hwnd,
+                        insert_after,
+                        rect.x,
+                        rect.y,
+                        w,
+                        h,
+                        SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                    );
+                    bring_hwnd_to_foreground(hwnd);
+                }
+                return LRESULT(0);
+            }
+            WM_NCDESTROY => {
+                TOOL_WINDOWS.with(|m| {
+                    m.borrow_mut().remove(&(hwnd.0 as isize));
+                });
+                destroy_owned_window_icons(hwnd);
+                let _ = RemoveWindowSubclass(hwnd, Some(tool_wndproc), id);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+}
+
+/// 配置独立透明圆角悬浮工具窗（供 OCR「识别结果」选字浮窗与「大图预览窗」复用）：
+/// - 绑定 Orava 红松鼠应用图标、去除 DWM 矩形残影、支持标题栏 `start_window_drag` 拖动与可选 8 边缩放；
+/// - 通过 `TOOL_FIT` 异步对齐物理像素矩形，避免在 GPUI 回调中重入 `WM_SIZE` 并兼容多屏异 DPI / 负坐标。
+pub fn configure_tool_window(
+    window: &gpui::Window,
+    rect: ScreenRect,
+    topmost: bool,
+    resizable: bool,
+    min_w: f32,
+    min_h: f32,
+) {
+    let Ok(hwnd) = handle(window) else { return };
+    orava_platform::disable_window_transitions(hwnd.0 as isize);
+    // SAFETY: 仅设置本进程自建独立工具浮窗的样式、图标与子类，位置/尺寸由 TOOL_FIT 异步执行。
+    unsafe {
+        let cur_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let strip_style = (WS_CAPTION | WS_BORDER | WS_DLGFRAME | WS_THICKFRAME).0 as isize;
+        let mut add_style = (WS_POPUP | WS_SYSMENU).0 as isize;
+        if resizable {
+            add_style |= WS_THICKFRAME.0 as isize;
+        }
+        let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, (cur_style & !strip_style) | add_style);
+
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let clear = (WS_EX_NOACTIVATE
+            | WS_EX_WINDOWEDGE
+            | WS_EX_CLIENTEDGE
+            | WS_EX_LAYERED
+            | WS_EX_TOOLWINDOW
+            | WS_EX_TOPMOST)
+            .0 as isize;
+        let mut add_ex = WS_EX_APPWINDOW.0 as isize;
+        if topmost {
+            add_ex |= WS_EX_TOPMOST.0 as isize;
+        }
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !clear) | add_ex);
+
+        let _ = SetWindowSubclass(hwnd, Some(tool_wndproc), TOOL_SUBCLASS_ID, 0);
+        apply_window_icons(hwnd);
+        disable_dwm_frame_artifacts(hwnd);
+    }
+    TOOL_WINDOWS.with(|m| {
+        m.borrow_mut().insert(
+            hwnd.0 as isize,
+            ToolWindowState {
+                pending_rect: Some(rect),
+                topmost,
+                resizable,
+                min_w,
+                min_h,
+            },
+        );
+    });
+    // SAFETY: 异步投递自定义消息到自有工具窗消息队列，脱离 GPUI 回调借用栈。
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), TOOL_FIT, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// 异步更新独立工具浮窗的物理像素位置与尺寸（如大图预览窗切换到另一张不同比例图片时重新居中）。
+pub fn schedule_tool_window_bounds(window: &gpui::Window, rect: ScreenRect) {
+    let Ok(hwnd) = handle(window) else { return };
+    TOOL_WINDOWS.with(|m| {
+        if let Some(state) = m.borrow_mut().get_mut(&(hwnd.0 as isize)) {
+            state.pending_rect = Some(rect);
+        }
+    });
+    // SAFETY: 异步投递自定义消息到自有工具窗消息队列，脱离 GPUI 回调借用栈。
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), TOOL_FIT, WPARAM(0), LPARAM(0));
+    }
 }
 
 unsafe extern "system" fn toast_wndproc(
@@ -2545,6 +2726,19 @@ pub fn pick_png_save_path(owner: isize, default_name: &str) -> Option<PathBuf> {
 
 /// 离屏 GDI 抗锯齿文字栅格化：返回 `(width, height, alpha_mask)`，支持中英文及多行，不依赖桌面会话或解锁状态。
 pub fn rasterize_text_alpha(text: &str, font_size: u32) -> Option<(u32, u32, Vec<u8>)> {
+    rasterize_text_alpha_with_weight(text, font_size, FW_SEMIBOLD.0 as i32)
+}
+
+/// 离屏 GDI 加粗抗锯齿文字栅格化（用于截图序号标注 ①②③ 离屏数字居中渲染）。
+pub fn rasterize_bold_text_alpha(text: &str, font_size: u32) -> Option<(u32, u32, Vec<u8>)> {
+    rasterize_text_alpha_with_weight(text, font_size, FW_BOLD.0 as i32)
+}
+
+fn rasterize_text_alpha_with_weight(
+    text: &str,
+    font_size: u32,
+    weight: i32,
+) -> Option<(u32, u32, Vec<u8>)> {
     if text.trim().is_empty() {
         return None;
     }
@@ -2552,7 +2746,7 @@ pub fn rasterize_text_alpha(text: &str, font_size: u32) -> Option<(u32, u32, Vec
     if wide.is_empty() {
         return None;
     }
-    let height_px = -(font_size.clamp(12, 72) as i32);
+    let height_px = -(font_size.clamp(10, 72) as i32);
 
     // SAFETY: 全部 GDI 句柄（内存 DC、字体、DIB）均在当前线程创建并在返回前完整释放。
     unsafe {
@@ -2565,7 +2759,7 @@ pub fn rasterize_text_alpha(text: &str, font_size: u32) -> Option<(u32, u32, Vec
             0,
             0,
             0,
-            FW_SEMIBOLD.0 as i32,
+            weight,
             0,
             0,
             0,
