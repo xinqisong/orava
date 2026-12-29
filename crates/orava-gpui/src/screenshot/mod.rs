@@ -69,7 +69,7 @@ pub fn is_capture_busy() -> bool {
 }
 
 pub fn is_busy() -> bool {
-    is_capture_busy() || crate::recording_overlay::is_active()
+    is_capture_busy() || crate::recording_overlay::is_active() || crate::scroll_overlay::is_active()
 }
 
 /// 将 `ScreenFrame.bmp`（32bpp BGRA）零重编码转换为 GPUI `RenderImage`（原生 BGRA）及标准 `RgbaImage`。

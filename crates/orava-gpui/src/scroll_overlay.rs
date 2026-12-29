@@ -1,0 +1,1746 @@
+//! 滚动长截图独立 GPUI 覆盖层子系统（v0.1.12）：
+//! - 单例状态机（`Idle` / `Active` / `Finishing`），与 `recording_overlay` 双向互斥；
+//! - 严格遵守远程桌面可见性红线（方案 A）：3 个窗口一律不启用 `WDA_EXCLUDEFROMCAPTURE`，
+//!   边框外扩 `3px` + 挖空选区实现跨进程点击穿透，控制条与侧边预览条置于选区外不入画；
+//! - ① `ScrollFrameView`：选区外扩 `3px` 点击穿透细边框窗；
+//! - ② `ScrollBarView`：框外迷你控制条（实时计数芯片、2A 自动滚动开关、撤回上一屏、1A 一步直出）；
+//! - ③ `ScrollPreviewStripView`：侧边实时长图缩略预览条（~196px 宽，右侧放不下自动翻左侧，太窄自动隐藏）；
+//! - 严格遵守 `docs/ui-design.md` §3.1 暖灰色板（`R >= B`）、§5.2.1 嵌套圆角公式、§9 零空闲 CPU。
+
+use crate::{
+    cards::{Action, ScrollFinishTarget},
+    hover_preview_window::decode_png_render_image,
+    icons::{CANCEL01, DOWNLOAD01, PIN, PLAY, SCROLL_LONG, TICK02, UNDO02},
+    native,
+    recording_overlay::{
+        FRAME_BORDER_LOGICAL_PX, PAUSED_AMBER_RGB, READY_ORANGE_RGB, bar_button_radius,
+        compute_recording_bar_rect, compute_recording_frame_rect,
+    },
+    settings_model::GpuiSettings,
+    theme::{BASE, CONTROL, Palette, SMALL, code_font, nested_corner_radius, ui_font},
+    toast_window,
+};
+use gpui::{prelude::*, *};
+use gpui_component::{Root, tooltip::Tooltip};
+use orava_platform::screenshot::ScreenRect;
+use std::{
+    cell::RefCell,
+    sync::{Arc, mpsc::Sender},
+};
+
+const BAR_SHADOW_INSET: f32 = 8.0;
+const BAR_OUTER_RADIUS: f32 = 14.0;
+const BAR_INNER_PAD: f32 = 6.0;
+
+const BAR_ACTIVE_W_ZH: f32 = 720.0;
+const BAR_ACTIVE_W_EN: f32 = 776.0;
+const BAR_ACTIVE_H: f32 = 58.0;
+
+const BAR_FINISHING_W: f32 = 300.0;
+const BAR_FINISHING_H: f32 = 56.0;
+
+const PREVIEW_STRIP_SHELL_W: f32 = 196.0;
+const PREVIEW_STRIP_SHADOW_INSET: f32 = 8.0;
+const PREVIEW_STRIP_GAP: f32 = 10.0;
+const PREVIEW_STRIP_MIN_H: f32 = 160.0;
+const PREVIEW_STRIP_HEADER_H: f32 = 28.0;
+const PREVIEW_STRIP_RADIUS: f32 = 14.0;
+const PREVIEW_STRIP_PAD: f32 = 6.0;
+
+/// 自动滚动活跃态柔和暖绿边框色（语义绿）。
+const AUTO_SCROLL_GREEN_DARK: u32 = 0x52c48c;
+const AUTO_SCROLL_GREEN_LIGHT: u32 = 0x2d9b67;
+
+/// 滚动长截图覆盖层单例状态机相位。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScrollPhase {
+    Idle,
+    Active {
+        region: ScreenRect,
+        width: u32,
+        height: u32,
+        segments: u32,
+        auto_scrolling: bool,
+        limit_reached: bool,
+        dash_phase: u32,
+    },
+    Finishing {
+        region: ScreenRect,
+        target: ScrollFinishTarget,
+        width: u32,
+        height: u32,
+        segments: u32,
+    },
+}
+
+impl ScrollPhase {
+    pub fn is_active(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    #[cfg(test)]
+    pub fn is_finishing(&self) -> bool {
+        matches!(self, Self::Finishing { .. })
+    }
+
+    pub fn enter_active(&mut self, region: ScreenRect) -> bool {
+        if self.is_active() {
+            return false;
+        }
+        *self = Self::Active {
+            region,
+            width: region.width.max(1),
+            height: region.height.max(1),
+            segments: 1,
+            auto_scrolling: false,
+            limit_reached: false,
+            dash_phase: 0,
+        };
+        true
+    }
+
+    pub fn apply_progress(
+        &mut self,
+        width: u32,
+        height: u32,
+        segments: u32,
+        auto_scrolling: bool,
+        limit_reached: bool,
+    ) -> bool {
+        match self {
+            Self::Active {
+                width: cur_w,
+                height: cur_h,
+                segments: cur_seg,
+                auto_scrolling: cur_auto,
+                limit_reached: cur_limit,
+                dash_phase,
+                ..
+            } => {
+                *cur_w = width.max(1);
+                *cur_h = height.max(1);
+                *cur_seg = segments.max(1);
+                *cur_auto = auto_scrolling;
+                *cur_limit = limit_reached;
+                *dash_phase = dash_phase.wrapping_add(1);
+                true
+            }
+            Self::Idle | Self::Finishing { .. } => false,
+        }
+    }
+
+    pub fn enter_finishing(&mut self, target: ScrollFinishTarget) -> bool {
+        let Self::Active {
+            region,
+            width,
+            height,
+            segments,
+            ..
+        } = *self
+        else {
+            return false;
+        };
+        *self = Self::Finishing {
+            region,
+            target,
+            width,
+            height,
+            segments,
+        };
+        true
+    }
+
+    pub fn reset_idle(&mut self) {
+        *self = Self::Idle;
+    }
+}
+
+/// 纯函数：计算侧边实时长图缩略预览条的物理像素矩形。
+/// - 优先贴选区右侧留 `10px` 间距（可见宽度 `196px`，高与选区对齐并钳位工作区）；
+/// - 右侧放不下时自动翻到选区左侧；
+/// - 若两侧均放不下（如全屏选区或窄屏），返回 `None` 优雅隐藏预览条，绝不遮挡选区；
+/// - 完整兼容多屏异 DPI 与负坐标副屏。
+pub fn compute_scroll_preview_strip_rect(
+    region: ScreenRect,
+    work: ScreenRect,
+    scale: f32,
+) -> Option<ScreenRect> {
+    let s = scale.clamp(1.0, 4.0);
+    let inset_phys = (PREVIEW_STRIP_SHADOW_INSET * s).round() as i32;
+    let gap_phys = (PREVIEW_STRIP_GAP * s).round() as i32;
+    let margin_phys = (8.0 * s).round() as i32;
+    let shell_w_phys = (PREVIEW_STRIP_SHELL_W * s).round().max(1.0) as i32;
+    let win_w_phys = shell_w_phys + 2 * inset_phys;
+
+    let work_left = work.x;
+    let work_right = work.x.saturating_add(work.width as i32);
+    let work_top = work.y;
+    let work_bottom = work.y.saturating_add(work.height as i32);
+
+    let region_right = region.x.saturating_add(region.width as i32);
+    let right_shell_x = region_right.saturating_add(gap_phys);
+    let left_shell_x = region
+        .x
+        .saturating_sub(gap_phys)
+        .saturating_sub(shell_w_phys);
+
+    let shell_x =
+        if right_shell_x.saturating_add(shell_w_phys) <= work_right.saturating_sub(margin_phys) {
+            right_shell_x
+        } else if left_shell_x >= work_left.saturating_add(margin_phys) {
+            left_shell_x
+        } else {
+            return None;
+        };
+
+    let min_shell_h_phys = (PREVIEW_STRIP_MIN_H * s).round() as i32;
+    let max_shell_h_phys =
+        (work.height as i32 - 2 * margin_phys - 2 * inset_phys).max(min_shell_h_phys);
+    let shell_h_phys = (region.height as i32).clamp(min_shell_h_phys, max_shell_h_phys);
+    let win_h_phys = (shell_h_phys + 2 * inset_phys)
+        .min(work.height as i32)
+        .max(1);
+
+    let raw_win_x = shell_x.saturating_sub(inset_phys);
+    let raw_win_y = region.y.saturating_sub(inset_phys);
+    let max_win_x = work_right.saturating_sub(win_w_phys);
+    let max_win_y = work_bottom.saturating_sub(win_h_phys);
+
+    Some(ScreenRect {
+        x: raw_win_x.clamp(work_left, max_win_x.max(work_left)),
+        y: raw_win_y.clamp(work_top, max_win_y.max(work_top)),
+        width: win_w_phys.min(work.width as i32).max(1) as u32,
+        height: win_h_phys as u32,
+    })
+}
+
+fn bar_logical_size(phase: &ScrollPhase, en: bool) -> (f32, f32) {
+    match phase {
+        ScrollPhase::Active { .. } => (
+            if en { BAR_ACTIVE_W_EN } else { BAR_ACTIVE_W_ZH },
+            BAR_ACTIVE_H,
+        ),
+        ScrollPhase::Finishing { .. } | ScrollPhase::Idle => (BAR_FINISHING_W, BAR_FINISHING_H),
+    }
+}
+
+fn format_scroll_finished_toast(
+    target: ScrollFinishTarget,
+    width: u32,
+    height: u32,
+    en: bool,
+) -> Option<String> {
+    match target {
+        ScrollFinishTarget::Copy => Some(if en {
+            format!("Scroll screenshot copied ({width}×{height})")
+        } else {
+            format!("已复制长截图（{width}×{height}）")
+        }),
+        ScrollFinishTarget::SavePng => Some(if en {
+            format!("Scroll screenshot saved ({width}×{height})")
+        } else {
+            format!("已保存长截图（{width}×{height}）")
+        }),
+        ScrollFinishTarget::Pin => None,
+    }
+}
+
+struct ScrollSession {
+    phase: ScrollPhase,
+    frame_window: Option<WindowHandle<Root>>,
+    frame_view: Option<Entity<ScrollFrameView>>,
+    bar_window: Option<WindowHandle<Root>>,
+    bar_view: Option<Entity<ScrollBarView>>,
+    preview_window: Option<WindowHandle<Root>>,
+    preview_view: Option<Entity<ScrollPreviewStripView>>,
+    preview_gen: u64,
+    cancelling: bool,
+    actions: Option<Sender<Action>>,
+    dark: bool,
+    en: bool,
+}
+
+impl Default for ScrollSession {
+    fn default() -> Self {
+        Self {
+            phase: ScrollPhase::Idle,
+            frame_window: None,
+            frame_view: None,
+            bar_window: None,
+            bar_view: None,
+            preview_window: None,
+            preview_view: None,
+            preview_gen: 0,
+            cancelling: false,
+            actions: None,
+            dark: true,
+            en: false,
+        }
+    }
+}
+
+thread_local! {
+    static SESSION: RefCell<ScrollSession> = RefCell::new(ScrollSession::default());
+}
+
+/// 当前是否处于滚动长截图活跃或收尾态。
+pub fn is_active() -> bool {
+    SESSION.with(|s| {
+        let st = s.borrow();
+        st.cancelling || st.phase.is_active()
+    })
+}
+
+/// 同步语言与主题。
+pub fn sync_settings(settings: &GpuiSettings, dark: bool) {
+    SESSION.with(|s| {
+        let mut st = s.borrow_mut();
+        st.en = settings.is_english();
+        st.dark = dark;
+    });
+}
+
+struct RecoveredScrollWindows {
+    frame: Option<WindowHandle<Root>>,
+    bar: Option<WindowHandle<Root>>,
+    preview: Option<WindowHandle<Root>>,
+    preview_view: Option<Entity<ScrollPreviewStripView>>,
+}
+
+/// 极端异常兜底：当控制条句柄缺失或失效时，取消后台长截图并安全复位回 `Idle`。
+fn recover_missing_bar() -> RecoveredScrollWindows {
+    SESSION.with(|s| {
+        let mut st = s.borrow_mut();
+        if st.phase.is_active()
+            && let Some(tx) = st.actions.as_ref()
+        {
+            let _ = tx.send(Action::CancelScrollCapture);
+        }
+        st.cancelling = false;
+        st.phase.reset_idle();
+        st.preview_gen = st.preview_gen.wrapping_add(1).max(1);
+        st.frame_view = None;
+        st.bar_view = None;
+        let preview_view = st.preview_view.take();
+        RecoveredScrollWindows {
+            frame: st.frame_window.take(),
+            bar: st.bar_window.take(),
+            preview: st.preview_window.take(),
+            preview_view,
+        }
+    })
+}
+
+/// 若控制条窗口存在，调用 `native::bring_to_front` 将其拉回最前并返回 `true`；
+/// 若句柄丢失或窗口失效，则自动取消后台并安全复位回 `Idle` 返回 `false`（防止卡死）。
+pub fn focus_bar(cx: &mut App) -> bool {
+    let bar = SESSION.with(|s| s.borrow().bar_window);
+    if let Some(h) = bar
+        && h.update(cx, |_, window, _| native::bring_to_front(window))
+            .is_ok()
+    {
+        return true;
+    }
+    let recovered = recover_missing_bar();
+    if let Some(h) = recovered.frame {
+        let _ = h.update(cx, |_, w, _| w.remove_window());
+    }
+    if let Some(h) = recovered.bar {
+        let _ = h.update(cx, |_, w, _| w.remove_window());
+    }
+    if let Some(h) = recovered.preview {
+        let _ = h.update(cx, |_, w, cx| {
+            if let Some(view) = recovered.preview_view.as_ref() {
+                view.update(cx, |this, _| this.drop_texture(w));
+            }
+            w.remove_window();
+        });
+    }
+    native::refresh_dock();
+    false
+}
+
+/// 外部入口（如托盘菜单）完成并复制当前长截图。
+pub fn finish_copy_from_external(cx: &mut App) {
+    finish_with_target(ScrollFinishTarget::Copy, cx);
+}
+
+/// 外部入口（如托盘菜单或应用退出）取消当前滚动长截图并关闭全部覆盖窗。
+pub fn cancel_from_external(cx: &mut App) {
+    let active = SESSION.with(|s| {
+        let st = s.borrow();
+        st.phase.is_active() || st.cancelling
+    });
+    if active {
+        cancel_windows(cx);
+    }
+}
+
+/// `main.rs` 的 `on_window_closed` 退出守卫：匹配边框窗、控制条窗或侧边预览条窗时清理句柄并返回 `true`。
+pub fn clear_if_scroll_window(id: WindowId, cx: &mut App) -> bool {
+    let (matched, unexpected) = SESSION.with(|s| {
+        let mut st = s.borrow_mut();
+        let bar = st.bar_window.is_some_and(|h| h.window_id() == id);
+        let frame = st.frame_window.is_some_and(|h| h.window_id() == id);
+        let preview = st.preview_window.is_some_and(|h| h.window_id() == id);
+        if bar {
+            st.bar_window = None;
+            st.bar_view = None;
+        }
+        if frame {
+            st.frame_window = None;
+            st.frame_view = None;
+        }
+        if preview {
+            st.preview_window = None;
+            st.preview_view = None;
+        }
+        (
+            bar || frame || preview,
+            (bar || frame) && st.phase.is_active(),
+        )
+    });
+    if unexpected {
+        cancel_windows(cx);
+    }
+    matched
+}
+
+fn close_frame_and_preview_windows(cx: &mut App) {
+    let (frame, preview, preview_view) = SESSION.with(|s| {
+        let mut st = s.borrow_mut();
+        st.preview_gen = st.preview_gen.wrapping_add(1).max(1);
+        st.frame_view = None;
+        (
+            st.frame_window.take(),
+            st.preview_window.take(),
+            st.preview_view.take(),
+        )
+    });
+    if let Some(h) = frame {
+        let _ = h.update(cx, |_, w, _| w.remove_window());
+    }
+    if let Some(h) = preview {
+        let _ = h.update(cx, |_, w, cx| {
+            if let Some(view) = preview_view.as_ref() {
+                view.update(cx, |this, _| this.drop_texture(w));
+            }
+            w.remove_window();
+        });
+    }
+}
+
+fn close_all_scroll_windows(cx: &mut App) {
+    let (frame, bar, preview, preview_view) = SESSION.with(|s| {
+        let mut st = s.borrow_mut();
+        st.phase.reset_idle();
+        st.preview_gen = st.preview_gen.wrapping_add(1).max(1);
+        st.frame_view = None;
+        st.bar_view = None;
+        (
+            st.frame_window.take(),
+            st.bar_window.take(),
+            st.preview_window.take(),
+            st.preview_view.take(),
+        )
+    });
+    if let Some(h) = frame {
+        let _ = h.update(cx, |_, w, _| w.remove_window());
+    }
+    if let Some(h) = bar {
+        let _ = h.update(cx, |_, w, _| w.remove_window());
+    }
+    if let Some(h) = preview {
+        let _ = h.update(cx, |_, w, cx| {
+            if let Some(view) = preview_view.as_ref() {
+                view.update(cx, |this, _| this.drop_texture(w));
+            }
+            w.remove_window();
+        });
+    }
+    native::refresh_dock();
+}
+
+fn cancel_windows(cx: &mut App) {
+    SESSION.with(|s| {
+        let mut st = s.borrow_mut();
+        if st.phase.is_active() {
+            st.cancelling = st
+                .actions
+                .as_ref()
+                .is_some_and(|tx| tx.send(Action::CancelScrollCapture).is_ok());
+        }
+    });
+    close_all_scroll_windows(cx);
+}
+
+fn finish_with_target(target: ScrollFinishTarget, cx: &mut App) {
+    let sent = SESSION.with(|s| {
+        let mut st = s.borrow_mut();
+        if !st.phase.enter_finishing(target) {
+            return false;
+        }
+        st.actions
+            .as_ref()
+            .is_some_and(|tx| tx.send(Action::FinishScrollCapture(target)).is_ok())
+    });
+    if !sent {
+        return;
+    }
+    close_frame_and_preview_windows(cx);
+    notify_bar_and_frame(cx, true);
+}
+
+fn notify_bar_and_frame(cx: &mut App, resize_bar: bool) {
+    let (frame_view, bar_view, bar_win, phase, en) = SESSION.with(|s| {
+        let st = s.borrow();
+        (
+            st.frame_view.clone(),
+            st.bar_view.clone(),
+            st.bar_window,
+            st.phase.clone(),
+            st.en,
+        )
+    });
+    if let Some(fv) = frame_view {
+        fv.update(cx, |view, cx| {
+            view.phase = phase.clone();
+            cx.notify();
+        });
+    }
+    if let Some(bv) = bar_view {
+        bv.update(cx, |view, cx| {
+            view.phase = phase.clone();
+            cx.notify();
+        });
+    }
+    if resize_bar && let Some(bw) = bar_win {
+        let region = match phase {
+            ScrollPhase::Active { region, .. } | ScrollPhase::Finishing { region, .. } => {
+                Some(region)
+            }
+            ScrollPhase::Idle => None,
+        };
+        if let Some(region) = region {
+            let (bw_log, bh_log) = bar_logical_size(&phase, en);
+            let center_x = region.x.saturating_add(region.width as i32 / 2);
+            let center_y = region.y.saturating_add(region.height as i32 / 2);
+            let (work, dpi) = native::monitor_work_area_for_point(center_x, center_y);
+            let next_rect = compute_recording_bar_rect(region, work, bw_log, bh_log, dpi);
+            let _ = bw.update(cx, |_, window, _| {
+                native::schedule_scroll_bar_bounds(window, next_rect);
+            });
+        }
+    }
+}
+
+/// 启动滚动长截图覆盖层：打开 3px 外扩点击穿透细框 + 框外迷你控制条 + 侧边实时缩略预览条，
+/// 并向 Runtime 发送 `Action::StartScrollCapture { region }`。
+/// 与 `recording_overlay` 双向互斥；若已有活跃录屏或长截屏返回 `false`。
+pub fn open(
+    actions: Sender<Action>,
+    region: ScreenRect,
+    dark: bool,
+    en: bool,
+    cx: &mut App,
+) -> bool {
+    if crate::recording_overlay::is_active() {
+        return false;
+    }
+    let entered = SESSION.with(|s| {
+        let mut st = s.borrow_mut();
+        if st.cancelling || !st.phase.enter_active(region) {
+            return false;
+        }
+        st.actions = Some(actions.clone());
+        st.dark = dark;
+        st.en = en;
+        st.preview_gen = st.preview_gen.wrapping_add(1).max(1);
+        true
+    });
+    if !entered {
+        return false;
+    }
+
+    toast_window::dismiss_active_toast(cx);
+    native::refresh_dock();
+
+    let center_x = region.x.saturating_add(region.width as i32 / 2);
+    let center_y = region.y.saturating_add(region.height as i32 / 2);
+    let (work, dpi) = native::monitor_work_area_for_point(center_x, center_y);
+    let scale = dpi.clamp(1.0, 4.0);
+    let border_phys = (FRAME_BORDER_LOGICAL_PX * scale).round().max(3.0) as i32;
+    let frame_rect = compute_recording_frame_rect(region, border_phys);
+
+    let phase_snapshot = SESSION.with(|s| s.borrow().phase.clone());
+    let (bar_w_log, bar_h_log) = bar_logical_size(&phase_snapshot, en);
+    let bar_rect = compute_recording_bar_rect(region, work, bar_w_log, bar_h_log, scale);
+    let preview_rect = compute_scroll_preview_strip_rect(region, work, scale);
+
+    // 1. 外扩 3px 点击穿透细边框窗（不启用 WDA_EXCLUDEFROMCAPTURE）
+    let frame_bounds = Bounds::new(
+        point(
+            px(frame_rect.x as f32 / scale),
+            px(frame_rect.y as f32 / scale),
+        ),
+        size(
+            px(frame_rect.width as f32 / scale),
+            px(frame_rect.height as f32 / scale),
+        ),
+    );
+    let frame_phase = phase_snapshot.clone();
+    let frame_task = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(frame_bounds)),
+            titlebar: None,
+            kind: WindowKind::PopUp,
+            is_resizable: false,
+            is_minimizable: false,
+            is_movable: false,
+            show: false,
+            focus: false,
+            window_background: WindowBackgroundAppearance::Transparent,
+            ..Default::default()
+        },
+        move |window, cx| {
+            window.set_window_title("Orava · Scroll Frame");
+            if !SESSION.with(|s| s.borrow().phase.is_active()) {
+                window.remove_window();
+            } else if !native::configure_scroll_frame_window(window, frame_rect, border_phys) {
+                window.remove_window();
+                cx.defer(move |cx| {
+                    if is_active() {
+                        cancel_windows(cx);
+                        toast_window::show_global_toast(
+                            if en {
+                                "Could not initialize scroll capture controls"
+                            } else {
+                                "长截屏窗口初始化失败"
+                            },
+                            true,
+                            dark,
+                            cx,
+                        );
+                    }
+                });
+            }
+            let view = cx.new(|_| ScrollFrameView {
+                phase: frame_phase,
+                dark,
+            });
+            let view_clone = view.clone();
+            SESSION.with(|s| {
+                let mut st = s.borrow_mut();
+                st.frame_window = window.window_handle().downcast::<Root>();
+                st.frame_view = Some(view_clone);
+            });
+            cx.new(|cx| Root::new(view, window, cx).bg(transparent_black()))
+        },
+    );
+
+    // 2. 框外迷你控制条窗（不启用 WDA_EXCLUDEFROMCAPTURE）
+    let bar_bounds = Bounds::new(
+        point(px(bar_rect.x as f32 / scale), px(bar_rect.y as f32 / scale)),
+        size(px(bar_w_log), px(bar_h_log)),
+    );
+    let bar_phase = phase_snapshot;
+    let bar_actions = actions.clone();
+    let bar_task = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bar_bounds)),
+            titlebar: None,
+            kind: WindowKind::PopUp,
+            is_resizable: false,
+            is_minimizable: false,
+            is_movable: false,
+            show: false,
+            focus: true,
+            window_background: WindowBackgroundAppearance::Transparent,
+            ..Default::default()
+        },
+        move |window, cx| {
+            window.set_window_title("Orava · Scroll Controls");
+            if !SESSION.with(|s| s.borrow().phase.is_active()) {
+                window.remove_window();
+            } else if !native::configure_scroll_bar_window(window, bar_rect) {
+                window.remove_window();
+                cx.defer(move |cx| {
+                    if is_active() {
+                        cancel_windows(cx);
+                        toast_window::show_global_toast(
+                            if en {
+                                "Could not initialize scroll capture controls"
+                            } else {
+                                "长截屏窗口初始化失败"
+                            },
+                            true,
+                            dark,
+                            cx,
+                        );
+                    }
+                });
+            }
+            let view =
+                cx.new(|cx| ScrollBarView::new(bar_actions, bar_phase, dark, en, window, cx));
+            let view_clone = view.clone();
+            SESSION.with(|s| {
+                let mut st = s.borrow_mut();
+                st.bar_window = window.window_handle().downcast::<Root>();
+                st.bar_view = Some(view_clone);
+            });
+            cx.new(|cx| Root::new(view, window, cx).bg(transparent_black()))
+        },
+    );
+
+    // 3. 侧边实时长图缩略预览条（若屏幕太窄两侧都放不下则优雅隐藏，不遮挡选区）
+    let preview_task = preview_rect.map(|strip_rect| {
+        let strip_bounds = Bounds::new(
+            point(
+                px(strip_rect.x as f32 / scale),
+                px(strip_rect.y as f32 / scale),
+            ),
+            size(
+                px(strip_rect.width as f32 / scale),
+                px(strip_rect.height as f32 / scale),
+            ),
+        );
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(strip_bounds)),
+                titlebar: None,
+                kind: WindowKind::PopUp,
+                is_resizable: false,
+                is_minimizable: false,
+                is_movable: false,
+                show: false,
+                focus: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                ..Default::default()
+            },
+            move |window, cx| {
+                window.set_window_title("Orava · Scroll Preview");
+                if !SESSION.with(|s| s.borrow().phase.is_active()) {
+                    window.remove_window();
+                } else {
+                    let _ = native::configure_scroll_preview_window(window, strip_rect);
+                }
+                let view = cx.new(|_| ScrollPreviewStripView {
+                    image: None,
+                    img_w: region.width.max(1),
+                    img_h: region.height.max(1),
+                    segments: 1,
+                    dark,
+                    en,
+                });
+                let view_clone = view.clone();
+                SESSION.with(|s| {
+                    let mut st = s.borrow_mut();
+                    st.preview_window = window.window_handle().downcast::<Root>();
+                    st.preview_view = Some(view_clone);
+                });
+                cx.new(|cx| Root::new(view, window, cx).bg(transparent_black()))
+            },
+        )
+    });
+
+    // 启动后台滚动长截图引擎
+    if actions.send(Action::StartScrollCapture { region }).is_err() {
+        close_all_scroll_windows(cx);
+        return false;
+    }
+
+    cx.spawn(async move |cx| {
+        let frame = frame_task.await;
+        let bar = bar_task.await;
+        if let Some(pt) = preview_task {
+            let _ = pt.await;
+        }
+        if frame.is_err() || bar.is_err() {
+            cx.update(|cx| {
+                cancel_windows(cx);
+                toast_window::show_global_toast(
+                    if en {
+                        "Could not open scroll capture controls"
+                    } else {
+                        "无法打开长截屏控制条"
+                    },
+                    true,
+                    dark,
+                    cx,
+                );
+            });
+        }
+    })
+    .detach();
+
+    true
+}
+
+/// 收到后台 `Event::ScrollCaptureProgress`：更新计数芯片、边框态与侧边缩略预览条。
+pub fn on_progress(
+    width: u32,
+    height: u32,
+    segments: u32,
+    auto_scrolling: bool,
+    limit_reached: bool,
+    preview_png: Option<Vec<u8>>,
+    cx: &mut App,
+) {
+    let changed = SESSION.with(|s| {
+        s.borrow_mut()
+            .phase
+            .apply_progress(width, height, segments, auto_scrolling, limit_reached)
+    });
+    if !changed {
+        return;
+    }
+    notify_bar_and_frame(cx, false);
+
+    if let Some(png) = preview_png {
+        let has_preview = SESSION.with(|s| s.borrow().preview_window.is_some());
+        if !has_preview {
+            return;
+        }
+        let epoch = SESSION.with(|s| {
+            let mut st = s.borrow_mut();
+            st.preview_gen = st.preview_gen.wrapping_add(1).max(1);
+            st.preview_gen
+        });
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |cx| {
+            let decoded = bg.spawn(async move { decode_png_render_image(&png) }).await;
+            let Some(render_img) = decoded else {
+                return;
+            };
+            cx.update(|cx| {
+                let target = SESSION.with(|s| {
+                    let st = s.borrow();
+                    if st.preview_gen != epoch || !st.phase.is_active() {
+                        return None;
+                    }
+                    Some((st.preview_window?, st.preview_view.clone()?))
+                });
+                if let Some((win, view)) = target {
+                    let _ = win.update(cx, |_, window, cx| {
+                        view.update(cx, |this, cx| {
+                            this.update_preview(render_img, width, height, segments, window, cx);
+                        });
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+/// 收到后台 `Event::ScrollCaptureFinished`：关闭全部覆盖窗并弹出对应轻提示。
+pub fn on_finished(
+    target: ScrollFinishTarget,
+    width: u32,
+    height: u32,
+    dark: bool,
+    en: bool,
+    cx: &mut App,
+) {
+    let cancelled = SESSION.with(|s| std::mem::take(&mut s.borrow_mut().cancelling));
+    close_all_scroll_windows(cx);
+    if !cancelled && let Some(msg) = format_scroll_finished_toast(target, width, height, en) {
+        toast_window::show_global_toast(msg, false, dark, cx);
+    }
+}
+
+/// 收到后台 `Event::ScrollCaptureFailed`：关闭全部覆盖窗并弹出错误轻提示。
+pub fn on_failed(msg: String, dark: bool, _en: bool, cx: &mut App) {
+    let cancelled = SESSION.with(|s| std::mem::take(&mut s.borrow_mut().cancelling));
+    close_all_scroll_windows(cx);
+    if !cancelled {
+        toast_window::show_global_toast(msg, true, dark, cx);
+    }
+}
+
+/// 收到后台 `Event::ScrollCaptureCancelled`：静默清理全部覆盖窗。
+pub fn on_cancelled(cx: &mut App) {
+    SESSION.with(|s| s.borrow_mut().cancelling = false);
+    close_all_scroll_windows(cx);
+}
+
+// ---------------------------------------------------------------------------
+// ① 选区外扩 3px 点击穿透细边框视图（ScrollFrameView）
+// ---------------------------------------------------------------------------
+
+struct ScrollFrameView {
+    phase: ScrollPhase,
+    dark: bool,
+}
+
+impl Render for ScrollFrameView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let (border_col, dashed) = match &self.phase {
+            ScrollPhase::Active {
+                auto_scrolling,
+                limit_reached,
+                dash_phase,
+                ..
+            } => {
+                if *limit_reached {
+                    (rgb(PAUSED_AMBER_RGB), false)
+                } else if *auto_scrolling {
+                    let base = if self.dark {
+                        AUTO_SCROLL_GREEN_DARK
+                    } else {
+                        AUTO_SCROLL_GREEN_LIGHT
+                    };
+                    let col = if native::prefers_reduced_motion() || dash_phase.is_multiple_of(2) {
+                        rgb(base)
+                    } else {
+                        rgba((base << 8) | 0xcc)
+                    };
+                    (col, true)
+                } else {
+                    let col = if native::prefers_reduced_motion() || dash_phase.is_multiple_of(2) {
+                        rgb(READY_ORANGE_RGB)
+                    } else {
+                        rgba((READY_ORANGE_RGB << 8) | 0xd0)
+                    };
+                    (col, true)
+                }
+            }
+            ScrollPhase::Finishing { .. } | ScrollPhase::Idle => return div().size_full(),
+        };
+
+        let border_canvas = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let sw = FRAME_BORDER_LOGICAL_PX;
+                let half = sw * 0.5;
+                let x0 = f32::from(bounds.origin.x) + half;
+                let y0 = f32::from(bounds.origin.y) + half;
+                let x1 = (f32::from(bounds.origin.x) + f32::from(bounds.size.width) - half).max(x0);
+                let y1 =
+                    (f32::from(bounds.origin.y) + f32::from(bounds.size.height) - half).max(y0);
+
+                let mut pb = PathBuilder::stroke(px(sw));
+                if dashed {
+                    pb = pb.dash_array(&[px(8.0), px(5.0)]);
+                }
+                pb.move_to(point(px(x0), px(y0)));
+                pb.line_to(point(px(x1), px(y0)));
+                pb.line_to(point(px(x1), px(y1)));
+                pb.line_to(point(px(x0), px(y1)));
+                pb.close();
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, border_col);
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
+
+        div().relative().size_full().child(border_canvas)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ② 框外迷你控制条视图（ScrollBarView）
+// ---------------------------------------------------------------------------
+
+struct ScrollBarView {
+    _keys: Subscription,
+    actions: Sender<Action>,
+    phase: ScrollPhase,
+    dark: bool,
+    en: bool,
+    focus: FocusHandle,
+}
+
+impl ScrollBarView {
+    fn new(
+        actions: Sender<Action>,
+        phase: ScrollPhase,
+        dark: bool,
+        en: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let weak = cx.weak_entity();
+        let my_id = window.window_handle().window_id();
+        let keys = cx.intercept_keystrokes(move |event, w, cx| {
+            if w.window_handle().window_id() != my_id {
+                return;
+            }
+            if let Some(view) = weak.upgrade() {
+                view.update(cx, |this, cx| this.on_key(event, cx));
+            }
+        });
+        Self {
+            _keys: keys,
+            actions,
+            phase,
+            dark,
+            en,
+            focus,
+        }
+    }
+
+    fn on_key(&mut self, event: &KeystrokeEvent, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.to_ascii_lowercase();
+        let mods = event.keystroke.modifiers;
+        let ctrl = mods.control || mods.platform;
+        match key.as_str() {
+            "escape" => {
+                cx.stop_propagation();
+                cx.defer(cancel_windows);
+            }
+            "enter" if !ctrl && !mods.alt => {
+                if matches!(self.phase, ScrollPhase::Active { .. }) {
+                    cx.stop_propagation();
+                    cx.defer(|cx| finish_with_target(ScrollFinishTarget::Copy, cx));
+                }
+            }
+            "z" if !ctrl && !mods.alt => {
+                if let ScrollPhase::Active { segments, .. } = self.phase
+                    && segments > 1
+                {
+                    cx.stop_propagation();
+                    let _ = self.actions.send(Action::UndoScrollCapture);
+                }
+            }
+            "a" if !ctrl && !mods.alt => {
+                if let ScrollPhase::Active {
+                    auto_scrolling,
+                    limit_reached,
+                    ..
+                } = self.phase
+                    && (!limit_reached || auto_scrolling)
+                {
+                    cx.stop_propagation();
+                    let _ = self
+                        .actions
+                        .send(Action::SetScrollAutoScroll(!auto_scrolling));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Render for ScrollBarView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::new(self.dark);
+        let en = self.en;
+        let btn_r = bar_button_radius(30.0);
+
+        let content = match &self.phase {
+            ScrollPhase::Active {
+                width,
+                height,
+                segments,
+                auto_scrolling,
+                limit_reached,
+                ..
+            } => {
+                let segs = *segments;
+                let auto_on = *auto_scrolling;
+                let at_limit = *limit_reached;
+                let undo_disabled = segs <= 1;
+                let auto_disabled = at_limit && !auto_on;
+
+                let stats_text = if en {
+                    format!("{segs} seg · {width}×{height} px")
+                } else {
+                    format!("已拼 {segs} 段 · {width}×{height} px")
+                };
+                let auto_label = if auto_on {
+                    if en { "Stop auto" } else { "停止自动滚" }
+                } else if en {
+                    "Auto scroll"
+                } else {
+                    "自动滚动"
+                };
+                let auto_green = rgb(if self.dark {
+                    AUTO_SCROLL_GREEN_DARK
+                } else {
+                    AUTO_SCROLL_GREEN_LIGHT
+                });
+
+                div()
+                    .w_full()
+                    .h_full()
+                    .px(px(BAR_INNER_PAD))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    // 左侧：实时计数芯片 + 达上限暖橙提示
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .h(px(28.))
+                                    .px(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .rounded(px(btn_r))
+                                    .bg(p.track)
+                                    .child(div().size(px(7.)).rounded_full().bg(if at_limit {
+                                        rgb(PAUSED_AMBER_RGB)
+                                    } else if auto_on {
+                                        auto_green
+                                    } else {
+                                        rgb(READY_ORANGE_RGB)
+                                    }))
+                                    .child(
+                                        div()
+                                            .font(code_font())
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.ink)
+                                            .whitespace_nowrap()
+                                            .child(stats_text),
+                                    ),
+                            )
+                            .when(at_limit, |v| {
+                                v.child(
+                                    div()
+                                        .h(px(24.))
+                                        .px(px(7.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded_full()
+                                        .bg(rgba((PAUSED_AMBER_RGB << 8) | 0x2a))
+                                        .border_1()
+                                        .border_color(rgb(PAUSED_AMBER_RGB))
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(PAUSED_AMBER_RGB))
+                                        .whitespace_nowrap()
+                                        .child(if en { "Limit" } else { "已达上限" }),
+                                )
+                            }),
+                    )
+                    // 右侧：自动滚动 + 撤回 + 1A 一步直出（完成复制 / 钉图 / 另存 / 取消）
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            // 自动滚动开关
+                            .child(
+                                div()
+                                    .id("scroll-auto-btn")
+                                    .h(px(30.))
+                                    .px(px(9.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .rounded(px(btn_r))
+                                    .bg(if auto_on {
+                                        rgba((AUTO_SCROLL_GREEN_DARK << 8) | 0x28)
+                                    } else {
+                                        p.card
+                                    })
+                                    .border_1()
+                                    .border_color(if auto_on { auto_green } else { p.line })
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if auto_on { auto_green } else { p.ink })
+                                    .whitespace_nowrap()
+                                    .when(auto_disabled, |v| v.opacity(0.4))
+                                    .when(!auto_disabled, |v| {
+                                        v.cursor_pointer()
+                                            .hover(move |s| s.bg(p.hover).border_color(p.brand))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                let _ = this
+                                                    .actions
+                                                    .send(Action::SetScrollAutoScroll(!auto_on));
+                                            }))
+                                    })
+                                    .tooltip(move |w, cx| {
+                                        Tooltip::new(if en {
+                                            "Toggle auto scroll · A"
+                                        } else {
+                                            "切换自动滚动 · A"
+                                        })
+                                        .build(w, cx)
+                                    })
+                                    .child(
+                                        svg()
+                                            .data(if auto_on { SCROLL_LONG } else { PLAY })
+                                            .size(px(13.))
+                                            .text_color(if auto_on { auto_green } else { p.ink }),
+                                    )
+                                    .child(auto_label),
+                            )
+                            // 撤回上一屏
+                            .child(
+                                div()
+                                    .id("scroll-undo-btn")
+                                    .h(px(30.))
+                                    .px(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .rounded(px(btn_r))
+                                    .bg(p.card)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.ink)
+                                    .whitespace_nowrap()
+                                    .when(undo_disabled, |v| v.opacity(0.38))
+                                    .when(!undo_disabled, |v| {
+                                        v.cursor_pointer()
+                                            .hover(move |s| {
+                                                s.bg(p.hover)
+                                                    .border_color(p.brand)
+                                                    .text_color(p.brand)
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(|this, _, _, _| {
+                                                let _ =
+                                                    this.actions.send(Action::UndoScrollCapture);
+                                            }))
+                                    })
+                                    .tooltip(move |w, cx| {
+                                        Tooltip::new(if en {
+                                            "Undo last segment · Z"
+                                        } else {
+                                            "撤回上一屏 · Z"
+                                        })
+                                        .build(w, cx)
+                                    })
+                                    .child(svg().data(UNDO02).size(px(14.)).text_color(p.ink))
+                                    .child(if en { "Undo" } else { "撤回" }),
+                            )
+                            // 分隔线
+                            .child(div().w(px(1.)).h(px(18.)).bg(p.divider))
+                            // 钉图
+                            .child(
+                                div()
+                                    .id("scroll-pin-btn")
+                                    .h(px(30.))
+                                    .px(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .rounded(px(btn_r))
+                                    .bg(p.card)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.ink)
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(p.hover).border_color(p.brand).text_color(p.brand)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.defer(|cx| {
+                                            finish_with_target(ScrollFinishTarget::Pin, cx);
+                                        });
+                                    }))
+                                    .child(svg().data(PIN).size(px(14.)).text_color(p.ink))
+                                    .child(if en { "Pin" } else { "钉图" }),
+                            )
+                            // 另存
+                            .child(
+                                div()
+                                    .id("scroll-save-btn")
+                                    .h(px(30.))
+                                    .px(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .rounded(px(btn_r))
+                                    .bg(p.card)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.ink)
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(p.hover).border_color(p.brand).text_color(p.brand)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.defer(|cx| {
+                                            finish_with_target(ScrollFinishTarget::SavePng, cx);
+                                        });
+                                    }))
+                                    .child(svg().data(DOWNLOAD01).size(px(14.)).text_color(p.ink))
+                                    .child(if en { "Save" } else { "另存" }),
+                            )
+                            // 取消 (Esc)
+                            .child(
+                                div()
+                                    .id("scroll-cancel-btn")
+                                    .size(px(30.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(btn_r))
+                                    .bg(p.card)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.hover).border_color(p.danger))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.defer(cancel_windows);
+                                    }))
+                                    .tooltip(move |w, cx| {
+                                        Tooltip::new(if en {
+                                            "Cancel · Esc"
+                                        } else {
+                                            "取消 · Esc"
+                                        })
+                                        .build(w, cx)
+                                    })
+                                    .child(svg().data(CANCEL01).size(px(14.)).text_color(p.muted)),
+                            )
+                            // 完成并复制 (Enter) 主按钮
+                            .child(
+                                div()
+                                    .id("scroll-copy-btn")
+                                    .h(px(30.))
+                                    .px(px(11.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .rounded(px(btn_r))
+                                    .bg(p.brand)
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.switch_fg)
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.92))
+                                    .active(|s| s.opacity(0.84))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.defer(|cx| {
+                                            finish_with_target(ScrollFinishTarget::Copy, cx);
+                                        });
+                                    }))
+                                    .child(svg().data(TICK02).size(px(14.)).text_color(p.switch_fg))
+                                    .child(if en {
+                                        "Finish & Copy"
+                                    } else {
+                                        "完成并复制"
+                                    }),
+                            ),
+                    )
+            }
+            ScrollPhase::Finishing { target, .. } => {
+                let label = match target {
+                    ScrollFinishTarget::Copy => {
+                        if en {
+                            "Copying scroll screenshot…"
+                        } else {
+                            "正在合成并复制长截图…"
+                        }
+                    }
+                    ScrollFinishTarget::Pin => {
+                        if en {
+                            "Preparing pin window…"
+                        } else {
+                            "正在生成钉图…"
+                        }
+                    }
+                    ScrollFinishTarget::SavePng => {
+                        if en {
+                            "Saving PNG…"
+                        } else {
+                            "正在保存长截图…"
+                        }
+                    }
+                };
+                div()
+                    .w_full()
+                    .h_full()
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .child(svg().data(SCROLL_LONG).size(px(15.)).text_color(p.brand))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.ink)
+                            .child(label),
+                    )
+            }
+            ScrollPhase::Idle => div().size_full(),
+        };
+
+        div()
+            .id("scroll-bar-root")
+            .size_full()
+            .p(px(BAR_SHADOW_INSET))
+            .font(ui_font())
+            .text_size(px(BASE))
+            .text_color(p.ink)
+            .track_focus(&self.focus)
+            .child(
+                div()
+                    .size_full()
+                    .rounded(px(BAR_OUTER_RADIUS))
+                    .bg(p.frost)
+                    .border_1()
+                    .border_color(p.shell_border())
+                    .shadow(p.compact_shell_shadows())
+                    .cursor_grab()
+                    .on_mouse_down(MouseButton::Left, |_, w, _| {
+                        native::start_window_drag(w);
+                    })
+                    .child(content),
+            )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ③ 侧边实时长图缩略预览条视图（ScrollPreviewStripView）
+// ---------------------------------------------------------------------------
+
+struct ScrollPreviewStripView {
+    image: Option<Arc<RenderImage>>,
+    img_w: u32,
+    img_h: u32,
+    segments: u32,
+    dark: bool,
+    en: bool,
+}
+
+impl ScrollPreviewStripView {
+    fn drop_texture(&mut self, w: &mut Window) {
+        if let Some(old) = self.image.take() {
+            let _ = w.drop_image(old);
+        }
+    }
+
+    fn update_preview(
+        &mut self,
+        image: Arc<RenderImage>,
+        img_w: u32,
+        img_h: u32,
+        segments: u32,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drop_texture(w);
+        self.image = Some(image);
+        self.img_w = img_w.max(1);
+        self.img_h = img_h.max(1);
+        self.segments = segments.max(1);
+        cx.notify();
+    }
+}
+
+impl Render for ScrollPreviewStripView {
+    fn render(&mut self, w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::new(self.dark);
+        let vp = w.viewport_size();
+        let shell_w = (f32::from(vp.width) - 2.0 * PREVIEW_STRIP_SHADOW_INSET - 2.0).max(60.0);
+        let shell_h = (f32::from(vp.height) - 2.0 * PREVIEW_STRIP_SHADOW_INSET - 2.0).max(80.0);
+        let inner_w = (shell_w - 2.0 * PREVIEW_STRIP_PAD).max(40.0);
+        let inner_h = (shell_h - PREVIEW_STRIP_HEADER_H - 2.0 * PREVIEW_STRIP_PAD).max(40.0);
+
+        // 保持长图真实比例并撑满预览条宽度；若高度超过视口则底部锚定显示最新拼接进展
+        let ratio = (self.img_h.max(1) as f32) / (self.img_w.max(1) as f32);
+        let disp_w = inner_w;
+        let disp_h = (inner_w * ratio).max(24.0);
+        let inner_r = nested_corner_radius(
+            PREVIEW_STRIP_RADIUS,
+            CONTROL,
+            1.0 + PREVIEW_STRIP_PAD,
+            inner_w.min(inner_h),
+        );
+
+        let header_label = if self.en {
+            format!("Preview · {}", self.segments)
+        } else {
+            format!("长图预览 · {} 段", self.segments)
+        };
+
+        div()
+            .size_full()
+            .p(px(PREVIEW_STRIP_SHADOW_INSET))
+            .font(ui_font())
+            .text_color(p.ink)
+            .child(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .rounded(px(PREVIEW_STRIP_RADIUS))
+                    .bg(p.frost)
+                    .border_1()
+                    .border_color(p.shell_border())
+                    .shadow(p.compact_shell_shadows())
+                    .child(
+                        div()
+                            .flex_none()
+                            .h(px(PREVIEW_STRIP_HEADER_H))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(p.divider)
+                            .child(
+                                div()
+                                    .font(code_font())
+                                    .text_size(px(SMALL))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.muted)
+                                    .truncate()
+                                    .child(header_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .p(px(PREVIEW_STRIP_PAD))
+                            .child(
+                                div()
+                                    .size_full()
+                                    .overflow_hidden()
+                                    .rounded(px(inner_r))
+                                    .bg(p.paper)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .flex()
+                                    .flex_col()
+                                    // 始终锚定底部，确保用户一眼看到最新拼接进展
+                                    .justify_end()
+                                    .items_center()
+                                    .when_some(self.image.clone(), |v, render_img| {
+                                        v.child(
+                                            img(render_img)
+                                                .flex_none()
+                                                .w(px(disp_w))
+                                                .h(px(disp_h))
+                                                .object_fit(ObjectFit::Fill),
+                                        )
+                                    }),
+                            ),
+                    ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        PREVIEW_STRIP_RADIUS, PREVIEW_STRIP_SHELL_W, ScrollPhase,
+        compute_scroll_preview_strip_rect, format_scroll_finished_toast, is_active,
+        recover_missing_bar,
+    };
+    use crate::{
+        cards::ScrollFinishTarget,
+        recording_overlay::{PAUSED_AMBER_RGB, READY_ORANGE_RGB},
+        theme::{CONTROL, Palette, nested_corner_radius},
+    };
+    use orava_platform::screenshot::ScreenRect;
+
+    #[test]
+    fn scroll_phase_state_machine_transitions_and_guards() {
+        let region = ScreenRect {
+            x: 100,
+            y: 120,
+            width: 800,
+            height: 600,
+        };
+        let mut phase = ScrollPhase::Idle;
+        assert!(!phase.is_active());
+        assert!(!phase.is_finishing());
+        assert!(!phase.apply_progress(800, 900, 2, false, false));
+        assert!(!phase.enter_finishing(ScrollFinishTarget::Copy));
+
+        // 进入活跃态后拒绝重复进入
+        assert!(phase.enter_active(region));
+        assert!(phase.is_active());
+        assert!(!phase.enter_active(region));
+
+        // 进度更新与自动滚动/上限标记
+        assert!(phase.apply_progress(800, 1400, 3, true, false));
+        assert!(matches!(
+            phase,
+            ScrollPhase::Active {
+                width: 800,
+                height: 1400,
+                segments: 3,
+                auto_scrolling: true,
+                limit_reached: false,
+                ..
+            }
+        ));
+        assert!(phase.apply_progress(800, 20_000, 42, false, true));
+        assert!(matches!(
+            phase,
+            ScrollPhase::Active {
+                limit_reached: true,
+                auto_scrolling: false,
+                ..
+            }
+        ));
+
+        // 进入收尾态后忽略迟到的进度更新
+        assert!(phase.enter_finishing(ScrollFinishTarget::Copy));
+        assert!(phase.is_finishing());
+        assert!(!phase.apply_progress(800, 20_000, 43, false, true));
+        assert!(!phase.enter_finishing(ScrollFinishTarget::Pin));
+
+        phase.reset_idle();
+        assert!(!phase.is_active());
+    }
+
+    #[test]
+    fn preview_strip_prefers_right_flips_left_and_hides_when_too_narrow() {
+        let work = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1040,
+        };
+        // 1. 选区居中偏左：优先贴右侧
+        let center_region = ScreenRect {
+            x: 300,
+            y: 120,
+            width: 800,
+            height: 600,
+        };
+        let right = compute_scroll_preview_strip_rect(center_region, work, 1.0)
+            .expect("should fit on right");
+        assert!(right.x >= center_region.x + center_region.width as i32);
+        assert!(right.x + right.width as i32 <= work.x + work.width as i32);
+
+        // 2. 选区贴右边缘：自动翻到左侧
+        let right_region = ScreenRect {
+            x: 1080,
+            y: 120,
+            width: 800,
+            height: 600,
+        };
+        let left = compute_scroll_preview_strip_rect(right_region, work, 1.0)
+            .expect("should flip to left");
+        assert!(left.x + left.width as i32 <= right_region.x + 8);
+        assert!(left.x >= work.x);
+
+        // 3. 全屏选区两侧都放不下：优雅返回 None 隐藏预览条不遮挡选区
+        let full_region = ScreenRect {
+            x: 20,
+            y: 20,
+            width: 1880,
+            height: 1000,
+        };
+        assert_eq!(
+            compute_scroll_preview_strip_rect(full_region, work, 1.0),
+            None
+        );
+
+        // 4. 负坐标副屏 150% DPI 严格钳位在工作区内
+        let neg_work = ScreenRect {
+            x: -2560,
+            y: -120,
+            width: 2560,
+            height: 1400,
+        };
+        let neg_region = ScreenRect {
+            x: -2200,
+            y: 100,
+            width: 1000,
+            height: 700,
+        };
+        let neg_strip = compute_scroll_preview_strip_rect(neg_region, neg_work, 1.5)
+            .expect("should fit on negative HiDPI monitor");
+        assert!(neg_strip.x >= neg_work.x);
+        assert!(neg_strip.x + neg_strip.width as i32 <= neg_work.x + neg_work.width as i32);
+        assert!(neg_strip.y >= neg_work.y);
+        assert!(neg_strip.y + neg_strip.height as i32 <= neg_work.y + neg_work.height as i32);
+        assert!(neg_strip.width >= (PREVIEW_STRIP_SHELL_W * 1.5) as u32);
+    }
+
+    #[test]
+    fn missing_bar_recovery_resets_stuck_scroll_session_to_idle() {
+        let region = ScreenRect {
+            x: 10,
+            y: 20,
+            width: 400,
+            height: 300,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::SESSION.with(|s| {
+            let mut st = s.borrow_mut();
+            st.phase = ScrollPhase::Idle;
+            st.cancelling = false;
+            st.actions = Some(tx);
+            assert!(st.phase.enter_active(region));
+        });
+        assert!(is_active());
+        let _ = recover_missing_bar();
+        assert!(!is_active());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::cards::Action::CancelScrollCapture)
+        ));
+    }
+
+    #[test]
+    fn finished_toast_and_warm_gray_nested_radius_hold() {
+        assert_eq!(
+            format_scroll_finished_toast(ScrollFinishTarget::Copy, 800, 4200, false).as_deref(),
+            Some("已复制长截图（800×4200）")
+        );
+        assert_eq!(
+            format_scroll_finished_toast(ScrollFinishTarget::SavePng, 800, 4200, false).as_deref(),
+            Some("已保存长截图（800×4200）")
+        );
+        assert_eq!(
+            format_scroll_finished_toast(ScrollFinishTarget::Pin, 800, 4200, false),
+            None
+        );
+
+        let dark = Palette::new(true);
+        assert!(dark.frost.r >= dark.frost.b);
+        assert!(dark.paper.r >= dark.paper.b);
+        const {
+            assert!(((READY_ORANGE_RGB >> 16) & 0xff) >= (READY_ORANGE_RGB & 0xff));
+            assert!(((PAUSED_AMBER_RGB >> 16) & 0xff) >= (PAUSED_AMBER_RGB & 0xff));
+        }
+        assert!(
+            (nested_corner_radius(PREVIEW_STRIP_RADIUS, CONTROL, 7.0, 120.0) - 7.0).abs() < 1e-4
+        );
+    }
+}

@@ -1085,6 +1085,15 @@ impl Panel {
         toast_window::show_global_toast(msg, false, self.dark, cx);
     }
 
+    fn show_scroll_active_hint(&self, cx: &mut App) {
+        let msg = tr(
+            self.en(),
+            "长截屏中 — 请在控制条操作，或右键托盘完成/取消",
+            "Scroll capture active — use controls or right-click tray",
+        );
+        toast_window::show_global_toast(msg, false, self.dark, cx);
+    }
+
     fn show_toast(&mut self, msg: impl Into<SharedString>, w: &mut Window, cx: &mut Context<Self>) {
         self.show_toast_styled(msg, false, w, cx);
     }
@@ -1245,7 +1254,18 @@ impl Panel {
                     self.open(View::Panel, w, cx);
                 }
             }
-            Event::Show(view) if view != View::Tray && crate::recording_overlay::is_active() => {
+            Event::Toggle | Event::Show(View::Panel) if crate::scroll_overlay::is_active() => {
+                if crate::scroll_overlay::focus_bar(cx) {
+                    self.show_scroll_active_hint(cx);
+                } else {
+                    self.open(View::Panel, w, cx);
+                }
+            }
+            Event::Show(view)
+                if view != View::Tray
+                    && (crate::recording_overlay::is_active()
+                        || crate::scroll_overlay::is_active()) =>
+            {
                 return;
             }
             Event::Toggle
@@ -1283,6 +1303,7 @@ impl Panel {
             Event::SettingsLoaded(s) | Event::SettingsSaved(Ok(s)) => {
                 let dark = settings_window::resolve_dark(s.theme);
                 crate::recording_overlay::sync_settings(&s, dark);
+                crate::scroll_overlay::sync_settings(&s, dark);
                 let layout_changed = self.settings.panel_layout != s.panel_layout
                     || self.settings.density != s.density;
                 let lang_changed = self.settings.is_english() != s.is_english();
@@ -1373,7 +1394,7 @@ impl Panel {
                 height,
                 file_size,
                 title,
-                is_gif_file: _,
+                is_gif_file,
             } => {
                 let card_sensitive = self
                     .cards
@@ -1446,7 +1467,12 @@ impl Panel {
                     return;
                 };
                 let display_bytes = file_size.or(card.file_size).unwrap_or(card.clip.total_size);
-                let meta_line = format!("{width}×{height} · {}", format_bytes(display_bytes));
+                let is_gif = is_gif_file || media.is_animated();
+                let meta_line = if is_gif {
+                    format!("GIF · {width}×{height} · {}", format_bytes(display_bytes))
+                } else {
+                    format!("{width}×{height} · {}", format_bytes(display_bytes))
+                };
                 let sub_line = title
                     .filter(|t| !t.trim().is_empty())
                     .or_else(|| {
@@ -1461,7 +1487,7 @@ impl Panel {
                     .filter(|s| !s.is_empty())
                     .map(SharedString::from);
                 hover_preview_window::show_or_update(
-                    media, width, height, meta_line, sub_line, card_phys, panel_phys, mode,
+                    media, width, height, is_gif, meta_line, sub_line, card_phys, panel_phys, mode,
                     self.dark, cx,
                 );
             }
@@ -1686,6 +1712,41 @@ impl Panel {
             }
             Event::RecordingFailed(msg) => {
                 crate::recording_overlay::on_failed(msg, self.dark, self.en(), cx);
+                return;
+            }
+            Event::ScrollCaptureProgress {
+                width,
+                height,
+                segments,
+                auto_scrolling,
+                limit_reached,
+                preview_png,
+            } => {
+                crate::scroll_overlay::on_progress(
+                    width,
+                    height,
+                    segments,
+                    auto_scrolling,
+                    limit_reached,
+                    preview_png,
+                    cx,
+                );
+                return;
+            }
+            Event::ScrollCaptureFinished {
+                target,
+                width,
+                height,
+            } => {
+                crate::scroll_overlay::on_finished(target, width, height, self.dark, self.en(), cx);
+                return;
+            }
+            Event::ScrollCaptureFailed(msg) => {
+                crate::scroll_overlay::on_failed(msg, self.dark, self.en(), cx);
+                return;
+            }
+            Event::ScrollCaptureCancelled => {
+                crate::scroll_overlay::on_cancelled(cx);
                 return;
             }
             _ => return,
@@ -3928,6 +3989,8 @@ impl Panel {
         enum MenuAction {
             StopRecording,
             CancelRecording,
+            FinishScrollCopy,
+            CancelScroll,
             OpenPanel,
             Screenshot,
             ColorPicker,
@@ -3940,7 +4003,7 @@ impl Panel {
 
         let tray = self.view == View::Tray;
         let en = self.en();
-        let mut items: Vec<(usize, MenuAction, &str)> = Vec::with_capacity(10);
+        let mut items: Vec<(usize, MenuAction, &str)> = Vec::with_capacity(12);
         if tray && crate::recording_overlay::is_active() {
             if crate::recording_overlay::is_recording() {
                 items.push((
@@ -3953,6 +4016,18 @@ impl Panel {
                 101,
                 MenuAction::CancelRecording,
                 tr(en, "取消录屏", "Cancel Recording"),
+            ));
+        }
+        if tray && crate::scroll_overlay::is_active() {
+            items.push((
+                102,
+                MenuAction::FinishScrollCopy,
+                tr(en, "完成并复制长截屏", "Finish & Copy Scroll"),
+            ));
+            items.push((
+                103,
+                MenuAction::CancelScroll,
+                tr(en, "取消长截屏", "Cancel Scroll"),
             ));
         }
         items.push((
@@ -4029,11 +4104,26 @@ impl Panel {
                                     this.dismiss_window_immediate(w, cx);
                                     crate::recording_overlay::cancel_from_external(cx);
                                 }
+                                MenuAction::FinishScrollCopy => {
+                                    this.dismiss_window_immediate(w, cx);
+                                    crate::scroll_overlay::finish_copy_from_external(cx);
+                                }
+                                MenuAction::CancelScroll => {
+                                    this.dismiss_window_immediate(w, cx);
+                                    crate::scroll_overlay::cancel_from_external(cx);
+                                }
                                 MenuAction::OpenPanel => {
                                     if crate::recording_overlay::is_active() {
                                         this.dismiss_window_immediate(w, cx);
                                         if crate::recording_overlay::focus_bar(cx) {
                                             this.show_recording_active_hint(cx);
+                                            return;
+                                        }
+                                    }
+                                    if crate::scroll_overlay::is_active() {
+                                        this.dismiss_window_immediate(w, cx);
+                                        if crate::scroll_overlay::focus_bar(cx) {
+                                            this.show_scroll_active_hint(cx);
                                             return;
                                         }
                                     }
@@ -4045,6 +4135,12 @@ impl Panel {
                                         && crate::recording_overlay::focus_bar(cx)
                                     {
                                         this.show_recording_active_hint(cx);
+                                        return;
+                                    }
+                                    if crate::scroll_overlay::is_active()
+                                        && crate::scroll_overlay::focus_bar(cx)
+                                    {
+                                        this.show_scroll_active_hint(cx);
                                         return;
                                     }
                                     let trigger = if tray {
@@ -4062,6 +4158,12 @@ impl Panel {
                                         this.show_recording_active_hint(cx);
                                         return;
                                     }
+                                    if crate::scroll_overlay::is_active()
+                                        && crate::scroll_overlay::focus_bar(cx)
+                                    {
+                                        this.show_scroll_active_hint(cx);
+                                        return;
+                                    }
                                     let trigger = if tray {
                                         CaptureTrigger::TrayMenu
                                     } else {
@@ -4074,6 +4176,7 @@ impl Panel {
                                 }
                                 MenuAction::Quit => {
                                     crate::recording_overlay::cancel_from_external(cx);
+                                    crate::scroll_overlay::cancel_from_external(cx);
                                     this.dismiss_window_immediate(w, cx);
                                     native::quit(w);
                                     cx.quit();

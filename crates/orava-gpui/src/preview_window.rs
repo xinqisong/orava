@@ -7,8 +7,10 @@
 
 use crate::{
     cards::{self, Action, Event, Events},
-    icons::{CANCEL01, COPY01, OCR_SCAN, PIN},
-    native,
+    hover_preview_window::{next_gif_frame_index, should_run_gif_timer},
+    icons::{CANCEL01, COPY01, OCR_SCAN, PAUSE, PIN, PLAY},
+    image_files::PreviewMedia,
+    motion, native,
     theme::{
         BASE, CARD_RADIUS, CONTROL, Palette, RADIUS, SETTINGS_SHADOW_INSET, SMALL, code_font,
         nested_corner_radius, sync_component_theme, ui_font,
@@ -22,24 +24,55 @@ use orava_platform::screenshot::ScreenRect;
 use std::{
     cell::{Cell, RefCell},
     sync::{Arc, mpsc::Sender},
+    time::Duration,
 };
 
 pub const PREVIEW_ZOOM_MIN: f32 = 0.25;
 pub const PREVIEW_ZOOM_MAX: f32 = 4.0;
 const PREVIEW_ZOOM_STEP: f32 = 0.12;
-const PREVIEW_MIN_W: f32 = 520.0;
+const PREVIEW_MIN_W: f32 = 580.0;
 const PREVIEW_MIN_H: f32 = 340.0;
 const PREVIEW_HEADER_H: f32 = 42.0;
 const PREVIEW_FOOTER_H: f32 = 54.0;
 const PREVIEW_CANVAS_PAD: f32 = 12.0;
 const PREVIEW_SHADOW_INSET: f32 = SETTINGS_SHADOW_INSET;
 
+#[derive(Clone)]
+struct DecodedPreviewMedia {
+    frames: Vec<(Arc<RenderImage>, u32)>,
+    total_frames: usize,
+}
+
+impl DecodedPreviewMedia {
+    fn is_animated(&self) -> bool {
+        self.frames.len() > 1
+    }
+}
+
+/// 纯函数：根据是否为原始 GIF 文件返回大图预览底栏复制按钮文案（原 GIF 不降级）。
+pub(crate) const fn copy_button_label(is_gif_file: bool, en: bool) -> &'static str {
+    match (is_gif_file, en) {
+        (true, true) => "Copy GIF",
+        (true, false) => "复制 GIF",
+        (false, true) => "Copy image",
+        (false, false) => "复制图片",
+    }
+}
+
+/// 纯函数：格式化动图帧进度标签（如 `GIF · 14 / 48`）。
+pub(crate) fn format_gif_frame_counter(frame_index: usize, frame_count: usize) -> String {
+    let total = frame_count.max(1);
+    let current = (frame_index % total) + 1;
+    format!("GIF · {current} / {total}")
+}
+
 struct PendingPreview {
     clip_id: ClipId,
-    render_image: Arc<RenderImage>,
+    media: DecodedPreviewMedia,
     width: u32,
     height: u32,
     title: Option<String>,
+    is_gif_file: bool,
     phys_rect: ScreenRect,
     dark: bool,
     en: bool,
@@ -174,13 +207,39 @@ fn decode_png_render_image(png: &[u8]) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![Frame::new(bgra_img)])))
 }
 
-fn decode_media_first_frame(media: crate::image_files::PreviewMedia) -> Option<Arc<RenderImage>> {
+fn decode_preview_media(media: PreviewMedia) -> Option<DecodedPreviewMedia> {
     match media {
-        crate::image_files::PreviewMedia::StaticPng(png) => decode_png_render_image(&png),
-        crate::image_files::PreviewMedia::AnimatedGif { frames, .. } => {
-            let first = frames.into_iter().next()?;
-            let bgra_img = RgbaImage::from_raw(first.width, first.height, first.bgra)?;
-            Some(Arc::new(RenderImage::new(vec![Frame::new(bgra_img)])))
+        PreviewMedia::StaticPng(png) => {
+            let img = decode_png_render_image(&png)?;
+            Some(DecodedPreviewMedia {
+                frames: vec![(img, 0)],
+                total_frames: 1,
+            })
+        }
+        PreviewMedia::AnimatedGif {
+            frames,
+            total_frames,
+        } => {
+            let mut decoded = Vec::with_capacity(frames.len());
+            for frame in frames {
+                let Some(bgra_img) = RgbaImage::from_raw(frame.width, frame.height, frame.bgra)
+                else {
+                    continue;
+                };
+                decoded.push((
+                    Arc::new(RenderImage::new(vec![Frame::new(bgra_img)])),
+                    frame
+                        .delay_ms
+                        .max(crate::image_files::MIN_GIF_FRAME_DELAY_MS),
+                ));
+            }
+            if decoded.is_empty() {
+                return None;
+            }
+            Some(DecodedPreviewMedia {
+                total_frames: total_frames.max(decoded.len()),
+                frames: decoded,
+            })
         }
     }
 }
@@ -190,11 +249,11 @@ pub fn open_or_update(
     actions: Sender<Action>,
     events: Events,
     clip_id: ClipId,
-    media: crate::image_files::PreviewMedia,
+    media: PreviewMedia,
     width: u32,
     height: u32,
     title: Option<String>,
-    _is_gif_file: bool,
+    is_gif_file: bool,
     dark: bool,
     en: bool,
     cx: &mut App,
@@ -205,17 +264,15 @@ pub fn open_or_update(
         next
     });
 
-    // 在后台线程解码大图并转为 BGRA RenderImage，避免阻塞 GPUI 主线程。
+    // 在后台线程解码大图/多帧 GIF 并转为 BGRA RenderImage，避免阻塞 GPUI 主线程。
     let bg = cx.background_executor().clone();
     cx.spawn(async move |cx| {
-        let decoded = bg
-            .spawn(async move { decode_media_first_frame(media) })
-            .await;
+        let decoded = bg.spawn(async move { decode_preview_media(media) }).await;
         cx.update(|cx| {
             if PREVIEW_GEN.with(|g| g.get()) != req_gen {
                 return;
             }
-            let Some(render_image) = decoded else {
+            let Some(decoded_media) = decoded else {
                 let _ = events.send(Event::Toast {
                     message: if en {
                         "Could not decode image data".to_owned()
@@ -230,10 +287,11 @@ pub fn open_or_update(
                 actions,
                 events,
                 clip_id,
-                render_image,
+                decoded_media,
                 width,
                 height,
                 title,
+                is_gif_file,
                 dark,
                 en,
                 cx,
@@ -248,10 +306,11 @@ fn present_decoded_preview(
     actions: Sender<Action>,
     events: Events,
     clip_id: ClipId,
-    render_image: Arc<RenderImage>,
+    media: DecodedPreviewMedia,
     width: u32,
     height: u32,
     title: Option<String>,
+    is_gif_file: bool,
     dark: bool,
     en: bool,
     cx: &mut App,
@@ -270,10 +329,11 @@ fn present_decoded_preview(
                     view.update(cx, |this, cx| {
                         this.update_image(
                             clip_id,
-                            render_image.clone(),
+                            media.clone(),
                             width,
                             height,
                             title.clone(),
+                            is_gif_file,
                             dark,
                             en,
                             window,
@@ -299,10 +359,11 @@ fn present_decoded_preview(
         PENDING_PREVIEW.with(|slot| {
             *slot.borrow_mut() = Some(PendingPreview {
                 clip_id,
-                render_image,
+                media,
                 width,
                 height,
                 title,
+                is_gif_file,
                 phys_rect,
                 dark,
                 en,
@@ -356,10 +417,11 @@ fn present_decoded_preview(
                     actions,
                     events,
                     clip_id,
-                    render_image,
+                    media,
                     width,
                     height,
                     title,
+                    is_gif_file,
                     dark,
                     en,
                     window,
@@ -385,10 +447,11 @@ fn present_decoded_preview(
                     view.update(cx, |this, cx| {
                         this.update_image(
                             next.clip_id,
-                            next.render_image,
+                            next.media,
                             next.width,
                             next.height,
                             next.title,
+                            next.is_gif_file,
                             next.dark,
                             next.en,
                             window,
@@ -413,7 +476,13 @@ struct ImagePreviewWindow {
     actions: Sender<Action>,
     events: Events,
     clip_id: ClipId,
-    image: Option<Arc<RenderImage>>,
+    frames: Vec<(Arc<RenderImage>, u32)>,
+    frame_index: usize,
+    _total_frames: usize,
+    is_gif_file: bool,
+    paused: bool,
+    anim_task: Option<Task<()>>,
+    anim_gen: u64,
     img_w: u32,
     img_h: u32,
     title: Option<String>,
@@ -430,10 +499,11 @@ impl ImagePreviewWindow {
         actions: Sender<Action>,
         events: Events,
         clip_id: ClipId,
-        image: Arc<RenderImage>,
+        media: DecodedPreviewMedia,
         img_w: u32,
         img_h: u32,
         title: Option<String>,
+        is_gif_file: bool,
         dark: bool,
         en: bool,
         window: &mut Window,
@@ -453,12 +523,20 @@ impl ImagePreviewWindow {
             }
         });
 
-        Self {
+        let reduce = motion::should_reduce_motion(cx);
+        let paused = media.is_animated() && reduce;
+        let mut this = Self {
             _keys: keys,
             actions,
             events,
             clip_id,
-            image: Some(image),
+            frames: media.frames,
+            frame_index: 0,
+            _total_frames: media.total_frames,
+            is_gif_file,
+            paused,
+            anim_task: None,
+            anim_gen: 0,
             img_w,
             img_h,
             title,
@@ -467,27 +545,107 @@ impl ImagePreviewWindow {
             dark,
             en,
             focus,
+        };
+        this.sync_animation(cx);
+        this
+    }
+
+    fn is_animated(&self) -> bool {
+        self.frames.len() > 1
+    }
+
+    fn current_frame(&self) -> Option<Arc<RenderImage>> {
+        self.frames
+            .get(self.frame_index)
+            .or_else(|| self.frames.first())
+            .map(|(img, _)| Arc::clone(img))
+    }
+
+    fn stop_animation(&mut self) {
+        self.anim_gen = self.anim_gen.wrapping_add(1).max(1);
+        self.anim_task = None;
+    }
+
+    fn sync_animation(&mut self, cx: &mut Context<Self>) {
+        self.stop_animation();
+        if !should_run_gif_timer(self.frames.len(), self.paused, false) {
+            return;
         }
+        let epoch = self.anim_gen;
+        self.anim_task = Some(cx.spawn(async move |weak, cx| {
+            loop {
+                let delay_ms = match weak.read_with(cx, |this, _| {
+                    if this.anim_gen != epoch || this.paused || this.frames.len() <= 1 {
+                        return None;
+                    }
+                    this.frames
+                        .get(this.frame_index)
+                        .or_else(|| this.frames.first())
+                        .map(|(_, d)| (*d).max(crate::image_files::MIN_GIF_FRAME_DELAY_MS))
+                }) {
+                    Ok(Some(ms)) => ms,
+                    _ => break,
+                };
+                cx.background_executor()
+                    .timer(Duration::from_millis(u64::from(delay_ms)))
+                    .await;
+                let keep_going = weak
+                    .update(cx, |this, cx| {
+                        if this.anim_gen != epoch || this.paused || this.frames.len() <= 1 {
+                            return false;
+                        }
+                        this.frame_index =
+                            next_gif_frame_index(this.frame_index, this.frames.len());
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn toggle_playback(&mut self, cx: &mut Context<Self>) {
+        if !self.is_animated() {
+            return;
+        }
+        self.paused = !self.paused;
+        self.sync_animation(cx);
+        cx.notify();
+    }
+
+    fn drop_textures(&mut self, w: &mut Window) {
+        self.stop_animation();
+        for (frame, _) in self.frames.drain(..) {
+            let _ = w.drop_image(frame);
+        }
+        self.frame_index = 0;
     }
 
     #[allow(clippy::too_many_arguments)]
     fn update_image(
         &mut self,
         clip_id: ClipId,
-        image: Arc<RenderImage>,
+        media: DecodedPreviewMedia,
         img_w: u32,
         img_h: u32,
         title: Option<String>,
+        is_gif_file: bool,
         dark: bool,
         en: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(old) = self.image.take() {
-            let _ = w.drop_image(old);
-        }
+        self.drop_textures(w);
         self.clip_id = clip_id;
-        self.image = Some(image);
+        let reduce = motion::should_reduce_motion(cx);
+        self.paused = media.is_animated() && reduce;
+        self.frames = media.frames;
+        self.frame_index = 0;
+        self._total_frames = media.total_frames;
+        self.is_gif_file = is_gif_file;
         self.img_w = img_w;
         self.img_h = img_h;
         self.title = title;
@@ -500,6 +658,7 @@ impl ImagePreviewWindow {
         } else {
             "Orava · 图片预览"
         });
+        self.sync_animation(cx);
         self.focus.focus(w, cx);
         cx.notify();
     }
@@ -540,9 +699,7 @@ impl ImagePreviewWindow {
     }
 
     fn close_preview(&mut self, w: &mut Window) {
-        if let Some(old) = self.image.take() {
-            let _ = w.drop_image(old);
-        }
+        self.drop_textures(w);
         w.remove_window();
     }
 
@@ -554,6 +711,10 @@ impl ImagePreviewWindow {
             "escape" | "space" => {
                 cx.stop_propagation();
                 self.close_preview(w);
+            }
+            "p" if !ctrl && !mods.alt && self.is_animated() => {
+                cx.stop_propagation();
+                self.toggle_playback(cx);
             }
             "0" if !ctrl => {
                 cx.stop_propagation();
@@ -604,7 +765,12 @@ impl Render for ImagePreviewWindow {
         let show_dims_badge = self.title.as_deref().is_some_and(|t| !t.trim().is_empty());
 
         let shell_w = Self::shell_width(w);
-        let show_footer_hint = shell_w >= if en { 640.0 } else { 540.0 };
+        let is_animated = self.is_animated();
+        let show_footer_hint = !is_animated && shell_w >= if en { 640.0 } else { 540.0 };
+        let show_footer_left = is_animated || show_footer_hint;
+        let frame_counter =
+            is_animated.then(|| format_gif_frame_counter(self.frame_index, self.frames.len()));
+        let copy_label = copy_button_label(self.is_gif_file, en);
         let s = w.scale_factor().clamp(1.0, 4.0);
         let disp_w = ((self.img_w.max(1) as f32 / s) * zoom).max(1.0);
         let disp_h = ((self.img_h.max(1) as f32 / s) * zoom).max(1.0);
@@ -803,6 +969,13 @@ impl Render for ImagePreviewWindow {
                                     .border_1()
                                     .border_color(p.line)
                                     .overflow_scroll()
+                                    .when(is_animated, |v| {
+                                        v.cursor_pointer().on_click(cx.listener(
+                                            |this, _, _, cx| {
+                                                this.toggle_playback(cx);
+                                            },
+                                        ))
+                                    })
                                     .child(
                                         div()
                                             .min_w(px(canvas_w))
@@ -810,7 +983,7 @@ impl Render for ImagePreviewWindow {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .when_some(self.image.clone(), |v, render_img| {
+                                            .when_some(self.current_frame(), |v, render_img| {
                                                 v.child(
                                                     img(render_img)
                                                         .flex_none()
@@ -822,7 +995,7 @@ impl Render for ImagePreviewWindow {
                                     ),
                             ),
                     )
-                    // 底部 3 个极简动作按钮：提取文字 (OCR)、钉到桌面、复制图片
+                    // 底部操作栏：动图播放控制（左）+ 提取文字 (OCR)、钉到桌面、复制图片/GIF（右）
                     .child(
                         div()
                             .flex_none()
@@ -831,9 +1004,78 @@ impl Render for ImagePreviewWindow {
                             .pb(px(12.))
                             .flex()
                             .items_center()
-                            .when(show_footer_hint, |v| v.justify_between())
-                            .when(!show_footer_hint, |v| v.justify_end())
+                            .when(show_footer_left, |v| v.justify_between())
+                            .when(!show_footer_left, |v| v.justify_end())
                             .gap(px(8.))
+                            .when(is_animated, |v| {
+                                let paused = self.paused;
+                                v.child(
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .id("preview-gif-toggle-btn")
+                                                .flex_none()
+                                                .h(px(30.))
+                                                .px(px(10.))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.))
+                                                .rounded(px(btn_r))
+                                                .bg(if paused { p.nav_active } else { p.card })
+                                                .border_1()
+                                                .border_color(if paused { p.brand } else { p.line })
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if paused { p.brand } else { p.ink })
+                                                .whitespace_nowrap()
+                                                .cursor_pointer()
+                                                .hover(move |st| {
+                                                    st.bg(p.hover)
+                                                        .border_color(p.brand)
+                                                        .text_color(p.brand)
+                                                })
+                                                .active(move |st| st.bg(p.pressed))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_playback(cx);
+                                                }))
+                                                .child(
+                                                    svg()
+                                                        .data(if paused { PLAY } else { PAUSE })
+                                                        .size(px(13.))
+                                                        .text_color(if paused {
+                                                            p.brand
+                                                        } else {
+                                                            p.ink
+                                                        }),
+                                                )
+                                                .child(if paused {
+                                                    if en { "Play (P)" } else { "播放 (P)" }
+                                                } else if en {
+                                                    "Pause (P)"
+                                                } else {
+                                                    "暂停 (P)"
+                                                }),
+                                        )
+                                        .when_some(frame_counter.clone(), |row, counter| {
+                                            row.child(
+                                                div()
+                                                    .flex_none()
+                                                    .px(px(7.))
+                                                    .py(px(2.))
+                                                    .rounded_full()
+                                                    .bg(p.track)
+                                                    .font(code_font())
+                                                    .text_size(px(11.))
+                                                    .text_color(p.muted)
+                                                    .child(counter),
+                                            )
+                                        }),
+                                )
+                            })
                             .when(show_footer_hint, |v| {
                                 v.child(
                                     div()
@@ -966,7 +1208,7 @@ impl Render for ImagePreviewWindow {
                                                     .size(px(14.))
                                                     .text_color(p.switch_fg),
                                             )
-                                            .child(if en { "Copy image" } else { "复制图片" }),
+                                            .child(copy_label),
                                     ),
                             ),
                     ),
@@ -1075,5 +1317,20 @@ mod tests {
         assert!(four_k_laptop.width <= laptop.width && four_k_laptop.height <= laptop.height);
         let four_k_fit = compute_fit_zoom(3840, 2160, 1000.0, 480.0, 1.0);
         assert!((four_k_fit * 2160.0) <= 480.5);
+    }
+
+    #[test]
+    fn gif_preview_copy_label_and_frame_counter_preserve_original_gif_semantics() {
+        use super::{copy_button_label, format_gif_frame_counter};
+
+        assert_eq!(copy_button_label(true, false), "复制 GIF");
+        assert_eq!(copy_button_label(true, true), "Copy GIF");
+        assert_eq!(copy_button_label(false, false), "复制图片");
+        assert_eq!(copy_button_label(false, true), "Copy image");
+
+        assert_eq!(format_gif_frame_counter(0, 48), "GIF · 1 / 48");
+        assert_eq!(format_gif_frame_counter(13, 48), "GIF · 14 / 48");
+        assert_eq!(format_gif_frame_counter(48, 48), "GIF · 1 / 48");
+        assert_eq!(format_gif_frame_counter(0, 0), "GIF · 1 / 1");
     }
 }

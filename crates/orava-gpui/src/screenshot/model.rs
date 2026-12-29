@@ -166,6 +166,36 @@ pub fn should_trigger_record_shortcut(
     key.eq_ignore_ascii_case("r")
 }
 
+/// 纯函数：截图编辑器内 `S` 快捷键进入滚动长截图的严格守卫。
+/// 在文字标注输入态、`ColorPicker` 模式、无有效选区、忙碌、录屏或长截屏进行中时一律屏蔽。
+#[allow(clippy::too_many_arguments)]
+pub fn should_trigger_scroll_shortcut(
+    key: &str,
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    mode: CaptureMode,
+    has_crop: bool,
+    has_text_draft: bool,
+    busy: bool,
+    recording_active: bool,
+    scroll_active: bool,
+) -> bool {
+    if shift
+        || ctrl
+        || alt
+        || mode != CaptureMode::Screenshot
+        || !has_crop
+        || has_text_draft
+        || busy
+        || recording_active
+        || scroll_active
+    {
+        return false;
+    }
+    key.eq_ignore_ascii_case("s")
+}
+
 /// 纯函数：选区内部双击左键直接合成复制图片并关闭的条件守卫。
 /// 仅当选区已完成、处于 `EditorTool::Move`、不在控制柄/序号气泡上且未在画标注或打字时返回 `true`。
 #[allow(clippy::too_many_arguments)]
@@ -607,6 +637,9 @@ pub struct ScreenshotCopy {
     pub record_short: &'static str,
     pub record_tip: &'static str,
     pub record_busy: &'static str,
+    pub scroll_short: &'static str,
+    pub scroll_tip: &'static str,
+    pub scroll_busy: &'static str,
     pub pin_short: &'static str,
     pub save_short: &'static str,
     pub copy_short: &'static str,
@@ -643,6 +676,9 @@ impl ScreenshotCopy {
                 record_short: "Record",
                 record_tip: "Record GIF · R",
                 record_busy: "A recording session is already active.",
+                scroll_short: "Scroll",
+                scroll_tip: "Scroll capture · S",
+                scroll_busy: "A recording or scroll capture session is already active.",
                 pin_short: "Pin",
                 save_short: "Save",
                 copy_short: "Copy",
@@ -676,6 +712,9 @@ impl ScreenshotCopy {
                 record_short: "录屏",
                 record_tip: "录屏 (GIF) · R",
                 record_busy: "已有录屏会话正在进行中。",
+                scroll_short: "长截屏",
+                scroll_tip: "滚动长截图 · S",
+                scroll_busy: "已有录屏或长截屏会话正在进行中。",
                 pin_short: "钉图",
                 save_short: "保存",
                 copy_short: "复制",
@@ -1122,5 +1161,141 @@ mod tests {
         assert!(step_radius_for_font_size(FONT_MIN) >= 12.0);
         assert!(step_digit_font_size(r_1x, 2) < step_digit_font_size(r_1x, 1));
         assert!((step_halo_width(r_2x) / 2.0 - step_halo_width(r_1x)).abs() < 0.25);
+    }
+
+    #[test]
+    fn scroll_shortcut_guard_blocks_text_picker_busy_and_active_sessions() {
+        assert!(should_trigger_scroll_shortcut(
+            "s",
+            false,
+            false,
+            false,
+            CaptureMode::Screenshot,
+            true,
+            false,
+            false,
+            false,
+            false,
+        ));
+        assert!(should_trigger_scroll_shortcut(
+            "S",
+            false,
+            false,
+            false,
+            CaptureMode::Screenshot,
+            true,
+            false,
+            false,
+            false,
+            false,
+        ));
+        assert!(!should_trigger_scroll_shortcut(
+            "s",
+            true,
+            false,
+            false,
+            CaptureMode::Screenshot,
+            true,
+            false,
+            false,
+            false,
+            false,
+        ));
+        assert!(!should_trigger_scroll_shortcut(
+            "s",
+            false,
+            true,
+            false,
+            CaptureMode::Screenshot,
+            true,
+            false,
+            false,
+            false,
+            false,
+        ));
+        assert!(!should_trigger_scroll_shortcut(
+            "s",
+            false,
+            false,
+            false,
+            CaptureMode::ColorPicker,
+            true,
+            false,
+            false,
+            false,
+            false,
+        ));
+        assert!(!should_trigger_scroll_shortcut(
+            "s",
+            false,
+            false,
+            false,
+            CaptureMode::Screenshot,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ));
+        assert!(!should_trigger_scroll_shortcut(
+            "s",
+            false,
+            false,
+            false,
+            CaptureMode::Screenshot,
+            true,
+            true,
+            false,
+            false,
+            false,
+        ));
+        assert!(!should_trigger_scroll_shortcut(
+            "s",
+            false,
+            false,
+            false,
+            CaptureMode::Screenshot,
+            true,
+            false,
+            true,
+            false,
+            false,
+        ));
+        assert!(!should_trigger_scroll_shortcut(
+            "s",
+            false,
+            false,
+            false,
+            CaptureMode::Screenshot,
+            true,
+            false,
+            false,
+            true,
+            false,
+        ));
+        assert!(!should_trigger_scroll_shortcut(
+            "s",
+            false,
+            false,
+            false,
+            CaptureMode::Screenshot,
+            true,
+            false,
+            false,
+            false,
+            true,
+        ));
+        assert!(!should_trigger_scroll_shortcut(
+            "r",
+            false,
+            false,
+            false,
+            CaptureMode::Screenshot,
+            true,
+            false,
+            false,
+            false,
+            false,
+        ));
     }
 }

@@ -683,6 +683,9 @@ pub fn open_ready(
     en: bool,
     cx: &mut App,
 ) -> bool {
+    if crate::scroll_overlay::is_active() {
+        return false;
+    }
     let fps = settings.record_fps;
     let scale_pct = settings.record_scale_pct;
     let capture_cursor = settings.record_cursor;

@@ -7,7 +7,8 @@
 //! - 严格遵守 `docs/ui-design.md` §3.1 暖灰色板（暗色 `R >= B`）与 §5.2.1 嵌套圆角公式。
 
 use crate::{
-    native,
+    image_files::PreviewMedia,
+    motion, native,
     theme::{
         CARD_RADIUS, CONTROL, MENU_SHADOW_INSET, Palette, SMALL, code_font, nested_corner_radius,
         ui_font,
@@ -21,6 +22,7 @@ use orava_platform::screenshot::ScreenRect;
 use std::{
     cell::{Cell, RefCell},
     sync::Arc,
+    time::Duration,
 };
 
 pub const HOVER_PREVIEW_DELAY_MS: u64 = 250;
@@ -50,6 +52,26 @@ const HOVER_BADGE_BG_HEX: u32 = 0x1c1b_1ac7;
 const HOVER_BADGE_BORDER_HEX: u32 = 0xf4f0_ed24;
 const HOVER_BADGE_FG_HEX: u32 = 0x00f3_f1ed;
 const HOVER_BADGE_MUTED_HEX: u32 = 0x00d0_ccc4;
+/// 动图左上角暖橙小圆点（严格满足 `R >= B`）。
+const HOVER_GIF_DOT_HEX: u32 = 0x00f1_824c;
+
+/// 纯函数：计算循环播放时的下一帧索引。
+pub(crate) const fn next_gif_frame_index(current: usize, frame_count: usize) -> usize {
+    if frame_count <= 1 {
+        0
+    } else {
+        (current + 1) % frame_count
+    }
+}
+
+/// 纯函数：判断是否应启动 GIF 动图独立播放定时器（遵循系统减少动态效果与静息零定时器原则）。
+pub(crate) const fn should_run_gif_timer(
+    frame_count: usize,
+    paused: bool,
+    reduce_motion: bool,
+) -> bool {
+    frame_count > 1 && !paused && !reduce_motion
+}
 
 /// 悬停预览浮窗的锚定方向与尺寸上限模式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -339,9 +361,16 @@ pub fn compute_hover_preview_rect(
     }
 }
 
+#[derive(Clone)]
+struct DecodedHoverMedia {
+    frames: Vec<(Arc<RenderImage>, u32)>,
+    total_frames: usize,
+    is_gif: bool,
+}
+
 struct PendingHoverPreview {
     req_gen: u64,
-    render_image: Arc<RenderImage>,
+    media: DecodedHoverMedia,
     shell_w: f32,
     shell_h: f32,
     img_w: f32,
@@ -440,22 +469,51 @@ pub(crate) fn decode_png_render_image(png: &[u8]) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![Frame::new(bgra_img)])))
 }
 
-fn decode_media_first_frame(media: crate::image_files::PreviewMedia) -> Option<Arc<RenderImage>> {
+fn decode_hover_media(media: PreviewMedia, is_gif_file: bool) -> Option<DecodedHoverMedia> {
     match media {
-        crate::image_files::PreviewMedia::StaticPng(png) => decode_png_render_image(&png),
-        crate::image_files::PreviewMedia::AnimatedGif { frames, .. } => {
-            let first = frames.into_iter().next()?;
-            let bgra_img = RgbaImage::from_raw(first.width, first.height, first.bgra)?;
-            Some(Arc::new(RenderImage::new(vec![Frame::new(bgra_img)])))
+        PreviewMedia::StaticPng(png) => {
+            let img = decode_png_render_image(&png)?;
+            Some(DecodedHoverMedia {
+                frames: vec![(img, 0)],
+                total_frames: 1,
+                is_gif: is_gif_file,
+            })
+        }
+        PreviewMedia::AnimatedGif {
+            frames,
+            total_frames,
+        } => {
+            let mut decoded = Vec::with_capacity(frames.len());
+            for frame in frames {
+                let Some(bgra_img) = RgbaImage::from_raw(frame.width, frame.height, frame.bgra)
+                else {
+                    continue;
+                };
+                decoded.push((
+                    Arc::new(RenderImage::new(vec![Frame::new(bgra_img)])),
+                    frame
+                        .delay_ms
+                        .max(crate::image_files::MIN_GIF_FRAME_DELAY_MS),
+                ));
+            }
+            if decoded.is_empty() {
+                return None;
+            }
+            Some(DecodedHoverMedia {
+                total_frames: total_frames.max(decoded.len()),
+                is_gif: is_gif_file || decoded.len() > 1,
+                frames: decoded,
+            })
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn show_or_update(
-    media: crate::image_files::PreviewMedia,
+    media: PreviewMedia,
     orig_w: u32,
     orig_h: u32,
+    is_gif_file: bool,
     meta_line: impl Into<SharedString>,
     sub_line: Option<SharedString>,
     card_phys: ScreenRect,
@@ -474,18 +532,18 @@ pub fn show_or_update(
 
     cx.spawn(async move |cx| {
         let decoded = bg
-            .spawn(async move { decode_media_first_frame(media) })
+            .spawn(async move { decode_hover_media(media, is_gif_file) })
             .await;
         cx.update(|cx| {
             if HOVER_GEN.with(|g| g.get()) != req_gen {
                 return;
             }
-            let Some(render_image) = decoded else {
+            let Some(decoded_media) = decoded else {
                 return;
             };
             present_hover_preview(
                 req_gen,
-                render_image,
+                decoded_media,
                 orig_w,
                 orig_h,
                 meta_line,
@@ -504,7 +562,7 @@ pub fn show_or_update(
 #[allow(clippy::too_many_arguments)]
 fn present_hover_preview(
     req_gen: u64,
-    render_image: Arc<RenderImage>,
+    media: DecodedHoverMedia,
     orig_w: u32,
     orig_h: u32,
     meta_line: SharedString,
@@ -530,7 +588,7 @@ fn present_hover_preview(
                 if let Some(view) = weak.upgrade() {
                     view.update(cx, |this, cx| {
                         this.update_content(
-                            render_image.clone(),
+                            media.clone(),
                             layout.shell_w_logical,
                             layout.shell_h_logical,
                             layout.image_w_logical,
@@ -561,7 +619,7 @@ fn present_hover_preview(
         PENDING_HOVER.with(|slot| {
             *slot.borrow_mut() = Some(PendingHoverPreview {
                 req_gen,
-                render_image,
+                media,
                 shell_w: layout.shell_w_logical,
                 shell_h: layout.shell_h_logical,
                 img_w: layout.image_w_logical,
@@ -616,16 +674,31 @@ fn present_hover_preview(
                     window.remove_window();
                 }
             }
-            let view = cx.new(|_| HoverPreviewView {
-                image: (decision == HoverOpenDecision::KeepCurrent).then_some(render_image),
-                shell_w: layout.shell_w_logical,
-                shell_h: layout.shell_h_logical,
-                img_w: layout.image_w_logical,
-                img_h: layout.image_h_logical,
-                badge_placement: layout.badge_placement,
-                meta_line,
-                sub_line,
-                dark,
+            let view = cx.new(|cx| {
+                let mut v = HoverPreviewView {
+                    frames: if decision == HoverOpenDecision::KeepCurrent {
+                        media.frames
+                    } else {
+                        Vec::new()
+                    },
+                    frame_index: 0,
+                    _total_frames: media.total_frames,
+                    is_gif: media.is_gif,
+                    anim_task: None,
+                    anim_gen: 0,
+                    shell_w: layout.shell_w_logical,
+                    shell_h: layout.shell_h_logical,
+                    img_w: layout.image_w_logical,
+                    img_h: layout.image_h_logical,
+                    badge_placement: layout.badge_placement,
+                    meta_line,
+                    sub_line,
+                    dark,
+                };
+                if decision == HoverOpenDecision::KeepCurrent {
+                    v.restart_animation(cx);
+                }
+                v
             });
             if decision != HoverOpenDecision::DiscardAndClose {
                 HOVER_VIEW.with(|slot| *slot.borrow_mut() = Some(view.downgrade()));
@@ -666,7 +739,7 @@ fn present_hover_preview(
                             if let Some(view) = weak.and_then(|w| w.upgrade()) {
                                 view.update(cx, |this, cx| {
                                     this.update_content(
-                                        next.render_image,
+                                        next.media,
                                         next.shell_w,
                                         next.shell_h,
                                         next.img_w,
@@ -703,7 +776,12 @@ fn present_hover_preview(
 }
 
 struct HoverPreviewView {
-    image: Option<Arc<RenderImage>>,
+    frames: Vec<(Arc<RenderImage>, u32)>,
+    frame_index: usize,
+    _total_frames: usize,
+    is_gif: bool,
+    anim_task: Option<Task<()>>,
+    anim_gen: u64,
     shell_w: f32,
     shell_h: f32,
     img_w: f32,
@@ -715,16 +793,65 @@ struct HoverPreviewView {
 }
 
 impl HoverPreviewView {
-    fn drop_texture(&mut self, w: &mut Window) {
-        if let Some(old) = self.image.take() {
-            let _ = w.drop_image(old);
+    fn stop_animation(&mut self) {
+        self.anim_gen = self.anim_gen.wrapping_add(1).max(1);
+        self.anim_task = None;
+    }
+
+    fn restart_animation(&mut self, cx: &mut Context<Self>) {
+        self.stop_animation();
+        let reduce = motion::should_reduce_motion(cx);
+        if !should_run_gif_timer(self.frames.len(), false, reduce) {
+            return;
         }
+        let epoch = self.anim_gen;
+        self.anim_task = Some(cx.spawn(async move |weak, cx| {
+            loop {
+                let delay_ms = match weak.read_with(cx, |this, _| {
+                    if this.anim_gen != epoch || this.frames.len() <= 1 {
+                        return None;
+                    }
+                    this.frames
+                        .get(this.frame_index)
+                        .or_else(|| this.frames.first())
+                        .map(|(_, d)| (*d).max(crate::image_files::MIN_GIF_FRAME_DELAY_MS))
+                }) {
+                    Ok(Some(ms)) => ms,
+                    _ => break,
+                };
+                cx.background_executor()
+                    .timer(Duration::from_millis(u64::from(delay_ms)))
+                    .await;
+                let keep_going = weak
+                    .update(cx, |this, cx| {
+                        if this.anim_gen != epoch || this.frames.len() <= 1 {
+                            return false;
+                        }
+                        this.frame_index =
+                            next_gif_frame_index(this.frame_index, this.frames.len());
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn drop_texture(&mut self, w: &mut Window) {
+        self.stop_animation();
+        for (frame, _) in self.frames.drain(..) {
+            let _ = w.drop_image(frame);
+        }
+        self.frame_index = 0;
     }
 
     #[allow(clippy::too_many_arguments)]
     fn update_content(
         &mut self,
-        image: Arc<RenderImage>,
+        media: DecodedHoverMedia,
         shell_w: f32,
         shell_h: f32,
         img_w: f32,
@@ -737,7 +864,10 @@ impl HoverPreviewView {
         cx: &mut Context<Self>,
     ) {
         self.drop_texture(w);
-        self.image = Some(image);
+        self.frames = media.frames;
+        self.frame_index = 0;
+        self._total_frames = media.total_frames;
+        self.is_gif = media.is_gif;
         self.shell_w = shell_w;
         self.shell_h = shell_h;
         self.img_w = img_w;
@@ -746,7 +876,15 @@ impl HoverPreviewView {
         self.meta_line = meta_line;
         self.sub_line = sub_line;
         self.dark = dark;
+        self.restart_animation(cx);
         cx.notify();
+    }
+
+    fn current_frame(&self) -> Option<Arc<RenderImage>> {
+        self.frames
+            .get(self.frame_index)
+            .or_else(|| self.frames.first())
+            .map(|(img, _)| Arc::clone(img))
     }
 
     fn badge_content(&self) -> Div {
@@ -806,6 +944,8 @@ impl Render for HoverPreviewView {
         );
         let is_below = self.badge_placement == HoverBadgePlacement::BelowImage;
 
+        let show_gif_pill = self.is_gif && self.img_w >= 64.0 && self.img_h >= 40.0;
+
         let stage = div()
             .relative()
             .flex_1()
@@ -817,12 +957,38 @@ impl Render for HoverPreviewView {
             .overflow_hidden()
             .when(is_below, |v| v.rounded_tl(px(img_r)).rounded_tr(px(img_r)))
             .when(!is_below, |v| v.rounded(px(img_r)))
-            .when_some(self.image.clone(), |v, render_img| {
+            .when_some(self.current_frame(), |v, render_img| {
                 v.child(
                     img(render_img)
                         .w(px(self.img_w))
                         .h(px(self.img_h))
                         .object_fit(ObjectFit::Contain),
+                )
+            })
+            .when(show_gif_pill, |v| {
+                v.child(
+                    div()
+                        .absolute()
+                        .left(px(HOVER_BADGE_INSET))
+                        .top(px(HOVER_BADGE_INSET))
+                        .h(px(20.))
+                        .px(px(7.))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .rounded_full()
+                        .bg(rgba(HOVER_BADGE_BG_HEX))
+                        .border_1()
+                        .border_color(rgba(HOVER_BADGE_BORDER_HEX))
+                        .child(div().size(px(6.)).rounded_full().bg(rgb(HOVER_GIF_DOT_HEX)))
+                        .child(
+                            div()
+                                .font(code_font())
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(HOVER_BADGE_FG_HEX))
+                                .child("GIF"),
+                        ),
                 )
             })
             .when(self.badge_placement == HoverBadgePlacement::Overlay, |v| {
@@ -1315,5 +1481,24 @@ mod tests {
             super::decide_hover_window_open(1, 2, None),
             super::HoverOpenDecision::DiscardAndClose
         );
+    }
+
+    #[test]
+    fn gif_playback_timer_guard_frame_advance_and_badge_dot_warm_color() {
+        use super::{HOVER_GIF_DOT_HEX, next_gif_frame_index, should_run_gif_timer};
+
+        assert_eq!(next_gif_frame_index(0, 0), 0);
+        assert_eq!(next_gif_frame_index(0, 1), 0);
+        assert_eq!(next_gif_frame_index(0, 3), 1);
+        assert_eq!(next_gif_frame_index(2, 3), 0);
+
+        assert!(should_run_gif_timer(2, false, false));
+        assert!(!should_run_gif_timer(1, false, false));
+        assert!(!should_run_gif_timer(12, true, false));
+        assert!(!should_run_gif_timer(12, false, true));
+
+        let dot_r = (HOVER_GIF_DOT_HEX >> 16) & 0xff;
+        let dot_b = HOVER_GIF_DOT_HEX & 0xff;
+        assert!(dot_r >= dot_b, "GIF dot must stay warm (R >= B)");
     }
 }

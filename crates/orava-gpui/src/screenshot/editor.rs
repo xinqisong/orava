@@ -8,7 +8,7 @@ use crate::{
     cards::Action,
     icons::*,
     native,
-    recording_overlay::{self, RECORD_RED_DARK, RECORD_RED_LIGHT},
+    recording_overlay::{self, READY_ORANGE_RGB, RECORD_RED_DARK, RECORD_RED_LIGHT},
     screenshot::{
         geometry::{
             CAPTURE_DIM_RGBA, CAPTURE_FRAME_STROKE, CAPTURE_HANDLE_RGB, CAPTURE_INFO_RGBA,
@@ -24,11 +24,12 @@ use crate::{
             STROKE_DEFAULT, STROKE_MAX, STROKE_MIN, ScreenshotCopy, resolve_color_picker_key,
             resolve_ocr_shortcut, resolve_screenshot_color_pick_key,
             should_copy_on_selection_double_click, should_trigger_record_shortcut,
-            step_digit_font_size, step_halo_width, step_radius_in_source, step_shift_format_toggle,
+            should_trigger_scroll_shortcut, step_digit_font_size, step_halo_width,
+            step_radius_in_source, step_shift_format_toggle,
         },
         render,
     },
-    screenshot_pin,
+    screenshot_pin, scroll_overlay,
     settings_model::GpuiSettings,
     theme::{BASE, CONTROL, Palette, SMALL, code_font, ui_font},
 };
@@ -449,7 +450,7 @@ impl ScreenshotEditor {
             return;
         }
         let copy = ScreenshotCopy::for_lang(self.en);
-        if recording_overlay::is_active() {
+        if recording_overlay::is_active() || scroll_overlay::is_active() {
             self.status_msg = Some((true, copy.record_busy.into()));
             cx.notify();
             return;
@@ -474,6 +475,45 @@ impl ScreenshotEditor {
             self.close_editor(w, cx);
         } else {
             self.status_msg = Some((true, copy.record_busy.into()));
+            cx.notify();
+        }
+    }
+
+    fn trigger_scroll_capture(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy
+            || self.mode != CaptureMode::Screenshot
+            || self.text_draft.is_some()
+            || self.drag.is_some()
+            || self.drawing.is_some()
+            || self.dragging_step.is_some()
+        {
+            return;
+        }
+        let Some(crop) = self.crop else {
+            return;
+        };
+        if crop.width <= 0 || crop.height <= 0 {
+            return;
+        }
+        let copy = ScreenshotCopy::for_lang(self.en);
+        if recording_overlay::is_active() || scroll_overlay::is_active() {
+            self.status_msg = Some((true, copy.scroll_busy.into()));
+            cx.notify();
+            return;
+        }
+        let screen_rect = ScreenRect {
+            x: self.monitor_rect.x.saturating_add(crop.x),
+            y: self.monitor_rect.y.saturating_add(crop.y),
+            width: crop.width.max(1) as u32,
+            height: crop.height.max(1) as u32,
+        };
+        let opened =
+            scroll_overlay::open(self.actions.clone(), screen_rect, self.dark, self.en, cx);
+        if opened {
+            self._restore.suppress();
+            self.close_editor(w, cx);
+        } else {
+            self.status_msg = Some((true, copy.scroll_busy.into()));
             cx.notify();
         }
     }
@@ -699,12 +739,6 @@ impl ScreenshotEditor {
             cx.notify();
             return;
         }
-        if !ctrl && lower == "s" && (self.crop.is_some() || self.suggestion.is_some()) {
-            cx.stop_propagation();
-            self.reselect(cx);
-            return;
-        }
-
         let Some(crop) = self.crop else {
             if !ctrl
                 && lower == "enter"
@@ -788,10 +822,27 @@ impl ScreenshotEditor {
             self.crop.is_some(),
             self.text_draft.is_some(),
             self.busy,
-            recording_overlay::is_active(),
+            recording_overlay::is_active() || scroll_overlay::is_active(),
         ) {
             cx.stop_propagation();
             self.trigger_recording(w, cx);
+            return;
+        }
+
+        if should_trigger_scroll_shortcut(
+            &lower,
+            mods.shift,
+            ctrl,
+            mods.alt,
+            self.mode,
+            self.crop.is_some(),
+            self.text_draft.is_some(),
+            self.busy,
+            recording_overlay::is_active(),
+            scroll_overlay::is_active(),
+        ) {
+            cx.stop_propagation();
+            self.trigger_scroll_capture(w, cx);
             return;
         }
 
@@ -1956,15 +2007,8 @@ impl ScreenshotEditor {
                 .on_click(cx.listener(|this, _, _, cx| this.select_tool(EditorTool::Move, cx))),
             )
             .child(
-                icon_btn(
-                    "cap-reselect",
-                    CROP,
-                    format!("{} · S", copy.again).into(),
-                    false,
-                    busy,
-                    false,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.reselect(cx))),
+                icon_btn("cap-reselect", CROP, copy.again.into(), false, busy, false)
+                    .on_click(cx.listener(|this, _, _, cx| this.reselect(cx))),
             );
 
         for t in EditorTool::ANNOTATION_TOOLS {
@@ -2082,8 +2126,10 @@ impl ScreenshotEditor {
                 } else {
                     RECORD_RED_LIGHT
                 });
-                let rec_disabled =
-                    busy || self.text_draft.is_some() || recording_overlay::is_active();
+                let rec_disabled = busy
+                    || self.text_draft.is_some()
+                    || recording_overlay::is_active()
+                    || scroll_overlay::is_active();
                 div()
                     .id("cap-record")
                     .flex()
@@ -2105,6 +2151,40 @@ impl ScreenshotEditor {
                     .child(copy.record_short)
                     .on_click(cx.listener(|this, _, w, cx| {
                         this.trigger_recording(w, cx);
+                    }))
+            })
+            .child({
+                let scroll_orange = rgb(READY_ORANGE_RGB);
+                let scroll_disabled = busy
+                    || self.text_draft.is_some()
+                    || recording_overlay::is_active()
+                    || scroll_overlay::is_active();
+                div()
+                    .id("cap-scroll")
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(30.))
+                    .px(px(8.))
+                    .rounded(px(7.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.ink)
+                    .when(scroll_disabled, |v| v.opacity(0.4))
+                    .when(!scroll_disabled, |v| {
+                        v.cursor_pointer()
+                            .hover(move |s| s.bg(p.hover).text_color(scroll_orange))
+                    })
+                    .tooltip(move |w, cx| Tooltip::new(copy.scroll_tip).build(w, cx))
+                    .child(
+                        svg()
+                            .data(SCROLL_LONG)
+                            .size(px(16.))
+                            .text_color(scroll_orange),
+                    )
+                    .child(copy.scroll_short)
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.trigger_scroll_capture(w, cx);
                     }))
             })
             .child(
@@ -2441,7 +2521,7 @@ impl Render for ScreenshotEditor {
         let show_chrome =
             self.crop.is_some() && self.draft_crop.is_none() && !self.peek && !self.chrome_hidden;
 
-        let bar_size = SizeF::new(if self.en { 890.0 } else { 820.0 }, 38.0);
+        let bar_size = SizeF::new(if self.en { 960.0 } else { 896.0 }, 38.0);
         let opt_size = SizeF::new(280.0, 34.0);
         let dock_place = if show_chrome && let Some(crop) = self.crop {
             let vis = scale_rect(crop, self.source_size, viewport);

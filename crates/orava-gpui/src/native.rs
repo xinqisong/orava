@@ -257,6 +257,7 @@ const HOVER_SUBCLASS_ID: usize = 0x4f63;
 const RECORDING_FRAME_SUBCLASS_ID: usize = 0x4f64;
 const RECORDING_BAR_SUBCLASS_ID: usize = 0x4f65;
 const RECORDING_DONE_SUBCLASS_ID: usize = 0x4f66;
+const SCROLL_PREVIEW_SUBCLASS_ID: usize = 0x4f67;
 /// 主应用图标资源 ID，与 `build.rs` 中 `tauri_winres::WindowsResource::set_icon` 默认写入的 ID 一致。
 const APP_ICON_RES_ID: u16 = 32512;
 const APP_ICON_ICO: &[u8] = include_bytes!("../assets/icon.ico");
@@ -276,6 +277,7 @@ const HOVER_FIT: u32 = WM_APP + 15;
 const RECORDING_FRAME_FIT: u32 = WM_APP + 16;
 const RECORDING_BAR_FIT: u32 = WM_APP + 17;
 const RECORDING_DONE_FIT: u32 = WM_APP + 18;
+const SCROLL_PREVIEW_FIT: u32 = WM_APP + 19;
 thread_local! {
     static DOCK: RefCell<Option<Dock>> = const { RefCell::new(None) };
     static FOCUS_HISTORY: RefCell<FocusHistory> = RefCell::new(FocusHistory::default());
@@ -1379,7 +1381,7 @@ impl Anchor {
                     tray_recording_extra_rows(
                         crate::recording_overlay::is_active(),
                         crate::recording_overlay::is_recording(),
-                    )
+                    ) + tray_scroll_extra_rows(crate::scroll_overlay::is_active())
                 } else {
                     0
                 };
@@ -2409,6 +2411,8 @@ thread_local! {
     static RECORDING_DONE_HOVER: std::cell::Cell<isize> = const {std::cell::Cell::new(0)};
     static RECORDING_DONE_BOUNDS: RefCell<std::collections::HashMap<isize, ScreenRect>> =
         RefCell::new(std::collections::HashMap::new());
+    static SCROLL_PREVIEW_BOUNDS: RefCell<std::collections::HashMap<isize, ScreenRect>> =
+        RefCell::new(std::collections::HashMap::new());
     static TOOL_WINDOWS: RefCell<std::collections::HashMap<isize, ToolWindowState>> =
         RefCell::new(std::collections::HashMap::new());
 }
@@ -3237,6 +3241,108 @@ pub fn schedule_recording_bar_bounds(window: &gpui::Window, rect: ScreenRect) {
     }
 }
 
+/// 配置滚动长截图选区细边框窗（与录屏细框同源：3px 外扩 + 跨进程挖空穿透，不设 WDA_EXCLUDEFROMCAPTURE）。
+pub fn configure_scroll_frame_window(window: &gpui::Window, rect: ScreenRect, border: i32) -> bool {
+    configure_recording_frame_window(window, rect, border)
+}
+
+/// 配置滚动长截图框外控制条窗（无边框、置顶、空白区拖动、不设 WDA_EXCLUDEFROMCAPTURE、异步定位防 WM_SIZE 重入）。
+pub fn configure_scroll_bar_window(window: &gpui::Window, rect: ScreenRect) -> bool {
+    configure_recording_bar_window(window, rect)
+}
+
+/// 异步调整滚动长截图控制条窗口的物理像素矩形（不抢前台焦点）。
+pub fn schedule_scroll_bar_bounds(window: &gpui::Window, rect: ScreenRect) {
+    schedule_recording_bar_bounds(window, rect);
+}
+
+unsafe extern "system" fn scroll_preview_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    // SAFETY: 仅处理本进程自建滚动长截图侧边预览条的无边框、防激活与异步物理定位，不借用 GPUI 状态。
+    unsafe {
+        match msg {
+            WM_NCCALCSIZE => return LRESULT(0),
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            SCROLL_PREVIEW_FIT => {
+                let pending =
+                    SCROLL_PREVIEW_BOUNDS.with(|m| m.borrow_mut().remove(&(hwnd.0 as isize)));
+                if let Some(rect) = pending
+                    && let (Ok(w), Ok(h)) = (i32::try_from(rect.width), i32::try_from(rect.height))
+                {
+                    let _dpi = PhysicalDpiGuard::enter();
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        rect.x,
+                        rect.y,
+                        w,
+                        h,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
+                    );
+                }
+                return LRESULT(0);
+            }
+            WM_NCDESTROY => {
+                SCROLL_PREVIEW_BOUNDS.with(|m| {
+                    m.borrow_mut().remove(&(hwnd.0 as isize));
+                });
+                let _ = RemoveWindowSubclass(
+                    hwnd,
+                    Some(scroll_preview_wndproc),
+                    SCROLL_PREVIEW_SUBCLASS_ID,
+                );
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+}
+
+/// 配置滚动长截图侧边实时缩略预览条窗口：
+/// - 无边框、置顶、不进任务栏、不抢焦点（`WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`）；
+/// - 严格遵守远程桌面可见性红线，不启用 `WDA_EXCLUDEFROMCAPTURE`；
+/// - 经 `SCROLL_PREVIEW_FIT` 异步对齐物理像素矩形，避免同步 `WM_SIZE` 重入。
+pub fn configure_scroll_preview_window(window: &gpui::Window, rect: ScreenRect) -> bool {
+    let Ok(hwnd) = handle(window) else {
+        return false;
+    };
+    orava_platform::disable_window_transitions(hwnd.0 as isize);
+    // SAFETY: 仅设置本进程自建长截屏侧边预览条窗口的样式与子类，定位延后到 SCROLL_PREVIEW_FIT。
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let strip = (WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME).0 as isize;
+        let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !strip) | (WS_POPUP.0 as isize));
+
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let add = (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0 as isize;
+        let remove = (WS_EX_APPWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT).0 as isize;
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !remove) | add);
+
+        if !SetWindowSubclass(
+            hwnd,
+            Some(scroll_preview_wndproc),
+            SCROLL_PREVIEW_SUBCLASS_ID,
+            0,
+        )
+        .as_bool()
+        {
+            return false;
+        }
+        disable_dwm_frame_artifacts(hwnd);
+    }
+    SCROLL_PREVIEW_BOUNDS.with(|m| {
+        m.borrow_mut().insert(hwnd.0 as isize, rect);
+    });
+    // SAFETY: 异步投递自定义消息到自有长截屏预览条消息队列，脱离 GPUI 回调借用栈。
+    unsafe { PostMessageW(Some(hwnd), SCROLL_PREVIEW_FIT, WPARAM(0), LPARAM(0)).is_ok() }
+}
+
 pub fn recording_done_hovered() -> bool {
     RECORDING_DONE_HOVER.get() != 0
 }
@@ -3834,6 +3940,13 @@ pub(crate) const fn tray_recording_extra_rows(recording_active: bool, is_recordi
     }
 }
 
+/// 纯函数：计算托盘右键菜单因滚动长截图会话活跃而额外插入的顶部控制项行数。
+/// - 长截屏活跃态 +2 行（「完成并复制长截屏」「取消长截屏」）；
+/// - 非活跃态 0 行。
+pub(crate) const fn tray_scroll_extra_rows(scroll_active: bool) -> usize {
+    if scroll_active { 2 } else { 0 }
+}
+
 /// 纯函数：计算悬浮红松鼠右键菜单（8 项）与托盘右键菜单（6 项 + 录屏动态项）的内容高度（不含外部阴影边距），确保新增项不被裁切。
 pub(crate) const fn menu_window_base_height(view: View, extra_rows: usize) -> f32 {
     let base_items: usize = match view {
@@ -3871,6 +3984,12 @@ fn menu_and_tray_heights_fit_all_rows_without_clipping() {
     assert_eq!(tray_recording_extra_rows(false, true), 0);
     assert_eq!(tray_recording_extra_rows(true, false), 1);
     assert_eq!(tray_recording_extra_rows(true, true), 2);
+    assert_eq!(tray_scroll_extra_rows(false), 0);
+    assert_eq!(tray_scroll_extra_rows(true), 2);
+    assert_eq!(
+        menu_window_base_height(View::Tray, tray_scroll_extra_rows(true)),
+        302.0
+    );
     assert!(menu_window_base_height(View::Menu, 0) >= 8.0 * theme::TAB + 7.0 * 4.0 + 16.0);
     assert!(menu_window_base_height(View::Tray, 0) >= 6.0 * theme::TAB + 5.0 * 4.0 + 16.0);
     assert!(menu_window_base_height(View::Tray, 1) >= 7.0 * theme::TAB + 6.0 * 4.0 + 16.0);

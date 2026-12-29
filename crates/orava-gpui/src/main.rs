@@ -33,6 +33,8 @@ mod screenshot;
 #[cfg(windows)]
 mod screenshot_pin;
 #[cfg(windows)]
+mod scroll_overlay;
+#[cfg(windows)]
 mod secrets;
 #[cfg(windows)]
 mod settings;
@@ -182,6 +184,7 @@ fn main() -> anyhow::Result<()> {
                     preview_window::clear_if_preview_window(id);
                     hover_preview_window::clear_if_hover_preview_window(id);
                     recording_overlay::clear_if_recording_window(id, cx);
+                    scroll_overlay::clear_if_scroll_window(id, cx);
                     toast_window::clear_if_toast_window(id);
                 })
                 .detach();
