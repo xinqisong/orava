@@ -1368,11 +1368,12 @@ impl Panel {
             Event::ClipRenderImageLoaded {
                 id,
                 target,
-                png,
+                media,
                 width,
                 height,
                 file_size,
                 title,
+                is_gif_file: _,
             } => {
                 let card_sensitive = self
                     .cards
@@ -1460,7 +1461,7 @@ impl Panel {
                     .filter(|s| !s.is_empty())
                     .map(SharedString::from);
                 hover_preview_window::show_or_update(
-                    png, width, height, meta_line, sub_line, card_phys, panel_phys, mode,
+                    media, width, height, meta_line, sub_line, card_phys, panel_phys, mode,
                     self.dark, cx,
                 );
             }
@@ -1599,20 +1600,22 @@ impl Panel {
             }
             Event::ClipImageLoaded {
                 id,
-                png,
+                media,
                 width,
                 height,
                 title,
+                is_gif_file,
             } => {
                 self.cancel_hover_preview(cx);
                 preview_window::open_or_update(
                     self.actions.clone(),
                     self.events.clone(),
                     id,
-                    png,
+                    media,
                     width,
                     height,
                     title,
+                    is_gif_file,
                     self.dark,
                     self.en(),
                     cx,

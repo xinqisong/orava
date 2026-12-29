@@ -174,15 +174,27 @@ fn decode_png_render_image(png: &[u8]) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![Frame::new(bgra_img)])))
 }
 
+fn decode_media_first_frame(media: crate::image_files::PreviewMedia) -> Option<Arc<RenderImage>> {
+    match media {
+        crate::image_files::PreviewMedia::StaticPng(png) => decode_png_render_image(&png),
+        crate::image_files::PreviewMedia::AnimatedGif { frames, .. } => {
+            let first = frames.into_iter().next()?;
+            let bgra_img = RgbaImage::from_raw(first.width, first.height, first.bgra)?;
+            Some(Arc::new(RenderImage::new(vec![Frame::new(bgra_img)])))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn open_or_update(
     actions: Sender<Action>,
     events: Events,
     clip_id: ClipId,
-    png: Vec<u8>,
+    media: crate::image_files::PreviewMedia,
     width: u32,
     height: u32,
     title: Option<String>,
+    _is_gif_file: bool,
     dark: bool,
     en: bool,
     cx: &mut App,
@@ -193,10 +205,12 @@ pub fn open_or_update(
         next
     });
 
-    // 在后台线程解码大图 PNG 并转为 BGRA RenderImage，避免阻塞 GPUI 主线程。
+    // 在后台线程解码大图并转为 BGRA RenderImage，避免阻塞 GPUI 主线程。
     let bg = cx.background_executor().clone();
     cx.spawn(async move |cx| {
-        let decoded = bg.spawn(async move { decode_png_render_image(&png) }).await;
+        let decoded = bg
+            .spawn(async move { decode_media_first_frame(media) })
+            .await;
         cx.update(|cx| {
             if PREVIEW_GEN.with(|g| g.get()) != req_gen {
                 return;

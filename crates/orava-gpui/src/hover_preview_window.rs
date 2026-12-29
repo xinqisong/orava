@@ -440,9 +440,20 @@ pub(crate) fn decode_png_render_image(png: &[u8]) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![Frame::new(bgra_img)])))
 }
 
+fn decode_media_first_frame(media: crate::image_files::PreviewMedia) -> Option<Arc<RenderImage>> {
+    match media {
+        crate::image_files::PreviewMedia::StaticPng(png) => decode_png_render_image(&png),
+        crate::image_files::PreviewMedia::AnimatedGif { frames, .. } => {
+            let first = frames.into_iter().next()?;
+            let bgra_img = RgbaImage::from_raw(first.width, first.height, first.bgra)?;
+            Some(Arc::new(RenderImage::new(vec![Frame::new(bgra_img)])))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn show_or_update(
-    png: Vec<u8>,
+    media: crate::image_files::PreviewMedia,
     orig_w: u32,
     orig_h: u32,
     meta_line: impl Into<SharedString>,
@@ -462,7 +473,9 @@ pub fn show_or_update(
     let bg = cx.background_executor().clone();
 
     cx.spawn(async move |cx| {
-        let decoded = bg.spawn(async move { decode_png_render_image(&png) }).await;
+        let decoded = bg
+            .spawn(async move { decode_media_first_frame(media) })
+            .await;
         cx.update(|cx| {
             if HOVER_GEN.with(|g| g.get()) != req_gen {
                 return;

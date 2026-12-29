@@ -5,6 +5,7 @@
 //! - 读取前校验 `symlink_metadata` 为普通文件且非重解析点（拒绝符号链接/目录联接），体积上限 20 MiB；
 //! - 文件缺失、无权限或解码失败一律优雅返回 `None`，回退为普通文件展示。
 
+use image::{AnimationDecoder, ImageDecoder};
 use orava_core::{ClipSummary, Kind};
 use orava_store::ClipDetail;
 use std::{
@@ -16,6 +17,80 @@ use url::Url;
 /// 单张本地图片文件读取上限（20 MiB），防止超大文件或异常流阻塞后台解码。
 pub const MAX_IMAGE_FILE_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+/// 多帧 GIF 预览保留帧数上限。
+pub const MAX_GIF_PREVIEW_FRAMES: usize = 180;
+/// 多帧 GIF 预览总 BGRA 像素缓冲预算（64 MiB）。
+pub const MAX_GIF_PIXEL_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+/// 浏览器规范帧延迟下限（毫秒）。
+pub const MIN_GIF_FRAME_DELAY_MS: u32 = 20;
+/// 浏览器规范帧延迟上限（毫秒）。
+pub const MAX_GIF_FRAME_DELAY_MS: u32 = 5_000;
+/// 原帧延迟 `< 20ms` 时规整为 100ms（对齐 WHATWG / Chromium 规范）。
+pub const DEFAULT_GIF_FRAME_DELAY_MS: u32 = 100;
+
+/// 单帧解码完成的 GIF 动图帧，预转为 GPUI `RenderImage` 所需的 BGRA 字节序。
+#[derive(Clone)]
+pub struct DecodedGifFrame {
+    pub width: u32,
+    pub height: u32,
+    /// 预转换为 GPUI RenderImage 所需的 BGRA 像素缓冲，避免 UI 线程重复换通道。
+    pub bgra: Vec<u8>,
+    /// 按浏览器规范钳位后的帧延迟（毫秒，范围 20..=5000；原延迟 < 20ms 时规整为 100ms）。
+    pub delay_ms: u32,
+}
+
+/// 悬停与独立大图预览共用的统一媒体载荷（静态 PNG 或预解码多帧 BGRA GIF）。
+#[derive(Clone)]
+pub enum PreviewMedia {
+    StaticPng(Vec<u8>),
+    AnimatedGif {
+        frames: Vec<DecodedGifFrame>,
+        #[allow(dead_code)] // 第 2 棒大图帧数指示器 UI 接入
+        total_frames: usize,
+    },
+}
+
+#[allow(dead_code)] // 第 2 棒动图播放控制 UI 接入
+impl PreviewMedia {
+    pub fn is_animated(&self) -> bool {
+        matches!(self, Self::AnimatedGif { frames, .. } if frames.len() >= 2)
+    }
+
+    pub fn frame_count(&self) -> usize {
+        match self {
+            Self::StaticPng(_) => 1,
+            Self::AnimatedGif { frames, .. } => frames.len(),
+        }
+    }
+
+    pub fn total_frames(&self) -> usize {
+        match self {
+            Self::StaticPng(_) => 1,
+            Self::AnimatedGif { total_frames, .. } => *total_frames,
+        }
+    }
+}
+
+/// 判定文件扩展名是否为 `.gif`（忽略大小写）。
+pub fn is_gif_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
+}
+
+/// 判定字节流是否带有 `GIF87a` / `GIF89a` 文件头。
+pub fn is_gif_bytes(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")
+}
+
+/// 按浏览器规范规整单帧 GIF 延迟：`< 20ms` 规整为 `100ms`，其余钳位到 `20..=5000ms`。
+pub fn normalize_gif_delay_ms(raw_ms: u64) -> u32 {
+    if raw_ms < u64::from(MIN_GIF_FRAME_DELAY_MS) {
+        DEFAULT_GIF_FRAME_DELAY_MS
+    } else {
+        raw_ms.min(u64::from(MAX_GIF_FRAME_DELAY_MS)) as u32
+    }
+}
 
 /// 判定文件扩展名是否为受支持的本地图片格式（忽略大小写；`.gif` 解码首帧用于缩略图与预览）。
 pub fn is_supported_image_extension(path: &Path) -> bool {
@@ -268,6 +343,182 @@ pub fn decode_full_png_with_dims(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     Some((out.into_inner(), w, h))
 }
 
+/// 轻量扫描 GIF 二进制块头估算总帧数（零堆分配），用于流式等步长抽帧预算规划。
+fn count_gif_image_descriptors(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 13 || !is_gif_bytes(bytes) {
+        return None;
+    }
+    let mut pos = 13usize;
+    let packed = bytes[10];
+    if (packed & 0x80) != 0 {
+        let gct_entries = 1usize << ((packed & 0x07) + 1);
+        pos = pos.checked_add(gct_entries.checked_mul(3)?)?;
+    }
+
+    let mut frames = 0usize;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            0x3B => break, // Trailer
+            0x21 => {
+                // Extension introducer + label + sub-blocks
+                pos = pos.checked_add(2)?;
+                while pos < bytes.len() {
+                    let sub_len = usize::from(bytes[pos]);
+                    pos += 1;
+                    if sub_len == 0 {
+                        break;
+                    }
+                    pos = pos.checked_add(sub_len)?;
+                }
+            }
+            0x2C => {
+                // Image Descriptor (9 bytes following 0x2C)
+                frames = frames.saturating_add(1);
+                if pos.checked_add(10)? > bytes.len() {
+                    break;
+                }
+                let img_packed = bytes[pos + 9];
+                pos += 10;
+                if (img_packed & 0x80) != 0 {
+                    let lct_entries = 1usize << ((img_packed & 0x07) + 1);
+                    pos = pos.checked_add(lct_entries.checked_mul(3)?)?;
+                }
+                // LZW minimum code size
+                pos = pos.checked_add(1)?;
+                while pos < bytes.len() {
+                    let sub_len = usize::from(bytes[pos]);
+                    pos += 1;
+                    if sub_len == 0 {
+                        break;
+                    }
+                    pos = pos.checked_add(sub_len)?;
+                }
+            }
+            0x00 => {
+                // 容错跳过偶发填充零字节
+                pos += 1;
+            }
+            _ => break,
+        }
+    }
+    Some(frames)
+}
+
+fn fit_scaled_dims(orig_w: u32, orig_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let mw = max_w.max(1);
+    let mh = max_h.max(1);
+    if orig_w <= mw && orig_h <= mh {
+        return (orig_w, orig_h);
+    }
+    let scale = (f64::from(mw) / f64::from(orig_w)).min(f64::from(mh) / f64::from(orig_h));
+    let out_w = ((f64::from(orig_w) * scale).round() as u32).clamp(1, mw);
+    let out_h = ((f64::from(orig_h) * scale).round() as u32).clamp(1, mh);
+    (out_w, out_h)
+}
+
+/// 面向悬停与独立大图的安全多帧 GIF 解码器：
+/// - 0 或 1 帧自动返回 `None`，供调用方降级为静态图处理；
+/// - 严格执行 `MAX_GIF_PREVIEW_FRAMES = 180`、`MAX_GIF_PIXEL_BUDGET_BYTES = 64 MiB` 与 `128 MiB` 解码上限；
+/// - 按 `max_w × max_h`（悬停 `640×480`、大图 `1280×960`）等比缩放每帧并预转换为 BGRA；
+/// - 若总帧数超过上限或预算，按均匀等步长抽帧并将跳过帧的 `delay_ms` 累加到保留帧上，保持总时长不加速。
+pub fn decode_gif_animation_frames(
+    bytes: &[u8],
+    max_w: u32,
+    max_h: u32,
+) -> Option<(Vec<DecodedGifFrame>, u32, u32, usize)> {
+    if !is_gif_bytes(bytes) {
+        return None;
+    }
+    let pre_count = count_gif_image_descriptors(bytes)?;
+    if pre_count <= 1 {
+        return None;
+    }
+
+    let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    decoder.set_limits(limits).ok()?;
+
+    let (orig_w, orig_h) = decoder.dimensions();
+    if orig_w == 0
+        || orig_h == 0
+        || u64::from(orig_w)
+            .saturating_mul(u64::from(orig_h))
+            .saturating_mul(4)
+            > MAX_DECODE_ALLOC_BYTES
+    {
+        return None;
+    }
+
+    let (out_w, out_h) = fit_scaled_dims(orig_w, orig_h, max_w, max_h);
+    let bytes_per_frame = (out_w as usize)
+        .checked_mul(out_h as usize)?
+        .checked_mul(4)?;
+    if bytes_per_frame == 0 {
+        return None;
+    }
+    let max_kept = (MAX_GIF_PIXEL_BUDGET_BYTES / bytes_per_frame).min(MAX_GIF_PREVIEW_FRAMES);
+    if max_kept < 2 {
+        return None;
+    }
+
+    let planned_total = pre_count.max(2);
+    let mut kept: Vec<DecodedGifFrame> = Vec::with_capacity(planned_total.min(max_kept));
+    let mut actual_total = 0usize;
+
+    for frame_res in decoder.into_frames() {
+        let frame = frame_res.ok()?;
+        let idx = actual_total;
+        actual_total = actual_total.saturating_add(1);
+
+        let (numer, denom) = frame.delay().numer_denom_ms();
+        let raw_ms = if denom == 0 {
+            0
+        } else {
+            (u64::from(numer) + u64::from(denom) / 2) / u64::from(denom)
+        };
+        let delay_ms = normalize_gif_delay_ms(raw_ms);
+
+        let should_keep = if kept.len() >= max_kept {
+            false
+        } else if planned_total <= max_kept {
+            true
+        } else {
+            idx == 0
+                || ((idx * max_kept) / planned_total) > (((idx - 1) * max_kept) / planned_total)
+        };
+
+        if should_keep {
+            let rgba = frame.into_buffer();
+            let resized = if rgba.width() != out_w || rgba.height() != out_h {
+                image::imageops::resize(&rgba, out_w, out_h, image::imageops::FilterType::Triangle)
+            } else {
+                rgba
+            };
+            let mut bgra = resized.into_raw();
+            for px in bgra.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+            kept.push(DecodedGifFrame {
+                width: out_w,
+                height: out_h,
+                bgra,
+                delay_ms,
+            });
+        } else if let Some(last) = kept.last_mut() {
+            last.delay_ms = last
+                .delay_ms
+                .saturating_add(delay_ms)
+                .clamp(MIN_GIF_FRAME_DELAY_MS, MAX_GIF_FRAME_DELAY_MS);
+        }
+    }
+
+    if kept.len() < 2 {
+        return None;
+    }
+    Some((kept, orig_w, orig_h, actual_total))
+}
+
 /// 从 `ClipDetail` 提取原始图片字节（兼容 `Kind::Image` 与单张本地图片文件 `Kind::Files`）。
 pub fn extract_image_bytes_from_detail(detail: &ClipDetail) -> Option<Vec<u8>> {
     if detail.summary.kind == Kind::Image {
@@ -460,5 +711,79 @@ mod tests {
         ];
         forged_png.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0, 0, 0, 0]);
         assert!(decode_full_png_with_dims(&forged_png).is_none());
+    }
+
+    fn encode_test_gif(width: u32, height: u32, frames_spec: &[([u8; 4], u32)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut out);
+            for &(rgba, delay_ms) in frames_spec {
+                let buf = image::RgbaImage::from_pixel(width, height, image::Rgba(rgba));
+                let frame = image::Frame::from_parts(
+                    buf,
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(delay_ms, 1),
+                );
+                encoder
+                    .encode_frame(frame)
+                    .unwrap_or_else(|e| panic!("encode test gif frame: {e}"));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn decode_gif_animation_frames_handles_multiframe_bgra_scaling_delays_subsampling_and_static_fallback()
+     {
+        // 1. 延迟规范化纯函数
+        assert_eq!(normalize_gif_delay_ms(0), 100);
+        assert_eq!(normalize_gif_delay_ms(10), 100);
+        assert_eq!(normalize_gif_delay_ms(19), 100);
+        assert_eq!(normalize_gif_delay_ms(20), 20);
+        assert_eq!(normalize_gif_delay_ms(80), 80);
+        assert_eq!(normalize_gif_delay_ms(9_000), 5_000);
+
+        // 2. 正常多帧 GIF：缩放、BGRA 预转、原图宽高与帧延迟规范化
+        let gif = encode_test_gif(
+            40,
+            20,
+            &[
+                ([240, 80, 30, 255], 0),    // <20ms -> 100ms
+                ([30, 180, 220, 255], 60),  // 60ms
+                ([90, 200, 60, 255], 6000), // >5000ms -> 5000ms
+            ],
+        );
+        let (frames, orig_w, orig_h, total) = decode_gif_animation_frames(&gif, 20, 20)
+            .unwrap_or_else(|| panic!("should decode 3-frame GIF"));
+        assert_eq!((orig_w, orig_h, total), (40, 20, 3));
+        assert_eq!(frames.len(), 3);
+        assert_eq!((frames[0].width, frames[0].height), (20, 10));
+        assert_eq!(frames[0].bgra.len(), 20 * 10 * 4);
+        // 第 1 帧原 RGBA=(240,80,30,255)，转 BGRA 后 B < R（且 B≈30, R≈240）
+        assert!(frames[0].bgra[2] > 200 && frames[0].bgra[0] < 60);
+        assert_eq!(frames[0].delay_ms, 100);
+        assert_eq!(frames[1].delay_ms, 60);
+        assert_eq!(frames[2].delay_ms, 5_000);
+
+        // 3. 超帧（240 帧 × 40ms = 9600ms）：均匀抽帧至 <= 180 帧且累加跳过帧延迟保持总时长不变
+        let many_spec: Vec<([u8; 4], u32)> = (0..240)
+            .map(|i| ([((i * 7) % 255) as u8, 120, 90, 255], 40))
+            .collect();
+        let many_gif = encode_test_gif(16, 16, &many_spec);
+        let (sub_frames, sw, sh, sub_total) = decode_gif_animation_frames(&many_gif, 640, 480)
+            .unwrap_or_else(|| panic!("should subsample 240-frame GIF"));
+        assert_eq!((sw, sh, sub_total), (16, 16, 240));
+        assert_eq!(sub_frames.len(), MAX_GIF_PREVIEW_FRAMES);
+        let total_duration_ms: u64 = sub_frames.iter().map(|f| u64::from(f.delay_ms)).sum();
+        assert_eq!(total_duration_ms, 240 * 40);
+
+        // 4. 单帧静态 GIF 自动返回 None 降级为静态 PNG
+        let single_gif = encode_test_gif(24, 24, &[([100, 150, 200, 255], 100)]);
+        assert!(decode_gif_animation_frames(&single_gif, 640, 480).is_none());
+
+        // 5. 非法或截断字节流安全返回 None
+        assert!(decode_gif_animation_frames(b"not a gif", 640, 480).is_none());
+        assert!(decode_gif_animation_frames(&gif[..12], 640, 480).is_none());
     }
 }

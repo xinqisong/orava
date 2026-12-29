@@ -74,6 +74,15 @@ pub enum CaptureTrigger {
     TrayMenu,
 }
 
+/// 滚动长截图 1A 一步直出交付目标。
+#[allow(dead_code)] // 第 2 棒滚动长截图控制条 UI 接入
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollFinishTarget {
+    Copy,
+    Pin,
+    SavePng,
+}
+
 #[derive(Clone)]
 pub enum Event {
     Show(View),
@@ -115,19 +124,22 @@ pub enum Event {
     },
     ClipImageLoaded {
         id: ClipId,
-        png: Vec<u8>,
+        media: crate::image_files::PreviewMedia,
         width: u32,
         height: u32,
         title: Option<String>,
+        is_gif_file: bool,
     },
     ClipRenderImageLoaded {
         id: ClipId,
         target: RenderPreviewTarget,
-        png: Vec<u8>,
+        media: crate::image_files::PreviewMedia,
         width: u32,
         height: u32,
         file_size: Option<u64>,
         title: Option<String>,
+        #[allow(dead_code)] // 第 2 棒悬停动图浮标 UI 接入
+        is_gif_file: bool,
     },
     ClipRenderImageFailed {
         id: ClipId,
@@ -164,6 +176,25 @@ pub enum Event {
     RecordingSavedOnly(orava_platform::recording::RecordOutput),
     RecordingFailed(String),
     RecordingCancelled,
+    #[allow(dead_code)] // 第 2 棒滚动长截图浮窗与控制条 UI 接入
+    ScrollCaptureProgress {
+        width: u32,
+        height: u32,
+        segments: u32,
+        auto_scrolling: bool,
+        limit_reached: bool,
+        preview_png: Option<Vec<u8>>,
+    },
+    #[allow(dead_code)] // 第 2 棒滚动长截图控制条 UI 接入
+    ScrollCaptureFinished {
+        target: ScrollFinishTarget,
+        width: u32,
+        height: u32,
+    },
+    #[allow(dead_code)] // 第 2 棒滚动长截图控制条 UI 接入
+    ScrollCaptureFailed(String),
+    #[allow(dead_code)] // 第 2 棒滚动长截图控制条 UI 接入
+    ScrollCaptureCancelled,
 }
 
 pub type Events = UnboundedSender<Event>;
@@ -252,6 +283,18 @@ pub enum Action {
         owner_hwnd: isize,
     },
     RevealRecordedFile(PathBuf),
+    #[allow(dead_code)] // 第 2 棒滚动长截图入口与控制条 UI 接入
+    StartScrollCapture {
+        region: orava_platform::screenshot::ScreenRect,
+    },
+    #[allow(dead_code)] // 第 2 棒滚动长截图控制条 UI 接入
+    SetScrollAutoScroll(bool),
+    #[allow(dead_code)] // 第 2 棒滚动长截图控制条 UI 接入
+    UndoScrollCapture,
+    #[allow(dead_code)] // 第 2 棒滚动长截图控制条 UI 接入
+    FinishScrollCapture(ScrollFinishTarget),
+    #[allow(dead_code)] // 第 2 棒滚动长截图控制条 UI 接入
+    CancelScrollCapture,
     Preview(ClipId),
     Pause(bool),
     SaveSettings(Box<(GpuiSettings, GpuiSettings)>, u64),

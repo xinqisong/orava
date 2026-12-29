@@ -5,8 +5,10 @@
 
 use crate::{
     backup,
-    cards::{self, Action, BackupFeedback, Card, Event, Events, RenderPreviewTarget},
-    image_files,
+    cards::{
+        self, Action, BackupFeedback, Card, Event, Events, RenderPreviewTarget, ScrollFinishTarget,
+    },
+    image_files::{self, PreviewMedia},
     ocr::{self, OcrError},
     secrets,
     settings_model::{
@@ -247,6 +249,29 @@ impl ActiveRecording {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollCommand {
+    SetAutoScroll(bool),
+    Undo,
+    Finish(ScrollFinishTarget),
+    Cancel,
+}
+
+struct ActiveScrollCapture {
+    commands: tokio::sync::mpsc::UnboundedSender<ScrollCommand>,
+    cancelled: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ActiveScrollCapture {
+    fn send(&self, command: ScrollCommand) {
+        if command == ScrollCommand::Cancel {
+            self.cancelled.store(true, Ordering::Release);
+        }
+        let _ = self.commands.send(command);
+    }
+}
+
 pub struct Runtime {
     data_dir: PathBuf,
     store: Store,
@@ -266,11 +291,25 @@ pub struct Runtime {
     cards_writer: tokio::sync::Mutex<()>,
     own_capture_allowlist: Arc<Mutex<std::collections::HashMap<ContentHash, (u64, &'static str)>>>,
     active_recording: Mutex<Option<ActiveRecording>>,
+    active_scroll_capture: Mutex<Option<ActiveScrollCapture>>,
     update_lock: Arc<tokio::sync::Mutex<()>>,
     update_state: Mutex<UpdateCheckState>,
     events: Events,
     bus: broadcast::Sender<Event>,
 }
+
+type ScrollSessionStarter = Box<
+    dyn FnOnce(
+            orava_platform::scroll_capture::ScrollCaptureConfig,
+            orava_platform::scroll_capture::ScrollCaptureCallbacks,
+        ) -> Result<
+            orava_platform::scroll_capture::ScrollCaptureSession,
+            orava_core::PlatformError,
+        > + Send
+        + 'static,
+>;
+type ScrollClipboardWriter = Box<dyn FnOnce(&[Format]) -> anyhow::Result<()> + Send + 'static>;
+type ScrollSavePicker = Box<dyn FnOnce() -> Option<PathBuf> + Send + 'static>;
 
 impl Runtime {
     pub fn start(
@@ -414,6 +453,7 @@ impl Runtime {
             cards_writer: Default::default(),
             own_capture_allowlist: Default::default(),
             active_recording: Default::default(),
+            active_scroll_capture: Default::default(),
             update_lock: Arc::new(tokio::sync::Mutex::new(())),
             update_state: Mutex::new(UpdateCheckState::Idle),
             events,
@@ -787,6 +827,17 @@ impl Runtime {
                 tracing::warn!(%err,"recording task failed during shutdown");
             }
         }
+        let active_scroll = self
+            .active_scroll_capture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(active) = active_scroll {
+            active.send(ScrollCommand::Cancel);
+            if let Err(err) = active.task.await {
+                tracing::warn!(%err, "scroll capture task failed during shutdown");
+            }
+        }
         self.sync_engine.stop_sync();
         if tokio::time::timeout(Duration::from_secs(2), self.cancel_mailbox_jobs())
             .await
@@ -1059,6 +1110,21 @@ impl Runtime {
                 tokio::spawn(async move {
                     this.run_reveal_recorded_file(path).await;
                 });
+            }
+            Action::StartScrollCapture { region } => {
+                self.start_scroll_capture(region);
+            }
+            Action::SetScrollAutoScroll(enabled) => {
+                self.scroll_command(ScrollCommand::SetAutoScroll(enabled));
+            }
+            Action::UndoScrollCapture => {
+                self.scroll_command(ScrollCommand::Undo);
+            }
+            Action::FinishScrollCapture(target) => {
+                self.scroll_command(ScrollCommand::Finish(target));
+            }
+            Action::CancelScrollCapture => {
+                self.scroll_command(ScrollCommand::Cancel);
             }
             Action::Preview(id) => {
                 let this = Arc::clone(self);
@@ -1577,6 +1643,8 @@ impl Runtime {
             return;
         }
         let is_file_image = detail.summary.kind == Kind::Files;
+        let is_gif_path = image_files::single_image_file_path_from_detail(&detail)
+            .is_some_and(|p| image_files::is_gif_extension(&p));
         let title = detail
             .summary
             .title
@@ -1587,22 +1655,45 @@ impl Runtime {
         let loaded = tokio::task::spawn_blocking(move || {
             let bytes = image_files::extract_image_bytes_from_detail(&detail)?;
             let file_size = is_file_image.then_some(bytes.len() as u64);
+            let is_gif_file = is_gif_path || image_files::is_gif_bytes(&bytes);
+            if is_gif_file
+                && let Some((frames, width, height, total_frames)) =
+                    image_files::decode_gif_animation_frames(&bytes, max_w.min(640), max_h.min(480))
+            {
+                return Some((
+                    PreviewMedia::AnimatedGif {
+                        frames,
+                        total_frames,
+                    },
+                    width,
+                    height,
+                    file_size,
+                    is_gif_file,
+                ));
+            }
             let (png, width, height) =
                 image_files::decode_scaled_png_with_dims(&bytes, max_w, max_h)?;
-            Some((png, width, height, file_size))
+            Some((
+                PreviewMedia::StaticPng(png),
+                width,
+                height,
+                file_size,
+                is_gif_file,
+            ))
         })
         .await
         .ok()
         .flatten();
-        if let Some((png, width, height, file_size)) = loaded {
+        if let Some((media, width, height, file_size, is_gif_file)) = loaded {
             self.emit(Event::ClipRenderImageLoaded {
                 id,
                 target,
-                png,
+                media,
                 width,
                 height,
                 file_size,
                 title,
+                is_gif_file,
             });
         } else {
             self.emit(Event::ClipRenderImageFailed { id, target });
@@ -1751,6 +1842,8 @@ impl Runtime {
             );
             return;
         }
+        let is_gif_path = image_files::single_image_file_path_from_detail(&detail)
+            .is_some_and(|p| image_files::is_gif_extension(&p));
         let title = detail
             .summary
             .title
@@ -1758,19 +1851,36 @@ impl Runtime {
             .or_else(|| image_files::single_image_file_name(&detail.summary));
         let loaded = tokio::task::spawn_blocking(move || {
             let bytes = image_files::extract_image_bytes_from_detail(&detail)?;
-            image_files::decode_full_png_with_dims(&bytes)
+            let is_gif_file = is_gif_path || image_files::is_gif_bytes(&bytes);
+            if is_gif_file
+                && let Some((frames, width, height, total_frames)) =
+                    image_files::decode_gif_animation_frames(&bytes, 1280, 960)
+            {
+                return Some((
+                    PreviewMedia::AnimatedGif {
+                        frames,
+                        total_frames,
+                    },
+                    width,
+                    height,
+                    is_gif_file,
+                ));
+            }
+            let (png, width, height) = image_files::decode_full_png_with_dims(&bytes)?;
+            Some((PreviewMedia::StaticPng(png), width, height, is_gif_file))
         })
         .await
         .ok()
         .flatten();
         match loaded {
-            Some((png, width, height)) => {
+            Some((media, width, height, is_gif_file)) => {
                 self.emit(Event::ClipImageLoaded {
                     id,
-                    png,
+                    media,
                     width,
                     height,
                     title,
+                    is_gif_file,
                 });
             }
             None => self.emit_toast("无法解析图片数据", "Could not decode image data", true),
@@ -2243,12 +2353,30 @@ impl Runtime {
         scale_pct: u8,
         capture_cursor: bool,
     ) {
-        // 在任何异步 IO 之前占位。每轮独立信箱接收自动停止，过期回调无法停止下一轮。
+        // 在任何异步 IO 之前占位，并与滚动长截图保持严格互斥（统一加锁序：先录屏槽后长截图槽）。
         let mut slot = self
             .active_recording
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if slot.is_some() {
+            return;
+        }
+        let scroll_active = self
+            .active_scroll_capture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if scroll_active {
+            drop(slot);
+            let en = self.settings_snapshot().is_english();
+            self.emit(Event::RecordingFailed(
+                if en {
+                    "Please finish the active scroll capture first."
+                } else {
+                    "请先结束当前滚动长截图"
+                }
+                .into(),
+            ));
             return;
         }
         let (commands, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2399,6 +2527,243 @@ impl Runtime {
         if !ok {
             self.emit_toast("打开录屏目录失败", "Failed to open recordings folder", true);
         }
+    }
+
+    fn scroll_command(&self, command: ScrollCommand) {
+        if let Some(active) = self
+            .active_scroll_capture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            active.send(command);
+        }
+    }
+
+    fn start_scroll_capture(self: &Arc<Self>, region: orava_platform::screenshot::ScreenRect) {
+        let default_name = format!(
+            "Orava-scroll-{}.png",
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        );
+        self.start_scroll_capture_with(
+            region,
+            Box::new(|cfg, cbs| {
+                orava_platform::scroll_capture::ScrollCaptureSession::start(cfg, cbs)
+            }),
+            Box::new(|formats| {
+                orava_platform::clipboard()?
+                    .write(formats)
+                    .map_err(|err| anyhow::anyhow!("scroll capture clipboard write failed: {err}"))
+            }),
+            Box::new(move || crate::native::pick_png_save_path(0, &default_name)),
+        );
+    }
+
+    fn start_scroll_capture_with(
+        self: &Arc<Self>,
+        region: orava_platform::screenshot::ScreenRect,
+        start_session: ScrollSessionStarter,
+        clipboard_writer: ScrollClipboardWriter,
+        save_picker: ScrollSavePicker,
+    ) {
+        // 统一加锁序：先录屏槽，再长截图槽，杜绝互斥检查死锁。
+        let rec_guard = self
+            .active_recording
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if rec_guard.is_some() {
+            drop(rec_guard);
+            let en = self.settings_snapshot().is_english();
+            self.emit(Event::ScrollCaptureFailed(
+                if en {
+                    "Please finish the active recording first."
+                } else {
+                    "请先结束当前录屏"
+                }
+                .into(),
+            ));
+            return;
+        }
+        let mut slot = self
+            .active_scroll_capture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_some() {
+            return;
+        }
+
+        let (commands, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let err_tx = commands.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let abort = cancelled.clone();
+        let rt = self.clone();
+
+        let task = tokio::spawn(async move {
+            use orava_platform::scroll_capture::{ScrollCaptureCallbacks, ScrollCaptureConfig};
+            let settings = rt.settings_snapshot();
+            let progress_rt = rt.clone();
+            let token = abort.clone();
+
+            let result = async {
+                let session = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                    anyhow::ensure!(!token.load(Ordering::Acquire), "scroll capture cancelled");
+                    let config = ScrollCaptureConfig::new(region);
+                    let callbacks = ScrollCaptureCallbacks {
+                        on_progress: Box::new(move |p| {
+                            let preview_png = p.preview_rgba.and_then(|(pw, ph, rgba)| {
+                                let img = image::RgbaImage::from_raw(pw, ph, rgba)?;
+                                crate::screenshot::render::encode_png(&img).ok()
+                            });
+                            progress_rt.emit(Event::ScrollCaptureProgress {
+                                width: p.width,
+                                height: p.height,
+                                segments: p.segments,
+                                auto_scrolling: p.auto_scrolling,
+                                limit_reached: p.limit_reached,
+                                preview_png,
+                            });
+                        }),
+                        on_error: Box::new(move |err| {
+                            tracing::warn!(%err, "scroll capture worker error");
+                            let _ = err_tx.send(ScrollCommand::Cancel);
+                        }),
+                    };
+                    Ok(start_session(config, callbacks)?)
+                })
+                .await??;
+
+                let finish_target = loop {
+                    match rx.recv().await {
+                        Some(ScrollCommand::SetAutoScroll(enabled)) => {
+                            session.set_auto_scroll(enabled);
+                        }
+                        Some(ScrollCommand::Undo) => {
+                            let _ = session.undo();
+                        }
+                        Some(ScrollCommand::Finish(target)) => break target,
+                        Some(ScrollCommand::Cancel) | None => {
+                            tokio::task::spawn_blocking(move || session.cancel()).await?;
+                            return Ok::<_, anyhow::Error>(Event::ScrollCaptureCancelled);
+                        }
+                    }
+                };
+                rx.close();
+
+                let output = tokio::task::spawn_blocking(move || session.finish()).await??;
+                let (width, height, rgba) = (output.width, output.height, output.rgba);
+                let png = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+                    let img = image::RgbaImage::from_raw(width, height, rgba)
+                        .ok_or_else(|| anyhow::anyhow!("invalid scroll capture RGBA buffer"))?;
+                    crate::screenshot::render::encode_png(&img)
+                })
+                .await??;
+
+                match finish_target {
+                    ScrollFinishTarget::Copy => {
+                        let capture = Arc::clone(&rt.capture);
+                        let settings_slot = Arc::clone(&rt.settings);
+                        let prepared_opt = tokio::task::spawn_blocking(move || {
+                            publish_scroll_screenshot(
+                                png,
+                                &capture,
+                                &settings_slot,
+                                clipboard_writer,
+                            )
+                        })
+                        .await??;
+                        if let Some((clip, sync_allowed)) = prepared_opt {
+                            let inserted = if sync_allowed {
+                                rt.sync_engine.insert_clip(clip).await.is_ok()
+                            } else {
+                                rt.store.insert(clip).await.is_ok()
+                            };
+                            if inserted {
+                                let retention = rt.settings_snapshot().to_retention_policy();
+                                if retention.max_items.is_some() || retention.max_age_ms.is_some() {
+                                    let _ = rt.store.evict(&retention, cards::now()).await;
+                                }
+                                let _ = rt.publish_cards().await;
+                                rt.publish_storage_stats().await;
+                                if sync_allowed
+                                    && let Some(mb) = rt
+                                        .mailbox_engine
+                                        .read()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .clone()
+                                {
+                                    rt.track_job(tokio::spawn(async move {
+                                        let _ = mb.push_auto(cards::now()).await;
+                                    }));
+                                }
+                            }
+                        }
+                        Ok(Event::ScrollCaptureFinished {
+                            target: ScrollFinishTarget::Copy,
+                            width,
+                            height,
+                        })
+                    }
+                    ScrollFinishTarget::Pin => {
+                        rt.emit(Event::PinImageReady {
+                            clip_id: ClipId::new_v7(cards::now()),
+                            png,
+                        });
+                        Ok(Event::ScrollCaptureFinished {
+                            target: ScrollFinishTarget::Pin,
+                            width,
+                            height,
+                        })
+                    }
+                    ScrollFinishTarget::SavePng => {
+                        let saved = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+                            let Some(dest) = save_picker() else {
+                                return Ok(false);
+                            };
+                            write_file_atomic(&dest, &png)?;
+                            Ok(true)
+                        })
+                        .await??;
+                        if saved {
+                            Ok(Event::ScrollCaptureFinished {
+                                target: ScrollFinishTarget::SavePng,
+                                width,
+                                height,
+                            })
+                        } else {
+                            Ok(Event::ScrollCaptureCancelled)
+                        }
+                    }
+                }
+            }
+            .await;
+
+            let event = match result {
+                Ok(event) => event,
+                Err(_) if abort.load(Ordering::Acquire) => Event::ScrollCaptureCancelled,
+                Err(err) => {
+                    tracing::warn!(%err, "scroll capture failed");
+                    Event::ScrollCaptureFailed(
+                        if settings.is_english() {
+                            "Scroll capture failed. Please retry."
+                        } else {
+                            "滚动长截图失败，请重试"
+                        }
+                        .into(),
+                    )
+                }
+            };
+            rt.active_scroll_capture
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            rt.emit(event);
+        });
+
+        *slot = Some(ActiveScrollCapture {
+            commands,
+            cancelled,
+            task,
+        });
     }
 
     async fn run_publish_picked_color(
@@ -3325,6 +3690,114 @@ pub fn publish_edited_screenshot(
         total_size,
     };
     Ok(Some((clip, sync_allowed && still_syncing)))
+}
+
+/// 滚动长截图 1A「完成并复制」发布纯逻辑：
+/// - 写系统剪贴板（双格式 PNG + CF_DIB）前先登记 `EchoGuard` 防止监听回环双写；
+/// - 随后按全局暂停/忽略/体积策略直接生成 `PreparedClip`（来源标记 `Orava 长截图`）记入历史，
+///   消除 Windows 自写剪贴板跳过回采导致长截图在历史中静默丢失的问题。
+pub fn publish_scroll_screenshot(
+    bytes: Vec<u8>,
+    capture: &Mutex<CaptureContext>,
+    settings: &RwLock<GpuiSettings>,
+    publish: impl FnOnce(&[Format]) -> anyhow::Result<()>,
+) -> anyhow::Result<Option<(PreparedClip, bool)>> {
+    const SOURCE: &str = "Orava 长截图";
+    if bytes.is_empty() {
+        anyhow::bail!("empty scroll screenshot PNG");
+    }
+    let permissions = || {
+        let prefs = settings
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            !prefs.paused && !source_is_ignored(SOURCE, &prefs.ignored_apps),
+            prefs.sync_enabled,
+        )
+    };
+    let (capture_allowed, sync_allowed) = permissions();
+    let hash = ContentHash::compute(&bytes);
+    let captured_at_ms = cards::now();
+    capture
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .echo_guard
+        .remember(hash, captured_at_ms);
+
+    let formats = vec![Format::new("image/png", bytes)];
+    publish(&formats)?;
+
+    let (still_allowed, still_syncing) = permissions();
+    if !capture_allowed || !still_allowed {
+        return Ok(None);
+    }
+
+    let total_size = formats[0].bytes.len() as u64;
+    let (origin_device, created_hlc) = {
+        let ctx = capture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if source_is_ignored(SOURCE, &ctx.policy.ignored_apps)
+            || total_size > ctx.policy.max_clip_bytes
+        {
+            return Ok(None);
+        }
+        let Ok(hlc) = ctx
+            .clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tick(captured_at_ms)
+        else {
+            return Ok(None);
+        };
+        (ctx.device_id, hlc)
+    };
+
+    let clip = PreparedClip {
+        id: ClipId::new_v7(captured_at_ms),
+        content_hash: hash,
+        origin_device,
+        created_hlc,
+        kind: Kind::Image,
+        formats,
+        preview_text: String::new(),
+        source_app: Some(SOURCE.to_owned()),
+        total_size,
+    };
+    Ok(Some((clip, sync_allowed && still_syncing)))
+}
+
+fn write_file_atomic(dest: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    let parent = dest
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("destination path has no parent directory"))?;
+    let stem = dest
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("orava-scroll");
+    let pid = std::process::id();
+    let stamp = cards::now();
+    let tmp = parent.join(format!(".{stem}.orava-tmp-{pid}-{stamp}.png"));
+    let write_res = (|| -> anyhow::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 /// 屏幕取色发布纯逻辑：先登记 `EchoGuard` 防回采哈希，再写系统剪贴板；随后按暂停/忽略规则入库为 `Kind::Color`。
@@ -4254,7 +4727,8 @@ mod tests {
                 height,
                 file_size,
                 title,
-                png,
+                media: PreviewMedia::StaticPng(png),
+                is_gif_file: false,
             } = ev
                 && id == clip_id
             {
@@ -4420,7 +4894,8 @@ mod tests {
                 width,
                 height,
                 file_size,
-                png,
+                media: PreviewMedia::StaticPng(png),
+                is_gif_file: true,
                 ..
             } = ev
                 && id == clip.id
@@ -4483,6 +4958,366 @@ mod tests {
         rt.shutdown().await;
         assert!(rt.active_recording.lock().unwrap().is_none());
         assert!(!output.exists() || output.read_dir()?.next().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn animated_gif_loads_multiframe_preview_media_in_hover_and_full_preview()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let gif_path = dir.path().join("demo-anim.gif");
+        {
+            let mut f = std::fs::File::create(&gif_path)?;
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut f);
+            for (color, delay) in [
+                ([240, 80, 40, 255], 60u32),
+                ([40, 180, 220, 255], 80u32),
+                ([90, 210, 70, 255], 100u32),
+            ] {
+                let buf = image::RgbaImage::from_pixel(40, 30, image::Rgba(color));
+                enc.encode_frame(image::Frame::from_parts(
+                    buf,
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(delay, 1),
+                ))?;
+            }
+        }
+
+        let (bus, _) = broadcast::channel(32);
+        let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (commands, _) = tokio::sync::mpsc::unbounded_channel();
+        let (rt, _) = Runtime::init(
+            dir.path().into(),
+            events,
+            bus,
+            commands,
+            orava_sync::DeviceIdentity::generate(),
+            GroupKey::generate(),
+        )
+        .await?;
+        let rt = Arc::new(rt);
+
+        let uri = url::Url::from_file_path(&gif_path)
+            .map_err(|()| anyhow::anyhow!("file url"))?
+            .to_string();
+        rt.handle_action(Action::Capture(RawClip {
+            formats: vec![Format::new("text/uri-list", uri.into_bytes())],
+            source_app: Some("explorer.exe".to_owned()),
+            is_sensitive: false,
+            captured_at_ms: cards::now(),
+        }))
+        .await;
+        let clip_id = rt
+            .store
+            .page(PageQuery {
+                limit: 1,
+                ..Default::default()
+            })
+            .await?
+            .items[0]
+            .id;
+
+        while inbox.try_recv().is_ok() {}
+        rt.run_load_clip_render_image(clip_id, RenderPreviewTarget::HoverBubble(21), 1280, 960)
+            .await;
+        let mut hover_anim = None;
+        while let Ok(ev) = inbox.try_recv() {
+            if let Event::ClipRenderImageLoaded {
+                id,
+                target: RenderPreviewTarget::HoverBubble(21),
+                media:
+                    PreviewMedia::AnimatedGif {
+                        frames,
+                        total_frames,
+                    },
+                width,
+                height,
+                is_gif_file,
+                ..
+            } = ev
+                && id == clip_id
+            {
+                hover_anim = Some((frames.len(), total_frames, width, height, is_gif_file));
+            }
+        }
+        assert_eq!(hover_anim, Some((3, 3, 40, 30, true)));
+
+        while inbox.try_recv().is_ok() {}
+        rt.run_load_clip_image(clip_id).await;
+        let mut full_anim = None;
+        while let Ok(ev) = inbox.try_recv() {
+            if let Event::ClipImageLoaded {
+                id,
+                media:
+                    PreviewMedia::AnimatedGif {
+                        frames,
+                        total_frames,
+                    },
+                width,
+                height,
+                is_gif_file,
+                ..
+            } = ev
+                && id == clip_id
+            {
+                full_anim = Some((frames.len(), total_frames, width, height, is_gif_file));
+            }
+        }
+        assert_eq!(full_anim, Some((3, 3, 40, 30, true)));
+
+        rt.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scroll_capture_runtime_state_machine_delivery_and_recording_mutual_exclusion()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (bus, _) = broadcast::channel(64);
+        let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (commands, _) = tokio::sync::mpsc::unbounded_channel();
+        let (rt, _) = Runtime::init(
+            dir.path().into(),
+            events,
+            bus,
+            commands,
+            orava_sync::DeviceIdentity::generate(),
+            GroupKey::generate(),
+        )
+        .await?;
+        let rt = Arc::new(rt);
+
+        let rect = orava_platform::screenshot::ScreenRect {
+            x: 0,
+            y: 0,
+            width: 120,
+            height: 100,
+        };
+        let make_frame = |seed: u8| -> Vec<u8> {
+            let mut buf = vec![0u8; 120 * 100 * 4];
+            for y in 0..100u32 {
+                for x in 0..120u32 {
+                    let off = ((y * 120 + x) * 4) as usize;
+                    buf[off] = seed.wrapping_add((y * 3) as u8);
+                    buf[off + 1] = ((x * 5 + y) % 255) as u8;
+                    buf[off + 2] = 140;
+                    buf[off + 3] = 255;
+                }
+            }
+            buf
+        };
+
+        // 1. 启动滚动长截图（使用注入抓帧源），随后测试与 GIF 录屏双向互斥
+        let written_clip: Arc<Mutex<Vec<Format>>> = Arc::new(Mutex::new(Vec::new()));
+        let writer_sink = Arc::clone(&written_clip);
+        let f0 = make_frame(10);
+        rt.start_scroll_capture_with(
+            rect,
+            Box::new(move |mut cfg, cbs| {
+                cfg.capture_interval_ms = 25;
+                orava_platform::scroll_capture::ScrollCaptureSession::start_with_hooks(
+                    cfg,
+                    cbs,
+                    move || Ok(f0.clone()),
+                    || Ok(()),
+                )
+            }),
+            Box::new(move |formats| {
+                *writer_sink
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = formats.to_vec();
+                Ok(())
+            }),
+            Box::new(|| None),
+        );
+
+        // 等待首帧进度事件
+        let first_ev = tokio::time::timeout(Duration::from_secs(3), inbox.recv()).await?;
+        assert!(matches!(
+            first_ev,
+            Some(Event::ScrollCaptureProgress {
+                width: 120,
+                height: 100,
+                segments: 1,
+                auto_scrolling: false,
+                limit_reached: false,
+                preview_png: Some(_),
+            })
+        ));
+
+        // 长截屏进行中尝试启动 GIF 录屏 -> 必须互斥拒绝发 RecordingFailed
+        rt.start_gif_recording(rect, 12, 100, false);
+        let mut saw_rec_failed = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(Event::RecordingFailed(_))) =
+                tokio::time::timeout(Duration::from_millis(100), inbox.recv()).await
+            {
+                saw_rec_failed = true;
+                break;
+            }
+        }
+        assert!(
+            saw_rec_failed,
+            "GIF recording must be blocked while scroll capture is active"
+        );
+
+        // 2. FinishScrollCapture(Copy)：写剪贴板 PNG + 记入 Orava 历史（来源 "Orava 长截图"）
+        rt.handle_action(Action::FinishScrollCapture(ScrollFinishTarget::Copy))
+            .await;
+        let mut saw_copy_finished = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), inbox.recv()).await {
+                Ok(Some(Event::ScrollCaptureFinished {
+                    target: ScrollFinishTarget::Copy,
+                    width: 120,
+                    height: 100,
+                })) => {
+                    saw_copy_finished = true;
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(saw_copy_finished);
+        assert!(rt.active_scroll_capture.lock().unwrap().is_none());
+        assert_eq!(written_clip.lock().unwrap().len(), 1);
+        assert_eq!(
+            written_clip.lock().unwrap()[0].normalized_mime(),
+            "image/png"
+        );
+        let latest = rt
+            .store
+            .page(PageQuery {
+                limit: 1,
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(latest.items.len(), 1);
+        assert_eq!(latest.items[0].kind, Kind::Image);
+        assert_eq!(latest.items[0].source_app.as_deref(), Some("Orava 长截图"));
+
+        // 3. FinishScrollCapture(Pin)：发 PinImageReady + ScrollCaptureFinished(Pin)
+        while inbox.try_recv().is_ok() {}
+        let f_pin = make_frame(20);
+        rt.start_scroll_capture_with(
+            rect,
+            Box::new(move |mut cfg, cbs| {
+                cfg.capture_interval_ms = 25;
+                orava_platform::scroll_capture::ScrollCaptureSession::start_with_hooks(
+                    cfg,
+                    cbs,
+                    move || Ok(f_pin.clone()),
+                    || Ok(()),
+                )
+            }),
+            Box::new(|_| Ok(())),
+            Box::new(|| None),
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(2), inbox.recv()).await?;
+        rt.handle_action(Action::FinishScrollCapture(ScrollFinishTarget::Pin))
+            .await;
+        let mut saw_pin_ready = false;
+        let mut saw_pin_finished = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline && !(saw_pin_ready && saw_pin_finished) {
+            match tokio::time::timeout(Duration::from_millis(200), inbox.recv()).await {
+                Ok(Some(Event::PinImageReady { png, .. })) => {
+                    assert!(png.starts_with(b"\x89PNG"));
+                    saw_pin_ready = true;
+                }
+                Ok(Some(Event::ScrollCaptureFinished {
+                    target: ScrollFinishTarget::Pin,
+                    width: 120,
+                    height: 100,
+                })) => {
+                    saw_pin_finished = true;
+                }
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(saw_pin_ready && saw_pin_finished);
+
+        // 4. FinishScrollCapture(SavePng)：原子落盘 PNG
+        while inbox.try_recv().is_ok() {}
+        let save_dest = dir.path().join("scroll-saved.png");
+        let save_dest_clone = save_dest.clone();
+        let f_save = make_frame(30);
+        rt.start_scroll_capture_with(
+            rect,
+            Box::new(move |mut cfg, cbs| {
+                cfg.capture_interval_ms = 25;
+                orava_platform::scroll_capture::ScrollCaptureSession::start_with_hooks(
+                    cfg,
+                    cbs,
+                    move || Ok(f_save.clone()),
+                    || Ok(()),
+                )
+            }),
+            Box::new(|_| Ok(())),
+            Box::new(move || Some(save_dest_clone)),
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(2), inbox.recv()).await?;
+        rt.handle_action(Action::FinishScrollCapture(ScrollFinishTarget::SavePng))
+            .await;
+        let mut saw_save_finished = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), inbox.recv()).await {
+                Ok(Some(Event::ScrollCaptureFinished {
+                    target: ScrollFinishTarget::SavePng,
+                    width: 120,
+                    height: 100,
+                })) => {
+                    saw_save_finished = true;
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(saw_save_finished);
+        let saved_bytes = std::fs::read(&save_dest)?;
+        assert!(saved_bytes.starts_with(b"\x89PNG"));
+
+        // 5. GIF 录屏进行中尝试启动滚动长截图 -> 反向互斥拒绝发 ScrollCaptureFailed
+        while inbox.try_recv().is_ok() {}
+        rt.settings.write().unwrap().recordings_dir =
+            Some(dir.path().join("recs").to_string_lossy().into_owned());
+        rt.start_gif_recording(
+            orava_platform::screenshot::ScreenRect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16,
+            },
+            12,
+            100,
+            false,
+        );
+        rt.start_scroll_capture(rect);
+        let mut saw_scroll_failed = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(Event::ScrollCaptureFailed(_))) =
+                tokio::time::timeout(Duration::from_millis(100), inbox.recv()).await
+            {
+                saw_scroll_failed = true;
+                break;
+            }
+        }
+        assert!(
+            saw_scroll_failed,
+            "scroll capture must be blocked while GIF recording is active"
+        );
+
+        rt.shutdown().await;
+        assert!(rt.active_recording.lock().unwrap().is_none());
+        assert!(rt.active_scroll_capture.lock().unwrap().is_none());
         Ok(())
     }
 }

@@ -6,6 +6,7 @@
 pub(crate) mod image_clipboard;
 pub(crate) mod recording;
 pub(crate) mod screenshot;
+pub(crate) mod scroll_capture;
 
 #[cfg(test)]
 pub(crate) fn test_registry_root() -> windows::Win32::System::Registry::HKEY {

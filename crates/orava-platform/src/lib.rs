@@ -16,6 +16,7 @@ pub mod parse;
 pub mod raster_preview;
 pub mod recording;
 pub mod screenshot;
+pub mod scroll_capture;
 pub mod support;
 pub mod tray;
 pub mod updater;
