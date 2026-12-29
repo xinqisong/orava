@@ -45,7 +45,6 @@ pub struct Card {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RenderPreviewTarget {
-    SplitPane(u64),
     HoverBubble(u64),
 }
 
@@ -112,11 +111,6 @@ pub enum Event {
     },
     ClipTextLoaded {
         id: ClipId,
-        text: String,
-    },
-    SplitTextLoaded {
-        id: ClipId,
-        generation: u64,
         text: String,
     },
     ClipImageLoaded {
@@ -196,15 +190,12 @@ pub enum Action {
         record_in_history: bool,
     },
     LoadClipText(ClipId),
-    LoadSplitText {
-        id: ClipId,
-        generation: u64,
-    },
     LoadClipImage(ClipId),
     LoadClipRenderImage {
         id: ClipId,
         target: RenderPreviewTarget,
-        max_edge: u32,
+        max_w: u32,
+        max_h: u32,
     },
     UpdateClipMeta {
         id: ClipId,

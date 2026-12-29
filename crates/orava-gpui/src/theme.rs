@@ -24,9 +24,7 @@ pub const BASE: f32 = 13.;
 pub const ROW_GAP: f32 = 6.;
 pub const TIMELINE: f32 = 32.;
 pub const TIMELINE_SIDE_W: f32 = 48.;
-pub const LIST_WINDOW_WIDTH: f32 = 840.;
-pub const LIST_SPLIT_MIN_WIDTH: f32 = 700.;
-pub const LIST_LEFT_PANE_WIDTH: f32 = 340.;
+pub const LIST_WINDOW_WIDTH: f32 = 640.;
 pub const FILTER_H: f32 = 28.;
 pub const TRACK_OFFSET_X: f32 = PAD + 1. + 8. + 12.;
 

@@ -88,7 +88,7 @@ pub fn parse_local_file_entry(raw_entry: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-/// 解析多行 `text/uri-list` 或路径文本为本地文件路径列表（供居中列表右栏多文件展示）。
+/// 解析多行 `text/uri-list` 或路径文本为本地文件路径列表（供列表与文件条目展示）。
 pub fn parse_file_list(raw_text: &str) -> Vec<PathBuf> {
     raw_text
         .lines()

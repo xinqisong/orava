@@ -7,7 +7,10 @@ use crate::{
     cards::{
         self, Action, CaptureTrigger, Card, Event, Events, RenderPreviewTarget, View, tab_labels,
     },
-    hover_preview_window::{self, HOVER_PREVIEW_DELAY_MS, HoverAnchorMode, HoverPreviewScheduler},
+    hover_preview_window::{
+        self, HOVER_LIST_KEY_DELAY_MS, HOVER_LIST_MOUSE_DELAY_MS, HOVER_PREVIEW_DELAY_MS,
+        HoverAnchorMode, HoverPreviewScheduler,
+    },
     icons::*,
     image_files,
     motion::{
@@ -110,52 +113,11 @@ pub(crate) fn centered_list_viewport_height(shell_h: f32, has_group_bar: bool) -
     (shell_h - 2.0 - 12.0 - 12.0 - SEARCH - 8.0 - group_offset).max(0.0)
 }
 
-/// 居中列表左右分栏几何布局（默认壳宽 `840px`；可用宽 `< 700px` 时自动退化为单栏防挤压）。
-/// 竖向时间轴 `vertical_timeline` 紧贴放置在左侧 `list_strip` 右侧（列表与右侧实时预览区之间），
-/// 气泡向左弹出不遮挡右侧预览，且不与右侧独立滚动条混淆。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct CenteredListSplitGeometry {
-    pub split_active: bool,
-    pub left_w: f32,
-    pub timeline_w: f32,
-    pub right_w: f32,
-}
-
-impl CenteredListSplitGeometry {
-    pub const fn left_group_w(self) -> f32 {
-        self.left_w + self.timeline_w
-    }
-}
-
-/// 纯函数：计算居中列表在当前壳宽下是否启用左右分栏、左侧列表宽度、中间竖向时间轴占位与右侧预览宽度。
-pub(crate) fn compute_centered_list_split(
-    shell_w: f32,
-    has_timeline: bool,
-) -> CenteredListSplitGeometry {
-    let inner_w = (shell_w - 2.0 * (PAD + 1.0)).max(280.0);
-    let timeline_w = if has_timeline {
-        TIMELINE_SIDE_W + 6.0
-    } else {
-        0.0
-    };
-    if shell_w < LIST_SPLIT_MIN_WIDTH {
-        return CenteredListSplitGeometry {
-            split_active: false,
-            left_w: (inner_w - timeline_w).max(200.0),
-            timeline_w,
-            right_w: 0.0,
-        };
-    }
-    let gap = 10.0;
-    let content_w = (inner_w - timeline_w - gap).max(480.0);
-    let left_w = LIST_LEFT_PANE_WIDTH.min((content_w * 0.48).max(260.0));
-    let right_w = (content_w - left_w).max(240.0);
-    CenteredListSplitGeometry {
-        split_active: true,
-        left_w,
-        timeline_w,
-        right_w,
-    }
+/// 触发满幅高清悬停预览浮窗的来源（用于校验异步定时器与解码回包时用户是否仍停留在同一条目）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoverTrigger {
+    Mouse,
+    ListKeyboard,
 }
 
 /// 纯函数：判定收到新的 `Event::Cards` 时是否应把选中项与滚动条重置回第 0 位。
@@ -166,33 +128,6 @@ pub(crate) fn should_reset_to_top_on_cards_update(
     has_blocking_overlay: bool,
 ) -> bool {
     next_top.is_some() && prev_top != next_top && !has_blocking_overlay
-}
-
-/// 纯函数：判定收到新的 `Event::Cards` 时，当前居中列表右栏缓存是否需要刷新（例如全文编辑后内容变更或当前记录被删除）。
-/// 对于未发生正文/体积变更的记录（如普通图片卡片）返回 `false`，避免无谓重解码闪烁。
-pub(crate) fn split_preview_needs_refresh_on_cards_update(
-    prev_snapshot: Option<(&str, u64)>,
-    next_snapshot: Option<(&str, u64)>,
-) -> bool {
-    match (prev_snapshot, next_snapshot) {
-        (Some(prev), Some(next)) => prev != next,
-        (Some(_), None) => true,
-        (None, _) => false,
-    }
-}
-
-/// 纯函数：校验居中列表右栏异步响应是否仍与当前选中记录、代际以及敏感预览策略严格匹配。
-pub(crate) fn should_accept_split_preview_response(
-    expected_clip: Option<ClipId>,
-    expected_gen: u64,
-    resp_clip: ClipId,
-    resp_gen: u64,
-    clip_sensitive: bool,
-    show_sensitive_previews: bool,
-) -> bool {
-    expected_clip == Some(resp_clip)
-        && expected_gen == resp_gen
-        && (!clip_sensitive || show_sensitive_previews)
 }
 
 /// `Space` / `Shift+Space` 在面板或抽屉内可触发的快速预览动作。
@@ -676,12 +611,8 @@ pub struct Panel {
     hovered_clip: Option<orava_core::ClipId>,
     card_hover_tweens: std::collections::HashMap<orava_core::ClipId, Tween>,
     hover_preview: HoverPreviewScheduler,
+    hover_preview_trigger: Option<HoverTrigger>,
     card_bounds: Rc<RefCell<std::collections::HashMap<ClipId, Bounds<Pixels>>>>,
-    split_preview_clip_id: Option<ClipId>,
-    split_preview_gen: u64,
-    split_preview_image: Option<(ClipId, Arc<RenderImage>, u32, u32)>,
-    split_preview_text: Option<(ClipId, String)>,
-    split_preview_scroll: ScrollHandle,
     selected: usize,
     scroll: ScrollHandle,
     group_bar_scroll: ScrollHandle,
@@ -855,12 +786,8 @@ impl Panel {
             hovered_clip: None,
             card_hover_tweens: Default::default(),
             hover_preview: HoverPreviewScheduler::new(),
+            hover_preview_trigger: None,
             card_bounds: Rc::new(RefCell::new(std::collections::HashMap::new())),
-            split_preview_clip_id: None,
-            split_preview_gen: 0,
-            split_preview_image: None,
-            split_preview_text: None,
-            split_preview_scroll: ScrollHandle::new(),
             selected: 0,
             scroll: ScrollHandle::new(),
             group_bar_scroll: ScrollHandle::new(),
@@ -930,18 +857,94 @@ impl Panel {
     }
 
     fn cancel_hover_preview(&mut self, cx: &mut App) {
+        self.hover_preview_trigger = None;
         self.hover_preview.cancel();
         hover_preview_window::dismiss(cx);
     }
 
-    fn clear_split_preview(&mut self, w: &mut Window) {
-        self.split_preview_gen = self.split_preview_gen.wrapping_add(1);
-        if let Some((_, old_img, _, _)) = self.split_preview_image.take() {
-            let _ = w.drop_image(old_img);
+    fn hover_anchor_mode(&self) -> Option<HoverAnchorMode> {
+        match self.view {
+            View::Drawer => Some(HoverAnchorMode::BesideDrawer),
+            View::Panel if self.is_list() => Some(HoverAnchorMode::BesideList),
+            View::Panel => Some(HoverAnchorMode::AboveCard),
+            _ => None,
         }
-        self.split_preview_clip_id = None;
-        self.split_preview_text = None;
-        self.split_preview_scroll.set_offset(Point::default());
+    }
+
+    fn is_hover_preview_eligible(&self, id: ClipId) -> bool {
+        self.cards.iter().any(|c| {
+            c.clip.id == id
+                && image_files::is_image_like_clip(&c.clip)
+                && !c.image_unavailable
+                && (!c.clip.sensitive || self.settings.show_sensitive_previews)
+        })
+    }
+
+    fn schedule_hover_preview(
+        &mut self,
+        id: ClipId,
+        trigger: HoverTrigger,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mode) = self.hover_anchor_mode() else {
+            self.cancel_hover_preview(cx);
+            return;
+        };
+        if trigger == HoverTrigger::ListKeyboard && mode != HoverAnchorMode::BesideList {
+            return;
+        }
+        if self.has_blocking_overlay()
+            || self.drag.is_some()
+            || self.seeking
+            || !self.is_hover_preview_eligible(id)
+        {
+            self.cancel_hover_preview(cx);
+            return;
+        }
+        let delay_ms = match (trigger, mode) {
+            (HoverTrigger::ListKeyboard, HoverAnchorMode::BesideList) => HOVER_LIST_KEY_DELAY_MS,
+            (HoverTrigger::Mouse, HoverAnchorMode::BesideList) => HOVER_LIST_MOUSE_DELAY_MS,
+            _ => HOVER_PREVIEW_DELAY_MS,
+        };
+        let (max_w, max_h) = mode.decode_max_size();
+        self.hover_preview_trigger = Some(trigger);
+        let hover_gen = self.hover_preview.begin_hover(id);
+        cx.spawn_in(w, async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(delay_ms))
+                .await;
+            let _ = weak.update_in(cx, |this, w, cx| {
+                let still_matched = match trigger {
+                    HoverTrigger::Mouse => this.hovered_clip == Some(id),
+                    HoverTrigger::ListKeyboard => {
+                        this.view == View::Panel
+                            && this.is_list()
+                            && this
+                                .filtered(cx)
+                                .get(this.selected)
+                                .is_some_and(|&idx| this.cards[idx].clip.id == id)
+                    }
+                };
+                if this.hover_anchor_mode() == Some(mode)
+                    && native::visible(w)
+                    && !this.has_blocking_overlay()
+                    && this.drag.is_none()
+                    && !this.seeking
+                    && this.hover_preview_trigger == Some(trigger)
+                    && still_matched
+                    && this.hover_preview.should_fire(hover_gen, id)
+                {
+                    let _ = this.actions.send(Action::LoadClipRenderImage {
+                        id,
+                        target: RenderPreviewTarget::HoverBubble(hover_gen),
+                        max_w,
+                        max_h,
+                    });
+                }
+            });
+        })
+        .detach();
     }
 
     fn is_any_input_composing(&self, cx: &App) -> bool {
@@ -990,7 +993,6 @@ impl Panel {
     /// 0ms 立即隐藏（用于粘贴、打开设置窗、启动截图或开启减少动态效果时，绝不留残影）。
     fn dismiss_window_immediate(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.cancel_hover_preview(cx);
-        self.clear_split_preview(w);
         self.lifecycle.hide_immediate();
         self.stop_idle_animations();
         self.close_all_overlays();
@@ -1009,7 +1011,6 @@ impl Panel {
             return;
         }
         self.cancel_hover_preview(cx);
-        self.clear_split_preview(w);
         self.lifecycle.phase = VisibilityPhase::Hidden;
         self.stop_idle_animations();
         native::set_outside_click_watch(false);
@@ -1267,7 +1268,6 @@ impl Panel {
                 let lang_changed = self.settings.is_english() != s.is_english();
                 if self.settings.show_sensitive_previews != s.show_sensitive_previews {
                     self.cancel_hover_preview(cx);
-                    self.clear_split_preview(w);
                     self.requested.clear();
                     for card in &mut self.cards {
                         card.preview = None;
@@ -1288,7 +1288,6 @@ impl Panel {
                 }
                 if layout_changed {
                     self.cancel_hover_preview(cx);
-                    self.clear_split_preview(w);
                     self.kind_menu_open = false;
                     self.scroll.set_offset(Point::default());
                     self.smooth_scroll.snap(0.0);
@@ -1331,27 +1330,6 @@ impl Panel {
                     }
                 }
             }
-            Event::SplitTextLoaded {
-                id,
-                generation,
-                text,
-            } => {
-                let sensitive = self
-                    .cards
-                    .iter()
-                    .find(|c| c.clip.id == id)
-                    .is_some_and(|c| c.clip.sensitive);
-                if should_accept_split_preview_response(
-                    self.split_preview_clip_id,
-                    self.split_preview_gen,
-                    id,
-                    generation,
-                    sensitive,
-                    self.settings.show_sensitive_previews,
-                ) {
-                    self.split_preview_text = Some((id, text));
-                }
-            }
             Event::ClipRenderImageFailed { id, target } => {
                 if let Some(card) = self.cards.iter_mut().find(|c| c.clip.id == id)
                     && (!card.clip.sensitive || self.settings.show_sensitive_previews)
@@ -1362,12 +1340,9 @@ impl Panel {
                     card.dims = None;
                     card.file_size = None;
                 }
-                if let RenderPreviewTarget::SplitPane(resp_gen) = target
-                    && self.split_preview_clip_id == Some(id)
-                    && self.split_preview_gen == resp_gen
-                    && let Some((_, old, _, _)) = self.split_preview_image.take()
-                {
-                    let _ = w.drop_image(old);
+                let RenderPreviewTarget::HoverBubble(hover_gen) = target;
+                if self.hover_preview.should_fire(hover_gen, id) {
+                    self.cancel_hover_preview(cx);
                 }
             }
             Event::ClipRenderImageLoaded {
@@ -1394,135 +1369,83 @@ impl Panel {
                     }
                     card.image_unavailable = false;
                 }
-                match target {
-                    RenderPreviewTarget::SplitPane(resp_gen) => {
-                        if should_accept_split_preview_response(
-                            self.split_preview_clip_id,
-                            self.split_preview_gen,
-                            id,
-                            resp_gen,
-                            card_sensitive,
-                            self.settings.show_sensitive_previews,
-                        ) && self.view == View::Panel
-                            && self.is_list()
-                            && native::visible(w)
-                        {
-                            let req_gen = self.split_preview_gen;
-                            let bg = cx.background_executor().clone();
-                            cx.spawn_in(w, async move |weak, cx| {
-                                let decoded = bg
-                                    .spawn(async move {
-                                        hover_preview_window::decode_png_render_image(&png)
-                                    })
-                                    .await;
-                                let Some(render_img) = decoded else {
-                                    return;
-                                };
-                                let _ = weak.update_in(cx, |this, w, cx| {
-                                    let sensitive_now = this
-                                        .cards
-                                        .iter()
-                                        .find(|c| c.clip.id == id)
-                                        .is_some_and(|c| c.clip.sensitive);
-                                    if should_accept_split_preview_response(
-                                        this.split_preview_clip_id,
-                                        this.split_preview_gen,
-                                        id,
-                                        req_gen,
-                                        sensitive_now,
-                                        this.settings.show_sensitive_previews,
-                                    ) && this.view == View::Panel
-                                        && this.is_list()
-                                        && native::visible(w)
-                                    {
-                                        if let Some((_, old, _, _)) =
-                                            this.split_preview_image.take()
-                                        {
-                                            let _ = w.drop_image(old);
-                                        }
-                                        this.split_preview_image =
-                                            Some((id, render_img, width, height));
-                                        cx.notify();
-                                    }
-                                });
-                            })
-                            .detach();
-                        }
+                let RenderPreviewTarget::HoverBubble(hover_gen) = target;
+                let Some(mode) = self.hover_anchor_mode() else {
+                    return;
+                };
+                let trigger_valid = match self.hover_preview_trigger {
+                    Some(HoverTrigger::Mouse) => self.hovered_clip == Some(id),
+                    Some(HoverTrigger::ListKeyboard) => {
+                        mode == HoverAnchorMode::BesideList
+                            && self
+                                .filtered(cx)
+                                .get(self.selected)
+                                .is_some_and(|&idx| self.cards[idx].clip.id == id)
                     }
-                    RenderPreviewTarget::HoverBubble(hover_gen) => {
-                        let allowed_view = self.view == View::Drawer
-                            || (self.view == View::Panel && !self.is_list());
-                        if !allowed_view
-                            || !native::visible(w)
-                            || self.has_blocking_overlay()
-                            || self.drag.is_some()
-                            || self.seeking
-                            || !self.hover_preview.should_fire(hover_gen, id)
-                        {
-                            return;
-                        }
-                        let Some(card) = self.cards.iter().find(|c| c.clip.id == id) else {
-                            return;
-                        };
-                        if card.clip.sensitive && !self.settings.show_sensitive_previews {
-                            return;
-                        }
-                        let Some(panel_phys) = native::window_physical_rect(w) else {
-                            return;
-                        };
-                        let Some(bounds) = self.card_bounds.borrow().get(&id).copied() else {
-                            return;
-                        };
-                        let scale = w.scale_factor().clamp(1.0, 4.0);
-                        let card_phys = orava_platform::screenshot::ScreenRect {
-                            x:
-                                panel_phys.x.saturating_add(
-                                    (f32::from(bounds.origin.x) * scale).round() as i32,
-                                ),
-                            y:
-                                panel_phys.y.saturating_add(
-                                    (f32::from(bounds.origin.y) * scale).round() as i32,
-                                ),
-                            width: (f32::from(bounds.size.width) * scale).round().max(1.0) as u32,
-                            height: (f32::from(bounds.size.height) * scale).round().max(1.0) as u32,
-                        };
-                        let display_bytes =
-                            file_size.or(card.file_size).unwrap_or(card.clip.total_size);
-                        let meta_line =
-                            format!("{width} × {height} · {}", format_bytes(display_bytes));
-                        let sub_line = title
-                            .filter(|t| !t.trim().is_empty())
-                            .or_else(|| {
-                                card.clip.source_app.as_deref().map(|a| {
-                                    a.rsplit(['/', '\\'])
-                                        .next()
-                                        .unwrap_or(a)
-                                        .trim_end_matches(".exe")
-                                        .to_owned()
-                                })
-                            })
-                            .filter(|s| !s.is_empty())
-                            .map(SharedString::from);
-                        let mode = if self.view == View::Drawer {
-                            HoverAnchorMode::BesideDrawer
-                        } else {
-                            HoverAnchorMode::AboveCard
-                        };
-                        hover_preview_window::show_or_update(
-                            png, width, height, meta_line, sub_line, card_phys, panel_phys, mode,
-                            self.dark, cx,
-                        );
-                    }
+                    None => false,
+                };
+                if !trigger_valid
+                    || !native::visible(w)
+                    || self.has_blocking_overlay()
+                    || self.drag.is_some()
+                    || self.seeking
+                    || !self.hover_preview.should_fire(hover_gen, id)
+                {
+                    return;
                 }
+                let Some(card) = self.cards.iter().find(|c| c.clip.id == id) else {
+                    return;
+                };
+                if card.clip.sensitive && !self.settings.show_sensitive_previews {
+                    return;
+                }
+                let Some(panel_phys) = native::window_physical_rect(w) else {
+                    return;
+                };
+                let scale = w.scale_factor().clamp(1.0, 4.0);
+                let card_phys = if let Some(bounds) = self.card_bounds.borrow().get(&id).copied() {
+                    orava_platform::screenshot::ScreenRect {
+                        x: panel_phys
+                            .x
+                            .saturating_add((f32::from(bounds.origin.x) * scale).round() as i32),
+                        y: panel_phys
+                            .y
+                            .saturating_add((f32::from(bounds.origin.y) * scale).round() as i32),
+                        width: (f32::from(bounds.size.width) * scale).round().max(1.0) as u32,
+                        height: (f32::from(bounds.size.height) * scale).round().max(1.0) as u32,
+                    }
+                } else if mode == HoverAnchorMode::BesideList {
+                    orava_platform::screenshot::ScreenRect {
+                        x: panel_phys.x,
+                        y: panel_phys.y.saturating_add((panel_phys.height as i32) / 2),
+                        width: panel_phys.width,
+                        height: 1,
+                    }
+                } else {
+                    return;
+                };
+                let display_bytes = file_size.or(card.file_size).unwrap_or(card.clip.total_size);
+                let meta_line = format!("{width}×{height} · {}", format_bytes(display_bytes));
+                let sub_line = title
+                    .filter(|t| !t.trim().is_empty())
+                    .or_else(|| {
+                        card.clip.source_app.as_deref().map(|a| {
+                            a.rsplit(['/', '\\'])
+                                .next()
+                                .unwrap_or(a)
+                                .trim_end_matches(".exe")
+                                .to_owned()
+                        })
+                    })
+                    .filter(|s| !s.is_empty())
+                    .map(SharedString::from);
+                hover_preview_window::show_or_update(
+                    png, width, height, meta_line, sub_line, card_phys, panel_phys, mode,
+                    self.dark, cx,
+                );
             }
             Event::Cards(mut cards) => {
                 let prev_top = self.cards.first().map(|c| (c.clip.id, c.clip.sort_hlc));
-                let prev_split_snapshot = self.split_preview_clip_id.and_then(|cid| {
-                    self.cards
-                        .iter()
-                        .find(|c| c.clip.id == cid)
-                        .map(|c| (c.clip.preview_text.clone(), c.clip.total_size))
-                });
                 let mut cached: std::collections::HashMap<_, _> = self
                     .cards
                     .drain(..)
@@ -1544,19 +1467,6 @@ impl Panel {
                     }
                 }
                 self.cards = cards;
-                if let Some(cid) = self.split_preview_clip_id {
-                    let next_split_snapshot = self
-                        .cards
-                        .iter()
-                        .find(|c| c.clip.id == cid)
-                        .map(|c| (c.clip.preview_text.as_str(), c.clip.total_size));
-                    let prev_ref = prev_split_snapshot
-                        .as_ref()
-                        .map(|(txt, sz)| (txt.as_str(), *sz));
-                    if split_preview_needs_refresh_on_cards_update(prev_ref, next_split_snapshot) {
-                        self.clear_split_preview(w);
-                    }
-                }
                 self.reconcile_custom_group_filter();
                 self.failed = false;
                 let next_top = self.cards.first().map(|c| (c.clip.id, c.clip.sort_hlc));
@@ -1569,7 +1479,6 @@ impl Panel {
                     self.selected = 0;
                     self.scroll.set_offset(Point::default());
                     self.smooth_scroll.snap(0.0);
-                    self.split_preview_scroll.set_offset(Point::default());
                 }
                 if let Some(hovered) = self.hovered_clip
                     && !self.cards.iter().any(|c| c.clip.id == hovered)
@@ -1608,7 +1517,6 @@ impl Panel {
             }
             Event::QuitForUpdate => {
                 self.cancel_hover_preview(cx);
-                self.clear_split_preview(w);
                 native::quit(w);
                 cx.quit();
                 return;
@@ -1730,7 +1638,6 @@ impl Panel {
             native::remember_foreground();
         }
         self.cancel_hover_preview(cx);
-        self.clear_split_preview(w);
         let view_changed = self.view != view;
         self.view = view;
         self.drawer_pinned = false;
@@ -1785,7 +1692,6 @@ impl Panel {
         self.selected = 0;
         self.scroll.set_offset(Point::default());
         self.smooth_scroll.snap(0.0);
-        self.split_preview_scroll.set_offset(Point::default());
         self.hovered_clip = None;
         self.card_hover_tweens.clear();
         self.drag = None;
@@ -1818,48 +1724,8 @@ impl Panel {
                 .or_insert_with(|| Tween::settled(0.0));
             tw.retarget(1.0, now, dur, Easing::Standard);
 
-            // 底部横卡与红松鼠抽屉：悬停图片 / 单张图片文件卡片约 250ms 后触发高清预览气泡
-            let can_hover_bubble = (self.view == View::Drawer
-                || (self.view == View::Panel && !self.is_list()))
-                && !self.has_blocking_overlay()
-                && self.drag.is_none()
-                && !self.seeking;
-            let image_eligible = can_hover_bubble
-                && self.cards.iter().any(|c| {
-                    c.clip.id == id
-                        && image_files::is_image_like_clip(&c.clip)
-                        && !c.image_unavailable
-                        && (!c.clip.sensitive || self.settings.show_sensitive_previews)
-                });
-            if image_eligible {
-                let hover_gen = self.hover_preview.begin_hover(id);
-                cx.spawn_in(w, async move |weak, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(HOVER_PREVIEW_DELAY_MS))
-                        .await;
-                    let _ = weak.update_in(cx, |this, w, _| {
-                        let allowed_view = this.view == View::Drawer
-                            || (this.view == View::Panel && !this.is_list());
-                        if allowed_view
-                            && native::visible(w)
-                            && !this.has_blocking_overlay()
-                            && this.drag.is_none()
-                            && !this.seeking
-                            && this.hovered_clip == Some(id)
-                            && this.hover_preview.should_fire(hover_gen, id)
-                        {
-                            let _ = this.actions.send(Action::LoadClipRenderImage {
-                                id,
-                                target: RenderPreviewTarget::HoverBubble(hover_gen),
-                                max_edge: 840,
-                            });
-                        }
-                    });
-                })
-                .detach();
-            } else {
-                self.cancel_hover_preview(cx);
-            }
+            // 三形态统一满幅高清浮窗预览：居中列表 200ms / 底部横卡与红松鼠抽屉 250ms
+            self.schedule_hover_preview(id, HoverTrigger::Mouse, w, cx);
             cx.notify();
         } else {
             if self.hovered_clip == Some(id) {
@@ -2257,14 +2123,26 @@ impl Panel {
                     (self.selected + 1).min(ids.len() - 1)
                 };
                 self.scroll_selected_into_view(ids.len(), w, cx);
+                if let Some(&next_idx) = ids.get(self.selected) {
+                    let next_id = self.cards[next_idx].clip.id;
+                    self.schedule_hover_preview(next_id, HoverTrigger::ListKeyboard, w, cx);
+                }
             }
             "home" if self.input.read(cx).value().is_empty() => {
                 self.selected = 0;
                 self.scroll_selected_into_view(ids.len(), w, cx);
+                if is_list && let Some(&next_idx) = ids.get(self.selected) {
+                    let next_id = self.cards[next_idx].clip.id;
+                    self.schedule_hover_preview(next_id, HoverTrigger::ListKeyboard, w, cx);
+                }
             }
             "end" if self.input.read(cx).value().is_empty() => {
                 self.selected = ids.len().saturating_sub(1);
                 self.scroll_selected_into_view(ids.len(), w, cx);
+                if is_list && let Some(&next_idx) = ids.get(self.selected) {
+                    let next_id = self.cards[next_idx].clip.id;
+                    self.schedule_hover_preview(next_id, HoverTrigger::ListKeyboard, w, cx);
+                }
             }
             "space" if space_action.is_some() => {
                 self.close_popovers();
@@ -2462,6 +2340,7 @@ impl Panel {
             .child(icon(CHEVRON_DOWN, 14.).text_color(p.muted))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
+                this.cancel_hover_preview(cx);
                 this.kind_menu_open = !this.kind_menu_open;
                 cx.notify();
             }))
@@ -5028,7 +4907,7 @@ impl Panel {
             }))
     }
 
-    /// 居中列表单行条目（左栏升级为 48×38 清晰图片缩略图 + 分辨率/文件名/大小/来源/相对时间）。
+    /// 居中列表单行条目（48×38 清晰图片缩略图 + 分辨率/文件名/大小/来源/相对时间）。
     fn list_row(
         &self,
         i: usize,
@@ -5208,6 +5087,7 @@ impl Panel {
         } else {
             lerp_rgba(p.line, p.muted, hover_t)
         };
+        let bounds_map = self.card_bounds.clone();
 
         row()
             .id(("list-clip", i))
@@ -5227,6 +5107,19 @@ impl Panel {
             .on_hover(cx.listener(move |this, hovered: &bool, w, cx| {
                 this.set_card_hovered(id, *hovered, w, cx);
             }))
+            .when(is_image_like, |v| {
+                v.child(
+                    canvas(
+                        move |bounds, _, _| {
+                            bounds_map.borrow_mut().insert(id, bounds);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+                )
+            })
             .child(leading)
             .child(
                 col()
@@ -5359,6 +5252,7 @@ impl Panel {
                                 .tooltip(move |w, cx| Tooltip::new(pin_tip).build(w, cx))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
+                                    this.cancel_hover_preview(cx);
                                     let _ = this.actions.send(Action::Pin(id, !pinned));
                                 })),
                         )
@@ -5367,6 +5261,7 @@ impl Panel {
                                 .tooltip(move |w, cx| Tooltip::new(del_tip).build(w, cx))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
+                                    this.cancel_hover_preview(cx);
                                     let _ = this.actions.send(Action::Delete(id));
                                 })),
                         )
@@ -5384,6 +5279,7 @@ impl Panel {
                             .on_click(cx.listener(
                                 move |this, e: &ClickEvent, _, cx| {
                                     cx.stop_propagation();
+                                    this.cancel_hover_preview(cx);
                                     this.close_popovers();
                                     this.selected = slot;
                                     this.card_menu = Some(CardContextMenu {
@@ -5400,6 +5296,7 @@ impl Panel {
                 MouseButton::Right,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
+                    this.cancel_hover_preview(cx);
                     this.close_popovers();
                     this.selected = slot;
                     this.card_menu = Some(CardContextMenu {
@@ -5410,6 +5307,7 @@ impl Panel {
                 }),
             )
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                this.cancel_hover_preview(cx);
                 this.close_popovers();
                 if e.click_count() >= 2 {
                     let _ = this.actions.send(Action::Copy(id));
@@ -5569,708 +5467,6 @@ impl Panel {
             }
             self.requested = needed;
         }
-    }
-
-    /// 居中列表右栏实时预览同步：切换选中项或退化单栏时立即 `w.drop_image` 释放旧纹理，按当前选中项后台按需加载高清预览/全文。
-    fn sync_split_preview(&mut self, selected_idx: Option<usize>, active: bool, w: &mut Window) {
-        if !active {
-            if self.split_preview_clip_id.is_some() || self.split_preview_image.is_some() {
-                self.clear_split_preview(w);
-            }
-            return;
-        }
-        let target_id = selected_idx.map(|idx| self.cards[idx].clip.id);
-        if self.split_preview_clip_id == target_id {
-            return;
-        }
-        self.clear_split_preview(w);
-        let Some(idx) = selected_idx else {
-            return;
-        };
-        let clip = &self.cards[idx].clip;
-        let cid = clip.id;
-        self.split_preview_clip_id = Some(cid);
-        let req_gen = self.split_preview_gen;
-        if clip.sensitive && !self.settings.show_sensitive_previews {
-            return;
-        }
-        if image_files::is_image_like_clip(clip) {
-            if !self.cards[idx].image_unavailable {
-                let _ = self.actions.send(Action::LoadClipRenderImage {
-                    id: cid,
-                    target: RenderPreviewTarget::SplitPane(req_gen),
-                    max_edge: 1024,
-                });
-            }
-        } else if matches!(
-            clip.kind,
-            Kind::Text | Kind::RichText | Kind::Code | Kind::Link | Kind::Files
-        ) {
-            let _ = self.actions.send(Action::LoadSplitText {
-                id: cid,
-                generation: req_gen,
-            });
-        }
-    }
-
-    /// 居中列表右栏（Raycast / EcoPaste 风格实时预览区）：随 `self.selected` 0ms 切换，严格遵守暖灰暗色 `R >= B` 与 §5.2.1 嵌套圆角。
-    fn split_preview_pane(
-        &self,
-        selected_idx: Option<usize>,
-        p: Palette,
-        cx: &Context<Self>,
-    ) -> Div {
-        let en = self.en();
-        let pane_pad = 12.0;
-        // §5.2.1 嵌套圆角：父面板右栏卡片 R=14、描边 1 + 内距 12 => d=13
-        let inner_r = nested_corner_radius(CARD_RADIUS, CONTROL, pane_pad + 1.0, 120.0);
-        let btn_r = nested_corner_radius(CARD_RADIUS, CONTROL, pane_pad + 1.0, 28.0);
-
-        let container = col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .h_full()
-            .p(px(pane_pad))
-            .gap(px(10.))
-            .rounded(px(CARD_RADIUS))
-            .bg(p.card)
-            .border_1()
-            .border_color(p.line)
-            .shadow(vec![p.shadow()])
-            .overflow_hidden();
-
-        let Some(idx) = selected_idx else {
-            return container.items_center().justify_center().child(
-                div().text_size(px(12.)).text_color(p.muted).child(tr(
-                    en,
-                    "选择左侧任意记录实时预览",
-                    "Select a clip to preview",
-                )),
-            );
-        };
-
-        let card = &self.cards[idx];
-        let c = &card.clip;
-        let id = c.id;
-        let is_image_file = image_files::is_single_image_file(c);
-        let is_image_like = c.kind == Kind::Image || is_image_file;
-        let (glyph, kind_color, kind_label) = p.kind_localized(c.kind, en);
-        let app = c
-            .source_app
-            .as_deref()
-            .unwrap_or(tr(en, "系统剪贴板", "System Clipboard"))
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or_default()
-            .trim_end_matches(".exe")
-            .to_owned();
-        let rel_time = format_relative_time(c.sort_hlc.physical_ms(), en);
-        let size_str = format_bytes(c.total_size);
-        let sensitive_hidden = c.sensitive && !self.settings.show_sensitive_previews;
-
-        let action_btn = |el_id: &'static str,
-                          glyph_svg: &'static [u8],
-                          label: &'static str,
-                          primary: bool| {
-            row()
-                .id(el_id)
-                .flex_none()
-                .h(px(28.))
-                .px(px(10.))
-                .gap(px(5.))
-                .rounded(px(btn_r))
-                .cursor_pointer()
-                .text_size(px(SMALL + 0.5))
-                .font_weight(if primary {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .bg(if primary { p.brand } else { p.track })
-                .border_1()
-                .border_color(if primary { p.brand } else { p.line })
-                .text_color(if primary { p.switch_fg } else { p.ink })
-                .hover(move |s| {
-                    if primary {
-                        s.opacity(0.92)
-                    } else {
-                        s.bg(p.hover).border_color(p.brand).text_color(p.brand)
-                    }
-                })
-                .active(move |s| s.bg(p.pressed).opacity(0.9))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(icon(glyph_svg, 13.).text_color(if primary { p.switch_fg } else { p.brand }))
-                .child(label)
-        };
-
-        let meta_badges = row()
-            .flex_none()
-            .w_full()
-            .min_w_0()
-            .flex_wrap()
-            .gap(px(6.))
-            .when_some(c.title.as_ref(), |v, t| {
-                v.child(
-                    div()
-                        .max_w(px(200.))
-                        .truncate()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.ink)
-                        .child(t.clone()),
-                )
-            })
-            .when_some(c.board.as_ref(), |v, b| {
-                v.child(
-                    div()
-                        .flex_none()
-                        .px(px(7.))
-                        .py(px(1.))
-                        .rounded_full()
-                        .bg(p.nav_active)
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.brand)
-                        .child(b.clone()),
-                )
-            })
-            .when(c.pinned, |v| {
-                v.child(
-                    row()
-                        .flex_none()
-                        .gap(px(3.))
-                        .px(px(6.))
-                        .py(px(1.))
-                        .rounded_full()
-                        .bg(p.track)
-                        .text_size(px(10.5))
-                        .text_color(p.brand)
-                        .child(icon(PIN, 11.).text_color(p.brand))
-                        .child(tr(en, "置顶", "Pinned")),
-                )
-            });
-
-        if is_image_like {
-            let single_img_path = image_files::single_image_file_path(c);
-            let missing_file = is_image_file && card.image_unavailable;
-            let hi_res = self
-                .split_preview_image
-                .as_ref()
-                .filter(|(cid, _, _, _)| *cid == id);
-            let dims = hi_res.map(|(_, _, w, h)| (*w, *h)).or(card.dims);
-            let dims_text = dims.map(|(w, h)| format!("{w} × {h}"));
-            let file_name = single_img_path
-                .as_ref()
-                .and_then(|path| path.file_name())
-                .map(|n| n.to_string_lossy().trim().to_owned())
-                .filter(|n| !n.is_empty());
-            let full_path_str = single_img_path
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .filter(|s| !s.is_empty());
-            let img_inner_r = nested_corner_radius(inner_r, 4.0, 9.0, 120.0);
-
-            let stage = row()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .justify_center()
-                .rounded(px(inner_r))
-                .bg(p.paper)
-                .border_1()
-                .border_color(p.line)
-                .overflow_hidden()
-                .p(px(8.))
-                .when(sensitive_hidden, |v| {
-                    v.child(
-                        col()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(icon(VIEW_OFF, 28.).text_color(p.muted))
-                            .child(div().text_size(px(12.)).text_color(p.muted).child(tr(
-                                en,
-                                "敏感图片已隐藏",
-                                "Sensitive image hidden",
-                            ))),
-                    )
-                })
-                .when(!sensitive_hidden && missing_file, |v| {
-                    v.child(
-                        col()
-                            .w_full()
-                            .px(px(12.))
-                            .items_center()
-                            .gap(px(8.))
-                            .child(icon(FILE01, 28.).text_color(p.muted))
-                            .when_some(file_name.clone(), |c_el, fname| {
-                                c_el.child(
-                                    div()
-                                        .max_w_full()
-                                        .truncate()
-                                        .text_size(px(BASE))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.ink)
-                                        .child(fname),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(p.muted)
-                                    .text_center()
-                                    .child(tr(
-                                        en,
-                                        "原图片文件已移动、删除或超出 20 MB 预览限制",
-                                        "Image file moved, deleted, or exceeds 20 MB preview limit",
-                                    )),
-                            )
-                            .when_some(full_path_str.clone(), |c_el, fpath| {
-                                c_el.child(
-                                    div()
-                                        .w_full()
-                                        .px(px(10.))
-                                        .py(px(6.))
-                                        .rounded(px(6.))
-                                        .bg(p.card)
-                                        .border_1()
-                                        .border_color(p.line)
-                                        .font(code_font())
-                                        .text_size(px(10.5))
-                                        .text_color(p.muted)
-                                        .child(fpath),
-                                )
-                            }),
-                    )
-                })
-                .when(!sensitive_hidden && !missing_file, |v| {
-                    if let Some((_, render_img, _, _)) = hi_res {
-                        v.child(
-                            img(render_img.clone())
-                                .size_full()
-                                .rounded(px(img_inner_r))
-                                .object_fit(ObjectFit::Contain),
-                        )
-                    } else if let Some(thumb) = card.preview.clone() {
-                        v.child(
-                            img(thumb)
-                                .size_full()
-                                .rounded(px(img_inner_r))
-                                .object_fit(ObjectFit::Contain),
-                        )
-                    } else {
-                        v.child(icon(IMAGE01, 32.).text_color(p.muted))
-                    }
-                });
-
-            let mut info_parts = Vec::new();
-            if let Some(d) = dims_text {
-                info_parts.push(d);
-            }
-            if is_image_file {
-                if let Some(fsize) = card.file_size {
-                    info_parts.push(format_bytes(fsize));
-                }
-            } else {
-                info_parts.push(size_str);
-            }
-            if let Some(fname) = file_name {
-                info_parts.push(fname);
-            } else {
-                info_parts.push(app);
-            }
-            info_parts.push(rel_time);
-
-            return container
-                .child(stage)
-                .when(c.title.is_some() || c.board.is_some() || c.pinned, |v| {
-                    v.child(meta_badges)
-                })
-                .child(
-                    div()
-                        .flex_none()
-                        .truncate()
-                        .font(code_font())
-                        .text_size(px(SMALL))
-                        .text_color(p.muted)
-                        .child(info_parts.join(" · ")),
-                )
-                .when(!missing_file, |v| {
-                    v.child(
-                        row()
-                            .flex_none()
-                            .w_full()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .child(
-                                action_btn(
-                                    "split-img-ocr",
-                                    OCR_SCAN,
-                                    tr(en, "提字 OCR", "OCR"),
-                                    false,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, w, cx| {
-                                        cx.stop_propagation();
-                                        this.dismiss_for_external_card_action(w, cx);
-                                        let _ = this.actions.send(Action::OcrClip {
-                                            id,
-                                            silent_copy: false,
-                                        });
-                                    },
-                                )),
-                            )
-                            .child(
-                                action_btn("split-img-pin", PIN, tr(en, "钉到桌面", "Pin"), false)
-                                    .on_click(cx.listener(move |this, _, w, cx| {
-                                        cx.stop_propagation();
-                                        this.dismiss_for_external_card_action(w, cx);
-                                        let _ = this.actions.send(Action::PinImageClip(id));
-                                    })),
-                            )
-                            .child(
-                                action_btn(
-                                    "split-img-zoom",
-                                    ARROWEXPAND01,
-                                    tr(en, "查看大图", "Zoom"),
-                                    true,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        let _ = this.actions.send(Action::LoadClipImage(id));
-                                    },
-                                )),
-                            ),
-                    )
-                });
-        }
-
-        if c.kind == Kind::Color {
-            let value = c.preview_text.trim();
-            let parsed_rgb = smart_actions::parse_color_rgb(value);
-            let swatch_bg = swatch(value).unwrap_or(p.paper);
-            let color_rows: Vec<(&'static str, String)> = if let Some(rgb_val) = parsed_rgb {
-                vec![
-                    ("HEX", smart_actions::format_hex(rgb_val)),
-                    ("RGB", smart_actions::format_rgb(rgb_val)),
-                    ("HSL", smart_actions::format_hsl(rgb_val)),
-                ]
-            } else {
-                vec![("RAW", value.to_owned())]
-            };
-
-            return container
-                .child(
-                    div()
-                        .flex_none()
-                        .w_full()
-                        .h(px(156.))
-                        .rounded(px(inner_r))
-                        .bg(swatch_bg)
-                        .border_1()
-                        .border_color(p.line),
-                )
-                .child(
-                    col().flex_1().min_h_0().w_full().gap(px(6.)).children(
-                        color_rows
-                            .into_iter()
-                            .enumerate()
-                            .map(|(r_idx, (fmt_label, val))| {
-                                let val_copy = val.clone();
-                                row()
-                                    .id(("split-color-row", r_idx))
-                                    .flex_none()
-                                    .w_full()
-                                    .h(px(34.))
-                                    .px(px(10.))
-                                    .justify_between()
-                                    .gap(px(8.))
-                                    .rounded(px(btn_r))
-                                    .bg(p.paper)
-                                    .border_1()
-                                    .border_color(p.line)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(p.hover).border_color(p.brand))
-                                    .active(move |s| s.bg(p.pressed))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        let toast = if this.en() {
-                                            format!("Copied {fmt_label}: {val_copy}")
-                                        } else {
-                                            format!("已复制 {fmt_label}：{val_copy}")
-                                        };
-                                        let _ = this.actions.send(Action::CopyTextDirect {
-                                            text: val_copy.clone(),
-                                            paste: false,
-                                            toast: Some(toast),
-                                            record_in_history: false,
-                                        });
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .w(px(34.))
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.muted)
-                                            .child(fmt_label),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font(code_font())
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.ink)
-                                            .child(val),
-                                    )
-                                    .child(icon(COPY01, 13.).text_color(p.muted))
-                            }),
-                    ),
-                )
-                .when(c.title.is_some() || c.board.is_some() || c.pinned, |v| {
-                    v.child(meta_badges)
-                })
-                .child(
-                    div()
-                        .flex_none()
-                        .truncate()
-                        .text_size(px(SMALL))
-                        .text_color(p.muted)
-                        .child(format!("{app} · {kind_label} · {rel_time}")),
-                );
-        }
-
-        if c.kind == Kind::Files {
-            let full_raw = self
-                .split_preview_text
-                .as_ref()
-                .filter(|(cid, _)| *cid == id)
-                .map(|(_, t)| t.as_str())
-                .unwrap_or(&c.preview_text);
-            let files = image_files::parse_file_list(full_raw);
-            let file_count_label = if en {
-                format!("{} files", files.len())
-            } else {
-                format!("{} 个文件", files.len())
-            };
-
-            return container
-                .child(
-                    row()
-                        .flex_none()
-                        .gap(px(6.))
-                        .child(icon(glyph, 15.).text_color(kind_color))
-                        .child(
-                            div()
-                                .text_size(px(BASE))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.ink)
-                                .child(file_count_label),
-                        ),
-                )
-                .child(
-                    col()
-                        .id("split-files-scroll")
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .w_full()
-                        .p(px(8.))
-                        .gap(px(6.))
-                        .rounded(px(inner_r))
-                        .bg(p.paper)
-                        .border_1()
-                        .border_color(p.line)
-                        .track_scroll(&self.split_preview_scroll)
-                        .overflow_y_scroll()
-                        .children(files.into_iter().enumerate().map(|(f_idx, path)| {
-                            let fname = path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| path.display().to_string());
-                            let parent = path
-                                .parent()
-                                .map(|par| par.display().to_string())
-                                .unwrap_or_default();
-                            row()
-                                .id(("split-file-row", f_idx))
-                                .flex_none()
-                                .w_full()
-                                .gap(px(8.))
-                                .p(px(6.))
-                                .rounded(px(6.))
-                                .bg(p.card)
-                                .border_1()
-                                .border_color(p.line)
-                                .child(icon(FILE01, 15.).text_color(kind_color))
-                                .child(
-                                    col()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap(px(1.))
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(12.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(p.ink)
-                                                .child(fname),
-                                        )
-                                        .when(!parent.is_empty(), |v| {
-                                            v.child(
-                                                div()
-                                                    .truncate()
-                                                    .font(code_font())
-                                                    .text_size(px(10.5))
-                                                    .text_color(p.muted)
-                                                    .child(parent),
-                                            )
-                                        }),
-                                )
-                        })),
-                )
-                .when(c.title.is_some() || c.board.is_some() || c.pinned, |v| {
-                    v.child(meta_badges)
-                })
-                .child(
-                    div()
-                        .flex_none()
-                        .truncate()
-                        .text_size(px(SMALL))
-                        .text_color(p.muted)
-                        .child(format!("{app} · {size_str} · {rel_time}")),
-                );
-        }
-
-        // 文本 / 富文本 / 代码 / 链接：实时展示完整多行内容 + 字符数/来源 + 编辑/打开动作
-        let full_text = if sensitive_hidden {
-            tr(en, "敏感内容已隐藏", "Sensitive content hidden").to_owned()
-        } else {
-            self.split_preview_text
-                .as_ref()
-                .filter(|(cid, _)| *cid == id)
-                .map(|(_, t)| t.clone())
-                .unwrap_or_else(|| c.preview_text.clone())
-        };
-        let char_count = full_text.chars().count();
-        let count_str = if en {
-            format!("{char_count} chars")
-        } else {
-            format!("{char_count} 字符")
-        };
-        let is_code = c.kind == Kind::Code;
-        let is_link = c.kind == Kind::Link;
-
-        container
-            .when(is_link && !sensitive_hidden, |v| {
-                let (domain, _) = parse_link(&full_text);
-                v.child(
-                    row()
-                        .flex_none()
-                        .gap(px(6.))
-                        .child(icon(glyph, 15.).text_color(kind_color))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .truncate()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.ink)
-                                .child(domain),
-                        ),
-                )
-            })
-            .child(
-                div()
-                    .id("split-text-scroll")
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .w_full()
-                    .p(px(10.))
-                    .rounded(px(inner_r))
-                    .bg(p.paper)
-                    .border_1()
-                    .border_color(p.line)
-                    .track_scroll(&self.split_preview_scroll)
-                    .overflow_y_scroll()
-                    .when(is_code || is_link, |v| v.font(code_font()))
-                    .text_size(px(if is_code { 12. } else { BASE }))
-                    .line_height(px(if is_code { 18. } else { 20. }))
-                    .text_color(if sensitive_hidden {
-                        p.muted
-                    } else if is_code {
-                        p.code
-                    } else {
-                        p.ink
-                    })
-                    .child(full_text),
-            )
-            .when(c.title.is_some() || c.board.is_some() || c.pinned, |v| {
-                v.child(meta_badges)
-            })
-            .child(
-                row()
-                    .flex_none()
-                    .w_full()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .text_size(px(SMALL))
-                            .text_color(p.muted)
-                            .child(format!("{count_str} · {app} · {rel_time}")),
-                    )
-                    .child(
-                        row()
-                            .flex_none()
-                            .gap(px(6.))
-                            .when(is_link, |v| {
-                                v.child(
-                                    action_btn(
-                                        "split-open-link",
-                                        LINK_SQUARE02,
-                                        tr(en, "浏览器打开", "Open"),
-                                        true,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, w, cx| {
-                                            cx.stop_propagation();
-                                            this.dismiss_for_external_card_action(w, cx);
-                                            let _ = this.actions.send(Action::OpenLink(id));
-                                        },
-                                    )),
-                                )
-                            })
-                            .when(!is_link, |v| {
-                                v.child(
-                                    action_btn(
-                                        "split-edit-text",
-                                        PENCIL,
-                                        tr(en, "编辑", "Edit"),
-                                        false,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            let _ = this.actions.send(Action::LoadClipText(id));
-                                        },
-                                    )),
-                                )
-                            }),
-                    ),
-            )
     }
 
     fn strip(
@@ -6515,6 +5711,9 @@ impl Panel {
                         .when(self.seeking, |s| s.cursor_grabbing())
                         .when(!self.seeking, |s| s.cursor_grab())
                         .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                            if *hovered {
+                                this.cancel_hover_preview(cx);
+                            }
                             if this.timeline_hover != *hovered {
                                 this.timeline_hover = *hovered;
                                 cx.notify();
@@ -6524,6 +5723,7 @@ impl Panel {
                             MouseButton::Left,
                             cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
+                                this.cancel_hover_preview(cx);
                                 this.seeking = true;
                                 let raw =
                                     ((f32::from(e.position.y) - origin_y) / rail).clamp(0.0, 1.0);
@@ -6890,14 +6090,6 @@ impl Render for Panel {
             _ => {}
         }
         let has_list_timeline = is_list && ids.len() > 1 && max_scroll > 1.0;
-        let split_geom = compute_centered_list_split(self.shell_width(w), has_list_timeline);
-        let selected_card_idx = ids.get(self.selected).copied();
-        let split_active = self.view == View::Panel
-            && is_list
-            && win_visible
-            && split_geom.split_active
-            && !ids.is_empty();
-        self.sync_split_preview(selected_card_idx, split_active, w);
         let rail = self.rail_length(w);
         let h_origin_x = self.horizontal_track_origin_x(w);
         let v_origin_y = self.vertical_track_origin_y();
@@ -7109,32 +6301,6 @@ impl Render for Panel {
                 let shell = if is_list {
                     if ids.is_empty() {
                         shell.child(div().flex_1().min_h_0().w_full().child(self.empty(p, cx)))
-                    } else if split_geom.split_active {
-                        shell.child(
-                            row()
-                                .flex_1()
-                                .min_h_0()
-                                .w_full()
-                                .gap(px(10.))
-                                .items_stretch()
-                                .child(
-                                    row()
-                                        .flex_none()
-                                        .w(px(split_geom.left_group_w()))
-                                        .h_full()
-                                        .gap(px(6.))
-                                        .items_stretch()
-                                        .child(self.list_strip(&ids, range, max_scroll, now, p, cx))
-                                        .when(has_list_timeline, |v| {
-                                            v.child(
-                                                self.vertical_timeline(
-                                                    &model, max_scroll, p, w, cx,
-                                                ),
-                                            )
-                                        }),
-                                )
-                                .child(self.split_preview_pane(selected_card_idx, p, cx)),
-                        )
                     } else {
                         shell.child(
                             row()
@@ -7600,50 +6766,10 @@ mod tests {
     }
 
     #[test]
-    fn centered_list_split_geometry_degrades_cleanly_below_700px() {
-        use super::compute_centered_list_split;
-        use crate::theme::{
-            LIST_LEFT_PANE_WIDTH, LIST_SPLIT_MIN_WIDTH, LIST_WINDOW_WIDTH, PAD, TIMELINE_SIDE_W,
-        };
+    fn centered_list_restores_640px_single_column_width() {
+        use crate::theme::LIST_WINDOW_WIDTH;
 
-        assert_eq!(LIST_WINDOW_WIDTH, 840.0);
-        assert_eq!(LIST_SPLIT_MIN_WIDTH, 700.0);
-
-        // 标准 840px 居中列表启用左右分栏，竖向时间轴紧贴在左侧 list_strip 与右侧预览区之间
-        let wide = compute_centered_list_split(840.0, true);
-        let inner_840 = 840.0 - 2.0 * (PAD + 1.0);
-        assert!(wide.split_active);
-        assert!((wide.left_w - LIST_LEFT_PANE_WIDTH).abs() < 1.0);
-        assert!((wide.timeline_w - (TIMELINE_SIDE_W + 6.0)).abs() < 0.01);
-        assert!((wide.left_group_w() - (wide.left_w + wide.timeline_w)).abs() < 0.01);
-        assert!(wide.right_w >= 360.0);
-        assert!(wide.left_group_w() + 10.0 + wide.right_w <= inner_840 + 0.01);
-
-        // 无滚动条时 timeline_w 为 0，释放空间给右栏预览
-        let wide_no_tl = compute_centered_list_split(840.0, false);
-        assert!(wide_no_tl.split_active);
-        assert_eq!(wide_no_tl.timeline_w, 0.0);
-        assert!(wide_no_tl.right_w > wide.right_w);
-
-        // 700px 临界宽度（含/不含竖向时间轴）均启用左右分栏且绝不越界裁切
-        let edge = compute_centered_list_split(700.0, false);
-        assert!(edge.split_active);
-        assert!(edge.left_w >= 260.0);
-        assert!(edge.right_w >= 240.0);
-
-        let inner_700 = 700.0 - 2.0 * (PAD + 1.0);
-        let edge_tl = compute_centered_list_split(700.0, true);
-        assert!(edge_tl.split_active);
-        assert!(edge_tl.left_w >= 260.0);
-        assert!(edge_tl.right_w >= 240.0);
-        assert!(edge_tl.left_group_w() + 10.0 + edge_tl.right_w <= inner_700 + 0.01);
-
-        // < 700px 窄屏自动退化为单栏防挤压，同时保留左侧列表右侧的竖向时间轴占位
-        let narrow = compute_centered_list_split(699.0, true);
-        assert!(!narrow.split_active);
-        assert_eq!(narrow.right_w, 0.0);
-        assert!((narrow.timeline_w - (TIMELINE_SIDE_W + 6.0)).abs() < 0.01);
-        assert!(narrow.left_w > 500.0);
+        assert_eq!(LIST_WINDOW_WIDTH, 640.0);
     }
 
     #[test]
@@ -7709,63 +6835,5 @@ mod tests {
             resolve_space_shortcut_for_clip(true, false, false, &multi_files),
             None
         );
-
-        // 右栏实时预览异步响应守卫：严格校验 ClipId、代际与敏感策略，且文本编辑变更后自动刷新
-        use super::{
-            should_accept_split_preview_response, split_preview_needs_refresh_on_cards_update,
-        };
-        assert!(should_accept_split_preview_response(
-            Some(id1),
-            5,
-            id1,
-            5,
-            false,
-            false
-        ));
-        assert!(!should_accept_split_preview_response(
-            Some(id2),
-            6,
-            id1,
-            5,
-            false,
-            false
-        ));
-        assert!(!should_accept_split_preview_response(
-            Some(id1),
-            6,
-            id1,
-            5,
-            false,
-            false
-        ));
-        assert!(!should_accept_split_preview_response(
-            Some(id1),
-            5,
-            id1,
-            5,
-            true,
-            false
-        ));
-        assert!(should_accept_split_preview_response(
-            Some(id1),
-            5,
-            id1,
-            5,
-            true,
-            true
-        ));
-
-        assert!(!split_preview_needs_refresh_on_cards_update(
-            Some(("same", 10)),
-            Some(("same", 10))
-        ));
-        assert!(split_preview_needs_refresh_on_cards_update(
-            Some(("old text", 8)),
-            Some(("edited text", 11))
-        ));
-        assert!(split_preview_needs_refresh_on_cards_update(
-            Some(("deleted", 7)),
-            None
-        ));
     }
 }

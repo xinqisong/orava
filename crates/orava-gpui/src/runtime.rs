@@ -919,12 +919,6 @@ impl Runtime {
             Action::LoadClipText(id) => {
                 self.run_load_clip_text(id).await;
             }
-            Action::LoadSplitText { id, generation } => {
-                let this = Arc::clone(self);
-                tokio::spawn(async move {
-                    this.run_load_split_text(id, generation).await;
-                });
-            }
             Action::LoadClipImage(id) => {
                 let this = Arc::clone(self);
                 tokio::spawn(async move {
@@ -934,11 +928,13 @@ impl Runtime {
             Action::LoadClipRenderImage {
                 id,
                 target,
-                max_edge,
+                max_w,
+                max_h,
             } => {
                 let this = Arc::clone(self);
                 tokio::spawn(async move {
-                    this.run_load_clip_render_image(id, target, max_edge).await;
+                    this.run_load_clip_render_image(id, target, max_w, max_h)
+                        .await;
                 });
             }
             Action::UpdateClipMeta {
@@ -1492,31 +1488,12 @@ impl Runtime {
         }
     }
 
-    async fn run_load_split_text(&self, id: ClipId, generation: u64) {
-        let show_sensitive = self.settings_snapshot().show_sensitive_previews;
-        let Ok(detail) = self
-            .store
-            .get_for_preview_with_policy(id, show_sensitive)
-            .await
-        else {
-            return;
-        };
-        if detail.summary.sensitive && !show_sensitive {
-            return;
-        }
-        let text = extract_clip_full_text(&detail);
-        self.emit(Event::SplitTextLoaded {
-            id,
-            generation,
-            text,
-        });
-    }
-
     async fn run_load_clip_render_image(
         &self,
         id: ClipId,
         target: RenderPreviewTarget,
-        max_edge: u32,
+        max_w: u32,
+        max_h: u32,
     ) {
         let show_sensitive = self.settings_snapshot().show_sensitive_previews;
         let Ok(detail) = self
@@ -1536,12 +1513,13 @@ impl Runtime {
             .title
             .clone()
             .or_else(|| image_files::single_image_file_name(&detail.summary));
-        let max_dim = max_edge.clamp(240, 2048);
+        let max_w = max_w.clamp(240, 2048);
+        let max_h = max_h.clamp(240, 2048);
         let loaded = tokio::task::spawn_blocking(move || {
             let bytes = image_files::extract_image_bytes_from_detail(&detail)?;
             let file_size = is_file_image.then_some(bytes.len() as u64);
             let (png, width, height) =
-                image_files::decode_scaled_png_with_dims(&bytes, max_dim, max_dim)?;
+                image_files::decode_scaled_png_with_dims(&bytes, max_w, max_h)?;
             Some((png, width, height, file_size))
         })
         .await
@@ -3996,13 +3974,13 @@ mod tests {
         assert!(got_file_size.is_some_and(|sz| sz > 0));
 
         while inbox.try_recv().is_ok() {}
-        rt.run_load_clip_render_image(clip_id, RenderPreviewTarget::SplitPane(7), 840)
+        rt.run_load_clip_render_image(clip_id, RenderPreviewTarget::HoverBubble(7), 1280, 960)
             .await;
         let mut got_render = None;
         while let Ok(ev) = inbox.try_recv() {
             if let Event::ClipRenderImageLoaded {
                 id,
-                target: RenderPreviewTarget::SplitPane(7),
+                target: RenderPreviewTarget::HoverBubble(7),
                 width,
                 height,
                 file_size,
@@ -4029,7 +4007,7 @@ mod tests {
         std::fs::remove_file(&img_path)?;
         while inbox.try_recv().is_ok() {}
         rt.run_load_thumbnail(clip_id).await;
-        rt.run_load_clip_render_image(clip_id, RenderPreviewTarget::SplitPane(8), 840)
+        rt.run_load_clip_render_image(clip_id, RenderPreviewTarget::HoverBubble(8), 1280, 960)
             .await;
         let mut preview_none = false;
         let mut render_failed = false;
@@ -4039,7 +4017,7 @@ mod tests {
                 Event::Preview(id, None, None, None) if id == clip_id => preview_none = true,
                 Event::ClipRenderImageFailed {
                     id,
-                    target: RenderPreviewTarget::SplitPane(8),
+                    target: RenderPreviewTarget::HoverBubble(8),
                 } if id == clip_id => render_failed = true,
                 Event::Toast { .. } => saw_toast = true,
                 _ => {}
