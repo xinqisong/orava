@@ -1066,6 +1066,48 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    pub fn choose_recordings_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let owner_hwnd = native::hwnd_of(window);
+        let current =
+            crate::settings_model::resolve_recordings_dir(self.settings.recordings_dir.as_deref());
+        let title = if self.settings.is_english() {
+            "Choose recordings folder"
+        } else {
+            "选择录屏保存目录"
+        };
+        cx.spawn_in(window, async move |weak, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move { native::pick_folder_dialog(owner_hwnd, Some(&current), title) })
+                .await;
+            if let Some(dir) = picked
+                && let Some(raw) = dir.to_str().map(str::to_owned)
+            {
+                let _ = weak.update_in(cx, |this, w, cx| {
+                    this.update_settings(w, cx, |s| s.recordings_dir = Some(raw));
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn open_recordings_dir(&mut self, cx: &mut Context<Self>) {
+        let current =
+            crate::settings_model::resolve_recordings_dir(self.settings.recordings_dir.as_deref());
+        cx.background_executor()
+            .spawn(async move {
+                let _ = native::open_directory_in_explorer(&current);
+            })
+            .detach();
+    }
+
+    pub fn reset_recordings_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.recordings_dir.is_none() {
+            return;
+        }
+        self.update_settings(window, cx, |s| s.recordings_dir = None);
+    }
+
     pub fn start_backup_restore_choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.backup_busy = true;
         self.backup_notice = None;

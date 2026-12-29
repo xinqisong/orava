@@ -138,6 +138,34 @@ pub fn should_trigger_ocr_shortcut(
     resolve_ocr_shortcut(key, false, ctrl, alt, has_crop, has_text_draft, busy).is_some()
 }
 
+/// 纯函数：截图编辑器内 `R` 快捷键进入录屏就绪态的严格守卫。
+/// 在文字标注输入态、`ColorPicker` 模式、无有效选区、忙碌或已有录屏会话进行中时一律屏蔽。
+#[allow(clippy::too_many_arguments)]
+pub fn should_trigger_record_shortcut(
+    key: &str,
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    mode: CaptureMode,
+    has_crop: bool,
+    has_text_draft: bool,
+    busy: bool,
+    recording_active: bool,
+) -> bool {
+    if shift
+        || ctrl
+        || alt
+        || mode != CaptureMode::Screenshot
+        || !has_crop
+        || has_text_draft
+        || busy
+        || recording_active
+    {
+        return false;
+    }
+    key.eq_ignore_ascii_case("r")
+}
+
 /// 纯函数：选区内部双击左键直接合成复制图片并关闭的条件守卫。
 /// 仅当选区已完成、处于 `EditorTool::Move`、不在控制柄/序号气泡上且未在画标注或打字时返回 `true`。
 #[allow(clippy::too_many_arguments)]
@@ -251,7 +279,7 @@ impl EditorTool {
             Self::Line => "L",
             Self::Dash => "D",
             Self::Mosaic => "M",
-            Self::Cover => "R",
+            Self::Cover => "X",
             Self::Text => "T",
             Self::Step => "N",
         }
@@ -267,7 +295,7 @@ impl EditorTool {
             "L" => Some(Self::Line),
             "D" => Some(Self::Dash),
             "M" => Some(Self::Mosaic),
-            "R" => Some(Self::Cover),
+            "X" => Some(Self::Cover),
             "T" => Some(Self::Text),
             "N" => Some(Self::Step),
             _ => None,
@@ -576,6 +604,9 @@ pub struct ScreenshotCopy {
     pub ocr_tip: &'static str,
     pub pick_color_short: &'static str,
     pub pick_color_tip: &'static str,
+    pub record_short: &'static str,
+    pub record_tip: &'static str,
+    pub record_busy: &'static str,
     pub pin_short: &'static str,
     pub save_short: &'static str,
     pub copy_short: &'static str,
@@ -609,6 +640,9 @@ impl ScreenshotCopy {
                 ocr_tip: "Extract text · O (Shift+O copy)",
                 pick_color_short: "Pick color",
                 pick_color_tip: "Pick color",
+                record_short: "Record",
+                record_tip: "Record GIF · R",
+                record_busy: "A recording session is already active.",
                 pin_short: "Pin",
                 save_short: "Save",
                 copy_short: "Copy",
@@ -639,6 +673,9 @@ impl ScreenshotCopy {
                 ocr_tip: "提取文字 · O（Shift+O 直接复制）",
                 pick_color_short: "取色",
                 pick_color_tip: "取色",
+                record_short: "录屏",
+                record_tip: "录屏 (GIF) · R",
+                record_busy: "已有录屏会话正在进行中。",
                 pin_short: "钉图",
                 save_short: "保存",
                 copy_short: "复制",
@@ -855,6 +892,117 @@ mod tests {
         assert_eq!(EditorTool::from_shortcut("O"), None);
         assert_eq!(EditorTool::Step.shortcut_key(), "N");
         assert_eq!(EditorTool::from_shortcut("N"), Some(EditorTool::Step));
+    }
+
+    #[test]
+    fn record_shortcut_guards_text_draft_color_picker_crop_and_active_recording() {
+        // 正常截图模式 + 有选区 + 非打字 + 未录屏：R / r 触发录屏
+        assert!(should_trigger_record_shortcut(
+            "r",
+            false,
+            false,
+            false,
+            CaptureMode::Screenshot,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(should_trigger_record_shortcut(
+            "R",
+            false,
+            false,
+            false,
+            CaptureMode::Screenshot,
+            true,
+            false,
+            false,
+            false
+        ));
+        // 文字标注输入态（text_draft.is_some()）：严格屏蔽
+        assert!(!should_trigger_record_shortcut(
+            "r",
+            false,
+            false,
+            false,
+            CaptureMode::Screenshot,
+            true,
+            true,
+            false,
+            false
+        ));
+        // 取色器模式：严格屏蔽
+        assert!(!should_trigger_record_shortcut(
+            "r",
+            false,
+            false,
+            false,
+            CaptureMode::ColorPicker,
+            true,
+            false,
+            false,
+            false
+        ));
+        // 无有效选区：严格屏蔽
+        assert!(!should_trigger_record_shortcut(
+            "r",
+            false,
+            false,
+            false,
+            CaptureMode::Screenshot,
+            false,
+            false,
+            false,
+            false
+        ));
+        // 已在录制中：严格屏蔽
+        assert!(!should_trigger_record_shortcut(
+            "r",
+            false,
+            false,
+            false,
+            CaptureMode::Screenshot,
+            true,
+            false,
+            false,
+            true
+        ));
+        // 带修饰键 / 忙碌态：严格屏蔽
+        assert!(!should_trigger_record_shortcut(
+            "r",
+            true,
+            false,
+            false,
+            CaptureMode::Screenshot,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_trigger_record_shortcut(
+            "r",
+            false,
+            true,
+            false,
+            CaptureMode::Screenshot,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_trigger_record_shortcut(
+            "r",
+            false,
+            false,
+            false,
+            CaptureMode::Screenshot,
+            true,
+            false,
+            true,
+            false
+        ));
+        assert_eq!(EditorTool::Cover.shortcut_key(), "X");
+        assert_eq!(EditorTool::from_shortcut("R"), None);
     }
 
     #[test]

@@ -156,18 +156,11 @@ pub enum Event {
     Autostart(AutostartSnapshot, Option<String>),
     UpdateState(UpdateCheckState),
     QuitForUpdate,
-    RecordingTick(
-        #[allow(dead_code)] // 第 2 棒录屏控制条 UI 消费快照
-        orava_platform::recording::RecordSnapshot,
-    ),
+    RecordingTick(orava_platform::recording::RecordSnapshot),
     RecordingEncoding {
-        #[allow(dead_code)] // 第 2 棒录屏进度条 UI 消费编码进度
         progress: f32,
     },
-    RecordingFinished(
-        #[allow(dead_code)] // 第 2 棒 1A 极简结果轻条消费产物元数据
-        orava_platform::recording::RecordOutput,
-    ),
+    RecordingFinished(orava_platform::recording::RecordOutput),
     RecordingFailed(String),
     RecordingCancelled,
 }
@@ -243,26 +236,20 @@ pub enum Action {
     StartColorPicker {
         trigger: CaptureTrigger,
     },
-    #[allow(dead_code)] // 第 2 棒截图选区「录屏 (R)」与控制条触发
     StartGifRecording {
         region: orava_platform::screenshot::ScreenRect,
         fps: u8,
         scale_pct: u8,
         capture_cursor: bool,
     },
-    #[allow(dead_code)] // 第 2 棒控制条触发
     PauseGifRecording,
-    #[allow(dead_code)] // 第 2 棒控制条触发
     ResumeGifRecording,
     StopGifRecording,
-    #[allow(dead_code)] // 第 2 棒控制条触发
     CancelGifRecording,
-    #[allow(dead_code)] // 第 2 棒 1A 结果轻条「另存为...」按钮触发
     SaveRecordedFileAs {
         source_path: PathBuf,
         owner_hwnd: isize,
     },
-    #[allow(dead_code)] // 第 2 棒 1A 结果轻条「打开目录」按钮触发
     RevealRecordedFile(PathBuf),
     Preview(ClipId),
     Pause(bool),

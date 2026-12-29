@@ -8,6 +8,7 @@ use crate::{
     cards::Action,
     icons::*,
     native,
+    recording_overlay::{self, RECORD_RED_DARK, RECORD_RED_LIGHT},
     screenshot::{
         geometry::{
             CAPTURE_DIM_RGBA, CAPTURE_FRAME_STROKE, CAPTURE_HANDLE_RGB, CAPTURE_INFO_RGBA,
@@ -22,12 +23,13 @@ use crate::{
             FONT_MAX, FONT_MIN, InkColor, MOSAIC_DEFAULT, MOSAIC_MAX, MOSAIC_MIN, MarkHistory,
             STROKE_DEFAULT, STROKE_MAX, STROKE_MIN, ScreenshotCopy, resolve_color_picker_key,
             resolve_ocr_shortcut, resolve_screenshot_color_pick_key,
-            should_copy_on_selection_double_click, step_digit_font_size, step_halo_width,
-            step_radius_in_source, step_shift_format_toggle,
+            should_copy_on_selection_double_click, should_trigger_record_shortcut,
+            step_digit_font_size, step_halo_width, step_radius_in_source, step_shift_format_toggle,
         },
         render,
     },
     screenshot_pin,
+    settings_model::GpuiSettings,
     theme::{BASE, CONTROL, Palette, SMALL, code_font, ui_font},
 };
 use gpui::{prelude::*, *};
@@ -66,6 +68,7 @@ pub struct ScreenshotEditor {
     source_rgba: Arc<RgbaImage>,
     base_render: Arc<RenderImage>,
     candidates: Vec<PixelRect>,
+    settings: GpuiSettings,
 
     dark: bool,
     en: bool,
@@ -110,6 +113,7 @@ impl ScreenshotEditor {
         base_render: Arc<RenderImage>,
         candidates: Vec<PixelRect>,
         initial_suggestion: Option<PixelRect>,
+        settings: GpuiSettings,
         dark: bool,
         en: bool,
         restore: super::Restore,
@@ -149,6 +153,7 @@ impl ScreenshotEditor {
             source_rgba,
             base_render,
             candidates,
+            settings,
             dark,
             en,
             focus,
@@ -425,6 +430,49 @@ impl ScreenshotEditor {
             })
             .detach();
         self.close_editor(w, cx);
+    }
+
+    fn trigger_recording(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy
+            || self.mode != CaptureMode::Screenshot
+            || self.text_draft.is_some()
+            || self.drag.is_some()
+            || self.drawing.is_some()
+            || self.dragging_step.is_some()
+        {
+            return;
+        }
+        let Some(crop) = self.crop else {
+            return;
+        };
+        let copy = ScreenshotCopy::for_lang(self.en);
+        if recording_overlay::is_active() {
+            self.status_msg = Some((true, copy.record_busy.into()));
+            cx.notify();
+            return;
+        }
+        let screen_rect = ScreenRect {
+            x: self.monitor_rect.x.saturating_add(crop.x),
+            y: self.monitor_rect.y.saturating_add(crop.y),
+            width: crop.width.max(1) as u32,
+            height: crop.height.max(1) as u32,
+        };
+        // 切入录屏就绪态后绝不弹回主面板或设置窗
+        self._restore.suppress();
+        let opened = recording_overlay::open_ready(
+            self.actions.clone(),
+            screen_rect,
+            self.settings.clone(),
+            self.dark,
+            self.en,
+            cx,
+        );
+        if opened {
+            self.close_editor(w, cx);
+        } else {
+            self.status_msg = Some((true, copy.record_busy.into()));
+            cx.notify();
+        }
     }
 
     fn trigger_export(&mut self, target: ExportTarget, w: &mut Window, cx: &mut Context<Self>) {
@@ -725,6 +773,22 @@ impl ScreenshotEditor {
         ) {
             cx.stop_propagation();
             self.trigger_ocr(silent_copy, w, cx);
+            return;
+        }
+
+        if should_trigger_record_shortcut(
+            &lower,
+            mods.shift,
+            ctrl,
+            mods.alt,
+            self.mode,
+            self.crop.is_some(),
+            self.text_draft.is_some(),
+            self.busy,
+            recording_overlay::is_active(),
+        ) {
+            cx.stop_propagation();
+            self.trigger_recording(w, cx);
             return;
         }
 
@@ -2009,6 +2073,36 @@ impl ScreenshotEditor {
                         this.enter_color_picker_mode(cx);
                     })),
             )
+            .child({
+                let rec_red = rgb(if self.dark {
+                    RECORD_RED_DARK
+                } else {
+                    RECORD_RED_LIGHT
+                });
+                let rec_disabled = busy || recording_overlay::is_active();
+                div()
+                    .id("cap-record")
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(30.))
+                    .px(px(8.))
+                    .rounded(px(7.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.ink)
+                    .when(rec_disabled, |v| v.opacity(0.4))
+                    .when(!rec_disabled, |v| {
+                        v.cursor_pointer()
+                            .hover(move |s| s.bg(p.hover).text_color(rec_red))
+                    })
+                    .tooltip(move |w, cx| Tooltip::new(copy.record_tip).build(w, cx))
+                    .child(svg().data(RECORD_CIRCLE).size(px(16.)).text_color(rec_red))
+                    .child(copy.record_short)
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.trigger_recording(w, cx);
+                    }))
+            })
             .child(
                 div()
                     .id("cap-pin")
@@ -2343,7 +2437,7 @@ impl Render for ScreenshotEditor {
         let show_chrome =
             self.crop.is_some() && self.draft_crop.is_none() && !self.peek && !self.chrome_hidden;
 
-        let bar_size = SizeF::new(if self.en { 810.0 } else { 750.0 }, 38.0);
+        let bar_size = SizeF::new(if self.en { 890.0 } else { 820.0 }, 38.0);
         let opt_size = SizeF::new(280.0, 34.0);
         let dock_place = if show_chrome && let Some(crop) = self.crop {
             let vis = scale_rect(crop, self.source_size, viewport);

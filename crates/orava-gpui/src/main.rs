@@ -25,6 +25,8 @@ mod panel;
 #[cfg(windows)]
 mod preview_window;
 #[cfg(windows)]
+mod recording_overlay;
+#[cfg(windows)]
 mod runtime;
 #[cfg(windows)]
 mod screenshot;
@@ -179,6 +181,7 @@ fn main() -> anyhow::Result<()> {
                     ocr_window::clear_if_ocr_window(id);
                     preview_window::clear_if_preview_window(id);
                     hover_preview_window::clear_if_hover_preview_window(id);
+                    recording_overlay::clear_if_recording_window(id, cx);
                     toast_window::clear_if_toast_window(id);
                 })
                 .detach();

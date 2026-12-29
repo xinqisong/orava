@@ -1,11 +1,11 @@
 //! 隐私与存储标签页（对齐 PrivacySettings.tsx + BackupSettings.tsx）。
 use crate::{
-    icons::{DELETE02, DOWNLOAD01, UPLOAD01},
+    icons::{DELETE02, DOWNLOAD01, FOLDER_OPEN, UPLOAD01},
     settings::{
         ButtonVariant, col, detail_row, field_box, glass_button, glass_card, glass_icon_button,
         row, setting_row, tr,
     },
-    settings_model::format_bytes,
+    settings_model::{format_bytes, resolve_recordings_dir},
     settings_window::SettingsWindow,
     theme::{BASE, CARD_RADIUS, CONTROL, Palette, SMALL, code_font, nested_corner_radius},
 };
@@ -328,6 +328,74 @@ pub fn render(this: &mut SettingsWindow, p: Palette, cx: &mut Context<SettingsWi
                 },
                 p,
             ))
+            .child({
+                let rec_dir = resolve_recordings_dir(this.settings.recordings_dir.as_deref());
+                let is_default_rec = this.settings.recordings_dir.is_none();
+                col()
+                    .w_full()
+                    .pt(px(8.))
+                    .gap(px(8.))
+                    .border_t_1()
+                    .border_color(p.line)
+                    .child(detail_row(
+                        tr(en, "录屏保存目录", "Recordings folder"),
+                        if is_default_rec {
+                            format!("{} ({})", rec_dir.display(), tr(en, "默认", "Default"))
+                        } else {
+                            rec_dir.display().to_string()
+                        },
+                        p,
+                    ))
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                glass_button(
+                                    "priv-rec-dir-choose",
+                                    tr(en, "选择目录", "Choose folder"),
+                                    ButtonVariant::Secondary,
+                                    false,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, w, cx| {
+                                        this.choose_recordings_dir(w, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                glass_icon_button(
+                                    "priv-rec-dir-open",
+                                    FOLDER_OPEN,
+                                    tr(en, "打开目录", "Open folder"),
+                                    ButtonVariant::Ghost,
+                                    false,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.open_recordings_dir(cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                glass_button(
+                                    "priv-rec-dir-reset",
+                                    tr(en, "恢复默认", "Reset"),
+                                    ButtonVariant::Ghost,
+                                    is_default_rec,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, w, cx| {
+                                        this.reset_recordings_dir(w, cx);
+                                    },
+                                )),
+                            ),
+                    )
+            })
             .child(
                 row()
                     .w_full()

@@ -39,6 +39,11 @@ thread_local! {
 
 // 所有权从采集任务移交到编辑器。打开失败、系统关窗和正常取消都只恢复一次。
 pub(super) struct Restore(Option<Box<dyn FnOnce()>>);
+impl Restore {
+    pub(super) fn suppress(&mut self) {
+        self.0 = None;
+    }
+}
 impl Drop for Restore {
     fn drop(&mut self) {
         if let Some(cb) = self.0.take() {
@@ -287,6 +292,7 @@ fn start_capture_with_mode(
                 base_render,
                 candidates,
                 initial_suggestion,
+                settings,
                 dark,
                 en,
                 restore,
@@ -312,6 +318,7 @@ fn open_overlay_window(
     base_render: Arc<RenderImage>,
     candidates: Vec<PixelRect>,
     initial_suggestion: Option<PixelRect>,
+    settings: GpuiSettings,
     dark: bool,
     en: bool,
     restore: Restore,
@@ -355,6 +362,7 @@ fn open_overlay_window(
                     base_render,
                     candidates,
                     initial_suggestion,
+                    settings,
                     dark,
                     en,
                     restore,
