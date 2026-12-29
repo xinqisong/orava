@@ -37,11 +37,15 @@ pub struct Card {
     pub clip: ClipSummary,
     pub preview: Option<Arc<Image>>,
     pub dims: Option<(u32, u32)>,
+    /// 单张本地图片文件的真实磁盘字节数（后台读取时回填，UI 主线程零磁盘 I/O）。
+    pub file_size: Option<u64>,
+    /// 单张本地图片文件已被移动、删除或超限不可读，供 UI 优雅回退为清晰路径展示。
+    pub image_unavailable: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RenderPreviewTarget {
-    SplitPane,
+    SplitPane(u64),
     HoverBubble(u64),
 }
 
@@ -95,7 +99,7 @@ pub enum Event {
     ScreenshotCopied,
     ColorPicked(String),
     Cards(Vec<Card>),
-    Preview(ClipId, Option<Arc<Image>>, Option<(u32, u32)>),
+    Preview(ClipId, Option<Arc<Image>>, Option<(u32, u32)>, Option<u64>),
     Failed,
     Copied,
     CopiedOnly,
@@ -112,6 +116,7 @@ pub enum Event {
     },
     SplitTextLoaded {
         id: ClipId,
+        generation: u64,
         text: String,
     },
     ClipImageLoaded {
@@ -127,7 +132,12 @@ pub enum Event {
         png: Vec<u8>,
         width: u32,
         height: u32,
+        file_size: Option<u64>,
         title: Option<String>,
+    },
+    ClipRenderImageFailed {
+        id: ClipId,
+        target: RenderPreviewTarget,
     },
     PinImageReady {
         #[allow(dead_code)] // 保留来源卡片 ID 供后续扩展
@@ -186,7 +196,10 @@ pub enum Action {
         record_in_history: bool,
     },
     LoadClipText(ClipId),
-    LoadSplitText(ClipId),
+    LoadSplitText {
+        id: ClipId,
+        generation: u64,
+    },
     LoadClipImage(ClipId),
     LoadClipRenderImage {
         id: ClipId,

@@ -919,10 +919,10 @@ impl Runtime {
             Action::LoadClipText(id) => {
                 self.run_load_clip_text(id).await;
             }
-            Action::LoadSplitText(id) => {
+            Action::LoadSplitText { id, generation } => {
                 let this = Arc::clone(self);
                 tokio::spawn(async move {
-                    this.run_load_split_text(id).await;
+                    this.run_load_split_text(id, generation).await;
                 });
             }
             Action::LoadClipImage(id) => {
@@ -1467,27 +1467,32 @@ impl Runtime {
             .get_for_preview_with_policy(id, show_sensitive)
             .await
         else {
-            self.emit(Event::Preview(id, None, None));
+            self.emit(Event::Preview(id, None, None, None));
             return;
         };
         if detail.summary.sensitive && !show_sensitive {
-            self.emit(Event::Preview(id, None, None));
+            self.emit(Event::Preview(id, None, None, None));
             return;
         }
+        let is_file_image = detail.summary.kind == Kind::Files;
         let decoded = tokio::task::spawn_blocking(move || {
             let bytes = image_files::extract_image_bytes_from_detail(&detail)?;
-            cards::thumbnail_with_dims(&bytes)
+            let file_size = is_file_image.then_some(bytes.len() as u64);
+            let (image, dims) = cards::thumbnail_with_dims(&bytes)?;
+            Some((image, dims, file_size))
         })
         .await
         .ok()
         .flatten();
         match decoded {
-            Some((image, dims)) => self.emit(Event::Preview(id, Some(image), Some(dims))),
-            None => self.emit(Event::Preview(id, None, None)),
+            Some((image, dims, file_size)) => {
+                self.emit(Event::Preview(id, Some(image), Some(dims), file_size))
+            }
+            None => self.emit(Event::Preview(id, None, None, None)),
         }
     }
 
-    async fn run_load_split_text(&self, id: ClipId) {
+    async fn run_load_split_text(&self, id: ClipId, generation: u64) {
         let show_sensitive = self.settings_snapshot().show_sensitive_previews;
         let Ok(detail) = self
             .store
@@ -1500,7 +1505,11 @@ impl Runtime {
             return;
         }
         let text = extract_clip_full_text(&detail);
-        self.emit(Event::SplitTextLoaded { id, text });
+        self.emit(Event::SplitTextLoaded {
+            id,
+            generation,
+            text,
+        });
     }
 
     async fn run_load_clip_render_image(
@@ -1515,11 +1524,13 @@ impl Runtime {
             .get_for_preview_with_policy(id, show_sensitive)
             .await
         else {
+            self.emit(Event::ClipRenderImageFailed { id, target });
             return;
         };
         if detail.summary.sensitive && !show_sensitive {
             return;
         }
+        let is_file_image = detail.summary.kind == Kind::Files;
         let title = detail
             .summary
             .title
@@ -1528,20 +1539,26 @@ impl Runtime {
         let max_dim = max_edge.clamp(240, 2048);
         let loaded = tokio::task::spawn_blocking(move || {
             let bytes = image_files::extract_image_bytes_from_detail(&detail)?;
-            image_files::decode_scaled_png_with_dims(&bytes, max_dim, max_dim)
+            let file_size = is_file_image.then_some(bytes.len() as u64);
+            let (png, width, height) =
+                image_files::decode_scaled_png_with_dims(&bytes, max_dim, max_dim)?;
+            Some((png, width, height, file_size))
         })
         .await
         .ok()
         .flatten();
-        if let Some((png, width, height)) = loaded {
+        if let Some((png, width, height, file_size)) = loaded {
             self.emit(Event::ClipRenderImageLoaded {
                 id,
                 target,
                 png,
                 width,
                 height,
+                file_size,
                 title,
             });
+        } else {
+            self.emit(Event::ClipRenderImageFailed { id, target });
         }
     }
 
@@ -2211,6 +2228,8 @@ impl Runtime {
                 clip,
                 preview: None,
                 dims: None,
+                file_size: None,
+                image_unavailable: false,
             }));
             cursor = page.next_cursor;
             if cursor.is_none() {
@@ -3962,38 +3981,79 @@ mod tests {
         rt.run_load_thumbnail(clip_id).await;
         let mut got_thumb = false;
         let mut got_dims = None;
+        let mut got_file_size = None;
         while let Ok(ev) = inbox.try_recv() {
-            if let Event::Preview(id, img, dims) = ev
+            if let Event::Preview(id, img, dims, fsize) = ev
                 && id == clip_id
             {
                 got_thumb = img.is_some();
                 got_dims = dims;
+                got_file_size = fsize;
             }
         }
         assert!(got_thumb);
         assert_eq!(got_dims, Some((32, 20)));
+        assert!(got_file_size.is_some_and(|sz| sz > 0));
 
         while inbox.try_recv().is_ok() {}
-        rt.run_load_clip_render_image(clip_id, RenderPreviewTarget::SplitPane, 840)
+        rt.run_load_clip_render_image(clip_id, RenderPreviewTarget::SplitPane(7), 840)
             .await;
         let mut got_render = None;
         while let Ok(ev) = inbox.try_recv() {
             if let Event::ClipRenderImageLoaded {
                 id,
-                target: RenderPreviewTarget::SplitPane,
+                target: RenderPreviewTarget::SplitPane(7),
                 width,
                 height,
+                file_size,
                 title,
                 png,
             } = ev
                 && id == clip_id
             {
-                got_render = Some((width, height, title, !png.is_empty()));
+                got_render = Some((
+                    width,
+                    height,
+                    title,
+                    !png.is_empty(),
+                    file_size.is_some_and(|sz| sz > 0),
+                ));
             }
         }
         assert_eq!(
             got_render,
-            Some((32, 20, Some("报销发票.jpg".to_owned()), true))
+            Some((32, 20, Some("报销发票.jpg".to_owned()), true, true))
+        );
+
+        // 文件被用户删除后：后台读取静默回退且不弹窗刷错，且底层 Kind::Files 原 URI 语义 100% 完好
+        std::fs::remove_file(&img_path)?;
+        while inbox.try_recv().is_ok() {}
+        rt.run_load_thumbnail(clip_id).await;
+        rt.run_load_clip_render_image(clip_id, RenderPreviewTarget::SplitPane(8), 840)
+            .await;
+        let mut preview_none = false;
+        let mut render_failed = false;
+        let mut saw_toast = false;
+        while let Ok(ev) = inbox.try_recv() {
+            match ev {
+                Event::Preview(id, None, None, None) if id == clip_id => preview_none = true,
+                Event::ClipRenderImageFailed {
+                    id,
+                    target: RenderPreviewTarget::SplitPane(8),
+                } if id == clip_id => render_failed = true,
+                Event::Toast { .. } => saw_toast = true,
+                _ => {}
+            }
+        }
+        assert!(preview_none);
+        assert!(render_failed);
+        assert!(!saw_toast, "missing image file must not spam error toast");
+
+        let detail_after = rt.store.get(clip_id).await?;
+        assert_eq!(detail_after.summary.kind, Kind::Files);
+        assert_eq!(
+            image_files::single_image_file_path_from_detail(&detail_after),
+            Some(img_path.clone())
         );
 
         rt.shutdown().await;

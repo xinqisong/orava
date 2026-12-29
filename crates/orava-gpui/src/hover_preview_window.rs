@@ -214,6 +214,7 @@ pub fn compute_hover_preview_rect(
 }
 
 struct PendingHoverPreview {
+    req_gen: u64,
     render_image: Arc<RenderImage>,
     img_w: f32,
     img_h: f32,
@@ -221,6 +222,33 @@ struct PendingHoverPreview {
     sub_line: Option<SharedString>,
     phys_rect: ScreenRect,
     dark: bool,
+}
+
+/// 纯函数：判定异步开窗完成时的去留策略（彻底消除快速划过 + 取消场景下的幽灵窗或句柄悬挂）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HoverOpenDecision {
+    /// 当前打开请求仍是最新代际，保留并展示本次内容。
+    KeepCurrent,
+    /// 打开期间来了更新的悬停请求且该请求仍是最新代际，复用窗口立即切换至 pending 内容。
+    ApplyPending,
+    /// 已被移出/滚动/隐藏/更晚请求取消，立即销毁窗口并释放纹理。
+    DiscardAndClose,
+}
+
+pub(crate) const fn decide_hover_window_open(
+    req_gen: u64,
+    current_gen: u64,
+    pending_gen: Option<u64>,
+) -> HoverOpenDecision {
+    if let Some(pg) = pending_gen
+        && pg == current_gen
+    {
+        return HoverOpenDecision::ApplyPending;
+    }
+    if req_gen == current_gen {
+        return HoverOpenDecision::KeepCurrent;
+    }
+    HoverOpenDecision::DiscardAndClose
 }
 
 thread_local! {
@@ -255,6 +283,7 @@ pub fn dismiss(cx: &mut App) {
     let weak = HOVER_VIEW.with(|cell| cell.borrow_mut().take());
     if let Some(handle) = handle {
         let _ = cx.update_window(handle.into(), |_, window, cx| {
+            native::cancel_hover_preview_bounds(window);
             if let Some(view) = weak.and_then(|w| w.upgrade()) {
                 view.update(cx, |this, _| this.drop_texture(window));
             }
@@ -386,6 +415,7 @@ fn present_hover_preview(
     if HOVER_OPENING.with(|f| f.replace(true)) {
         PENDING_HOVER.with(|slot| {
             *slot.borrow_mut() = Some(PendingHoverPreview {
+                req_gen,
                 render_image,
                 img_w: layout.image_w_logical,
                 img_h: layout.image_h_logical,
@@ -423,21 +453,30 @@ fn present_hover_preview(
             ..Default::default()
         },
         move |window, cx| {
-            let still_current = HOVER_GEN.with(|g| g.get() == req_gen);
-            if still_current {
-                native::configure_hover_preview_window(window, phys_rect);
-            } else {
-                window.remove_window();
+            let current_gen = HOVER_GEN.with(|g| g.get());
+            let pending_gen = PENDING_HOVER.with(|p| p.borrow().as_ref().map(|item| item.req_gen));
+            let decision = decide_hover_window_open(req_gen, current_gen, pending_gen);
+            match decision {
+                HoverOpenDecision::KeepCurrent => {
+                    native::configure_hover_preview_window(window, phys_rect);
+                }
+                HoverOpenDecision::ApplyPending => {
+                    native::configure_hover_preview_window_hidden(window);
+                }
+                HoverOpenDecision::DiscardAndClose => {
+                    native::cancel_hover_preview_bounds(window);
+                    window.remove_window();
+                }
             }
             let view = cx.new(|_| HoverPreviewView {
-                image: still_current.then_some(render_image),
+                image: (decision == HoverOpenDecision::KeepCurrent).then_some(render_image),
                 img_w: layout.image_w_logical,
                 img_h: layout.image_h_logical,
                 meta_line,
                 sub_line,
                 dark,
             });
-            if still_current {
+            if decision != HoverOpenDecision::DiscardAndClose {
                 HOVER_VIEW.with(|slot| *slot.borrow_mut() = Some(view.downgrade()));
             }
             cx.new(|cx| Root::new(view, window, cx).bg(transparent_black()))
@@ -448,38 +487,59 @@ fn present_hover_preview(
         let opened = task.await;
         HOVER_OPENING.with(|f| f.set(false));
         if let Ok(handle) = opened {
-            let still_current = HOVER_GEN.with(|g| g.get() == req_gen);
+            let current_gen = HOVER_GEN.with(|g| g.get());
             let pending = PENDING_HOVER.with(|slot| slot.borrow_mut().take());
-            if !still_current && pending.is_none() {
-                let weak = HOVER_VIEW.with(|slot| slot.borrow_mut().take());
-                let _ = cx.update_window(handle.into(), |_, window, cx| {
-                    if let Some(view) = weak.and_then(|w| w.upgrade()) {
-                        view.update(cx, |this, _| this.drop_texture(window));
+            let decision =
+                decide_hover_window_open(req_gen, current_gen, pending.as_ref().map(|p| p.req_gen));
+            match decision {
+                HoverOpenDecision::DiscardAndClose => {
+                    let weak = HOVER_VIEW.with(|slot| slot.borrow_mut().take());
+                    let _ = cx.update_window(handle.into(), |_, window, cx| {
+                        native::cancel_hover_preview_bounds(window);
+                        if let Some(view) = weak.and_then(|w| w.upgrade()) {
+                            view.update(cx, |this, _| this.drop_texture(window));
+                        }
+                        window.remove_window();
+                    });
+                }
+                HoverOpenDecision::KeepCurrent => {
+                    HOVER_HANDLE.with(|cell| *cell.borrow_mut() = Some(handle));
+                }
+                HoverOpenDecision::ApplyPending => {
+                    let Some(next) = pending else {
+                        return;
+                    };
+                    let weak = HOVER_VIEW.with(|cell| cell.borrow().clone());
+                    let applied = cx
+                        .update_window(handle.into(), |_, window, cx| {
+                            if let Some(view) = weak.and_then(|w| w.upgrade()) {
+                                view.update(cx, |this, cx| {
+                                    this.update_content(
+                                        next.render_image,
+                                        next.img_w,
+                                        next.img_h,
+                                        next.meta_line,
+                                        next.sub_line,
+                                        next.dark,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                                native::schedule_hover_preview_bounds(window, next.phys_rect);
+                                true
+                            } else {
+                                native::cancel_hover_preview_bounds(window);
+                                window.remove_window();
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if applied {
+                        HOVER_HANDLE.with(|cell| *cell.borrow_mut() = Some(handle));
+                    } else {
+                        HOVER_VIEW.with(|slot| *slot.borrow_mut() = None);
                     }
-                    window.remove_window();
-                });
-                return;
-            }
-            HOVER_HANDLE.with(|cell| *cell.borrow_mut() = Some(handle));
-            if let Some(next) = pending {
-                let weak = HOVER_VIEW.with(|cell| cell.borrow().clone());
-                let _ = cx.update_window(handle.into(), |_, window, cx| {
-                    if let Some(view) = weak.and_then(|w| w.upgrade()) {
-                        view.update(cx, |this, cx| {
-                            this.update_content(
-                                next.render_image,
-                                next.img_w,
-                                next.img_h,
-                                next.meta_line,
-                                next.sub_line,
-                                next.dark,
-                                window,
-                                cx,
-                            );
-                        });
-                        native::schedule_hover_preview_bounds(window, next.phys_rect);
-                    }
-                });
+                }
             }
         } else {
             PENDING_HOVER.with(|slot| *slot.borrow_mut() = None);
@@ -773,5 +833,24 @@ mod tests {
         let dark = Palette::new(true);
         assert!(dark.card.r >= dark.card.b);
         assert!(dark.paper.r >= dark.paper.b);
+
+        // 异步开窗竞态决策：正常保活 / 被新悬停接管 / 被 dismiss 或更晚请求淘汰
+        assert_eq!(
+            super::decide_hover_window_open(1, 1, None),
+            super::HoverOpenDecision::KeepCurrent
+        );
+        assert_eq!(
+            super::decide_hover_window_open(1, 2, Some(2)),
+            super::HoverOpenDecision::ApplyPending
+        );
+        // 快速划过 A(1) -> B(2) -> dismiss(3)：即使 pending 中残留 B(2) 也绝不弹出幽灵窗
+        assert_eq!(
+            super::decide_hover_window_open(1, 3, Some(2)),
+            super::HoverOpenDecision::DiscardAndClose
+        );
+        assert_eq!(
+            super::decide_hover_window_open(1, 2, None),
+            super::HoverOpenDecision::DiscardAndClose
+        );
     }
 }

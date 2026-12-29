@@ -2709,6 +2709,39 @@ pub fn schedule_hover_preview_bounds(window: &gpui::Window, rect: ScreenRect) {
     }
 }
 
+/// 取消尚未执行的 `HOVER_FIT` 显示并立即隐藏悬停预览气泡窗口，防止关闭竞态下出现幽灵闪现。
+pub fn cancel_hover_preview_bounds(window: &gpui::Window) {
+    let Ok(hwnd) = handle(window) else { return };
+    HOVER_BOUNDS.with(|m| {
+        m.borrow_mut().remove(&(hwnd.0 as isize));
+    });
+    // SAFETY: 仅立即隐藏本进程自建悬停预览气泡窗口，不触发激活或重入布局。
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+/// 仅配置悬停预览气泡窗口样式与点击穿透子类（不立即显示，用于待定新请求接管前准备窗口）。
+pub fn configure_hover_preview_window_hidden(window: &gpui::Window) {
+    let Ok(hwnd) = handle(window) else { return };
+    orava_platform::disable_window_transitions(hwnd.0 as isize);
+    // SAFETY: 仅设置本进程自建悬停预览气泡窗口的点击穿透样式与子类，不调用 ShowWindow。
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let strip = (WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME).0 as isize;
+        let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !strip) | (WS_POPUP.0 as isize));
+
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let add =
+            (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT).0 as isize;
+        let remove = (WS_EX_APPWINDOW | WS_EX_LAYERED).0 as isize;
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !remove) | add);
+
+        let _ = SetWindowSubclass(hwnd, Some(hover_preview_wndproc), HOVER_SUBCLASS_ID, 0);
+        disable_dwm_frame_artifacts(hwnd);
+    }
+}
+
 /// 配置桌面钉图窗口：无边框、置顶、不进任务栏、纯 DirectComposition 透明圆角（延后到消息循环对齐物理尺寸避免重入 WM_SIZE）。
 pub fn configure_pin_window(window: &gpui::Window, rect: ScreenRect, _opacity: f32) {
     let Ok(hwnd) = handle(window) else { return };

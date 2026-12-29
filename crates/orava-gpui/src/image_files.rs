@@ -126,6 +126,7 @@ pub fn single_image_file_path(clip: &ClipSummary) -> Option<PathBuf> {
 }
 
 /// 从完整 `ClipDetail` 提取单张受支持的本地图片文件路径（优先完整 `text/uri-list`，防止超长路径在 `preview_text` 中被截断）。
+/// 若存在权威 `text/uri-list` / `application/x-orava-files` 格式，绝不回退到可能被截断的 `preview_text`，防止多文件被误判为单图。
 pub fn single_image_file_path_from_detail(detail: &ClipDetail) -> Option<PathBuf> {
     if detail.summary.kind != Kind::Files {
         return None;
@@ -135,9 +136,7 @@ pub fn single_image_file_path_from_detail(detail: &ClipDetail) -> Option<PathBuf
         m == "text/uri-list" || m == "application/x-orava-files"
     }) {
         let raw = String::from_utf8_lossy(&fmt.bytes);
-        if let Some(path) = parse_single_image_uri_or_path(&raw) {
-            return Some(path);
-        }
+        return parse_single_image_uri_or_path(&raw);
     }
     parse_single_image_uri_or_path(&detail.summary.preview_text)
 }
@@ -160,6 +159,7 @@ pub fn single_image_file_name(clip: &ClipSummary) -> Option<String> {
 }
 
 /// 安全读取本地图片文件：校验普通文件、拒绝符号链接/重解析点、体积 ≤ 20 MiB。
+/// Windows 下同时以 `FILE_FLAG_OPEN_REPARSE_POINT` 打开句柄并复核句柄元数据，消除检查与打开之间的 TOCTOU 竞态。
 pub fn read_safe_image_file(path: &Path) -> Option<Vec<u8>> {
     if !is_local_disk_absolute_path(path) || !is_supported_image_extension(path) {
         return None;
@@ -180,7 +180,31 @@ pub fn read_safe_image_file(path: &Path) -> Option<Vec<u8>> {
     if size == 0 || size > MAX_IMAGE_FILE_BYTES {
         return None;
     }
-    let file = std::fs::File::open(path).ok()?;
+    let file = {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+                .ok()?;
+            let handle_meta = f.metadata().ok()?;
+            if !handle_meta.is_file()
+                || handle_meta.file_attributes() & 0x400 != 0
+                || handle_meta.len() == 0
+                || handle_meta.len() > MAX_IMAGE_FILE_BYTES
+            {
+                return None;
+            }
+            f
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::File::open(path).ok()?
+        }
+    };
     let mut buf = Vec::with_capacity(usize::try_from(size).unwrap_or(0).min(4 * 1024 * 1024));
     let mut limited = file.take(MAX_IMAGE_FILE_BYTES + 1);
     limited.read_to_end(&mut buf).ok()?;
@@ -219,12 +243,13 @@ pub fn decode_scaled_png_with_dims(
 
 /// 解码任意受支持图片字节流为完整原分辨率 PNG，并返回 `(png_bytes, width, height)`。
 pub fn decode_full_png_with_dims(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
-    if let Ok(reader) = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png)
+    if let Ok((w, h)) = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png)
         .into_dimensions()
-        && reader.0 > 0
-        && reader.1 > 0
+        && w > 0
+        && h > 0
+        && u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4) <= MAX_DECODE_ALLOC_BYTES
     {
-        return Some((bytes.to_vec(), reader.0, reader.1));
+        return Some((bytes.to_vec(), w, h));
     }
     let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -395,5 +420,39 @@ mod tests {
         f.set_len(MAX_IMAGE_FILE_BYTES + 1)
             .unwrap_or_else(|e| panic!("set_len: {e}"));
         assert!(read_safe_image_file(&huge).is_none());
+
+        // 权威 text/uri-list 包含多文件时，即便 preview_text 被截断为单行图片路径，也必须严格拒绝
+        let detail = ClipDetail {
+            summary: make_files_clip(r"C:\Users\Alice\first.png"),
+            content_hash: orava_core::ContentHash::compute(b"multi"),
+            formats: vec![orava_core::Format::new(
+                "text/uri-list",
+                b"file:///C:/Users/Alice/first.png\r\nfile:///C:/Users/Alice/second.pdf\r\n"
+                    .to_vec(),
+            )],
+            formats_meta: Vec::new(),
+        };
+        assert!(single_image_file_path_from_detail(&detail).is_none());
+
+        // 拒绝扩展 UNC / 设备命名空间路径
+        for bad in [r"\\?\UNC\server\share\a.png", r"\\.\PhysicalDrive0\a.png"] {
+            assert!(
+                single_image_file_path(&make_files_clip(bad)).is_none(),
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        // 伪造超大尺寸 PNG IHDR 头必须被像素内存上限拒绝，防止解压缩炸弹
+        let mut forged_png = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, // signature
+            0x00, 0x00, 0x00, 0x0D, // IHDR len = 13
+            b'I', b'H', b'D', b'R', // IHDR
+            0x00, 0x00, 0xFF, 0xFF, // width = 65535
+            0x00, 0x00, 0xFF, 0xFF, // height = 65535
+            8, 6, 0, 0, 0, // RGBA8
+            0, 0, 0, 0, // dummy crc
+        ];
+        forged_png.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0, 0, 0, 0]);
+        assert!(decode_full_png_with_dims(&forged_png).is_none());
     }
 }
