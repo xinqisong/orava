@@ -50,6 +50,11 @@ pub const ALLOWED_IMAGE_MAX_MB: [u32; 4] = [5, 16, 32, 0];
 pub const ALLOWED_UCB_WINDOW_SECS: [u32; 3] = [15, 30, 60];
 pub const ALLOWED_MAILBOX_RETENTION_DAYS: [u16; 3] = [7, 30, 90];
 pub const ALLOWED_MAILBOX_POLL_SECS: [u32; 4] = [30, 60, 180, 300];
+pub const ALLOWED_RECORD_FPS: [u8; 3] = [10, 12, 15];
+pub const ALLOWED_RECORD_SCALE_PCT: [u8; 2] = [75, 100];
+pub const DEFAULT_RECORD_FPS: u8 = 12;
+pub const DEFAULT_RECORD_SCALE_PCT: u8 = 100;
+pub const DEFAULT_RECORDINGS_SUBDIR: &str = "Orava Recordings";
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -185,6 +190,14 @@ fn default_mailbox_poll_secs() -> u32 {
     60
 }
 
+fn default_record_fps() -> u8 {
+    DEFAULT_RECORD_FPS
+}
+
+fn default_record_scale_pct() -> u8 {
+    DEFAULT_RECORD_SCALE_PCT
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GpuiSettings {
@@ -273,6 +286,15 @@ pub struct GpuiSettings {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub custom_groups: Vec<String>,
+
+    #[serde(default)]
+    pub recordings_dir: Option<String>,
+    #[serde(default = "default_record_fps")]
+    pub record_fps: u8,
+    #[serde(default = "default_record_scale_pct")]
+    pub record_scale_pct: u8,
+    #[serde(default = "default_true")]
+    pub record_cursor: bool,
 }
 
 impl Default for GpuiSettings {
@@ -323,6 +345,10 @@ impl GpuiSettings {
             mailbox_version: None,
             auto_check_updates: false,
             custom_groups: Vec::new(),
+            recordings_dir: None,
+            record_fps: DEFAULT_RECORD_FPS,
+            record_scale_pct: DEFAULT_RECORD_SCALE_PCT,
+            record_cursor: true,
         }
     }
 
@@ -390,6 +416,9 @@ impl GpuiSettings {
                     .is_some_and(|shot| shortcuts_conflict(key, shot))
         });
         s.custom_groups = normalize_group_list(&s.custom_groups);
+        s.recordings_dir = normalize_recordings_dir(s.recordings_dir.as_deref());
+        s.record_fps = normalize_record_fps(s.record_fps);
+        s.record_scale_pct = normalize_record_scale_pct(s.record_scale_pct);
 
         s
     }
@@ -428,7 +457,11 @@ impl GpuiSettings {
             universal_clipboard_window_secs,
             auto_fetch_image_max_mb,
             auto_check_updates,
-            custom_groups
+            custom_groups,
+            recordings_dir,
+            record_fps,
+            record_scale_pct,
+            record_cursor
         );
     }
 
@@ -913,6 +946,98 @@ pub fn short_device_id(id: &str) -> String {
     }
 }
 
+/// 规范化录屏帧率（仅允许 `10 / 12 / 15`，非法值回退 `12`）。
+pub fn normalize_record_fps(fps: u8) -> u8 {
+    if ALLOWED_RECORD_FPS.contains(&fps) {
+        fps
+    } else {
+        DEFAULT_RECORD_FPS
+    }
+}
+
+/// 规范化录屏缩放比例（仅允许 `75 / 100`，非法值回退 `100`）。
+pub fn normalize_record_scale_pct(pct: u8) -> u8 {
+    if ALLOWED_RECORD_SCALE_PCT.contains(&pct) {
+        pct
+    } else {
+        DEFAULT_RECORD_SCALE_PCT
+    }
+}
+
+/// 规范化自定义录屏保存目录：拒绝空白、相对路径、UNC 网络共享与设备路径。
+pub fn normalize_recordings_dir(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = std::path::Path::new(trimmed);
+    if !path.is_absolute() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if !matches!(
+            path.components().next(),
+            Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_))
+        ) {
+            return None;
+        }
+        for c in path.components().skip(2) {
+            let Component::Normal(part) = c else {
+                return None;
+            };
+            if part.to_string_lossy().contains(':') {
+                return None;
+            }
+        }
+    }
+    Some(trimmed.to_owned())
+}
+
+/// 返回系统默认录屏保存目录（`Pictures\Orava Recordings`）。
+pub fn default_recordings_dir() -> std::path::PathBuf {
+    crate::native::pictures_root()
+        .or_else(|_| crate::native::local_data_root())
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(DEFAULT_RECORDINGS_SUBDIR)
+}
+
+/// 根据用户设置解析最终录屏保存目录（未配置或非法时回退默认目录）。
+pub fn resolve_recordings_dir(configured: Option<&str>) -> std::path::PathBuf {
+    normalize_recordings_dir(configured)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(default_recordings_dir)
+}
+
+/// 纯函数：在 `dir` 内按 `orava-<timestamp>.gif` 生成不与既有文件重名的输出路径（冲突时依次追加 `-2`、`-3`...）。
+pub fn unique_recording_path_in(dir: &std::path::Path, timestamp: &str) -> std::path::PathBuf {
+    let first = dir.join(format!("orava-{timestamp}.gif"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..=999u32 {
+        let candidate = dir.join(format!("orava-{timestamp}-{n}.gif"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!(
+        "orava-{timestamp}-{}.gif",
+        crate::cards::now() % 100_000
+    ))
+}
+
+/// 自动创建录屏输出目录并分配不重名的 `orava-YYYYMMDD-HHMMSS[-N].gif` 路径。
+pub fn allocate_recording_path(
+    dir: &std::path::Path,
+    now: chrono::DateTime<chrono::Local>,
+) -> anyhow::Result<std::path::PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let ts = now.format("%Y%m%d-%H%M%S").to_string();
+    Ok(unique_recording_path_in(dir, &ts))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -1181,5 +1306,72 @@ mod tests {
             ["灵感", "代码片段", "  ", "DevOps"],
         );
         assert_eq!(merged, vec!["工作", "灵感", "DevOps", "代码片段"]);
+    }
+
+    #[test]
+    fn recording_settings_compat_sanitization_and_unique_naming() {
+        // 1. 旧版 JSON 缺少录屏字段时无损回退默认值
+        let legacy = GpuiSettings::from_disk_for(r#"{"shortcut":"Alt+V"}"#, false);
+        assert_eq!(legacy.recordings_dir, None);
+        assert_eq!(legacy.record_fps, 12);
+        assert_eq!(legacy.record_scale_pct, 100);
+        assert!(legacy.record_cursor);
+
+        // 2. 合法字段往返保留
+        let valid = GpuiSettings::from_disk_for(
+            r#"{"recordingsDir":"D:\\Captures\\Orava","recordFps":15,"recordScalePct":75,"recordCursor":false}"#,
+            false,
+        );
+        assert_eq!(valid.recordings_dir.as_deref(), Some(r"D:\Captures\Orava"));
+        assert_eq!(valid.record_fps, 15);
+        assert_eq!(valid.record_scale_pct, 75);
+        assert!(!valid.record_cursor);
+
+        // 3. 非法值与 UNC/相对路径安全收敛
+        let invalid = GpuiSettings::from_disk_for(
+            r#"{"recordingsDir":"\\\\server\\share\\rec","recordFps":60,"recordScalePct":50}"#,
+            false,
+        );
+        assert_eq!(invalid.recordings_dir, None);
+        assert_eq!(invalid.record_fps, 12);
+        assert_eq!(invalid.record_scale_pct, 100);
+        assert!(normalize_recordings_dir(Some("relative/path")).is_none());
+        assert!(normalize_recordings_dir(Some("   ")).is_none());
+
+        // 4. apply_changes 正确同步录屏配置字段
+        let base = GpuiSettings::default();
+        let mut latest = base.clone();
+        latest.paused = true;
+        let mut draft = base.clone();
+        draft.record_fps = 10;
+        draft.record_scale_pct = 75;
+        draft.record_cursor = false;
+        draft.recordings_dir = Some(r"D:\Recordings".to_owned());
+        latest.apply_changes(&base, &draft);
+        assert!(latest.paused);
+        assert_eq!(latest.record_fps, 10);
+        assert_eq!(latest.record_scale_pct, 75);
+        assert!(!latest.record_cursor);
+        assert_eq!(latest.recordings_dir.as_deref(), Some(r"D:\Recordings"));
+
+        // 5. 同秒防重名追加 -2 / -3
+        let dir = tempfile::tempdir().unwrap();
+        let p1 = unique_recording_path_in(dir.path(), "20261229-160000");
+        assert_eq!(
+            p1.file_name().and_then(|s| s.to_str()),
+            Some("orava-20261229-160000.gif")
+        );
+        std::fs::write(&p1, b"first").unwrap();
+        let p2 = unique_recording_path_in(dir.path(), "20261229-160000");
+        assert_eq!(
+            p2.file_name().and_then(|s| s.to_str()),
+            Some("orava-20261229-160000-2.gif")
+        );
+        std::fs::write(&p2, b"second").unwrap();
+        let p3 = unique_recording_path_in(dir.path(), "20261229-160000");
+        assert_eq!(
+            p3.file_name().and_then(|s| s.to_str()),
+            Some("orava-20261229-160000-3.gif")
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! 单张本地图片文件（`.png` / `.jpg` / `.jpeg` / `.webp` / `.bmp`）解析、安全读取与图片解码工具。
+//! 单张本地图片文件（`.png` / `.jpg` / `.jpeg` / `.webp` / `.bmp` / `.gif`）解析、安全读取与图片解码工具。
 //!
 //! 安全边界：
 //! - 严格仅放行本地磁盘绝对路径，拒绝 UNC 网络路径与设备路径；
@@ -17,7 +17,7 @@ use url::Url;
 pub const MAX_IMAGE_FILE_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 
-/// 判定文件扩展名是否为受支持的静态图片格式（忽略大小写）。
+/// 判定文件扩展名是否为受支持的本地图片格式（忽略大小写；`.gif` 解码首帧用于缩略图与预览）。
 pub fn is_supported_image_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
@@ -27,6 +27,7 @@ pub fn is_supported_image_extension(path: &Path) -> bool {
                 || ext.eq_ignore_ascii_case("jpeg")
                 || ext.eq_ignore_ascii_case("webp")
                 || ext.eq_ignore_ascii_case("bmp")
+                || ext.eq_ignore_ascii_case("gif")
         })
 }
 
@@ -103,7 +104,7 @@ pub fn parse_file_list(raw_text: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// 纯函数：当文本仅包含 **1 个** 本地绝对路径且扩展名为 `.png/.jpg/.jpeg/.webp/.bmp`（忽略大小写）时返回 `Some(PathBuf)`。
+/// 纯函数：当文本仅包含 **1 个** 本地绝对路径且扩展名为 `.png/.jpg/.jpeg/.webp/.bmp/.gif`（忽略大小写）时返回 `Some(PathBuf)`。
 pub fn parse_single_image_uri_or_path(raw_text: &str) -> Option<PathBuf> {
     let mut entries = raw_text
         .lines()
@@ -214,7 +215,7 @@ pub fn read_safe_image_file(path: &Path) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// 解码任意受支持图片字节流（PNG / JPEG / WebP / BMP）为缩略图 PNG，并返回原图分辨率 `(width, height)`。
+/// 解码任意受支持图片字节流（PNG / JPEG / WebP / BMP / GIF 首帧）为缩略图 PNG，并返回原图分辨率 `(width, height)`。
 pub fn decode_scaled_png_with_dims(
     bytes: &[u8],
     max_w: u32,
@@ -331,7 +332,12 @@ mod tests {
             (r"C:\Photos\photo.jpeg", "photo.jpeg"),
             (r"E:\Assets\hero.WebP", "hero.WebP"),
             (r"F:\Legacy\banner.BMP", "banner.BMP"),
+            (
+                r"C:\Users\Alice\Pictures\Orava Recordings\orava-20261229-160000.gif",
+                "orava-20261229-160000.gif",
+            ),
             ("file:///D:/work/sub%20dir/icon.png\r\n", "icon.png"),
+            ("file:///D:/work/demo.GIF\r\n", "demo.GIF"),
         ] {
             let clip = make_files_clip(raw);
             assert!(
@@ -354,7 +360,6 @@ mod tests {
             r"C:\Docs\report.pdf",
             r"C:\Docs\archive.zip",
             r"C:\Docs\notes.txt",
-            r"C:\Docs\anim.gif",
             r"C:\Docs\vector.svg",
             r"\\server\share\remote.png",
             "file://server/share/remote.png",
@@ -381,11 +386,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
         let img = image::RgbaImage::from_pixel(24, 16, image::Rgba([242, 140, 105, 255]));
 
-        // PNG / JPEG / BMP 真实落盘读取与解码（含原图分辨率返回）
+        // PNG / JPEG / BMP / GIF 真实落盘读取与解码（含原图分辨率与 GIF 首帧缩略图返回）
         for (name, fmt) in [
             ("test.png", image::ImageFormat::Png),
             ("test.jpg", image::ImageFormat::Jpeg),
             ("test.bmp", image::ImageFormat::Bmp),
+            ("test.gif", image::ImageFormat::Gif),
         ] {
             let path = dir.path().join(name);
             let dyn_img = if fmt == image::ImageFormat::Jpeg {

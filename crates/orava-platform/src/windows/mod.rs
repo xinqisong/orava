@@ -4,6 +4,7 @@
 #![allow(unsafe_code)]
 
 pub(crate) mod image_clipboard;
+pub(crate) mod recording;
 pub(crate) mod screenshot;
 
 use std::ffi::OsString;

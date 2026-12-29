@@ -14,6 +14,7 @@ pub mod dock;
 mod fallback;
 pub mod parse;
 pub mod raster_preview;
+pub mod recording;
 pub mod screenshot;
 pub mod support;
 pub mod tray;
@@ -137,3 +138,5 @@ pub use window_bounds::{
     disable_window_transitions, prepare_screenshot_overlay, reveal_screenshot_overlay,
     set_borderless_bounds,
 };
+
+pub use recording::set_window_exclude_from_capture;

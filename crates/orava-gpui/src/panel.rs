@@ -1627,6 +1627,13 @@ impl Panel {
                     Err(err) => self.show_toast(err.message(en), w, cx),
                 }
             }
+            Event::RecordingTick(_)
+            | Event::RecordingEncoding { .. }
+            | Event::RecordingFinished(_)
+            | Event::RecordingCancelled => {}
+            Event::RecordingFailed(msg) => {
+                self.show_toast_styled(msg, true, w, cx);
+            }
             _ => return,
         }
         cx.notify();

@@ -71,6 +71,17 @@ pub fn roaming_data_root() -> anyhow::Result<PathBuf> {
     }
 }
 
+/// 返回当前用户图片根目录（`FOLDERID_Pictures`，用于默认录屏保存目录 `Pictures\Orava Recordings`）。
+pub fn pictures_root() -> anyhow::Result<PathBuf> {
+    // SAFETY: 系统返回以 NUL 结尾的已知文件夹路径，复制后用配套分配器释放。
+    unsafe {
+        let ptr = SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None)?;
+        let path = PathBuf::from(OsString::from_wide(ptr.as_wide()));
+        windows::Win32::System::Com::CoTaskMemFree(Some(ptr.0.cast()));
+        Ok(path)
+    }
+}
+
 pub const SINGLE_INSTANCE_MUTEX_PROD: &str = r"Local\io.github.xinqisong.orava.single-instance";
 pub const SINGLE_INSTANCE_MUTEX_DEV: &str = r"Local\io.github.xinqisong.orava.dev.single-instance";
 pub const SINGLE_INSTANCE_MSG_PROD: &str = "io.github.xinqisong.orava.activate";
@@ -2839,6 +2850,64 @@ pub fn pick_png_save_path(owner: isize, default_name: &str) -> Option<PathBuf> {
         return None;
     }
     Some(path)
+}
+
+/// 打开 Windows 原生「另存为 GIF」文件保存对话框，供 1A 极简结果轻条「另存为...」按钮调用。
+pub fn save_gif_dialog(owner_hwnd: isize, default_name: &str) -> Option<PathBuf> {
+    let mut buffer = vec![0u16; 32_768];
+    for (dst, src) in buffer.iter_mut().zip(default_name.encode_utf16()) {
+        *dst = src;
+    }
+    let mut input = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: HWND(owner_hwnd as *mut core::ffi::c_void),
+        lpstrFilter: w!("GIF Animation (*.gif)\0*.gif\0\0"),
+        lpstrFile: PWSTR(buffer.as_mut_ptr()),
+        nMaxFile: buffer.len() as u32,
+        lpstrDefExt: w!("gif"),
+        Flags: OFN_DONTADDTORECENT
+            | OFN_EXPLORER
+            | OFN_NOCHANGEDIR
+            | OFN_OVERWRITEPROMPT
+            | OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+    // SAFETY: `buffer` 在同步对话框返回前保持有效，owner_hwnd 为自有窗口句柄或 0。
+    let ok = unsafe { GetSaveFileNameW(&mut input) }.as_bool();
+    if !ok {
+        return None;
+    }
+    let end = buffer.iter().position(|&c| c == 0)?;
+    let path = PathBuf::from(OsString::from_wide(&buffer[..end]));
+    if path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_none_or(|ext| !ext.eq_ignore_ascii_case("gif"))
+    {
+        return None;
+    }
+    if !crate::runtime::safe_user_file(&path) {
+        return None;
+    }
+    Some(path)
+}
+
+/// 在 Windows 资源管理器中打开并高亮选中指定本地文件（调用 `explorer.exe /select,"<path>"`）。
+pub fn reveal_file_in_explorer(path: &std::path::Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    if !path.is_absolute() || !crate::runtime::safe_user_file(path) || !path.exists() {
+        return false;
+    }
+    let Some(raw) = path.to_str() else {
+        return false;
+    };
+    if raw.contains(['"', '\r', '\n', '\0']) {
+        return false;
+    }
+    std::process::Command::new("explorer.exe")
+        .raw_arg(format!("/select,\"{raw}\""))
+        .spawn()
+        .is_ok()
 }
 
 /// 离屏 GDI 抗锯齿文字栅格化：返回 `(width, height, alpha_mask)`，支持中英文及多行，不依赖桌面会话或解锁状态。
