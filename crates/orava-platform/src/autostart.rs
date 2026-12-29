@@ -55,12 +55,19 @@ mod registry {
                 WIN32_ERROR,
             },
             System::Registry::{
-                HKEY_CURRENT_USER, REG_BINARY, REG_SZ, REG_VALUE_TYPE, RRF_NOEXPAND, RRF_RT_ANY,
-                RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+                REG_BINARY, REG_SZ, REG_VALUE_TYPE, RRF_NOEXPAND, RRF_RT_ANY, RegDeleteKeyValueW,
+                RegGetValueW, RegSetKeyValueW,
             },
         },
         core::HSTRING,
     };
+
+    #[cfg(test)]
+    use crate::windows::test_registry_root as registry_root;
+    #[cfg(not(test))]
+    fn registry_root() -> windows::Win32::System::Registry::HKEY {
+        windows::Win32::System::Registry::HKEY_CURRENT_USER
+    }
 
     const WINDOWS_MAX_PATH: usize = 260;
 
@@ -227,11 +234,11 @@ mod registry {
             let mut len = u32::try_from(bytes.len()).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "registry buffer too large")
             })?;
-            // SAFETY: HKCU 为预定义句柄；key 与 name 均为 NUL 结尾的宽字符串；
+            // SAFETY: 根句柄为预定义 HKCU 或当前测试线程持有的私有配置单元；key 与 name 均为 NUL 结尾的宽字符串；
             // 输出指针指向有效局部变量，bytes 缓冲区可写且实际长度为 len 字节。
             let code = unsafe {
                 RegGetValueW(
-                    HKEY_CURRENT_USER,
+                    registry_root(),
                     &key,
                     &name,
                     RRF_RT_ANY | RRF_NOEXPAND,
@@ -259,17 +266,17 @@ mod registry {
         let len = u32::try_from(bytes.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "registry value too large"))?;
         let data = (!bytes.is_empty()).then_some(bytes.as_ptr().cast());
-        // SAFETY: HKCU 为预定义句柄；key 与 name 均为 NUL 结尾的宽字符串；
+        // SAFETY: 根句柄为预定义 HKCU 或当前测试线程持有的私有配置单元；key 与 name 均为 NUL 结尾的宽字符串；
         // data 要么为 None（此时 len == 0），要么指向在本次调用期间只读有效的 len 字节切片。
-        win32_result(unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &key, &name, kind.0, data, len) })
+        win32_result(unsafe { RegSetKeyValueW(registry_root(), &key, &name, kind.0, data, len) })
     }
 
     #[allow(unsafe_code)]
     fn delete_value(key: &str, name: &str) -> io::Result<()> {
         let key = HSTRING::from(key);
         let name = HSTRING::from(name);
-        // SAFETY: HKCU 为预定义句柄，键名和值名在调用期间有效且以 NUL 结尾。
-        match unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &key, &name) } {
+        // SAFETY: 根句柄为预定义 HKCU 或当前测试线程持有的私有配置单元，键名和值名在调用期间有效且以 NUL 结尾。
+        match unsafe { RegDeleteKeyValueW(registry_root(), &key, &name) } {
             ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(()),
             code => win32_result(code),
         }
@@ -278,28 +285,7 @@ mod registry {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use windows::{
-            Win32::System::Registry::{REG_DWORD, RegDeleteTreeW},
-            core::GUID,
-        };
-
-        struct TestRoot(String);
-        impl Drop for TestRoot {
-            #[allow(unsafe_code)]
-            fn drop(&mut self) {
-                // SAFETY: 只传入本次测试生成的、以 NUL 结尾的 UUID 子键路径。
-                let code = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(&self.0)) };
-                if !std::thread::panicking() {
-                    assert!(
-                        matches!(
-                            code,
-                            ERROR_SUCCESS | ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND
-                        ),
-                        "{code:?}"
-                    );
-                }
-            }
-        }
+        use windows::Win32::System::Registry::REG_DWORD;
 
         #[test]
         fn parses_only_orava_executables() -> io::Result<()> {
@@ -339,10 +325,9 @@ mod registry {
 
         #[test]
         fn isolated_registration_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
-            let root = TestRoot(format!(r"Software\OravaTest\{:?}", GUID::new()?));
             let keys = Keys {
-                run: &format!(r"{}\Run", root.0),
-                approved: &format!(r"{}\Approved", root.0),
+                run: "Run",
+                approved: "Approved",
             };
             let exe = Path::new(r"C:\程序 Files\Orava.exe");
             let moved = Path::new(r"D:\Üser\New\orava.exe");

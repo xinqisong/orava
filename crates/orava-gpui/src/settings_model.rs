@@ -966,7 +966,7 @@ pub fn normalize_record_scale_pct(pct: u8) -> u8 {
 
 /// 规范化自定义录屏保存目录：拒绝空白、相对路径、UNC 网络共享与设备路径。
 pub fn normalize_recordings_dir(raw: Option<&str>) -> Option<String> {
-    let trimmed = raw?.trim().trim_matches('"');
+    let trimmed = raw?;
     if trimmed.is_empty() {
         return None;
     }
@@ -987,12 +987,45 @@ pub fn normalize_recordings_dir(raw: Option<&str>) -> Option<String> {
             let Component::Normal(part) = c else {
                 return None;
             };
-            if part.to_string_lossy().contains(':') {
+            let part = part.to_str()?;
+            let stem = part.split('.').next()?.trim_end().to_ascii_uppercase();
+            if part.ends_with([' ', '.'])
+                || part.contains(['<', '>', ':', '"', '|', '?', '*'])
+                || part.chars().any(char::is_control)
+                || matches!(
+                    stem.as_str(),
+                    "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+                )
+                || ["COM", "LPT"].iter().any(|p| {
+                    stem.strip_prefix(p).is_some_and(|n| {
+                        matches!(
+                            n,
+                            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                        )
+                    })
+                })
+            {
                 return None;
             }
         }
     }
-    Some(trimmed.to_owned())
+    Some(trimmed.replace('/', r"\"))
+}
+
+pub fn safe_recordings_dir(dir: &std::path::Path) -> bool {
+    normalize_recordings_dir(dir.to_str()).is_some()
+        && crate::native::local_recording_drive(dir)
+        && crate::runtime::safe_user_file(dir)
+}
+
+pub fn ensure_recordings_dir(dir: &std::path::Path) -> anyhow::Result<()> {
+    anyhow::ensure!(safe_recordings_dir(dir), "invalid recording directory");
+    std::fs::create_dir_all(dir)?;
+    anyhow::ensure!(
+        safe_recordings_dir(dir) && dir.is_dir(),
+        "unsafe recording directory"
+    );
+    Ok(())
 }
 
 /// 返回系统默认录屏保存目录（`Pictures\Orava Recordings`）。
@@ -1033,7 +1066,7 @@ pub fn allocate_recording_path(
     dir: &std::path::Path,
     now: chrono::DateTime<chrono::Local>,
 ) -> anyhow::Result<std::path::PathBuf> {
-    std::fs::create_dir_all(dir)?;
+    ensure_recordings_dir(dir)?;
     let ts = now.format("%Y%m%d-%H%M%S").to_string();
     Ok(unique_recording_path_in(dir, &ts))
 }
@@ -1373,5 +1406,36 @@ mod tests {
             p3.file_name().and_then(|s| s.to_str()),
             Some("orava-20261229-160000-3.gif")
         );
+    }
+
+    #[test]
+    fn recording_dir_rejects_win32_aliases_and_invalid_components() {
+        for raw in [
+            r"C:\temp\NUL.txt",
+            r"D:\CON",
+            r"C:\temp\bad.",
+            r"D:\bad*name",
+            r"D:\x:stream",
+            r"D:\a\..\b",
+            r"\\?\C:\backup",
+            r"\\host\share",
+            "C:\\bad\nfolder",
+        ] {
+            assert_eq!(normalize_recordings_dir(Some(raw)), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn recording_dir_creation_is_safe_and_idempotent() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join(DEFAULT_RECORDINGS_SUBDIR);
+        assert!(!dir.exists());
+        ensure_recordings_dir(&dir)?;
+        ensure_recordings_dir(&dir)?;
+        let file = dir.join("not-a-directory");
+        std::fs::write(&file, [])?;
+        assert!(ensure_recordings_dir(&file).is_err());
+        assert!(ensure_recordings_dir(&dir.join("..").join("escape")).is_err());
+        Ok(())
     }
 }

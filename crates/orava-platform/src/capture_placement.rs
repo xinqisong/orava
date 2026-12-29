@@ -136,6 +136,7 @@ fn owner_thread(handle: HWND) -> Option<u32> {
     let mut pid = 0;
     // SAFETY: two scalar process/thread queries, no mutations of HWND or its contents.
     let thread = unsafe { GetWindowThreadProcessId(handle, Some(&mut pid)) };
+    // SAFETY: GetCurrentProcessId 无参数，无句柄所有权转移。
     (thread != 0 && pid == unsafe { GetCurrentProcessId() }).then_some(thread)
 }
 
@@ -371,8 +372,9 @@ mod tests {
         };
         let x = first.left + 30;
         let y = first.top + 30;
-        // SAFETY: own, hidden fixture HWND, no screenshot API or foreign screen is accessed.
+        // SAFETY: 只查询当前前台句柄，不向其发送消息。
         let original_focus = unsafe { GetForegroundWindow() };
+        // SAFETY: 使用系统 STATIC 窗口类和静态宽字符串，测试窗口由本线程创建和销毁。
         let window = unsafe {
             CreateWindowExW(
                 WS_EX_NOACTIVATE,
@@ -413,6 +415,7 @@ mod tests {
             )
         };
         let after = panel_on_monitor(owner) && hidden(window);
+        // SAFETY: 只比较前台句柄，无需解引用。
         let focus_unchanged = unsafe { GetForegroundWindow() } == original_focus;
         // SAFETY: destroyed on the creating thread, also when an assertion below fails.
         unsafe { DestroyWindow(window) }?;

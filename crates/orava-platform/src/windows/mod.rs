@@ -7,6 +7,37 @@ pub(crate) mod image_clipboard;
 pub(crate) mod recording;
 pub(crate) mod screenshot;
 
+#[cfg(test)]
+pub(crate) fn test_registry_root() -> windows::Win32::System::Registry::HKEY {
+    use windows::Win32::System::Registry::{
+        HKEY, KEY_ALL_ACCESS, REG_PROCESS_APPKEY, RegCloseKey, RegLoadAppKeyW,
+    };
+    struct Hive {
+        root: HKEY,
+        _dir: tempfile::TempDir,
+    }
+    impl Drop for Hive {
+        fn drop(&mut self) {
+            // SAFETY: 只关闭本线程 RegLoadAppKeyW 成功返回的私有句柄，再由 TempDir 回收文件。
+            let _ = unsafe { RegCloseKey(self.root) };
+        }
+    }
+    thread_local! {
+        static HIVE: Hive = {
+            let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("registry tempdir: {e}"));
+            let path = windows::core::HSTRING::from(dir.path().join("test.hiv").as_os_str());
+            let mut root = HKEY::default();
+            // SAFETY: 私有临时目录下不存在的文件，输出句柄由本线程 Hive 持有。失败时禁止回退 HKCU。
+            let result = unsafe {
+                RegLoadAppKeyW(&path, &mut root, KEY_ALL_ACCESS.0, REG_PROCESS_APPKEY, None)
+            };
+            assert_eq!(result, windows::Win32::Foundation::ERROR_SUCCESS);
+            Hive { root, _dir: dir }
+        };
+    }
+    HIVE.with(|h| h.root)
+}
+
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -168,6 +199,7 @@ unsafe extern "system" fn wnd_proc(
             // SAFETY: GWLP_USERDATA 仅由同一监听线程写入并在消息循环结束后释放，此处读取只读有效。
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WatcherState;
             if !ptr.is_null() {
+                // SAFETY: 上述非空指针来自监听器持有的 Box，当前回调返回前不会释放。
                 let state = unsafe { &*ptr };
                 handle_clipboard_update(hwnd, &state.tx);
             }
@@ -374,10 +406,12 @@ impl WindowsPaster {
         let expected = HWND(raw as *mut _);
         // SAFETY: passive query plus best-effort focus of the remembered HWND. Failure sends no keys.
         if unsafe { GetForegroundWindow() } != expected {
+            // SAFETY: 仅请求激活先前记录的窗口，失效句柄由系统拒绝，后续再次核对前台。
             unsafe {
                 let _ = SetForegroundWindow(expected);
             }
             let started = std::time::Instant::now();
+            // SAFETY: 无参查询前台句柄，只用于相等性比较。
             while unsafe { GetForegroundWindow() } != expected {
                 if started.elapsed() >= Duration::from_millis(40) {
                     return Err(PlatformError::PasteFailed(

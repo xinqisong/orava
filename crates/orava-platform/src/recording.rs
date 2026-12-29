@@ -153,6 +153,7 @@ pub trait FrameEncoder: Send {
 }
 
 struct GifskiProgressBridge {
+    cancelled: Arc<AtomicBool>,
     abort: Arc<AtomicBool>,
     written_frames: Arc<AtomicU32>,
     written_bytes: Arc<AtomicU64>,
@@ -161,7 +162,7 @@ struct GifskiProgressBridge {
 
 impl ProgressReporter for GifskiProgressBridge {
     fn increase(&mut self) -> bool {
-        if self.abort.load(Ordering::Acquire) {
+        if self.abort.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire) {
             return false;
         }
         let done = self.written_frames.fetch_add(1, Ordering::AcqRel) + 1;
@@ -228,6 +229,7 @@ pub struct GifskiEncoder {
     collector: Option<gifski::Collector>,
     writer_handle: Option<JoinHandle<Result<(), String>>>,
     progress_rx: mpsc::Receiver<u32>,
+    cancelled: Arc<AtomicBool>,
     abort: Arc<AtomicBool>,
     written_frames: Arc<AtomicU32>,
     written_bytes: Arc<AtomicU64>,
@@ -243,6 +245,16 @@ impl GifskiEncoder {
         width: u32,
         height: u32,
         quality: u8,
+    ) -> Result<Self, PlatformError> {
+        Self::with_cancel(output_path, width, height, quality, Arc::default())
+    }
+
+    pub(crate) fn with_cancel(
+        output_path: PathBuf,
+        width: u32,
+        height: u32,
+        quality: u8,
+        cancelled: Arc<AtomicBool>,
     ) -> Result<Self, PlatformError> {
         if !(MIN_RECORD_DIM..=MAX_RECORD_DIM).contains(&width)
             || !(MIN_RECORD_DIM..=MAX_RECORD_DIM).contains(&height)
@@ -277,6 +289,7 @@ impl GifskiEncoder {
         let (progress_tx, progress_rx) = mpsc::channel();
 
         let mut reporter = GifskiProgressBridge {
+            cancelled: cancelled.clone(),
             abort: Arc::clone(&abort),
             written_frames: Arc::clone(&written_frames),
             written_bytes: Arc::clone(&written_bytes),
@@ -311,6 +324,7 @@ impl GifskiEncoder {
             collector: Some(collector),
             writer_handle: Some(writer_handle),
             progress_rx,
+            cancelled,
             abort,
             written_frames,
             written_bytes,
@@ -332,14 +346,17 @@ impl GifskiEncoder {
         if let Some(handle) = self.writer_handle.take() {
             let _ = handle.join();
         }
-        if !self.finished {
-            let _ = fs::remove_file(&self.tmp_path);
+        if let Err(error) = fs::remove_file(&self.tmp_path) {
+            tracing::warn!(kind=?error.kind(),"failed to remove temporary recording");
         }
     }
 }
 
 impl FrameEncoder for GifskiEncoder {
     fn push_frame(&mut self, rgba: Vec<u8>, timestamp_secs: f64) -> Result<(), PlatformError> {
+        if !timestamp_secs.is_finite() || timestamp_secs < 0. {
+            return Err(PlatformError::WriteFailed("invalid frame timestamp".into()));
+        }
         let expected_len = (self.width as usize)
             .checked_mul(self.height as usize)
             .and_then(|px| px.checked_mul(4))
@@ -394,7 +411,6 @@ impl FrameEncoder for GifskiEncoder {
         on_progress: &mut dyn FnMut(f32),
     ) -> Result<RecordOutput, PlatformError> {
         if self.frames == 0 {
-            self.shutdown_and_cleanup();
             return Err(PlatformError::WriteFailed(
                 "no frames were captured".to_owned(),
             ));
@@ -404,7 +420,7 @@ impl FrameEncoder for GifskiEncoder {
         let mut last_emitted: f32 = 0.0;
 
         let already_done = self.written_frames.load(Ordering::Acquire);
-        if already_done > 0 {
+        if already_done > 0 && already_done < total {
             let p = (already_done as f32 / total as f32).clamp(0.0, 1.0);
             on_progress(p);
             last_emitted = p;
@@ -415,7 +431,7 @@ impl FrameEncoder for GifskiEncoder {
 
         while let Ok(done) = self.progress_rx.recv() {
             let p = (done as f32 / total as f32).clamp(0.0, 1.0);
-            if p > last_emitted {
+            if p > last_emitted && done < total {
                 on_progress(p);
                 last_emitted = p;
             }
@@ -430,21 +446,21 @@ impl FrameEncoder for GifskiEncoder {
         match join_res {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
-                let _ = fs::remove_file(&self.tmp_path);
                 return Err(PlatformError::WriteFailed(format!(
                     "gifski encoding failed: {err}"
                 )));
             }
             Err(_) => {
-                let _ = fs::remove_file(&self.tmp_path);
                 return Err(PlatformError::WriteFailed(
                     "gifski writer thread panicked".to_owned(),
                 ));
             }
         }
 
-        if let Err(err) = fs::rename(&self.tmp_path, &self.output_path) {
-            let _ = fs::remove_file(&self.tmp_path);
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(PlatformError::WriteFailed("recording cancelled".into()));
+        }
+        if let Err(err) = publish_gif(&self.tmp_path, &self.output_path) {
             return Err(PlatformError::WriteFailed(format!(
                 "failed to atomically move GIF to output path: {err}"
             )));
@@ -469,9 +485,18 @@ impl FrameEncoder for GifskiEncoder {
             bytes,
         })
     }
+}
 
-    fn cancel(mut self: Box<Self>) {
-        self.shutdown_and_cleanup();
+// 最终文件名在录制开始时分配，提交时不能覆盖期间出现的同名文件。
+fn publish_gif(tmp: &Path, output: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        crate::windows::recording::rename_new(tmp, output)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::hard_link(tmp, output)?;
+        fs::remove_file(tmp)
     }
 }
 
@@ -794,6 +819,13 @@ impl FramePacer {
         }
     }
 
+    pub fn remaining(&self, active_elapsed: Duration) -> Duration {
+        self.last_accepted.map_or(Duration::ZERO, |last| {
+            self.interval
+                .saturating_sub(active_elapsed.saturating_sub(last))
+        })
+    }
+
     pub fn should_accept(&mut self, active_elapsed: Duration) -> bool {
         match self.last_accepted {
             None => {
@@ -811,6 +843,9 @@ impl FramePacer {
         }
     }
 }
+
+#[cfg(windows)]
+pub use crate::windows::recording::hollow_recording_frame;
 
 /// 设置指定窗口对屏幕捕获隐身（Windows 下调用 `SetWindowDisplayAffinity` 设置 `WDA_EXCLUDEFROMCAPTURE` / `WDA_NONE`）。
 pub fn set_window_exclude_from_capture(hwnd: isize, exclude: bool) -> bool {
@@ -848,10 +883,21 @@ impl RecordingSession {
         on_tick: impl Fn(RecordSnapshot) + Send + 'static,
         on_auto_stop: impl FnOnce() + Send + 'static,
     ) -> Result<Self, PlatformError> {
+        Self::start_cancellable(config, Arc::default(), on_tick, on_auto_stop)
+    }
+
+    /// 外部取消信号在启动、抓帧及停止后的编码收尾期间均有效。
+    pub fn start_cancellable(
+        config: RecordConfig,
+        cancelled: Arc<AtomicBool>,
+        on_tick: impl Fn(RecordSnapshot) + Send + 'static,
+        on_auto_stop: impl FnOnce() + Send + 'static,
+    ) -> Result<Self, PlatformError> {
         #[cfg(target_os = "windows")]
         {
             let inner = crate::windows::recording::WindowsRecordingSession::start(
                 config,
+                cancelled,
                 Box::new(on_tick),
                 Box::new(on_auto_stop),
             )?;
@@ -859,7 +905,7 @@ impl RecordingSession {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (config, on_tick, on_auto_stop);
+            let _ = (config, cancelled, on_tick, on_auto_stop);
             Err(PlatformError::Unsupported)
         }
     }
@@ -926,6 +972,28 @@ impl RecordingSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn recording_is_explicitly_unsupported_without_windows() {
+        let config = RecordConfig {
+            region: ScreenRect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16,
+            },
+            fps: RecordFps::default(),
+            scale: RecordScale::default(),
+            capture_cursor: false,
+            max_duration_secs: 1,
+            output_path: PathBuf::new(),
+        };
+        assert!(matches!(
+            RecordingSession::start(config, || {}),
+            Err(PlatformError::Unsupported)
+        ));
+    }
 
     fn synthetic_rgba_frame(width: u32, height: u32, step: u32) -> Vec<u8> {
         let mut buf = Vec::with_capacity((width * height * 4) as usize);
@@ -1165,5 +1233,71 @@ mod tests {
             clamp_region_to_monitor(overflow, monitor, 1920, 1080),
             Some((1720, 900, 200, 180))
         );
+    }
+
+    #[test]
+    fn recording_drop_empty_and_late_name_collision_leave_no_temp()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("race.gif");
+        let new = || GifskiEncoder::new(path.clone(), 16, 16, DEFAULT_GIF_QUALITY);
+        let empty = Box::new(new()?);
+        let tmp = empty.temp_path().to_owned();
+        assert!(empty.finish(&mut |_| {}).is_err());
+        assert!(!tmp.exists());
+        let mut encoder = new()?;
+        let tmp = encoder.temp_path().to_owned();
+        encoder.push_frame(synthetic_rgba_frame(16, 16, 1), 0.)?;
+        drop(encoder);
+        assert!(!tmp.exists());
+        let mut encoder = Box::new(new()?);
+        let tmp = encoder.temp_path().to_owned();
+        encoder.push_frame(synthetic_rgba_frame(16, 16, 2), 0.)?;
+        fs::write(&path, b"existing")?;
+        assert!(encoder.finish(&mut |_| {}).is_err());
+        assert_eq!(fs::read(path)?, b"existing");
+        assert!(!tmp.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn recording_pts_reject_invalid_and_advance_on_repeated_timestamps()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let mut enc = GifskiEncoder::new(dir.path().join("repeat.gif"), 16, 16, 90)?;
+        let frame = synthetic_rgba_frame(16, 16, 0);
+        assert!(enc.push_frame(frame.clone(), f64::NAN).is_err());
+        for (i, time) in [2., 2., 1.5, 2.1].into_iter().enumerate() {
+            let prev = enc.last_pts_secs;
+            enc.push_frame(frame.clone(), time)?;
+            if i == 0 {
+                assert_eq!(enc.last_pts_secs, 0.)
+            } else {
+                assert!(enc.last_pts_secs > prev)
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recording_box_clips_to_actual_texture_before_scaling() {
+        let monitor = ScreenRect {
+            x: -2560,
+            y: -120,
+            width: 2560,
+            height: 1440,
+        };
+        let region = ScreenRect {
+            x: -2561,
+            y: -119,
+            width: 2600,
+            height: 1500,
+        };
+        assert_eq!(
+            clamp_region_to_monitor(region, monitor, 301, 100),
+            Some((0, 1, 301, 99))
+        );
+        assert_eq!(clamp_region_to_monitor(region, monitor, 301, 1), None);
+        assert_eq!(clamp_region_to_monitor(region, monitor, 0, 100), None);
     }
 }

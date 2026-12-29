@@ -26,6 +26,7 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
@@ -43,6 +44,8 @@ windows = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+# 非 Windows 的 clipboard-rs 不启用 BMP，合成截图往返和录屏时长测试显式声明解码格式。
+image = { version = "0.25", default-features = false, features = ["bmp", "gif"] }
 tempfile = { workspace = true }
 
 # 仅允许在 orava-platform 内按需启用 unsafe：覆盖 workspace 的 forbid 为 deny，

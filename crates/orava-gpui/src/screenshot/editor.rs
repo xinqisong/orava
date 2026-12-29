@@ -445,6 +445,9 @@ impl ScreenshotEditor {
         let Some(crop) = self.crop else {
             return;
         };
+        if crop.width <= 0 || crop.height <= 0 {
+            return;
+        }
         let copy = ScreenshotCopy::for_lang(self.en);
         if recording_overlay::is_active() {
             self.status_msg = Some((true, copy.record_busy.into()));
@@ -458,7 +461,6 @@ impl ScreenshotEditor {
             height: crop.height.max(1) as u32,
         };
         // 切入录屏就绪态后绝不弹回主面板或设置窗
-        self._restore.suppress();
         let opened = recording_overlay::open_ready(
             self.actions.clone(),
             screen_rect,
@@ -468,6 +470,7 @@ impl ScreenshotEditor {
             cx,
         );
         if opened {
+            self._restore.suppress();
             self.close_editor(w, cx);
         } else {
             self.status_msg = Some((true, copy.record_busy.into()));
@@ -2079,7 +2082,8 @@ impl ScreenshotEditor {
                 } else {
                     RECORD_RED_LIGHT
                 });
-                let rec_disabled = busy || recording_overlay::is_active();
+                let rec_disabled =
+                    busy || self.text_draft.is_some() || recording_overlay::is_active();
                 div()
                     .id("cap-record")
                     .flex()

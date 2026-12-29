@@ -12,6 +12,8 @@ use crate::model::{Format, RawClip};
 /// 平台剪贴板与回贴操作错误（禁止包含任何剪贴板原文内容）。
 #[derive(Debug, Error, Clone, Eq, PartialEq)]
 pub enum PlatformError {
+    #[error("operation unsupported on this platform")]
+    Unsupported,
     #[error("clipboard backend unavailable: {0}")]
     Unavailable(String),
     #[error("missing required platform permission: {0}")]

@@ -1068,9 +1068,9 @@ impl SettingsWindow {
 
     pub fn choose_recordings_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let owner_hwnd = native::hwnd_of(window);
-        let current =
-            crate::settings_model::resolve_recordings_dir(self.settings.recordings_dir.as_deref());
-        let title = if self.settings.is_english() {
+        let configured = self.settings.recordings_dir.clone();
+        let en = self.settings.is_english();
+        let title = if en {
             "Choose recordings folder"
         } else {
             "选择录屏保存目录"
@@ -1078,27 +1078,57 @@ impl SettingsWindow {
         cx.spawn_in(window, async move |weak, cx| {
             let picked = cx
                 .background_executor()
-                .spawn(async move { native::pick_folder_dialog(owner_hwnd, Some(&current), title) })
+                .spawn(async move {
+                    let dir = crate::settings_model::resolve_recordings_dir(configured.as_deref());
+                    native::pick_folder_dialog(owner_hwnd, Some(&dir), title)
+                })
                 .await;
-            if let Some(dir) = picked
-                && let Some(raw) = dir.to_str().map(str::to_owned)
-            {
-                let _ = weak.update_in(cx, |this, w, cx| {
-                    this.update_settings(w, cx, |s| s.recordings_dir = Some(raw));
-                });
-            }
+            let _ = weak.update_in(cx, |this, w, cx| match picked {
+                Ok(Some(path)) => this.update_settings(w, cx, |s| {
+                    s.recordings_dir = path.to_str().map(str::to_owned)
+                }),
+                Ok(None) => {}
+                Err(_) => crate::toast_window::show_global_toast(
+                    if en {
+                        "Choose an accessible local folder"
+                    } else {
+                        "请选择可访问的本地目录"
+                    },
+                    true,
+                    resolve_dark(this.settings.theme),
+                    cx,
+                ),
+            });
         })
         .detach();
     }
 
-    pub fn open_recordings_dir(&mut self, cx: &mut Context<Self>) {
-        let current =
-            crate::settings_model::resolve_recordings_dir(self.settings.recordings_dir.as_deref());
-        cx.background_executor()
-            .spawn(async move {
-                let _ = native::open_directory_in_explorer(&current);
-            })
-            .detach();
+    pub fn open_recordings_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let configured = self.settings.recordings_dir.clone();
+        cx.spawn_in(window, async move |weak, cx| {
+            let ok = cx
+                .background_executor()
+                .spawn(async move {
+                    let dir = crate::settings_model::resolve_recordings_dir(configured.as_deref());
+                    native::open_directory_in_explorer(&dir)
+                })
+                .await;
+            if !ok {
+                let _ = weak.update_in(cx, |this, _, cx| {
+                    crate::toast_window::show_global_toast(
+                        if this.settings.is_english() {
+                            "Cannot open recordings folder"
+                        } else {
+                            "无法打开录屏目录"
+                        },
+                        true,
+                        resolve_dark(this.settings.theme),
+                        cx,
+                    )
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn reset_recordings_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {

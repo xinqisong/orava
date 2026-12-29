@@ -64,7 +64,9 @@ pub fn clear_if_editor_window(id: WindowId) -> bool {
 }
 
 pub fn is_busy() -> bool {
-    OPENING.with(Cell::get) || EDITOR_WINDOW.with(|c| c.get().is_some())
+    OPENING.with(Cell::get)
+        || EDITOR_WINDOW.with(|c| c.get().is_some())
+        || crate::recording_overlay::is_active()
 }
 
 /// 将 `ScreenFrame.bmp`（32bpp BGRA）零重编码转换为 GPUI `RenderImage`（原生 BGRA）及标准 `RgbaImage`。

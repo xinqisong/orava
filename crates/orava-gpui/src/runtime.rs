@@ -35,7 +35,11 @@ use orava_sync::{
 };
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock, mpsc},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 use tokio::sync::broadcast;
@@ -219,6 +223,30 @@ impl Drop for PendingRestore {
 
 type ActiveTransportSlot = Arc<RwLock<Option<(SyncPermit, Arc<IrohTransport>)>>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordingCommand {
+    Pause,
+    Resume,
+    Stop,
+    Cancel,
+}
+
+struct ActiveRecording {
+    commands: tokio::sync::mpsc::UnboundedSender<RecordingCommand>,
+    cancelled: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ActiveRecording {
+    fn send(&self, command: RecordingCommand) {
+        if command == RecordingCommand::Cancel {
+            self.cancelled.store(true, Ordering::Release);
+        }
+        // 已停止时收件端会关闭，重复停止不再产生第二个终态。
+        let _ = self.commands.send(command);
+    }
+}
+
 pub struct Runtime {
     data_dir: PathBuf,
     store: Store,
@@ -237,7 +265,7 @@ pub struct Runtime {
     mailbox_epoch: std::sync::atomic::AtomicU64,
     cards_writer: tokio::sync::Mutex<()>,
     own_capture_allowlist: Arc<Mutex<std::collections::HashMap<ContentHash, (u64, &'static str)>>>,
-    active_recording: Arc<Mutex<Option<orava_platform::recording::RecordingSession>>>,
+    active_recording: Mutex<Option<ActiveRecording>>,
     update_lock: Arc<tokio::sync::Mutex<()>>,
     update_state: Mutex<UpdateCheckState>,
     events: Events,
@@ -753,15 +781,11 @@ impl Runtime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some(session) = active_recording
-            && tokio::time::timeout(
-                Duration::from_secs(2),
-                tokio::task::spawn_blocking(move || session.cancel()),
-            )
-            .await
-            .is_err()
-        {
-            tracing::warn!("timed out cancelling active GIF recording during shutdown");
+        if let Some(active) = active_recording {
+            active.send(RecordingCommand::Cancel);
+            if let Err(err) = active.task.await {
+                tracing::warn!(%err,"recording task failed during shutdown");
+            }
         }
         self.sync_engine.stop_sync();
         if tokio::time::timeout(Duration::from_secs(2), self.cancel_mailbox_jobs())
@@ -1014,69 +1038,12 @@ impl Runtime {
                 scale_pct,
                 capture_cursor,
             } => {
-                let this = Arc::clone(self);
-                tokio::spawn(async move {
-                    this.run_start_gif_recording(region, fps, scale_pct, capture_cursor)
-                        .await;
-                });
+                self.start_gif_recording(region, fps, scale_pct, capture_cursor);
             }
-            Action::PauseGifRecording => {
-                let snap = {
-                    let guard = self
-                        .active_recording
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.as_ref().map(|session| {
-                        session.pause();
-                        session.snapshot()
-                    })
-                };
-                if let Some(snap) = snap {
-                    self.emit(Event::RecordingTick(snap));
-                }
-            }
-            Action::ResumeGifRecording => {
-                let snap = {
-                    let guard = self
-                        .active_recording
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.as_ref().map(|session| {
-                        session.resume();
-                        session.snapshot()
-                    })
-                };
-                if let Some(snap) = snap {
-                    self.emit(Event::RecordingTick(snap));
-                }
-            }
-            Action::StopGifRecording => {
-                let session = self
-                    .active_recording
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                if let Some(session) = session {
-                    let this = Arc::clone(self);
-                    tokio::spawn(async move {
-                        this.run_stop_gif_recording(session).await;
-                    });
-                }
-            }
-            Action::CancelGifRecording => {
-                let session = self
-                    .active_recording
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                if let Some(session) = session {
-                    let this = Arc::clone(self);
-                    tokio::spawn(async move {
-                        let _ = tokio::task::spawn_blocking(move || session.cancel()).await;
-                        this.emit(Event::RecordingCancelled);
-                    });
-                }
-            }
+            Action::PauseGifRecording => self.recording_command(RecordingCommand::Pause),
+            Action::ResumeGifRecording => self.recording_command(RecordingCommand::Resume),
+            Action::StopGifRecording => self.recording_command(RecordingCommand::Stop),
+            Action::CancelGifRecording => self.recording_command(RecordingCommand::Cancel),
             Action::SaveRecordedFileAs {
                 source_path,
                 owner_hwnd,
@@ -2240,170 +2207,151 @@ impl Runtime {
         path: &Path,
         writer: impl FnOnce(&[Format]) -> Result<(), orava_core::PlatformError>,
     ) -> Result<(), orava_core::PlatformError> {
-        let path_str = path.to_string_lossy().into_owned();
-        let encoded = orava_platform::parse::files_to_uri_list(&[path_str]);
-        let formats = vec![Format::new("text/uri-list", encoded.into_bytes())];
-        if let Some(hash) = compute_primary_hash(&formats) {
-            // 放行 5 秒内自身回采进剪贴板历史（不写 EchoGuard），来源显示为「Orava 录屏」
-            self.register_own_capture(hash, "Orava 录屏");
+        let raw = path
+            .to_str()
+            .ok_or_else(|| orava_core::PlatformError::WriteFailed("invalid GIF path".into()))?;
+        let encoded = orava_platform::parse::files_to_uri_list(&[raw.to_owned()]);
+        let formats = [Format::new("text/uri-list", encoded.into_bytes())];
+        let hash = compute_primary_hash(&formats)
+            .ok_or_else(|| orava_core::PlatformError::WriteFailed("empty GIF path".into()))?;
+        self.register_own_capture(hash, "Orava 录屏");
+        if let Err(error) = writer(&formats) {
+            self.own_capture_allowlist
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&hash);
+            return Err(error);
         }
-        writer(&formats)
+        Ok(())
     }
 
-    async fn run_start_gif_recording(
+    fn recording_command(&self, command: RecordingCommand) {
+        if let Some(active) = self
+            .active_recording
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            active.send(command);
+        }
+    }
+
+    fn start_gif_recording(
         self: &Arc<Self>,
         region: orava_platform::screenshot::ScreenRect,
         fps: u8,
         scale_pct: u8,
         capture_cursor: bool,
     ) {
-        {
-            let guard = self
-                .active_recording
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.is_some() {
-                let msg = if self.settings_snapshot().is_english() {
-                    "A screen recording is already in progress"
-                } else {
-                    "已有录屏任务正在进行"
-                };
-                self.emit(Event::RecordingFailed(msg.to_owned()));
-                return;
-            }
+        // 在任何异步 IO 之前占位。每轮独立信箱接收自动停止，过期回调无法停止下一轮。
+        let mut slot = self
+            .active_recording
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_some() {
+            return;
         }
-
-        let s = self.settings_snapshot();
-        let configured_dir = s.recordings_dir.clone();
-        let output_path = match tokio::task::spawn_blocking(move || {
-            let dir = crate::settings_model::resolve_recordings_dir(configured_dir.as_deref());
-            crate::settings_model::allocate_recording_path(&dir, chrono::Local::now())
-        })
-        .await
-        {
-            Ok(Ok(path)) => path,
-            Ok(Err(err)) => {
-                tracing::warn!(%err, "failed to allocate recording output path");
-                let msg = if s.is_english() {
-                    "Cannot create recordings folder"
-                } else {
-                    "无法创建录屏保存目录"
-                };
-                self.emit(Event::RecordingFailed(msg.to_owned()));
-                return;
-            }
-            Err(_) => {
-                self.emit(Event::RecordingFailed("分配录屏输出路径失败".to_owned()));
-                return;
-            }
-        };
-
-        let config = orava_platform::recording::RecordConfig {
-            region,
-            fps: orava_platform::recording::RecordFps::from_u8(fps),
-            scale: orava_platform::recording::RecordScale::from_u8(scale_pct),
-            capture_cursor,
-            max_duration_secs: orava_platform::recording::MAX_RECORD_DURATION_SECS,
-            output_path,
-        };
-
-        let tick_rt = Arc::clone(self);
-        let auto_stop_cmd = self.command.clone();
-        let started = tokio::task::spawn_blocking(move || {
-            orava_platform::recording::RecordingSession::start_with_tick(
-                config,
-                move |snapshot| {
-                    tick_rt.emit(Event::RecordingTick(snapshot));
-                },
-                move || {
-                    let _ = auto_stop_cmd.send(Action::StopGifRecording);
-                },
-            )
-        })
-        .await;
-
-        match started {
-            Ok(Ok(session)) => {
-                let initial_snap = session.snapshot();
-                let raced = {
-                    let mut guard = self
-                        .active_recording
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if guard.is_some() {
-                        Some(session)
-                    } else {
-                        *guard = Some(session);
-                        None
+        let (commands, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let auto = commands.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let abort = cancelled.clone();
+        let rt = self.clone();
+        let task = tokio::spawn(async move {
+            use orava_platform::recording::{
+                MAX_RECORD_DURATION_SECS, RecordConfig, RecordFps, RecordScale, RecordingSession,
+            };
+            let settings = rt.settings_snapshot();
+            let configured = settings.recordings_dir.clone();
+            let ticks = rt.clone();
+            let token = abort.clone();
+            let result = async {
+                let session = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                    let dir = crate::settings_model::resolve_recordings_dir(configured.as_deref());
+                    let output_path =
+                        crate::settings_model::allocate_recording_path(&dir, chrono::Local::now())?;
+                    anyhow::ensure!(!token.load(Ordering::Acquire), "recording cancelled");
+                    let config = RecordConfig {
+                        region,
+                        fps: RecordFps::from_u8(fps),
+                        scale: RecordScale::from_u8(scale_pct),
+                        capture_cursor,
+                        max_duration_secs: MAX_RECORD_DURATION_SECS,
+                        output_path,
+                    };
+                    Ok(RecordingSession::start_cancellable(
+                        config,
+                        token,
+                        move |snap| ticks.emit(Event::RecordingTick(snap)),
+                        move || {
+                            let _ = auto.send(RecordingCommand::Stop);
+                        },
+                    )?)
+                })
+                .await??;
+                rt.emit(Event::RecordingTick(session.snapshot()));
+                loop {
+                    match rx.recv().await {
+                        Some(RecordingCommand::Pause) => session.pause(),
+                        Some(RecordingCommand::Resume) => session.resume(),
+                        Some(RecordingCommand::Stop) => break,
+                        Some(RecordingCommand::Cancel) | None => {
+                            tokio::task::spawn_blocking(move || session.cancel()).await?;
+                            return Ok::<_, anyhow::Error>(Event::RecordingCancelled);
+                        }
                     }
-                };
-                if let Some(extra) = raced {
-                    let _ = tokio::task::spawn_blocking(move || extra.cancel()).await;
-                    return;
+                    rt.emit(Event::RecordingTick(session.snapshot()));
                 }
-                self.emit(Event::RecordingTick(initial_snap));
-            }
-            Ok(Err(err)) => {
-                tracing::warn!(%err, "failed to start GIF recording session");
-                let msg = if self.settings_snapshot().is_english() {
-                    format!("Failed to start screen recording: {err}")
-                } else {
-                    format!("启动录屏失败：{err}")
-                };
-                self.emit(Event::RecordingFailed(msg));
-            }
-            Err(_) => {
-                self.emit(Event::RecordingFailed("启动录屏任务异常中止".to_owned()));
-            }
-        }
-    }
-
-    async fn run_stop_gif_recording(
-        self: &Arc<Self>,
-        session: orava_platform::recording::RecordingSession,
-    ) {
-        self.emit(Event::RecordingEncoding { progress: 0.0 });
-        let progress_rt = Arc::clone(self);
-        let encode_res = tokio::task::spawn_blocking(move || {
-            session.stop_and_encode(&mut |progress| {
-                progress_rt.emit(Event::RecordingEncoding { progress });
-            })
-        })
-        .await;
-
-        match encode_res {
-            Ok(Ok(output)) => {
-                let clip_rt = Arc::clone(self);
-                let clip_path = output.path.clone();
-                let copy_res = tokio::task::spawn_blocking(move || {
-                    clip_rt.publish_recorded_gif_with(&clip_path, |formats| {
+                rx.close();
+                rt.emit(Event::RecordingEncoding { progress: 0. });
+                let progress_rt = rt.clone();
+                let output = tokio::task::spawn_blocking(move || {
+                    session.stop_and_encode(&mut |progress| {
+                        progress_rt.emit(Event::RecordingEncoding { progress });
+                    })
+                })
+                .await??;
+                let clip_rt = rt.clone();
+                let path = output.path.clone();
+                let copy = tokio::task::spawn_blocking(move || {
+                    clip_rt.publish_recorded_gif_with(&path, |formats| {
                         orava_platform::clipboard()?.write(formats)
                     })
                 })
                 .await;
-                if !matches!(copy_res, Ok(Ok(()))) {
-                    tracing::warn!("failed to publish recorded GIF file to system clipboard");
-                    self.emit_toast(
-                        "GIF 已保存，但写入剪贴板失败",
-                        "GIF saved, but copying to clipboard failed",
-                        true,
-                    );
-                }
-                self.emit(Event::RecordingFinished(output));
-            }
-            Ok(Err(err)) => {
-                tracing::warn!(%err, "failed to encode GIF recording");
-                let msg = if self.settings_snapshot().is_english() {
-                    format!("GIF encoding failed: {err}")
+                if matches!(copy, Ok(Ok(()))) {
+                    Ok(Event::RecordingFinished(output))
                 } else {
-                    format!("生成 GIF 失败：{err}")
-                };
-                self.emit(Event::RecordingFailed(msg));
+                    tracing::warn!("failed to publish recorded GIF file to system clipboard");
+                    Ok(Event::RecordingSavedOnly(output))
+                }
             }
-            Err(_) => {
-                self.emit(Event::RecordingFailed("生成 GIF 任务异常中止".to_owned()));
-            }
-        }
+            .await;
+            let event = match result {
+                Ok(event) => event,
+                Err(_) if abort.load(Ordering::Acquire) => Event::RecordingCancelled,
+                Err(err) => {
+                    tracing::warn!(%err,"GIF recording failed");
+                    Event::RecordingFailed(
+                        if settings.is_english() {
+                            "Recording failed. Check the capture area and output folder."
+                        } else {
+                            "录屏失败，请检查选区和保存目录"
+                        }
+                        .into(),
+                    )
+                }
+            };
+            rt.active_recording
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            rt.emit(event);
+        });
+        *slot = Some(ActiveRecording {
+            commands,
+            cancelled,
+            task,
+        });
     }
 
     async fn run_save_recorded_file_as(&self, source_path: PathBuf, owner_hwnd: isize) {
@@ -2623,12 +2571,13 @@ impl Runtime {
 
     async fn publish_mailbox_status(&self) {
         let s = self.settings_snapshot();
-        let has_creds = tokio::task::spawn_blocking(secrets::load_mailbox_credentials)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten()
-            .is_some();
+        let has_creds = !cfg!(test)
+            && tokio::task::spawn_blocking(secrets::load_mailbox_credentials)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+                .is_some();
         let engine = self
             .mailbox_engine
             .read()
@@ -4362,7 +4311,7 @@ mod tests {
     async fn recorded_gif_publishes_to_clipboard_allows_own_recapture_and_decodes_thumbnail()
     -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        let gif_path = dir.path().join("orava-20261229-160000.gif");
+        let gif_path = dir.path().join("测试 #100% orava-20261229-160000.gif");
         let rgba_img = image::RgbaImage::from_pixel(32, 24, image::Rgba([230, 120, 80, 255]));
         image::DynamicImage::ImageRgba8(rgba_img)
             .save_with_format(&gif_path, image::ImageFormat::Gif)?;
@@ -4384,6 +4333,14 @@ mod tests {
 
         // 1. 录屏完成写入剪贴板（测试中用内存闭包替代真实系统剪贴板，不碰宿主剪贴板）：
         //    必须产出 text/uri-list、登记 own_capture_allowlist("Orava 录屏")、且不写 EchoGuard
+        let failed = dir.path().join("failed.gif");
+        assert!(
+            rt.publish_recorded_gif_with(&failed, |_| Err(orava_core::PlatformError::WriteFailed(
+                "busy".into()
+            )))
+            .is_err()
+        );
+        assert!(rt.own_capture_allowlist.lock().unwrap().is_empty());
         let mut written_formats: Vec<Format> = Vec::new();
         rt.publish_recorded_gif_with(&gif_path, |formats| {
             written_formats = formats.to_vec();
@@ -4391,11 +4348,28 @@ mod tests {
         })?;
         assert_eq!(written_formats.len(), 1);
         assert_eq!(written_formats[0].normalized_mime(), "text/uri-list");
+        let raw = gif_path.to_str().unwrap();
+        assert_eq!(
+            orava_platform::parse::uri_list_to_files(std::str::from_utf8(
+                &written_formats[0].bytes
+            )?),
+            [raw]
+        );
+        assert_eq!(
+            compute_primary_hash(&written_formats),
+            Some(ContentHash::compute(raw.as_bytes()))
+        );
 
         // 2. 模拟系统剪贴板监听器以自身进程名回采同一内容：
         //    因已放行 own_capture_allowlist 且未写 EchoGuard，必须成功入库且来源被覆写为「Orava 录屏」
         rt.handle_action(Action::Capture(RawClip {
-            formats: written_formats,
+            formats: vec![
+                Format::text("also on clipboard"),
+                Format::new(
+                    "text/uri-list",
+                    format!("# CF_HDROP\r\n{}\r\n", gif_path.display()).into_bytes(),
+                ),
+            ],
             source_app: Some("Orava.exe".to_owned()),
             is_sensitive: false,
             captured_at_ms: cards::now(),
@@ -4413,7 +4387,10 @@ mod tests {
         let clip = &latest.items[0];
         assert_eq!(clip.kind, Kind::Files);
         assert_eq!(clip.source_app.as_deref(), Some("Orava 录屏"));
-        assert_eq!(image_files::single_image_file_path(clip), Some(gif_path));
+        assert_eq!(
+            image_files::single_image_file_path(clip),
+            Some(gif_path.clone())
+        );
 
         // 3. 缩略图与分辨率解码链路对 .gif 首帧生效
         while inbox.try_recv().is_ok() {}
@@ -4432,9 +4409,80 @@ mod tests {
         }
         assert!(got_thumb);
         assert_eq!(got_dims, Some((32, 24)));
-        assert!(got_size.is_some_and(|sz| sz > 0));
+        assert_eq!(got_size, Some(std::fs::metadata(&gif_path)?.len()));
+        rt.run_load_clip_render_image(clip.id, RenderPreviewTarget::HoverBubble(11), 1280, 960)
+            .await;
+        let mut hovered = false;
+        while let Ok(ev) = inbox.try_recv() {
+            if let Event::ClipRenderImageLoaded {
+                id,
+                target: RenderPreviewTarget::HoverBubble(11),
+                width,
+                height,
+                file_size,
+                png,
+                ..
+            } = ev
+                && id == clip.id
+            {
+                assert_eq!((width, height, file_size), (32, 24, got_size));
+                hovered = png.starts_with(b"\x89PNG");
+            }
+        }
+        assert!(hovered);
 
         rt.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recording_cancel_queued_before_start_and_shutdown_do_not_leave_a_session()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("recordings");
+        let (bus, _) = broadcast::channel(8);
+        let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (commands, _) = tokio::sync::mpsc::unbounded_channel();
+        let (rt, _) = Runtime::init(
+            dir.path().into(),
+            events,
+            bus,
+            commands,
+            orava_sync::DeviceIdentity::generate(),
+            GroupKey::generate(),
+        )
+        .await?;
+        let rt = Arc::new(rt);
+        rt.settings.write().unwrap().recordings_dir = Some(output.to_string_lossy().into_owned());
+        let rect = orava_platform::screenshot::ScreenRect {
+            x: 0,
+            y: 0,
+            width: 16,
+            height: 16,
+        };
+        rt.start_gif_recording(rect, 12, 100, false);
+        let old = rt
+            .active_recording
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .commands
+            .clone();
+        rt.start_gif_recording(rect, 12, 100, false);
+        rt.recording_command(RecordingCommand::Stop);
+        rt.recording_command(RecordingCommand::Stop);
+        rt.recording_command(RecordingCommand::Cancel);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), inbox.recv()).await?,
+            Some(Event::RecordingCancelled)
+        ));
+        assert!(rt.active_recording.lock().unwrap().is_none());
+        rt.start_gif_recording(rect, 10, 75, false);
+        assert!(old.send(RecordingCommand::Stop).is_err());
+        rt.shutdown().await;
+        assert!(rt.active_recording.lock().unwrap().is_none());
+        assert!(!output.exists() || output.read_dir()?.next().is_none());
         Ok(())
     }
 }

@@ -117,6 +117,13 @@ pub fn write_formats(formats: &[Format]) -> Result<(), PlatformError> {
         ));
     }
 
+    #[cfg(windows)]
+    if let [ClipboardContent::Files(files)] = contents.as_slice() {
+        // clipboard-rs 0.3 的 set() 跳过写入失败的格式，单用 set_files() 才能收到 CF_HDROP 错误。
+        return ctx
+            .set_files(files.clone())
+            .map_err(|e| PlatformError::WriteFailed(e.to_string()));
+    }
     ctx.set(contents)
         .map_err(|e| PlatformError::WriteFailed(e.to_string()))
 }

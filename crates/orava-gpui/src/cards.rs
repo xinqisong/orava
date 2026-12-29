@@ -161,6 +161,7 @@ pub enum Event {
         progress: f32,
     },
     RecordingFinished(orava_platform::recording::RecordOutput),
+    RecordingSavedOnly(orava_platform::recording::RecordOutput),
     RecordingFailed(String),
     RecordingCancelled,
 }

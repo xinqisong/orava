@@ -1263,7 +1263,7 @@ impl Panel {
             }
             Event::SettingsLoaded(s) | Event::SettingsSaved(Ok(s)) => {
                 let dark = settings_window::resolve_dark(s.theme);
-                crate::recording_overlay::sync_settings(s.clone(), dark);
+                crate::recording_overlay::sync_settings(&s, dark);
                 let layout_changed = self.settings.panel_layout != s.panel_layout
                     || self.settings.density != s.density;
                 let lang_changed = self.settings.is_english() != s.is_english();
@@ -1636,9 +1636,21 @@ impl Panel {
                 crate::recording_overlay::on_encoding(progress, cx);
                 return;
             }
+            Event::RecordingSavedOnly(output) => {
+                crate::recording_overlay::on_finished(
+                    output,
+                    false,
+                    self.actions.clone(),
+                    self.dark,
+                    self.en(),
+                    cx,
+                );
+                return;
+            }
             Event::RecordingFinished(output) => {
                 crate::recording_overlay::on_finished(
                     output,
+                    true,
                     self.actions.clone(),
                     self.dark,
                     self.en(),

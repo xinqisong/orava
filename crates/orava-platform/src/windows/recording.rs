@@ -50,7 +50,48 @@ use crate::recording::{
 };
 use crate::screenshot::ScreenRect;
 
+pub(crate) fn rename_new(tmp: &std::path::Path, output: &std::path::Path) -> std::io::Result<()> {
+    let from = windows::core::HSTRING::from(tmp.as_os_str());
+    let to = windows::core::HSTRING::from(output.as_os_str());
+    // SAFETY: 两个同目录路径均由独立的 NUL 结尾 UTF-16 缓冲区持有，调用期间有效，不替换已有文件。
+    unsafe { windows::Win32::Storage::FileSystem::MoveFileW(&from, &to) }
+        .map_err(std::io::Error::from)
+}
+
 const TICK_INTERVAL: Duration = Duration::from_millis(120);
+
+/// HTTRANSPARENT 只能继续查找同线程窗口。物理选区必须从边框 HWND 的命中区域挖空，
+/// 才能让其他进程直接收到输入。这只用于直角录屏框，不裁切 GPUI 圆角或阴影。
+pub fn hollow_recording_frame(hwnd: isize, width: u32, height: u32, border: i32) -> bool {
+    use windows::Win32::Graphics::Gdi::{
+        CombineRgn, CreateRectRgn, RGN_DIFF, RGN_ERROR, SetWindowRgn,
+    };
+    let (Ok(w), Ok(h)) = (i32::try_from(width), i32::try_from(height)) else {
+        return false;
+    };
+    if hwnd == 0 || border <= 0 || border >= w - border || border >= h - border {
+        return false;
+    }
+    // SAFETY: 调用方传入自有窗口。两个矩形均使用窗口相对物理坐标，内区始终销毁；
+    // 仅在系统成功接管外区时放弃所有权，否则销毁已创建的外区。
+    unsafe {
+        let outer = CreateRectRgn(0, 0, w, h);
+        if outer.0.is_null() {
+            return false;
+        }
+        let inner = CreateRectRgn(border, border, w - border, h - border);
+        let ok = !inner.0.is_null()
+            && CombineRgn(Some(outer), Some(outer), Some(inner), RGN_DIFF) != RGN_ERROR
+            && SetWindowRgn(HWND(hwnd as *mut _), Some(outer), false) != 0;
+        if !inner.0.is_null() {
+            let _ = DeleteObject(HGDIOBJ(inner.0));
+        }
+        if !ok {
+            let _ = DeleteObject(HGDIOBJ(outer.0));
+        }
+        ok
+    }
+}
 
 /// 设置窗口对屏幕捕获隐身（`WDA_EXCLUDEFROMCAPTURE`）或恢复正常可见（`WDA_NONE`）。
 pub fn set_window_exclude_from_capture(hwnd: isize, exclude: bool) -> bool {
@@ -100,8 +141,10 @@ impl Drop for WinRtScope {
 struct SharedState {
     clock: Mutex<RecordingClock>,
     paused: AtomicBool,
+    pause_epoch: AtomicU32,
     stop_requested: AtomicBool,
-    cancel_requested: AtomicBool,
+    cancel_requested: Arc<AtomicBool>,
+    max_duration: Duration,
     frames: AtomicU32,
     written_bytes: AtomicU64,
     out_width: u32,
@@ -143,7 +186,9 @@ impl SharedState {
                 .clock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            clock.active_elapsed_ms(now)
+            clock
+                .active_elapsed_ms(now)
+                .min(self.max_duration.as_millis() as u64)
         };
         let frames = self.frames.load(Ordering::Acquire);
         let written = self.written_bytes.load(Ordering::Acquire);
@@ -158,7 +203,7 @@ impl SharedState {
 }
 
 enum CaptureExit {
-    ReadyToEncode(Box<dyn FrameEncoder>),
+    ReadyToEncode(Box<dyn FrameEncoder>, Duration),
     Cancelled,
     Failed(PlatformError),
 }
@@ -172,30 +217,44 @@ pub(crate) struct WindowsRecordingSession {
 impl WindowsRecordingSession {
     pub(crate) fn start(
         config: RecordConfig,
+        cancelled: Arc<AtomicBool>,
         on_tick: Box<dyn Fn(RecordSnapshot) + Send + 'static>,
         on_auto_stop: Box<dyn FnOnce() + Send + 'static>,
     ) -> Result<Self, PlatformError> {
-        if config.region.width == 0 || config.region.height == 0 {
+        let r = config.region;
+        if r.width == 0
+            || r.height == 0
+            || r.width > 8192
+            || r.height > 8192
+            || r.width * r.height > crate::screenshot::PIXELS_MAX
+            || r.x.checked_add_unsigned(r.width).is_none()
+            || r.y.checked_add_unsigned(r.height).is_none()
+        {
             return Err(PlatformError::ReadFailed(
-                "recording region must have non-zero width and height".to_owned(),
+                "invalid or oversized recording region".to_owned(),
             ));
         }
 
         let (out_width, out_height) =
             compute_scaled_dimensions(config.region.width, config.region.height, config.scale);
 
-        let encoder: Box<dyn FrameEncoder> = Box::new(GifskiEncoder::new(
+        let encoder: Box<dyn FrameEncoder> = Box::new(GifskiEncoder::with_cancel(
             config.output_path.clone(),
             out_width,
             out_height,
             DEFAULT_GIF_QUALITY,
+            cancelled.clone(),
         )?);
 
         let shared = Arc::new(SharedState {
             clock: Mutex::new(RecordingClock::new(Instant::now())),
             paused: AtomicBool::new(false),
+            pause_epoch: AtomicU32::new(0),
             stop_requested: AtomicBool::new(false),
-            cancel_requested: AtomicBool::new(false),
+            cancel_requested: cancelled,
+            max_duration: Duration::from_secs(u64::from(
+                config.max_duration_secs.clamp(1, MAX_RECORD_DURATION_SECS),
+            )),
             frames: AtomicU32::new(0),
             written_bytes: AtomicU64::new(0),
             out_width,
@@ -251,6 +310,7 @@ impl WindowsRecordingSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         clock.pause(Instant::now());
         self.shared.paused.store(true, Ordering::Release);
+        self.shared.pause_epoch.fetch_add(1, Ordering::Release);
         self.shared.notify();
     }
 
@@ -278,6 +338,12 @@ impl WindowsRecordingSession {
         on_progress: &mut dyn FnMut(f32),
     ) -> Result<RecordOutput, PlatformError> {
         self.finished = true;
+        // 在点击停止时截断计时，不能把 GPU 回读、编码背压或 COM 释放耗时计入 GIF。
+        self.shared
+            .clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pause(Instant::now());
         self.shared.stop_requested.store(true, Ordering::Release);
         self.shared.notify();
 
@@ -289,7 +355,11 @@ impl WindowsRecordingSession {
             .map_err(|_| PlatformError::WriteFailed("recording thread panicked".into()))?;
 
         match exit {
-            CaptureExit::ReadyToEncode(encoder) => encoder.finish(on_progress),
+            CaptureExit::ReadyToEncode(encoder, duration) => {
+                let mut output = encoder.finish(on_progress)?;
+                output.duration_ms = (duration.as_millis() as u64).max(20);
+                Ok(output)
+            }
             CaptureExit::Cancelled => Err(PlatformError::WriteFailed(
                 "recording was cancelled".to_owned(),
             )),
@@ -307,7 +377,7 @@ impl WindowsRecordingSession {
         self.shared.stop_requested.store(true, Ordering::Release);
         self.shared.notify();
         if let Some(worker) = self.worker.take()
-            && let Ok(CaptureExit::ReadyToEncode(encoder)) = worker.join()
+            && let Ok(CaptureExit::ReadyToEncode(encoder, _)) = worker.join()
         {
             encoder.cancel();
         }
@@ -333,114 +403,167 @@ fn capture_thread_main(
     on_auto_stop: Box<dyn FnOnce() + Send + 'static>,
     ready_tx: mpsc::Sender<Result<(), PlatformError>>,
 ) -> CaptureExit {
-    // 物理像素 DPI 感知作用域：确保多屏异 DPI 与负坐标显示器下 MonitorFromRect / BitBlt 坐标 100% 一致。
-    let _dpi = DpiScope::physical().ok();
-    let max_duration = Duration::from_secs(u64::from(
-        config.max_duration_secs.clamp(1, MAX_RECORD_DURATION_SECS),
-    ));
-
-    // WinRT 守卫必须在所有 WGC/D3D11 对象释放后再 drop，因此在独立内层作用域创建 WGC 资源。
-    let winrt_scope = WinRtScope::enter();
-    let mut wgc_ready = match &winrt_scope {
-        Ok(_) => match WgcPipeline::try_new(&config, Arc::clone(&shared)) {
-            Ok(pipeline) => Some(pipeline),
-            Err(err) => {
-                tracing::warn!(error = %err, "WGC/D3D11 capture unavailable, falling back to GDI BitBlt");
-                None
-            }
-        },
-        Err(err) => {
-            tracing::warn!(error = %err, "WinRT init failed, falling back to GDI BitBlt");
-            None
-        }
+    let Ok(_dpi) = DpiScope::physical() else {
+        let _ = ready_tx.send(Err(PlatformError::ReadFailed(
+            "physical DPI context unavailable".into(),
+        )));
+        return CaptureExit::Cancelled;
     };
-
-    let _ = ready_tx.send(Ok(()));
-
+    let winrt = WinRtScope::enter();
+    let mut wgc = winrt
+        .as_ref()
+        .map_err(ToString::to_string)
+        .and_then(|_| WgcPipeline::try_new(&config, shared.clone()))
+        .map_err(|err| tracing::warn!(%err,"WGC unavailable, using GDI"))
+        .ok();
+    let mut gdi = None;
     let mut pacer = FramePacer::new(config.fps);
     let mut last_tick = Instant::now();
-    let mut last_frame_rgba: Option<Vec<u8>> = None;
-    let mut last_pushed_secs: f64 = 0.0;
-    let mut auto_stop_cb = Some(on_auto_stop);
+    let mut last_frame = None;
+    let mut last_pts = Duration::ZERO;
+    let mut auto_stop = Some(on_auto_stop);
+    let mut pause_epoch = 0;
+    let _ = ready_tx.send(Ok(()));
 
-    let capture_result: Result<(), PlatformError> = if let Some(mut wgc) = wgc_ready.take() {
-        let res = run_wgc_loop(
-            &mut wgc,
-            &config,
-            out_width,
-            out_height,
-            max_duration,
-            &shared,
-            &mut encoder,
-            &mut pacer,
-            &mut last_tick,
-            &mut last_frame_rgba,
-            &mut last_pushed_secs,
-            &on_tick,
-            &mut auto_stop_cb,
-        );
-        wgc.close();
-        drop(wgc);
-        res
-    } else {
-        run_gdi_loop(
-            &config,
-            out_width,
-            out_height,
-            max_duration,
-            &shared,
-            &mut encoder,
-            &mut pacer,
-            &mut last_tick,
-            &mut last_frame_rgba,
-            &mut last_pushed_secs,
-            &on_tick,
-            &mut auto_stop_cb,
-        )
-    };
-
-    drop(winrt_scope);
-
+    // 两种后端共用一套节流、暂停、超时及失败出口。先节流再取最新帧，避免高刷屏逐帧回读。
+    let result = (|| -> Result<(), PlatformError> {
+        loop {
+            if shared.cancel_requested.load(Ordering::Acquire)
+                || shared.stop_requested.load(Ordering::Acquire)
+            {
+                break;
+            }
+            let (paused, elapsed, epoch) = {
+                let clock = shared
+                    .clock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (
+                    clock.is_paused(),
+                    clock.active_elapsed(Instant::now()),
+                    shared.pause_epoch.load(Ordering::Acquire),
+                )
+            };
+            if elapsed >= shared.max_duration {
+                if let Some(cb) = auto_stop.take() {
+                    cb()
+                }
+                break;
+            }
+            // 即使暂停和恢复都发生在一次慢回读内，也必须丢弃暂停之前的帧池。
+            if epoch != pause_epoch {
+                wgc.take();
+                if paused {
+                    shared.wait_timeout(Duration::from_secs(60));
+                    continue;
+                }
+                pause_epoch = epoch;
+                if gdi.is_none() && winrt.is_ok() {
+                    wgc = WgcPipeline::try_new(&config, shared.clone())
+                        .map_err(|err| tracing::warn!(%err, "WGC resume failed, using GDI"))
+                        .ok();
+                }
+            }
+            if last_tick.elapsed() >= TICK_INTERVAL {
+                last_tick = Instant::now();
+                on_tick(shared.snapshot());
+            }
+            let remaining = pacer.remaining(elapsed);
+            if !remaining.is_zero() {
+                shared.wait_timeout(remaining.min(shared.max_duration - elapsed));
+                continue;
+            }
+            let mut next = None;
+            if let Some(pipeline) = wgc.as_mut() {
+                match pipeline.try_read_latest_frame(config.region, out_width, out_height) {
+                    Ok(Some(frame)) => next = Some(frame),
+                    Ok(None)
+                        if pipeline.received_frame
+                            || pipeline.started.elapsed() < Duration::from_secs(1) =>
+                    {
+                        shared.wait_timeout(TICK_INTERVAL.min(shared.max_duration - elapsed));
+                        continue;
+                    }
+                    Ok(None) => tracing::warn!("WGC first frame timed out, using GDI"),
+                    Err(err) => tracing::warn!(%err,"WGC frame read failed, using GDI"),
+                }
+            }
+            let rgba = if let Some(frame) = next {
+                frame
+            } else {
+                wgc.take();
+                let grabber = match &mut gdi {
+                    Some(existing) => existing,
+                    None => gdi.insert(GdiGrabber::new(config.region)?),
+                };
+                grabber.grab_rgba(config.capture_cursor, out_width, out_height)?
+            };
+            if shared.cancel_requested.load(Ordering::Acquire)
+                || shared.paused.load(Ordering::Acquire)
+                || shared.pause_epoch.load(Ordering::Acquire) != epoch
+            {
+                continue;
+            }
+            if !pacer.should_accept(elapsed) {
+                continue;
+            }
+            last_pts = if last_frame.is_none() {
+                Duration::ZERO
+            } else {
+                elapsed
+            };
+            last_frame = Some(rgba.clone());
+            encoder.push_frame(rgba, last_pts.as_secs_f64())?;
+            shared.frames.fetch_add(1, Ordering::AcqRel);
+            shared
+                .written_bytes
+                .store(encoder.written_bytes(), Ordering::Release);
+        }
+        Ok(())
+    })();
+    let duration = shared
+        .clock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .active_elapsed(Instant::now())
+        .min(shared.max_duration);
+    drop(wgc);
+    drop(gdi);
+    drop(winrt);
     if shared.cancel_requested.load(Ordering::Acquire) {
         encoder.cancel();
         return CaptureExit::Cancelled;
     }
-
-    if let Err(err) = capture_result {
+    let result = result.and_then(|()| {
+        let frame = last_frame
+            .ok_or_else(|| PlatformError::ReadFailed("no recording frame received".into()))?;
+        finish_timeline(encoder.as_mut(), frame, last_pts, duration)
+    });
+    if let Err(err) = result {
+        // 主动通知拥有者回收失败的线程，不能让控制条等到用户再次点击停止。
+        if let Some(cb) = auto_stop.take() {
+            cb()
+        }
         encoder.cancel();
         return CaptureExit::Failed(err);
     }
+    CaptureExit::ReadyToEncode(encoder, duration)
+}
 
-    // 静态画面补偿：若结束时活跃时间已超过最后一帧时间超过半帧，补推末帧确保总时长与实际录制一致。
-    let final_elapsed_secs = {
-        let clock = shared
-            .clock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clock.active_elapsed(Instant::now()).as_secs_f64()
-    };
-    if let Some(last_rgba) = last_frame_rgba.take()
-        && final_elapsed_secs > last_pushed_secs + 0.04
-        && encoder.push_frame(last_rgba, final_elapsed_secs).is_ok()
-    {
-        shared.frames.fetch_add(1, Ordering::AcqRel);
-        shared
-            .written_bytes
-            .store(encoder.written_bytes(), Ordering::Release);
-    }
-
-    CaptureExit::ReadyToEncode(encoder)
+fn finish_timeline(
+    encoder: &mut dyn FrameEncoder,
+    frame: Vec<u8>,
+    last: Duration,
+    end: Duration,
+) -> Result<(), PlatformError> {
+    // gifski 用最后两个 PTS 的差作为末帧延时，并合并相同帧。把重复帧放在剩余时间的中点。
+    let tail = end.saturating_sub(last);
+    encoder.push_frame(frame, (last + tail / 2).as_secs_f64())
 }
 
 fn find_monitor_for_region(region: ScreenRect) -> Result<(HMONITOR, ScreenRect), PlatformError> {
-    let right = region
-        .x
-        .checked_add(i32::try_from(region.width).unwrap_or(i32::MAX))
-        .unwrap_or(i32::MAX);
-    let bottom = region
-        .y
-        .checked_add(i32::try_from(region.height).unwrap_or(i32::MAX))
-        .unwrap_or(i32::MAX);
+    let right = region.x.saturating_add_unsigned(region.width);
+    let bottom = region.y.saturating_add_unsigned(region.height);
     let rect = RECT {
         left: region.x,
         top: region.y,
@@ -476,7 +599,10 @@ struct WgcPipeline {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     frame_pool: Direct3D11CaptureFramePool,
-    session: GraphicsCaptureSession,
+    session: Option<GraphicsCaptureSession>,
+    token: Option<i64>,
+    started: Instant,
+    received_frame: bool,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
 }
 
@@ -490,6 +616,15 @@ impl WgcPipeline {
         let (monitor, monitor_rect) =
             find_monitor_for_region(config.region).map_err(|e| e.to_string())?;
 
+        let crop = clamp_region_to_monitor(
+            config.region,
+            monitor_rect,
+            monitor_rect.width,
+            monitor_rect.height,
+        );
+        if !matches!(crop,Some((_,_,w,h)) if (w,h)==(config.region.width,config.region.height)) {
+            return Err("selection spans monitors".into());
+        }
         let (device, context) = create_d3d11_device().map_err(|e| e.to_string())?;
         let dxgi_device: IDXGIDevice = device.cast().map_err(|e| e.to_string())?;
 
@@ -517,31 +652,44 @@ impl WgcPipeline {
         )
         .map_err(|e| e.to_string())?;
 
-        let wake_shared = Arc::clone(&shared);
-        let handler =
-            TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
-                wake_shared.notify();
-                Ok(())
-            });
-        let _ = frame_pool.FrameArrived(&handler);
-
-        let session = frame_pool
-            .CreateCaptureSession(&item)
-            .map_err(|e| e.to_string())?;
-
-        // 光标捕获与去除黄色边框均按系统版本能力尽力配置，不支持时优雅忽略。
-        let _ = session.SetIsCursorCaptureEnabled(config.capture_cursor);
-        let _ = session.SetIsBorderRequired(false);
-        session.StartCapture().map_err(|e| e.to_string())?;
-
-        Ok(Self {
+        // 从创建帧池起就持有析构守卫，后续任意一步失败也能撤销令牌、关闭会话及帧池。
+        let mut pipeline = Self {
             monitor_rect,
             device,
             context,
             frame_pool,
-            session,
+            session: None,
+            token: None,
             staging: None,
-        })
+            started: Instant::now(),
+            received_frame: false,
+        };
+        let handler =
+            TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
+                shared.notify();
+                Ok(())
+            });
+        pipeline.token = Some(
+            pipeline
+                .frame_pool
+                .FrameArrived(&handler)
+                .map_err(|e| e.to_string())?,
+        );
+        let session = pipeline.session.insert(
+            pipeline
+                .frame_pool
+                .CreateCaptureSession(&item)
+                .map_err(|e| e.to_string())?,
+        );
+        if let Err(error) = session.SetIsCursorCaptureEnabled(config.capture_cursor)
+            && !config.capture_cursor
+        {
+            return Err(error.to_string());
+        }
+        let _ = session.SetIsBorderRequired(false);
+        session.StartCapture().map_err(|e| e.to_string())?;
+        pipeline.started = Instant::now();
+        Ok(pipeline)
     }
 
     fn ensure_staging(
@@ -593,7 +741,10 @@ impl WgcPipeline {
     ) -> Result<Option<Vec<u8>>, PlatformError> {
         // 丢弃积压旧帧，仅保留最新到达的一帧以降低延迟并避免拷贝浪费。
         let mut latest = None;
-        while let Ok(frame) = self.frame_pool.TryGetNextFrame() {
+        for _ in 0..2 {
+            let Ok(frame) = self.frame_pool.TryGetNextFrame() else {
+                break;
+            };
             if let Some(prev) = latest.replace(frame) {
                 let _ = prev.Close();
             }
@@ -602,7 +753,11 @@ impl WgcPipeline {
             return Ok(None);
         };
 
+        self.received_frame = true;
         let result = (|| -> Result<Option<Vec<u8>>, PlatformError> {
+            let size = frame
+                .ContentSize()
+                .map_err(|e| PlatformError::ReadFailed(e.to_string()))?;
             let surface = frame
                 .Surface()
                 .map_err(|e| PlatformError::ReadFailed(format!("frame.Surface failed: {e}")))?;
@@ -618,11 +773,19 @@ impl WgcPipeline {
             unsafe {
                 src_tex.GetDesc(&mut desc);
             }
-            let Some((crop_x, crop_y, crop_w, crop_h)) =
-                clamp_region_to_monitor(region, self.monitor_rect, desc.Width, desc.Height)
-            else {
-                return Ok(None);
+            let Some((crop_x, crop_y, crop_w, crop_h)) = clamp_region_to_monitor(
+                region,
+                self.monitor_rect,
+                desc.Width.min(size.Width.max(0) as u32),
+                desc.Height.min(size.Height.max(0) as u32),
+            ) else {
+                return Err(PlatformError::ReadFailed(
+                    "selection outside WGC texture".into(),
+                ));
             };
+            if (crop_w, crop_h) != (region.width, region.height) {
+                return Err(PlatformError::ReadFailed("WGC texture size changed".into()));
+            }
 
             let staging = self.ensure_staging(crop_w, crop_h)?;
             let src_res: ID3D11Resource = src_tex
@@ -659,13 +822,14 @@ impl WgcPipeline {
                     .Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                     .map_err(|e| PlatformError::ReadFailed(format!("D3D11 Map failed: {e}")))?;
 
-                let rgba_res = if mapped.pData.is_null() {
+                let rgba_res = if mapped.pData.is_null() || mapped.RowPitch < crop_w * 4 {
                     Err(PlatformError::ReadFailed(
-                        "D3D11 Map returned null data pointer".to_owned(),
+                        "D3D11 Map returned invalid rows".to_owned(),
                     ))
                 } else {
                     let stride = mapped.RowPitch as usize;
-                    let total_len = stride.saturating_mul(crop_h as usize);
+                    // 末行不读取行尾对齐填充；D3D11 的 2D 纹理宽高与行距在当前 x64 目标可寻址范围内。
+                    let total_len = stride * (crop_h as usize - 1) + crop_w as usize * 4;
                     let bytes = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_len);
                     crop_bgra_to_rgba_scaled(
                         bytes, stride, crop_w, crop_h, 0, 0, crop_w, crop_h, out_width, out_height,
@@ -679,11 +843,23 @@ impl WgcPipeline {
         let _ = frame.Close();
         result
     }
+}
 
-    fn close(&mut self) {
-        let _ = self.session.Close();
-        let _ = self.frame_pool.Close();
-        self.staging = None;
+impl Drop for WgcPipeline {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take()
+            && let Err(err) = self.frame_pool.RemoveFrameArrived(token)
+        {
+            tracing::warn!(%err,"WGC revoke failed");
+        }
+        if let Some(session) = self.session.take()
+            && let Err(err) = session.Close()
+        {
+            tracing::warn!(%err,"WGC session close failed");
+        }
+        if let Err(err) = self.frame_pool.Close() {
+            tracing::warn!(%err,"WGC pool close failed");
+        }
     }
 }
 
@@ -718,145 +894,6 @@ fn create_d3d11_device() -> windows::core::Result<(ID3D11Device, ID3D11DeviceCon
         }
     }
     Err(windows::core::Error::from_thread())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_wgc_loop(
-    wgc: &mut WgcPipeline,
-    config: &RecordConfig,
-    out_width: u32,
-    out_height: u32,
-    max_duration: Duration,
-    shared: &Arc<SharedState>,
-    encoder: &mut Box<dyn FrameEncoder>,
-    pacer: &mut FramePacer,
-    last_tick: &mut Instant,
-    last_frame_rgba: &mut Option<Vec<u8>>,
-    last_pushed_secs: &mut f64,
-    on_tick: &dyn Fn(RecordSnapshot),
-    auto_stop_cb: &mut Option<Box<dyn FnOnce() + Send + 'static>>,
-) -> Result<(), PlatformError> {
-    let wait_slice = config.fps.frame_interval().min(Duration::from_millis(50));
-
-    loop {
-        if shared.cancel_requested.load(Ordering::Acquire)
-            || shared.stop_requested.load(Ordering::Acquire)
-        {
-            return Ok(());
-        }
-
-        let now = Instant::now();
-        let (paused, active_elapsed) = {
-            let clock = shared
-                .clock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (clock.is_paused(), clock.active_elapsed(now))
-        };
-
-        if active_elapsed >= max_duration {
-            if let Some(cb) = auto_stop_cb.take() {
-                cb();
-            }
-            return Ok(());
-        }
-
-        if paused {
-            // 暂停期间及时丢弃 WGC 帧池中的新帧，避免堆积并防止恢复后瞬间跳出旧帧。
-            while let Ok(frame) = wgc.frame_pool.TryGetNextFrame() {
-                let _ = frame.Close();
-            }
-            if last_tick.elapsed() >= TICK_INTERVAL {
-                *last_tick = now;
-                on_tick(shared.snapshot());
-            }
-            shared.wait_timeout(Duration::from_millis(60));
-            continue;
-        }
-
-        if let Some(rgba) = wgc.try_read_latest_frame(config.region, out_width, out_height)?
-            && pacer.should_accept(active_elapsed)
-        {
-            let ts_secs = active_elapsed.as_secs_f64();
-            *last_frame_rgba = Some(rgba.clone());
-            encoder.push_frame(rgba, ts_secs)?;
-            *last_pushed_secs = ts_secs;
-            shared.frames.fetch_add(1, Ordering::AcqRel);
-            shared
-                .written_bytes
-                .store(encoder.written_bytes(), Ordering::Release);
-        }
-
-        if last_tick.elapsed() >= TICK_INTERVAL {
-            *last_tick = now;
-            on_tick(shared.snapshot());
-        }
-
-        shared.wait_timeout(wait_slice);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_gdi_loop(
-    config: &RecordConfig,
-    out_width: u32,
-    out_height: u32,
-    max_duration: Duration,
-    shared: &Arc<SharedState>,
-    encoder: &mut Box<dyn FrameEncoder>,
-    pacer: &mut FramePacer,
-    last_tick: &mut Instant,
-    last_frame_rgba: &mut Option<Vec<u8>>,
-    last_pushed_secs: &mut f64,
-    on_tick: &dyn Fn(RecordSnapshot),
-    auto_stop_cb: &mut Option<Box<dyn FnOnce() + Send + 'static>>,
-) -> Result<(), PlatformError> {
-    let region = config.region;
-    let mut gdi = GdiGrabber::new(region)?;
-    let wait_slice = config.fps.frame_interval().min(Duration::from_millis(40));
-
-    loop {
-        if shared.cancel_requested.load(Ordering::Acquire)
-            || shared.stop_requested.load(Ordering::Acquire)
-        {
-            return Ok(());
-        }
-
-        let now = Instant::now();
-        let (paused, active_elapsed) = {
-            let clock = shared
-                .clock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (clock.is_paused(), clock.active_elapsed(now))
-        };
-
-        if active_elapsed >= max_duration {
-            if let Some(cb) = auto_stop_cb.take() {
-                cb();
-            }
-            return Ok(());
-        }
-
-        if !paused && pacer.should_accept(active_elapsed) {
-            let rgba = gdi.grab_rgba(config.capture_cursor, out_width, out_height)?;
-            let ts_secs = active_elapsed.as_secs_f64();
-            *last_frame_rgba = Some(rgba.clone());
-            encoder.push_frame(rgba, ts_secs)?;
-            *last_pushed_secs = ts_secs;
-            shared.frames.fetch_add(1, Ordering::AcqRel);
-            shared
-                .written_bytes
-                .store(encoder.written_bytes(), Ordering::Release);
-        }
-
-        if last_tick.elapsed() >= TICK_INTERVAL {
-            *last_tick = now;
-            on_tick(shared.snapshot());
-        }
-
-        shared.wait_timeout(wait_slice);
-    }
 }
 
 struct GdiGrabber {
@@ -920,8 +957,8 @@ impl GdiGrabber {
             let obj = HGDIOBJ(bitmap.0);
             let old_obj = SelectObject(mem_dc, obj);
             if pixels.is_null() || old_obj.0.is_null() || old_obj.0 as isize == -1 {
-                let _ = DeleteObject(obj);
                 let _ = DeleteDC(mem_dc);
+                let _ = DeleteObject(obj);
                 let _ = ReleaseDC(None, screen_dc);
                 return Err(PlatformError::ReadFailed(
                     "SelectObject failed for GDI recording surface".to_owned(),
@@ -967,8 +1004,10 @@ impl GdiGrabber {
                 draw_cursor_onto_dc(self.mem_dc, self.region);
             }
 
-            let _ = GdiFlush();
-            let byte_len = self.stride.saturating_mul(self.region.height as usize);
+            if !GdiFlush().as_bool() {
+                return Err(PlatformError::ReadFailed("GdiFlush failed".into()));
+            }
+            let byte_len = self.stride * self.region.height as usize;
             let slice = std::slice::from_raw_parts(self.pixels_ptr, byte_len);
             crop_bgra_to_rgba_scaled(
                 slice,
@@ -1029,8 +1068,16 @@ unsafe fn draw_cursor_onto_dc(dc: windows::Win32::Graphics::Gdi::HDC, region: Sc
                 let _ = DeleteObject(HGDIOBJ(icon_info.hbmColor.0));
             }
         }
-        let x = ci.ptScreenPos.x - region.x - hotspot_x;
-        let y = ci.ptScreenPos.y - region.y - hotspot_y;
+        let x = ci
+            .ptScreenPos
+            .x
+            .saturating_sub(region.x)
+            .saturating_sub(hotspot_x);
+        let y = ci
+            .ptScreenPos
+            .y
+            .saturating_sub(region.y)
+            .saturating_sub(hotspot_y);
         let _ = DrawIconEx(
             dc,
             x,
@@ -1075,12 +1122,80 @@ mod tests {
             )
         }?;
         let raw = hwnd.0 as isize;
+        assert!(hollow_recording_frame(raw, 32, 32, 3));
+        assert!(!hollow_recording_frame(raw, 6, 6, 3));
+        // SAFETY: 在当前线程私有窗口上复制命中区域，查询后只销毁该副本。
+        let (edge, inside) = unsafe {
+            use windows::Win32::Graphics::Gdi::{CreateRectRgn, GetWindowRgn, PtInRegion};
+            let r = CreateRectRgn(0, 0, 0, 0);
+            let _ = GetWindowRgn(hwnd, r);
+            let result = (
+                PtInRegion(r, 2, 16).as_bool(),
+                PtInRegion(r, 3, 16).as_bool(),
+            );
+            let _ = DeleteObject(HGDIOBJ(r.0));
+            result
+        };
+        assert!(edge && !inside);
         let excluded = set_window_exclude_from_capture(raw, true);
         let restored = set_window_exclude_from_capture(raw, false);
         // SAFETY: 销毁当前测试创建的私有窗口。
         unsafe { DestroyWindow(hwnd) }?;
         assert!(excluded);
         assert!(restored);
+        Ok(())
+    }
+
+    #[test]
+    fn recording_static_tail_matches_active_time_in_encoded_gif()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use image::AnimationDecoder;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("static.gif");
+        let mut encoder = Box::new(GifskiEncoder::new(path.clone(), 16, 16, 90)?);
+        let frame = vec![255; 16 * 16 * 4];
+        encoder.push_frame(frame.clone(), 0.)?;
+        finish_timeline(
+            encoder.as_mut(),
+            frame,
+            Duration::ZERO,
+            Duration::from_millis(3250),
+        )?;
+        encoder.finish(&mut |_| {})?;
+        let frames = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(
+            std::fs::File::open(path)?,
+        ))?
+        .into_frames()
+        .collect_frames()?;
+        let duration: u32 = frames
+            .iter()
+            .map(|f| {
+                let (n, d) = f.delay().numer_denom_ms();
+                n / d
+            })
+            .sum();
+        assert_eq!(duration, 3250);
+        Ok(())
+    }
+
+    #[test]
+    fn recording_cancel_during_finish_never_commits_output()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("cancel.gif");
+        let cancelled = Arc::default();
+        let mut encoder = Box::new(GifskiEncoder::with_cancel(
+            path.clone(),
+            16,
+            16,
+            90,
+            Arc::clone(&cancelled),
+        )?);
+        let tmp = encoder.temp_path().to_owned();
+        encoder.push_frame(vec![255; 16 * 16 * 4], 0.)?;
+        cancelled.store(true, Ordering::Release);
+        assert!(encoder.finish(&mut |_| {}).is_err());
+        assert!(!path.exists() && !tmp.exists());
         Ok(())
     }
 }

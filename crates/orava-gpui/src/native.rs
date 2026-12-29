@@ -2211,6 +2211,7 @@ pub fn enumerate_window_candidates(frame: ScreenRect, include_own_windows: bool)
         }
         // SAFETY: 同步枚举回调期间 `EnumCtx` 位于调用栈且独占可变引用。
         let ctx = unsafe { &mut *(lp.0 as *mut EnumCtx) };
+        // SAFETY: 句柄来自 EnumWindows，只查询窗口属性，输出缓冲均为按接口尺寸传入的局部变量。
         unsafe {
             if hwnd == ctx.desktop
                 || hwnd == ctx.shell
@@ -2310,6 +2311,7 @@ pub fn enumerate_window_candidates(frame: ScreenRect, include_own_windows: bool)
             out: Vec::with_capacity(24),
         }
     };
+    // SAFETY: 同步回调期间 ctx 始终存活，回调独占访问且不保留地址。
     unsafe {
         let _ = EnumWindows(Some(callback), LPARAM((&raw mut ctx) as isize));
     }
@@ -2396,6 +2398,7 @@ thread_local! {
         RefCell::new(std::collections::HashMap::new());
     static RECORDING_BAR_BOUNDS: RefCell<std::collections::HashMap<isize, (ScreenRect, bool)>> =
         RefCell::new(std::collections::HashMap::new());
+    static RECORDING_DONE_HOVER: std::cell::Cell<isize> = const {std::cell::Cell::new(0)};
     static RECORDING_DONE_BOUNDS: RefCell<std::collections::HashMap<isize, ScreenRect>> =
         RefCell::new(std::collections::HashMap::new());
     static TOOL_WINDOWS: RefCell<std::collections::HashMap<isize, ToolWindowState>> =
@@ -2924,10 +2927,7 @@ pub fn reveal_file_in_explorer(path: &std::path::Path) -> bool {
 
 /// 在 Windows 资源管理器中直接打开指定本地目录（若不存在则尝试创建）。
 pub fn open_directory_in_explorer(path: &std::path::Path) -> bool {
-    if !path.is_absolute() {
-        return false;
-    }
-    if !path.exists() && std::fs::create_dir_all(path).is_err() {
+    if crate::settings_model::ensure_recordings_dir(path).is_err() {
         return false;
     }
     let Some(raw) = path.to_str() else {
@@ -2942,42 +2942,54 @@ pub fn open_directory_in_explorer(path: &std::path::Path) -> bool {
         .is_ok()
 }
 
+pub fn local_recording_drive(path: &std::path::Path) -> bool {
+    let Some(root) = path.ancestors().last() else {
+        return false;
+    };
+    let root = HSTRING::from(root.as_os_str());
+    // SAFETY: 仅查询已校验的盘符根目录，UTF-16 缓冲区覆盖整个调用。只接受可移动、本地固定盘、RAM 盘。
+    matches!(
+        unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(&root) },
+        2 | 3 | 6
+    )
+}
+
 /// 打开 Windows 原生只读文件夹选择对话框（`IFileOpenDialog` + `FOS_PICKFOLDERS`），返回用户选中的绝对路径。
 pub fn pick_folder_dialog(
     owner_hwnd: isize,
     initial_dir: Option<&std::path::Path>,
     title: &str,
-) -> Option<PathBuf> {
+) -> anyhow::Result<Option<PathBuf>> {
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
         CoInitializeEx, CoTaskMemFree, CoUninitialize,
     };
 
-    struct ComStaGuard(bool);
+    struct ComStaGuard;
     impl Drop for ComStaGuard {
         fn drop(&mut self) {
-            if self.0 {
-                // SAFETY: 仅在当前线程由本守卫成功调用 CoInitializeEx 时配对卸载。
-                unsafe { CoUninitialize() };
-            }
+            // SAFETY: 仅在当前线程成功调用 CoInitializeEx 后构造本守卫。
+            unsafe { CoUninitialize() };
         }
     }
 
     // SAFETY: 后台阻塞线程以 STA 初始化 COM 并调用标准 Windows Shell 文件对话框。
     unsafe {
         let init_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        let _guard = ComStaGuard(init_hr.is_ok());
+        init_hr.ok()?;
+        let _guard = ComStaGuard;
         let dialog: IFileOpenDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let mut opts = dialog.GetOptions().ok()?;
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        let mut opts = dialog.GetOptions()?;
         opts |= FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_DONTADDTORECENT;
-        dialog.SetOptions(opts).ok()?;
+        dialog.SetOptions(opts)?;
 
         if !title.is_empty() {
             let h_title = HSTRING::from(title);
             let _ = dialog.SetTitle(&h_title);
         }
         if let Some(dir) = initial_dir
+            && crate::settings_model::safe_recordings_dir(dir)
             && dir.is_dir()
             && let Some(dir_str) = dir.to_str()
         {
@@ -2988,17 +3000,21 @@ pub fn pick_folder_dialog(
         }
 
         let owner = HWND(owner_hwnd as *mut core::ffi::c_void);
-        if dialog.Show(Some(owner)).is_err() {
-            return None;
+        if let Err(error) = dialog.Show(Some(owner)) {
+            if error.code() == windows::core::HRESULT::from_win32(ERROR_CANCELLED.0) {
+                return Ok(None);
+            }
+            return Err(error.into());
         }
-        let result = dialog.GetResult().ok()?;
-        let raw_ptr = result.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let result = dialog.GetResult()?;
+        let raw_ptr = result.GetDisplayName(SIGDN_FILESYSPATH)?;
         let path = PathBuf::from(OsString::from_wide(raw_ptr.as_wide()));
         CoTaskMemFree(Some(raw_ptr.0.cast()));
-        if !path.is_absolute() {
-            return None;
-        }
-        Some(path)
+        anyhow::ensure!(
+            crate::settings_model::safe_recordings_dir(&path) && path.is_dir(),
+            "unsafe recording folder"
+        );
+        Ok(Some(path))
     }
 }
 
@@ -3055,8 +3071,14 @@ unsafe extern "system" fn recording_frame_wndproc(
 /// - 无边框、置顶、不进任务栏、全窗口点击穿透（`WS_EX_NOACTIVATE | WS_EX_TRANSPARENT`）；
 /// - 启用 `WDA_EXCLUDEFROMCAPTURE` 对 WGC/GDI 录制画面完全隐身；
 /// - 经 `RECORDING_FRAME_FIT` 异步对齐物理像素选区外缘，防止同步 `WM_SIZE` 重入。
-pub fn configure_recording_frame_window(window: &gpui::Window, rect: ScreenRect) {
-    let Ok(hwnd) = handle(window) else { return };
+pub fn configure_recording_frame_window(
+    window: &gpui::Window,
+    rect: ScreenRect,
+    border: i32,
+) -> bool {
+    let Ok(hwnd) = handle(window) else {
+        return false;
+    };
     orava_platform::disable_window_transitions(hwnd.0 as isize);
     // SAFETY: 仅设置本进程自建录屏边框窗的样式、隐身亲和性与子类，定位延后到 RECORDING_FRAME_FIT。
     unsafe {
@@ -3070,22 +3092,34 @@ pub fn configure_recording_frame_window(window: &gpui::Window, rect: ScreenRect)
         let remove = (WS_EX_APPWINDOW | WS_EX_LAYERED).0 as isize;
         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !remove) | add);
 
-        let _ = SetWindowSubclass(
+        if !SetWindowSubclass(
             hwnd,
             Some(recording_frame_wndproc),
             RECORDING_FRAME_SUBCLASS_ID,
             0,
-        );
+        )
+        .as_bool()
+        {
+            return false;
+        }
         disable_dwm_frame_artifacts(hwnd);
     }
-    let _ = orava_platform::set_window_exclude_from_capture(hwnd.0 as isize, true);
+    if !orava_platform::recording::hollow_recording_frame(
+        hwnd.0 as isize,
+        rect.width,
+        rect.height,
+        border,
+    ) {
+        return false;
+    }
+    if !orava_platform::set_window_exclude_from_capture(hwnd.0 as isize, true) {
+        return false;
+    }
     RECORDING_FRAME_BOUNDS.with(|m| {
         m.borrow_mut().insert(hwnd.0 as isize, rect);
     });
     // SAFETY: 异步投递自定义消息到自有录屏边框窗消息队列，脱离 GPUI 回调借用栈。
-    unsafe {
-        let _ = PostMessageW(Some(hwnd), RECORDING_FRAME_FIT, WPARAM(0), LPARAM(0));
-    }
+    unsafe { PostMessageW(Some(hwnd), RECORDING_FRAME_FIT, WPARAM(0), LPARAM(0)).is_ok() }
 }
 
 unsafe extern "system" fn recording_bar_wndproc(
@@ -3150,8 +3184,10 @@ unsafe extern "system" fn recording_bar_wndproc(
 /// - 无边框、置顶、不进任务栏、可正常点击与空白区拖动；
 /// - 启用 `WDA_EXCLUDEFROMCAPTURE` 对录制画面隐身；
 /// - 经 `RECORDING_BAR_FIT` 异步对齐物理像素矩形，避免同步 `WM_SIZE` 重入。
-pub fn configure_recording_bar_window(window: &gpui::Window, rect: ScreenRect) {
-    let Ok(hwnd) = handle(window) else { return };
+pub fn configure_recording_bar_window(window: &gpui::Window, rect: ScreenRect) -> bool {
+    let Ok(hwnd) = handle(window) else {
+        return false;
+    };
     orava_platform::disable_window_transitions(hwnd.0 as isize);
     // SAFETY: 仅设置本进程自建录屏控制条窗口的样式、隐身亲和性与子类，定位延后到 RECORDING_BAR_FIT。
     unsafe {
@@ -3165,22 +3201,26 @@ pub fn configure_recording_bar_window(window: &gpui::Window, rect: ScreenRect) {
             (WS_EX_APPWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT).0 as isize;
         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !remove) | add);
 
-        let _ = SetWindowSubclass(
+        if !SetWindowSubclass(
             hwnd,
             Some(recording_bar_wndproc),
             RECORDING_BAR_SUBCLASS_ID,
             0,
-        );
+        )
+        .as_bool()
+        {
+            return false;
+        }
         disable_dwm_frame_artifacts(hwnd);
     }
-    let _ = orava_platform::set_window_exclude_from_capture(hwnd.0 as isize, true);
+    if !orava_platform::set_window_exclude_from_capture(hwnd.0 as isize, true) {
+        return false;
+    }
     RECORDING_BAR_BOUNDS.with(|m| {
         m.borrow_mut().insert(hwnd.0 as isize, (rect, true));
     });
     // SAFETY: 异步投递自定义消息到自有录屏控制条消息队列，脱离 GPUI 回调借用栈。
-    unsafe {
-        let _ = PostMessageW(Some(hwnd), RECORDING_BAR_FIT, WPARAM(0), LPARAM(0));
-    }
+    unsafe { PostMessageW(Some(hwnd), RECORDING_BAR_FIT, WPARAM(0), LPARAM(0)).is_ok() }
 }
 
 /// 异步调整录屏控制条窗口的物理像素矩形（切换就绪态 / 录制中 / 编码中紧凑尺寸时调用，不抢前台焦点）。
@@ -3193,6 +3233,10 @@ pub fn schedule_recording_bar_bounds(window: &gpui::Window, rect: ScreenRect) {
     unsafe {
         let _ = PostMessageW(Some(hwnd), RECORDING_BAR_FIT, WPARAM(0), LPARAM(0));
     }
+}
+
+pub fn recording_done_hovered() -> bool {
+    RECORDING_DONE_HOVER.get() != 0
 }
 
 unsafe extern "system" fn recording_done_wndproc(
@@ -3208,6 +3252,12 @@ unsafe extern "system" fn recording_done_wndproc(
         match msg {
             WM_NCCALCSIZE => return LRESULT(0),
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            // GPUI 的元素 hover 在鼠标直接离开 HWND 时可能没有下一次移动事件。
+            // 后端已通过 TrackMouseEvent 注册 WM_MOUSELEAVE，按窗口句柄配对以免旧窗干扰新窗。
+            WM_MOUSEMOVE => RECORDING_DONE_HOVER.set(hwnd.0 as isize),
+            WM_MOUSELEAVE if RECORDING_DONE_HOVER.get() == hwnd.0 as isize => {
+                RECORDING_DONE_HOVER.set(0)
+            }
             RECORDING_DONE_FIT => {
                 let pending =
                     RECORDING_DONE_BOUNDS.with(|m| m.borrow_mut().remove(&(hwnd.0 as isize)));
@@ -3228,6 +3278,9 @@ unsafe extern "system" fn recording_done_wndproc(
                 return LRESULT(0);
             }
             WM_NCDESTROY => {
+                if RECORDING_DONE_HOVER.get() == hwnd.0 as isize {
+                    RECORDING_DONE_HOVER.set(0);
+                }
                 RECORDING_DONE_BOUNDS.with(|m| {
                     m.borrow_mut().remove(&(hwnd.0 as isize));
                 });

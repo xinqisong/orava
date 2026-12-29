@@ -22,13 +22,7 @@ use orava_platform::{
     },
     screenshot::ScreenRect,
 };
-use std::{
-    cell::{Cell, RefCell},
-    path::PathBuf,
-    rc::Rc,
-    sync::mpsc::Sender,
-    time::Duration,
-};
+use std::{cell::RefCell, path::PathBuf, sync::mpsc::Sender, time::Duration};
 
 /// 选区隐身边框宽度（逻辑 px），外扩在选区外缘，不侵占录屏像素。
 pub const FRAME_BORDER_LOGICAL_PX: f32 = 3.0;
@@ -164,23 +158,6 @@ impl RecordingPhase {
                 }
                 true
             }
-            Self::Ready {
-                region,
-                fps,
-                scale_pct,
-                capture_cursor,
-                ..
-            } => {
-                *self = Self::Recording {
-                    region: *region,
-                    fps: *fps,
-                    scale_pct: *scale_pct,
-                    capture_cursor: *capture_cursor,
-                    snapshot,
-                    dash_phase: 0,
-                };
-                true
-            }
             _ => false,
         }
     }
@@ -188,7 +165,7 @@ impl RecordingPhase {
     pub fn enter_encoding(&mut self, progress: f32) -> bool {
         let clamped = progress.clamp(0.0, 1.0);
         match *self {
-            Self::Recording { region, .. } | Self::Ready { region, .. } => {
+            Self::Recording { region, .. } => {
                 *self = Self::Encoding {
                     region,
                     progress: clamped,
@@ -202,7 +179,7 @@ impl RecordingPhase {
                 *cur = clamped.max(*cur);
                 true
             }
-            Self::Idle => false,
+            Self::Idle | Self::Ready { .. } => false,
         }
     }
 
@@ -251,7 +228,7 @@ pub fn compute_recording_bar_rect(
     let max_x = work_right.saturating_sub(phys_w as i32 + margin);
     let region_center_x = region.x.saturating_add((region.width as i32) / 2);
     let desired_x = region_center_x.saturating_sub((phys_w as i32) / 2);
-    let x = if min_x <= max_x {
+    let mut x = if min_x <= max_x {
         desired_x.clamp(min_x, max_x)
     } else {
         work.x
@@ -269,6 +246,22 @@ pub fn compute_recording_bar_rect(
         below_y.max(work.y)
     } else if above_y >= work.y {
         above_y.min(max_y.max(work.y))
+    } else if let Some(side) = [
+        region
+            .x
+            .saturating_add(region.width as i32)
+            .saturating_add(gap),
+        region.x.saturating_sub(gap).saturating_sub(phys_w as i32),
+    ]
+    .into_iter()
+    .find(|&left| left >= work.x && left.saturating_add(phys_w as i32) <= work_right)
+    {
+        x = side;
+        region
+            .y
+            .saturating_add(region.height as i32 / 2)
+            .saturating_sub(phys_h as i32 / 2)
+            .clamp(work.y, max_y.max(work.y))
     } else {
         let fallback = work_bottom
             .saturating_sub(phys_h as i32)
@@ -409,12 +402,12 @@ struct OverlaySession {
     bar_view: Option<Entity<RecordingBarView>>,
     done_window: Option<(u64, WindowHandle<Root>)>,
     done_seq: u64,
-    closing_programmatically: bool,
+    done_timer: Option<Task<()>>,
+    cancelling: bool,
     actions: Option<Sender<Action>>,
     settings: GpuiSettings,
     dark: bool,
     en: bool,
-    settings_write_seq: u64,
 }
 
 impl Default for OverlaySession {
@@ -427,12 +420,12 @@ impl Default for OverlaySession {
             bar_view: None,
             done_window: None,
             done_seq: 0,
-            closing_programmatically: false,
+            done_timer: None,
+            cancelling: false,
             actions: None,
             settings: GpuiSettings::default(),
             dark: true,
             en: false,
-            settings_write_seq: 10_000,
         }
     }
 }
@@ -443,15 +436,17 @@ thread_local! {
 
 /// 当前是否处于录屏就绪、录制中或编码中（用于阻止重复启动或快捷键重入）。
 pub fn is_active() -> bool {
-    SESSION.with(|s| s.borrow().phase.is_active())
+    SESSION.with(|s| {
+        let st = s.borrow();
+        st.cancelling || st.phase.is_active()
+    })
 }
 
-/// 同步来自主面板的最新设置与主题，确保后续录屏沿用最新默认参数。
-pub fn sync_settings(settings: GpuiSettings, dark: bool) {
+/// 只同步语言与主题。就绪态的草稿由 open_ready 初始化，旧保存回执不能覆盖连续点击的基线。
+pub fn sync_settings(settings: &GpuiSettings, dark: bool) {
     SESSION.with(|s| {
         let mut st = s.borrow_mut();
         st.en = settings.is_english();
-        st.settings = settings;
         st.dark = dark;
     });
 }
@@ -460,55 +455,41 @@ pub fn sync_settings(settings: GpuiSettings, dark: bool) {
 /// 匹配边框窗、控制条窗或结果轻条窗时清理句柄并返回 `true`（绝不退出主进程）。
 /// 若用户在录制/编码途中意外强关控制条窗，自动发送 `Action::CancelGifRecording` 并同步销毁残留边框窗。
 pub fn clear_if_recording_window(id: WindowId, cx: &mut App) -> bool {
-    let mut matched = false;
-    let mut unexpected_bar_close = false;
-    let mut cancel_action: Option<Sender<Action>> = None;
-    let mut orphan_frame: Option<WindowHandle<Root>> = None;
-
-    SESSION.with(|s| {
+    let (matched, unexpected) = SESSION.with(|s| {
         let mut st = s.borrow_mut();
-        if st
-            .frame_window
-            .as_ref()
-            .is_some_and(|h| h.window_id() == id)
-        {
-            st.frame_window = None;
-            st.frame_view = None;
-            matched = true;
-        }
-        if st.bar_window.as_ref().is_some_and(|h| h.window_id() == id) {
-            st.bar_window = None;
-            st.bar_view = None;
-            matched = true;
-            if !st.closing_programmatically {
-                unexpected_bar_close = true;
-                if st.phase.is_backend_active() {
-                    cancel_action = st.actions.clone();
-                }
-                st.phase.reset_idle();
-                orphan_frame = st.frame_window.take();
-                st.frame_view = None;
-            }
-        }
-        if st
-            .done_window
-            .as_ref()
-            .is_some_and(|(_, h)| h.window_id() == id)
-        {
+        if st.done_window.is_some_and(|(_, h)| h.window_id() == id) {
+            st.done_timer = None;
             st.done_window = None;
-            matched = true;
+            return (true, false);
         }
+        let bar = st.bar_window.is_some_and(|h| h.window_id() == id);
+        let frame = st.frame_window.is_some_and(|h| h.window_id() == id);
+        if bar {
+            st.bar_window = None;
+        }
+        if frame {
+            st.frame_window = None;
+        }
+        (bar || frame, (bar || frame) && st.phase.is_active())
     });
-
-    if unexpected_bar_close {
-        if let Some(tx) = cancel_action {
-            let _ = tx.send(Action::CancelGifRecording);
-        }
-        if let Some(frame_handle) = orphan_frame {
-            let _ = frame_handle.update(cx, |_, w, _| w.remove_window());
-        }
+    if unexpected {
+        cancel_windows(cx);
     }
     matched
+}
+
+// 关闭句柄先从注册表取出，所以程序主动关闭不会再次取消。后台确认前阻止再次截图。
+fn cancel_windows(cx: &mut App) {
+    SESSION.with(|s| {
+        let mut st = s.borrow_mut();
+        if st.phase.is_backend_active() {
+            st.cancelling = st
+                .actions
+                .as_ref()
+                .is_some_and(|tx| tx.send(Action::CancelGifRecording).is_ok());
+        }
+    });
+    close_recording_windows(cx);
 }
 
 /// 关闭隐身边框窗（进入编码态或结束录屏时调用）。
@@ -527,7 +508,6 @@ fn close_frame_window(cx: &mut App) {
 fn close_recording_windows(cx: &mut App) {
     let (frame, bar) = SESSION.with(|s| {
         let mut st = s.borrow_mut();
-        st.closing_programmatically = true;
         st.phase.reset_idle();
         st.frame_view = None;
         st.bar_view = None;
@@ -539,15 +519,14 @@ fn close_recording_windows(cx: &mut App) {
     if let Some(h) = bar {
         let _ = h.update(cx, |_, w, _| w.remove_window());
     }
-    SESSION.with(|s| {
-        s.borrow_mut().closing_programmatically = false;
-    });
+    native::refresh_dock();
 }
 
 fn dismiss_done_toast(cx: &mut App) {
     let handle = SESSION.with(|s| {
         let mut st = s.borrow_mut();
         st.done_seq = st.done_seq.wrapping_add(1).max(1);
+        st.done_timer = None;
         st.done_window.take().map(|(_, h)| h)
     });
     if let Some(h) = handle {
@@ -555,22 +534,17 @@ fn dismiss_done_toast(cx: &mut App) {
     }
 }
 
-fn persist_recording_settings(
-    actions: &Sender<Action>,
-    mutate: impl FnOnce(&mut GpuiSettings),
-) -> GpuiSettings {
+fn persist_recording_settings(actions: &Sender<Action>, mutate: impl FnOnce(&mut GpuiSettings)) {
     SESSION.with(|s| {
         let mut st = s.borrow_mut();
         let base = st.settings.clone();
         mutate(&mut st.settings);
-        let draft = st.settings.clone();
-        st.settings_write_seq = st.settings_write_seq.wrapping_add(1);
+        // 0 表示无需设置窗口确认，避免与该窗口的写入序号冲突。
         let _ = actions.send(Action::SaveSettings(
-            Box::new((base, draft.clone())),
-            st.settings_write_seq,
+            Box::new((base, st.settings.clone())),
+            0,
         ));
-        draft
-    })
+    });
 }
 
 fn notify_frame_and_bar(cx: &mut App) {
@@ -632,7 +606,7 @@ pub fn open_ready(
 
     let entered = SESSION.with(|s| {
         let mut st = s.borrow_mut();
-        if !st.phase.enter_ready(region, fps, scale_pct, capture_cursor) {
+        if st.cancelling || !st.phase.enter_ready(region, fps, scale_pct, capture_cursor) {
             return false;
         }
         st.actions = Some(actions.clone());
@@ -686,14 +660,35 @@ pub fn open_ready(
         },
         move |window, cx| {
             window.set_window_title("Orava · Recording Frame");
-            native::configure_recording_frame_window(window, frame_rect);
+            if !SESSION.with(|s| s.borrow().phase.is_active()) {
+                window.remove_window();
+            } else if !native::configure_recording_frame_window(window, frame_rect, border_phys) {
+                window.remove_window();
+                cx.defer(move |cx| {
+                    if is_active() {
+                        cancel_windows(cx);
+                        toast_window::show_global_toast(
+                            if en {
+                                "Could not exclude recording controls from capture"
+                            } else {
+                                "录屏窗口隐身失败"
+                            },
+                            true,
+                            dark,
+                            cx,
+                        );
+                    }
+                });
+            }
             let view = cx.new(|_| RecordingFrameView {
                 phase: frame_phase,
                 dark,
             });
             let view_clone = view.clone();
             SESSION.with(|s| {
-                s.borrow_mut().frame_view = Some(view_clone);
+                let mut st = s.borrow_mut();
+                st.frame_window = window.window_handle().downcast::<Root>();
+                st.frame_view = Some(view_clone);
             });
             cx.new(|cx| Root::new(view, window, cx).bg(transparent_black()))
         },
@@ -721,45 +716,55 @@ pub fn open_ready(
         },
         move |window, cx| {
             window.set_window_title("Orava · Recording Controls");
-            native::configure_recording_bar_window(window, bar_rect);
+            if !SESSION.with(|s| s.borrow().phase.is_active()) {
+                window.remove_window();
+            } else if !native::configure_recording_bar_window(window, bar_rect) {
+                window.remove_window();
+                cx.defer(move |cx| {
+                    if is_active() {
+                        cancel_windows(cx);
+                        toast_window::show_global_toast(
+                            if en {
+                                "Could not exclude recording controls from capture"
+                            } else {
+                                "录屏窗口隐身失败"
+                            },
+                            true,
+                            dark,
+                            cx,
+                        );
+                    }
+                });
+            }
             let view =
                 cx.new(|cx| RecordingBarView::new(bar_actions, bar_phase, dark, en, window, cx));
             let view_clone = view.clone();
             SESSION.with(|s| {
-                s.borrow_mut().bar_view = Some(view_clone);
+                let mut st = s.borrow_mut();
+                st.bar_window = window.window_handle().downcast::<Root>();
+                st.bar_view = Some(view_clone);
             });
             cx.new(|cx| Root::new(view, window, cx).bg(transparent_black()))
         },
     );
 
     cx.spawn(async move |cx| {
-        if let Ok(fh) = frame_task.await {
-            let active = SESSION.with(|s| {
-                let mut st = s.borrow_mut();
-                if st.phase.is_active() {
-                    st.frame_window = Some(fh);
-                    true
-                } else {
-                    false
-                }
+        let frame = frame_task.await;
+        let bar = bar_task.await;
+        if frame.is_err() || bar.is_err() {
+            cx.update(|cx| {
+                cancel_windows(cx);
+                toast_window::show_global_toast(
+                    if en {
+                        "Could not open recording controls"
+                    } else {
+                        "无法打开录屏窗口"
+                    },
+                    true,
+                    dark,
+                    cx,
+                );
             });
-            if !active {
-                let _ = fh.update(cx, |_, w, _| w.remove_window());
-            }
-        }
-        if let Ok(bh) = bar_task.await {
-            let active = SESSION.with(|s| {
-                let mut st = s.borrow_mut();
-                if st.phase.is_active() {
-                    st.bar_window = Some(bh);
-                    true
-                } else {
-                    false
-                }
-            });
-            if !active {
-                let _ = bh.update(cx, |_, w, _| w.remove_window());
-            }
         }
     })
     .detach();
@@ -818,28 +823,37 @@ pub fn on_encoding(progress: f32, cx: &mut App) {
 /// 收到后台 `Event::RecordingFinished`：关闭边框与控制条，弹出 4.5 秒 1A 极简可交互结果轻条。
 pub fn on_finished(
     output: RecordOutput,
+    copied: bool,
     actions: Sender<Action>,
     dark: bool,
     en: bool,
     cx: &mut App,
 ) {
+    let cancelled = SESSION.with(|s| std::mem::take(&mut s.borrow_mut().cancelling));
     close_recording_windows(cx);
-    show_done_toast(output, actions, dark, en, cx);
+    if !cancelled {
+        show_done_toast(output, copied, actions, dark, en, cx);
+    }
 }
 
 /// 收到后台 `Event::RecordingFailed`：关闭边框与控制条，并弹出错误轻提示。
 pub fn on_failed(msg: String, dark: bool, _en: bool, cx: &mut App) {
+    let cancelled = SESSION.with(|s| std::mem::take(&mut s.borrow_mut().cancelling));
     close_recording_windows(cx);
-    toast_window::show_global_toast(msg, true, dark, cx);
+    if !cancelled {
+        toast_window::show_global_toast(msg, true, dark, cx);
+    }
 }
 
 /// 收到后台 `Event::RecordingCancelled`：静默清理边框与控制条。
 pub fn on_cancelled(cx: &mut App) {
+    SESSION.with(|s| s.borrow_mut().cancelling = false);
     close_recording_windows(cx);
 }
 
 fn show_done_toast(
     output: RecordOutput,
+    copied: bool,
     actions: Sender<Action>,
     dark: bool,
     en: bool,
@@ -865,9 +879,13 @@ fn show_done_toast(
         ),
         size(px(logical_w), px(DONE_TOAST_H)),
     );
-    let hovered = Rc::new(Cell::new(false));
-    let view_hovered = hovered.clone();
-    let message: SharedString = format_recording_done_message(&output, en).into();
+    let message: SharedString = if copied {
+        format_recording_done_message(&output, en).into()
+    } else if en {
+        "GIF saved · Copy failed".into()
+    } else {
+        "GIF 已保存，复制失败".into()
+    };
     let file_path = output.path.clone();
 
     let task = cx.open_window(
@@ -897,7 +915,6 @@ fn show_done_toast(
                 message,
                 dark,
                 en,
-                hovered: view_hovered,
             });
             cx.new(|cx| Root::new(view, window, cx).bg(transparent_black()))
         },
@@ -921,37 +938,43 @@ fn show_done_toast(
             return;
         }
 
-        // 4.5 秒倒计时：鼠标悬停在轻条上时暂停倒计时，移出后继续；关闭即立即退出循环（零残留定时器）。
-        let mut remaining = DONE_TOAST_DURATION_MS;
-        while remaining > 0 {
-            cx.background_executor()
-                .timer(Duration::from_millis(DONE_TOAST_TICK_MS))
-                .await;
-            let still_alive = SESSION.with(|s| {
-                s.borrow()
-                    .done_window
-                    .as_ref()
-                    .is_some_and(|(id, _)| *id == seq)
-            });
-            if !still_alive {
-                return;
+        let timer = cx.spawn(async move |cx| {
+            // 4.5 秒倒计时：鼠标悬停在轻条上时暂停倒计时，移出后继续；关闭即立即退出循环（零残留定时器）。
+            let mut remaining = DONE_TOAST_DURATION_MS;
+            while remaining > 0 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(DONE_TOAST_TICK_MS))
+                    .await;
+                let still_alive = SESSION.with(|s| {
+                    s.borrow()
+                        .done_window
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == seq)
+                });
+                if !still_alive {
+                    return;
+                }
+                if !native::recording_done_hovered() {
+                    remaining = remaining.saturating_sub(DONE_TOAST_TICK_MS);
+                }
             }
-            if !hovered.get() {
-                remaining = remaining.saturating_sub(DONE_TOAST_TICK_MS);
-            }
-        }
 
-        let to_close = SESSION.with(|s| {
-            let mut st = s.borrow_mut();
-            if st.done_window.as_ref().is_some_and(|(id, _)| *id == seq) {
-                st.done_window.take().map(|(_, h)| h)
-            } else {
-                None
+            let to_close = SESSION.with(|s| {
+                let mut st = s.borrow_mut();
+                if st.done_window.as_ref().is_some_and(|(id, _)| *id == seq) {
+                    if let Some(task) = st.done_timer.take() {
+                        task.detach();
+                    }
+                    st.done_window.take().map(|(_, h)| h)
+                } else {
+                    None
+                }
+            });
+            if let Some(h) = to_close {
+                let _ = h.update(cx, |_, w, _| w.remove_window());
             }
         });
-        if let Some(h) = to_close {
-            let _ = h.update(cx, |_, w, _| w.remove_window());
-        }
+        SESSION.with(|s| s.borrow_mut().done_timer = Some(timer));
     })
     .detach();
 }
@@ -967,26 +990,23 @@ struct RecordingFrameView {
 
 impl Render for RecordingFrameView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let (border_col, dashed, size_badge) = match &self.phase {
-            RecordingPhase::Ready { region, .. } => (
-                rgb(READY_ORANGE_RGB),
-                false,
-                Some(format!("{} × {} px", region.width, region.height)),
-            ),
+        let (border_col, dashed) = match &self.phase {
+            RecordingPhase::Ready { .. } => (rgb(READY_ORANGE_RGB), false),
             RecordingPhase::Recording {
                 snapshot,
                 dash_phase,
                 ..
             } => {
                 if snapshot.paused {
-                    (rgb(PAUSED_AMBER_RGB), false, None)
+                    (rgb(PAUSED_AMBER_RGB), false)
                 } else {
-                    let col = if dash_phase.is_multiple_of(2) {
-                        record_red(self.dark)
-                    } else {
-                        rgba(if self.dark { 0xf0655dcc } else { 0xd63b36cc })
-                    };
-                    (col, true, None)
+                    let col =
+                        if native::prefers_reduced_motion() || (dash_phase / 4).is_multiple_of(2) {
+                            record_red(self.dark)
+                        } else {
+                            rgba(if self.dark { 0xf0655dcc } else { 0xd63b36cc })
+                        };
+                    (col, true)
                 }
             }
             RecordingPhase::Encoding { .. } | RecordingPhase::Idle => {
@@ -1022,33 +1042,7 @@ impl Render for RecordingFrameView {
         .absolute()
         .inset_0();
 
-        div()
-            .relative()
-            .size_full()
-            .font(ui_font())
-            .child(border_canvas)
-            .when_some(size_badge, |v, text| {
-                // 紧凑尺寸角标放在边框内右上角；整窗已启用 WDA_EXCLUDEFROMCAPTURE，对录制画面完全隐身。
-                v.child(
-                    div()
-                        .absolute()
-                        .top(px(FRAME_BORDER_LOGICAL_PX + 4.0))
-                        .right(px(FRAME_BORDER_LOGICAL_PX + 4.0))
-                        .h(px(22.))
-                        .px(px(7.))
-                        .flex()
-                        .items_center()
-                        .rounded(px(6.))
-                        .bg(rgba(0x242221e6))
-                        .border_1()
-                        .border_color(rgba(0xf4f0ed30))
-                        .font(code_font())
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xeeedea))
-                        .child(text),
-                )
-            })
+        div().relative().size_full().child(border_canvas)
     }
 }
 
@@ -1062,7 +1056,6 @@ struct RecordingBarView {
     dark: bool,
     en: bool,
     focus: FocusHandle,
-    _keys: Subscription,
 }
 
 impl RecordingBarView {
@@ -1076,35 +1069,19 @@ impl RecordingBarView {
     ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        let weak = cx.weak_entity();
-        let my_win_id = window.window_handle().window_id();
-        let keys = cx.intercept_keystrokes(move |event, w, cx| {
-            if w.window_handle().window_id() != my_win_id {
-                return;
-            }
-            if let Some(view) = weak.upgrade() {
-                view.update(cx, |this, cx| this.handle_keystroke(event, w, cx));
-            }
-        });
         Self {
             actions,
             phase,
             dark,
             en,
             focus,
-            _keys: keys,
         }
     }
 
-    fn handle_keystroke(
-        &mut self,
-        event: &KeystrokeEvent,
-        _w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn handle_keystroke(&mut self, event: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
         let lower = event.keystroke.key.to_ascii_lowercase();
         let mods = event.keystroke.modifiers;
-        if mods.control || mods.alt || mods.platform {
+        if event.is_held || mods.shift || mods.control || mods.alt || mods.platform {
             return;
         }
         match &self.phase {
@@ -1118,10 +1095,17 @@ impl RecordingBarView {
                 }
             }
             RecordingPhase::Recording { .. } => {
-                if lower == "escape" {
+                if lower == "enter" {
+                    cx.stop_propagation();
+                    self.stop_recording(cx);
+                } else if lower == "escape" {
                     cx.stop_propagation();
                     self.cancel_recording(cx);
                 }
+            }
+            RecordingPhase::Encoding { .. } if lower == "escape" => {
+                cx.stop_propagation();
+                self.cancel_recording(cx);
             }
             RecordingPhase::Encoding { .. } | RecordingPhase::Idle => {}
         }
@@ -1203,7 +1187,7 @@ impl RecordingBarView {
                 *h = next;
             }
         });
-        notify_frame_and_bar(cx);
+        cx.defer(notify_frame_and_bar);
     }
 
     fn start_recording(&mut self, cx: &mut Context<Self>) {
@@ -1217,7 +1201,7 @@ impl RecordingBarView {
             scale_pct,
             capture_cursor,
         });
-        notify_frame_and_bar(cx);
+        cx.defer(notify_frame_and_bar);
     }
 
     fn toggle_pause(&mut self, cx: &mut Context<Self>) {
@@ -1238,16 +1222,15 @@ impl RecordingBarView {
             return;
         }
         let _ = self.actions.send(Action::StopGifRecording);
-        on_encoding(0.0, cx);
+        cx.defer(|cx| on_encoding(0., cx));
     }
 
     fn cancel_ready(&mut self, cx: &mut Context<Self>) {
-        close_recording_windows(cx);
+        cx.defer(close_recording_windows);
     }
 
     fn cancel_recording(&mut self, cx: &mut Context<Self>) {
-        let _ = self.actions.send(Action::CancelGifRecording);
-        close_recording_windows(cx);
+        cx.defer(cancel_windows);
     }
 }
 
@@ -1255,7 +1238,10 @@ impl Render for RecordingBarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::new(self.dark);
         let en = self.en;
-        let btn_r = bar_button_radius(28.0);
+        let outer_r = bar_button_radius(28.0);
+        let btn_r = CONTROL;
+        let segment_r = nested_corner_radius(outer_r, CONTROL, 2., 24.);
+        let inner_r = nested_corner_radius(btn_r, CONTROL, 2., 24.);
         let red = record_red(self.dark);
 
         let divider = || div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(p.line);
@@ -1294,7 +1280,7 @@ impl Render for RecordingBarView {
                             .items_center()
                             .gap(px(2.))
                             .p(px(2.))
-                            .rounded(px(btn_r))
+                            .rounded(px(outer_r))
                             .bg(p.track)
                             .child(
                                 div()
@@ -1302,7 +1288,7 @@ impl Render for RecordingBarView {
                                     .px(px(8.))
                                     .flex()
                                     .items_center()
-                                    .rounded(px((btn_r - 1.5).max(4.0)))
+                                    .rounded(px(segment_r))
                                     .bg(p.nav_active)
                                     .border_1()
                                     .border_color(p.brand)
@@ -1319,7 +1305,7 @@ impl Render for RecordingBarView {
                                     .px(px(7.))
                                     .flex()
                                     .items_center()
-                                    .rounded(px((btn_r - 1.5).max(4.0)))
+                                    .rounded(px(segment_r))
                                     .font(code_font())
                                     .text_size(px(11.))
                                     .text_color(p.muted)
@@ -1356,7 +1342,7 @@ impl Render for RecordingBarView {
                                     .px(px(7.))
                                     .flex()
                                     .items_center()
-                                    .rounded(px((btn_r - 1.5).max(4.0)))
+                                    .rounded(px(inner_r))
                                     .font(code_font())
                                     .text_size(px(11.))
                                     .font_weight(if active {
@@ -1401,7 +1387,7 @@ impl Render for RecordingBarView {
                                                 .px(px(6.))
                                                 .flex()
                                                 .items_center()
-                                                .rounded(px((btn_r - 1.5).max(4.0)))
+                                                .rounded(px(inner_r))
                                                 .font(code_font())
                                                 .text_size(px(11.))
                                                 .font_weight(if active {
@@ -1499,7 +1485,7 @@ impl Render for RecordingBarView {
                             .px(px(8.))
                             .flex()
                             .items_center()
-                            .rounded(px(btn_r))
+                            .rounded(px(outer_r))
                             .bg(p.track)
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
@@ -1569,7 +1555,19 @@ impl Render for RecordingBarView {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().flex_none().size(px(9.)).rounded_full().bg(dot_col))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(9.))
+                            .rounded_full()
+                            .bg(dot_col)
+                            .when(
+                                !paused
+                                    && !native::prefers_reduced_motion()
+                                    && snapshot.elapsed_ms / 500 % 2 == 1,
+                                |v| v.opacity(0.45),
+                            ),
+                    )
                     .child(
                         div()
                             .font(code_font())
@@ -1648,7 +1646,7 @@ impl Render for RecordingBarView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(btn_r))
+                            .rounded(px(outer_r))
                             .bg(p.track)
                             .cursor_pointer()
                             .hover(move |s| s.bg(p.hover))
@@ -1711,6 +1709,7 @@ impl Render for RecordingBarView {
             .font(ui_font())
             .text_size(px(BASE))
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::handle_keystroke))
             .child(
                 div()
                     .id("recording-bar-shell")
@@ -1741,15 +1740,13 @@ struct RecordingDoneView {
     message: SharedString,
     dark: bool,
     en: bool,
-    hovered: Rc<Cell<bool>>,
 }
 
 impl Render for RecordingDoneView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::new(self.dark);
         let en = self.en;
-        let hovered = self.hovered.clone();
-        let btn_r = nested_corner_radius(14.0, CONTROL, 7.0, 26.0);
+        let btn_r = CONTROL;
 
         div()
             .size_full()
@@ -1772,9 +1769,6 @@ impl Render for RecordingDoneView {
                     .border_1()
                     .border_color(p.shell_border())
                     .shadow(p.compact_shell_shadows())
-                    .on_hover(move |is_hovered, _, _| {
-                        hovered.set(*is_hovered);
-                    })
                     .child(div().flex_none().size(px(8.)).rounded_full().bg(p.success))
                     .child(
                         div()
@@ -1811,7 +1805,7 @@ impl Render for RecordingDoneView {
                                     source_path: this.file_path.clone(),
                                     owner_hwnd: 0,
                                 });
-                                dismiss_done_toast(cx);
+                                cx.defer(dismiss_done_toast);
                             })),
                     )
                     .child(
@@ -1838,7 +1832,7 @@ impl Render for RecordingDoneView {
                                 let _ = this
                                     .actions
                                     .send(Action::RevealRecordedFile(this.file_path.clone()));
-                                dismiss_done_toast(cx);
+                                cx.defer(dismiss_done_toast);
                             })),
                     )
                     .child(
@@ -1854,7 +1848,7 @@ impl Render for RecordingDoneView {
                             .hover(move |s| s.bg(p.hover))
                             .child(svg().data(CANCEL01).size(px(13.)).text_color(p.muted))
                             .on_click(cx.listener(|_, _, _, cx| {
-                                dismiss_done_toast(cx);
+                                cx.defer(dismiss_done_toast);
                             })),
                     ),
             )
@@ -2026,7 +2020,15 @@ mod tests {
         let dark = Palette::new(true);
         // 校验暗色中性表面满足 R >= B（严禁偏蓝冷灰）
         for color in [
-            dark.card, dark.solid, dark.track, dark.line, dark.ink, dark.muted,
+            dark.card,
+            dark.solid,
+            dark.track,
+            dark.line,
+            dark.ink,
+            dark.muted,
+            dark.nav_active,
+            dark.hover,
+            dark.pressed,
         ] {
             assert!(
                 color.r >= color.b,
@@ -2050,5 +2052,55 @@ mod tests {
         let expected = nested_corner_radius(BAR_OUTER_RADIUS, CONTROL, 7.0, 28.0);
         assert!((bar_button_radius(28.0) - expected).abs() < 1e-5);
         assert!((bar_button_radius(28.0) - 7.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn recording_rapid_changes_survive_an_older_save_response() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut saved = super::GpuiSettings::default();
+        super::SESSION.with(|slot| slot.borrow_mut().settings = saved.clone());
+        super::persist_recording_settings(&tx, |s| s.record_fps = 15);
+        super::persist_recording_settings(&tx, |s| s.record_fps = 10);
+        let apply = |saved: &mut super::GpuiSettings| {
+            let Ok(super::Action::SaveSettings(pair, 0)) = rx.try_recv() else {
+                panic!("expected an independent recording settings patch")
+            };
+            saved.apply_changes(&pair.0, &pair.1);
+        };
+        apply(&mut saved);
+        assert_eq!(saved.record_fps, 15);
+        super::sync_settings(&saved, true);
+        super::persist_recording_settings(&tx, |s| s.record_fps = 15);
+        apply(&mut saved);
+        assert_eq!(saved.record_fps, 10);
+        apply(&mut saved);
+        assert_eq!(saved.record_fps, 15);
+    }
+
+    #[test]
+    fn recording_ready_rejects_stale_progress_and_blocks_capture() {
+        let work = ScreenRect {
+            x: -1920,
+            y: -200,
+            width: 1920,
+            height: 1080,
+        };
+        let region = ScreenRect { width: 520, ..work };
+        let bar = compute_recording_bar_rect(region, work, 696., 60., 1.5);
+        assert!(bar.x >= region.x + region.width as i32);
+        let mut phase = RecordingPhase::Idle;
+        assert!(phase.enter_ready(region, 12, 100, true));
+        assert!(!phase.enter_encoding(0.9));
+        assert!(!phase.apply_tick(RecordSnapshot {
+            elapsed_ms: 200,
+            frames: 2,
+            paused: false,
+            estimated_bytes: 100,
+            encoding_progress: None
+        }));
+        super::SESSION.with(|slot| slot.borrow_mut().phase = phase);
+        let blocked = crate::screenshot::is_busy();
+        super::SESSION.with(|slot| slot.borrow_mut().phase.reset_idle());
+        assert!(blocked);
     }
 }

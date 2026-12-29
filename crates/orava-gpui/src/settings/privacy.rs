@@ -375,8 +375,8 @@ pub fn render(this: &mut SettingsWindow, p: Palette, cx: &mut Context<SettingsWi
                                     p,
                                 )
                                 .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.open_recordings_dir(cx);
+                                    |this, _, w, cx| {
+                                        this.open_recordings_dir(w, cx);
                                     },
                                 )),
                             )
