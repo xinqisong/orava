@@ -63,10 +63,13 @@ pub fn clear_if_editor_window(id: WindowId) -> bool {
     })
 }
 
+/// 仅代表全屏截图/取色覆盖窗活跃（不含录屏就绪/录制/编码态）。
+pub fn is_capture_busy() -> bool {
+    OPENING.with(Cell::get) || EDITOR_WINDOW.with(|c| c.get().is_some())
+}
+
 pub fn is_busy() -> bool {
-    OPENING.with(Cell::get)
-        || EDITOR_WINDOW.with(|c| c.get().is_some())
-        || crate::recording_overlay::is_active()
+    is_capture_busy() || crate::recording_overlay::is_active()
 }
 
 /// 将 `ScreenFrame.bmp`（32bpp BGRA）零重编码转换为 GPUI `RenderImage`（原生 BGRA）及标准 `RgbaImage`。
@@ -390,8 +393,11 @@ mod tests {
         assert_eq!(count.get(), 1);
         let id = WindowId::from(41);
         super::EDITOR_WINDOW.with(|slot| slot.set(Some(id)));
+        assert!(super::is_capture_busy());
+        assert!(super::is_busy());
         assert!(!super::clear_if_editor_window(WindowId::from(42)));
         assert!(super::clear_if_editor_window(id));
+        assert!(!super::is_capture_busy());
         assert!(!super::is_busy());
     }
 

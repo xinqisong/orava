@@ -1,7 +1,7 @@
 //! 选区录屏独立 GPUI 覆盖层子系统（v0.1.11 纯画面 GIF 第一期）：
 //! - 单例状态机（`Idle` / `Ready` / `Recording` / `Encoding`），防止并发打开多份录屏会话
-//! - ① `RecordingFrameWindow`：点击穿透、`WDA_EXCLUDEFROMCAPTURE` 隐身细边框窗（不侵占选区像素）
-//! - ② `RecordingBarWindow`：框外迷你控制条（`WDA_EXCLUDEFROMCAPTURE` 隐身，空白区可拖动，支持就绪/录制/编码三态）
+//! - ① `RecordingFrameWindow`：点击穿透细边框窗（外扩选区 `3px` 避免入画，默认不启用 `WDA_EXCLUDEFROMCAPTURE` 以兼容远程桌面与会议投屏）
+//! - ② `RecordingBarWindow`：框外迷你控制条（位于选区外 `10px`，空白区可拖动，支持就绪/录制/编码三态，远程桌面与投屏始终可见）
 //! - ③ `RecordingDoneToast`：1A 极简可交互 4.5 秒结果轻条（不抢焦点、悬停暂停倒计时、「另存为...」与「打开目录」）
 //! - 严格遵守 `docs/ui-design.md` §3.1 暖灰 `R >= B`、§5.2.1 嵌套圆角、§9 未录制时零定时器与 0% 空闲 CPU。
 
@@ -442,6 +442,89 @@ pub fn is_active() -> bool {
     })
 }
 
+/// 当前是否正处于实际录制中（`RecordingPhase::Recording`）。
+pub fn is_recording() -> bool {
+    SESSION.with(|s| matches!(s.borrow().phase, RecordingPhase::Recording { .. }))
+}
+
+/// 极端异常兜底：当控制条句柄缺失或失效时，取消后台录屏（若活跃）并重置状态机回 `Idle`，返回待关闭的残留窗口句柄。
+fn recover_missing_bar() -> (Option<WindowHandle<Root>>, Option<WindowHandle<Root>>) {
+    SESSION.with(|s| {
+        let mut st = s.borrow_mut();
+        if st.phase.is_backend_active()
+            && let Some(tx) = st.actions.as_ref()
+        {
+            let _ = tx.send(Action::CancelGifRecording);
+        }
+        st.cancelling = false;
+        st.phase.reset_idle();
+        st.frame_view = None;
+        st.bar_view = None;
+        (st.frame_window.take(), st.bar_window.take())
+    })
+}
+
+/// 若控制条窗口存在，调用 `native::bring_to_front` 将其拉回最前并返回 `true`；
+/// 若异常丢失控制条窗口句柄或窗口已失效，则自动安全清理并重置回 `Idle` 返回 `false`（防止永久卡死）。
+pub fn focus_bar(cx: &mut App) -> bool {
+    let bar = SESSION.with(|s| s.borrow().bar_window);
+    if let Some(h) = bar
+        && h.update(cx, |_, window, _| native::bring_to_front(window))
+            .is_ok()
+    {
+        return true;
+    }
+    let (frame, stale_bar) = recover_missing_bar();
+    if let Some(h) = frame {
+        let _ = h.update(cx, |_, w, _| w.remove_window());
+    }
+    if let Some(h) = stale_bar {
+        let _ = h.update(cx, |_, w, _| w.remove_window());
+    }
+    native::refresh_dock();
+    false
+}
+
+/// 外部入口（如托盘菜单）停止并保存录屏：仅在 `Recording` 态发送 `Action::StopGifRecording` 并切入编码态。
+pub fn stop_from_external(cx: &mut App) {
+    let sent = SESSION.with(|s| {
+        let st = s.borrow();
+        if !matches!(st.phase, RecordingPhase::Recording { .. }) {
+            return false;
+        }
+        st.actions
+            .as_ref()
+            .is_some_and(|tx| tx.send(Action::StopGifRecording).is_ok())
+    });
+    if sent {
+        on_encoding(0.0, cx);
+    }
+}
+
+/// 外部入口（如托盘菜单或应用退出）在任意活跃录屏态取消并关闭录屏窗口：
+/// - `Ready` 态直接关窗并重置回 `Idle`；
+/// - `Recording` / `Encoding` 态走 `cancel_windows(cx)` 通知后台中止并清理。
+pub fn cancel_from_external(cx: &mut App) {
+    let kind = SESSION.with(|s| {
+        let st = s.borrow();
+        if st.phase.is_backend_active() {
+            2
+        } else if st.phase.is_active() || st.cancelling {
+            1
+        } else {
+            0
+        }
+    });
+    match kind {
+        2 => cancel_windows(cx),
+        1 => {
+            SESSION.with(|s| s.borrow_mut().cancelling = false);
+            close_recording_windows(cx);
+        }
+        _ => {}
+    }
+}
+
 /// 只同步语言与主题。就绪态的草稿由 open_ready 初始化，旧保存回执不能覆盖连续点击的基线。
 pub fn sync_settings(settings: &GpuiSettings, dark: bool) {
     SESSION.with(|s| {
@@ -669,9 +752,9 @@ pub fn open_ready(
                         cancel_windows(cx);
                         toast_window::show_global_toast(
                             if en {
-                                "Could not exclude recording controls from capture"
+                                "Could not initialize recording controls"
                             } else {
-                                "录屏窗口隐身失败"
+                                "录屏窗口初始化失败"
                             },
                             true,
                             dark,
@@ -725,9 +808,9 @@ pub fn open_ready(
                         cancel_windows(cx);
                         toast_window::show_global_toast(
                             if en {
-                                "Could not exclude recording controls from capture"
+                                "Could not initialize recording controls"
                             } else {
-                                "录屏窗口隐身失败"
+                                "录屏窗口初始化失败"
                             },
                             true,
                             dark,
@@ -2100,7 +2183,58 @@ mod tests {
         }));
         super::SESSION.with(|slot| slot.borrow_mut().phase = phase);
         let blocked = crate::screenshot::is_busy();
+        let capture_blocked = crate::screenshot::is_capture_busy();
+        let recording_now = super::is_recording();
         super::SESSION.with(|slot| slot.borrow_mut().phase.reset_idle());
         assert!(blocked);
+        assert!(
+            !capture_blocked,
+            "recording ready state must not block tray menu via is_capture_busy"
+        );
+        assert!(!recording_now);
+    }
+
+    #[test]
+    fn missing_bar_handle_recovers_back_to_idle_and_cancels_backend() {
+        let region = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 320,
+            height: 240,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut phase = RecordingPhase::Idle;
+        assert!(phase.enter_ready(region, 12, 100, true));
+        assert!(phase.start_recording().is_some());
+
+        super::SESSION.with(|slot| {
+            let mut st = slot.borrow_mut();
+            st.phase = phase;
+            st.actions = Some(tx);
+            st.bar_window = None;
+            st.frame_window = None;
+            st.cancelling = false;
+        });
+
+        assert!(super::is_active());
+        assert!(super::is_recording());
+        assert!(crate::screenshot::is_busy());
+        assert!(!crate::screenshot::is_capture_busy());
+
+        // 模拟控制条句柄异常丢失时，focus_bar 恢复路径自动取消后台并复位回 Idle
+        let (frame, bar) = super::recover_missing_bar();
+        assert!(frame.is_none());
+        assert!(bar.is_none());
+        assert!(!super::is_active());
+        assert!(!super::is_recording());
+        assert!(!crate::screenshot::is_busy());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(super::Action::CancelGifRecording)
+        ));
+
+        super::SESSION.with(|slot| {
+            slot.borrow_mut().actions = None;
+        });
     }
 }

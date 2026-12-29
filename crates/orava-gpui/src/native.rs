@@ -1375,7 +1375,15 @@ impl Anchor {
                 (x, y, w, h)
             }
             View::Menu | View::Tray => {
-                let base_h = menu_window_base_height(view);
+                let extra_rows = if view == View::Tray {
+                    tray_recording_extra_rows(
+                        crate::recording_overlay::is_active(),
+                        crate::recording_overlay::is_recording(),
+                    )
+                } else {
+                    0
+                };
+                let base_h = menu_window_base_height(view, extra_rows);
                 let w = px(252. + 2. * theme::MENU_SHADOW_INSET).min((a.right - a.left).max(1));
                 let h = px(base_h + 2. * theme::MENU_SHADOW_INSET).min((a.bottom - a.top).max(1));
                 let vx = if at.right + px(8.) + (w - 2 * menu_inset) <= a.right {
@@ -1620,14 +1628,14 @@ unsafe extern "system" fn messages(
             }
             DISMISS_OUTSIDE => {
                 with_dock(|d| {
-                    if !d.dragging_window && !crate::screenshot::is_busy() {
+                    if !d.dragging_window && !crate::screenshot::is_capture_busy() {
                         let _ = d.events.send(Event::DismissOutside);
                     }
                 });
                 return LRESULT(0);
             }
             FIT => {
-                if crate::screenshot::is_busy() {
+                if crate::screenshot::is_capture_busy() {
                     with_dock(|d| d.fit = None);
                     return LRESULT(0);
                 }
@@ -1746,7 +1754,7 @@ unsafe extern "system" fn outside_mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) 
                         dock_rect,
                         visible,
                         dragging_window,
-                        crate::screenshot::is_busy(),
+                        crate::screenshot::is_capture_busy(),
                         elapsed_ms,
                     ) {
                         let _ =
@@ -3067,9 +3075,9 @@ unsafe extern "system" fn recording_frame_wndproc(
     }
 }
 
-/// 配置录屏选区隐身细边框窗口：
+/// 配置录屏选区细边框窗口：
 /// - 无边框、置顶、不进任务栏、全窗口点击穿透（`WS_EX_NOACTIVATE | WS_EX_TRANSPARENT`）；
-/// - 启用 `WDA_EXCLUDEFROMCAPTURE` 对 WGC/GDI 录制画面完全隐身；
+/// - 细框画在选区外扩 `3px` 处，天然不在 WGC/GDI 裁剪区内，默认不启用 `WDA_EXCLUDEFROMCAPTURE` 以兼容远程桌面与会议投屏；
 /// - 经 `RECORDING_FRAME_FIT` 异步对齐物理像素选区外缘，防止同步 `WM_SIZE` 重入。
 pub fn configure_recording_frame_window(
     window: &gpui::Window,
@@ -3080,7 +3088,7 @@ pub fn configure_recording_frame_window(
         return false;
     };
     orava_platform::disable_window_transitions(hwnd.0 as isize);
-    // SAFETY: 仅设置本进程自建录屏边框窗的样式、隐身亲和性与子类，定位延后到 RECORDING_FRAME_FIT。
+    // SAFETY: 仅设置本进程自建录屏边框窗的样式与子类，定位延后到 RECORDING_FRAME_FIT。
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let strip = (WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME).0 as isize;
@@ -3110,9 +3118,6 @@ pub fn configure_recording_frame_window(
         rect.height,
         border,
     ) {
-        return false;
-    }
-    if !orava_platform::set_window_exclude_from_capture(hwnd.0 as isize, true) {
         return false;
     }
     RECORDING_FRAME_BOUNDS.with(|m| {
@@ -3182,14 +3187,14 @@ unsafe extern "system" fn recording_bar_wndproc(
 
 /// 配置框外迷你录屏控制条窗口：
 /// - 无边框、置顶、不进任务栏、可正常点击与空白区拖动；
-/// - 启用 `WDA_EXCLUDEFROMCAPTURE` 对录制画面隐身；
+/// - 默认位于选区外 `10px`，不启用 `WDA_EXCLUDEFROMCAPTURE`，确保远程桌面与会议投屏下始终可见；
 /// - 经 `RECORDING_BAR_FIT` 异步对齐物理像素矩形，避免同步 `WM_SIZE` 重入。
 pub fn configure_recording_bar_window(window: &gpui::Window, rect: ScreenRect) -> bool {
     let Ok(hwnd) = handle(window) else {
         return false;
     };
     orava_platform::disable_window_transitions(hwnd.0 as isize);
-    // SAFETY: 仅设置本进程自建录屏控制条窗口的样式、隐身亲和性与子类，定位延后到 RECORDING_BAR_FIT。
+    // SAFETY: 仅设置本进程自建录屏控制条窗口的样式与子类，定位延后到 RECORDING_BAR_FIT。
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let strip = (WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME).0 as isize;
@@ -3212,9 +3217,6 @@ pub fn configure_recording_bar_window(window: &gpui::Window, rect: ScreenRect) -
             return false;
         }
         disable_dwm_frame_artifacts(hwnd);
-    }
-    if !orava_platform::set_window_exclude_from_capture(hwnd.0 as isize, true) {
-        return false;
     }
     RECORDING_BAR_BOUNDS.with(|m| {
         m.borrow_mut().insert(hwnd.0 as isize, (rect, true));
@@ -3818,26 +3820,61 @@ fn single_instance_guard_blocks_duplicate_and_releases_on_drop() {
     assert!(third.is_some());
 }
 
-/// 纯函数：计算悬浮红松鼠右键菜单（8 项）与托盘右键菜单（6 项）的内容高度（不含外部阴影边距），确保新增项不被裁切。
-pub(crate) const fn menu_window_base_height(view: View) -> f32 {
-    let items: usize = match view {
+/// 纯函数：计算托盘菜单在录屏活跃态动态增加的操作行数：
+/// - `Recording` 态 +2 行（「停止并保存录屏」「取消录屏」）；
+/// - `Ready` / `Encoding` 态 +1 行（「取消录屏」）；
+/// - 非录屏态 0 行。
+pub(crate) const fn tray_recording_extra_rows(recording_active: bool, is_recording: bool) -> usize {
+    if !recording_active {
+        0
+    } else if is_recording {
+        2
+    } else {
+        1
+    }
+}
+
+/// 纯函数：计算悬浮红松鼠右键菜单（8 项）与托盘右键菜单（6 项 + 录屏动态项）的内容高度（不含外部阴影边距），确保新增项不被裁切。
+pub(crate) const fn menu_window_base_height(view: View, extra_rows: usize) -> f32 {
+    let base_items: usize = match view {
         View::Menu => 8,
         View::Tray => 6,
         _ => 0,
     };
-    if items == 0 {
+    if base_items == 0 {
         return 0.0;
     }
+    let items = base_items
+        + if matches!(view, View::Tray) {
+            extra_rows
+        } else {
+            0
+        };
     // 16px 上下内边距 + N*32px 行高 + (N-1)*4px 行间距 + 2px 壳体描边
     16.0 + (items as f32) * theme::TAB + ((items - 1) as f32) * 4.0 + 2.0
 }
 
 #[test]
 fn menu_and_tray_heights_fit_all_rows_without_clipping() {
-    assert_eq!(menu_window_base_height(View::Menu), 302.0);
-    assert_eq!(menu_window_base_height(View::Tray), 230.0);
-    assert!(menu_window_base_height(View::Menu) >= 8.0 * theme::TAB + 7.0 * 4.0 + 16.0);
-    assert!(menu_window_base_height(View::Tray) >= 6.0 * theme::TAB + 5.0 * 4.0 + 16.0);
+    assert_eq!(menu_window_base_height(View::Menu, 0), 302.0);
+    assert_eq!(menu_window_base_height(View::Menu, 2), 302.0);
+    assert_eq!(menu_window_base_height(View::Tray, 0), 230.0);
+    assert_eq!(
+        menu_window_base_height(View::Tray, tray_recording_extra_rows(true, false)),
+        266.0
+    );
+    assert_eq!(
+        menu_window_base_height(View::Tray, tray_recording_extra_rows(true, true)),
+        302.0
+    );
+    assert_eq!(tray_recording_extra_rows(false, false), 0);
+    assert_eq!(tray_recording_extra_rows(false, true), 0);
+    assert_eq!(tray_recording_extra_rows(true, false), 1);
+    assert_eq!(tray_recording_extra_rows(true, true), 2);
+    assert!(menu_window_base_height(View::Menu, 0) >= 8.0 * theme::TAB + 7.0 * 4.0 + 16.0);
+    assert!(menu_window_base_height(View::Tray, 0) >= 6.0 * theme::TAB + 5.0 * 4.0 + 16.0);
+    assert!(menu_window_base_height(View::Tray, 1) >= 7.0 * theme::TAB + 6.0 * 4.0 + 16.0);
+    assert!(menu_window_base_height(View::Tray, 2) >= 8.0 * theme::TAB + 7.0 * 4.0 + 16.0);
     // 三组交替热键 ID 互不重叠
     let ids = [
         HOTKEY_PANEL,

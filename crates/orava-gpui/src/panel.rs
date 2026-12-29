@@ -734,7 +734,7 @@ impl Panel {
                     elapsed,
                     composing,
                     native::is_dragging_window(),
-                    crate::screenshot::is_busy(),
+                    crate::screenshot::is_capture_busy(),
                     this.is_drawer_pinned(),
                 ) {
                     this.dismiss_window(w, cx);
@@ -1076,6 +1076,15 @@ impl Panel {
         );
     }
 
+    fn show_recording_active_hint(&self, cx: &mut App) {
+        let msg = tr(
+            self.en(),
+            "录屏中 — 请在控制条操作，或右键托盘取消",
+            "Recording active — use controls or right-click tray to cancel",
+        );
+        toast_window::show_global_toast(msg, false, self.dark, cx);
+    }
+
     fn show_toast(&mut self, msg: impl Into<SharedString>, w: &mut Window, cx: &mut Context<Self>) {
         self.show_toast_styled(msg, false, w, cx);
     }
@@ -1216,7 +1225,7 @@ impl Panel {
                         elapsed,
                         composing,
                         native::is_dragging_window(),
-                        crate::screenshot::is_busy(),
+                        crate::screenshot::is_capture_busy(),
                         self.is_drawer_pinned(),
                     ) {
                         self.dismiss_window(w, cx);
@@ -1228,7 +1237,17 @@ impl Panel {
                     self.dismiss_for_external_card_action(w, cx);
                 }
             }
-            Event::Toggle | Event::Show(_) if crate::screenshot::is_busy() => return,
+            Event::Toggle | Event::Show(_) if crate::screenshot::is_capture_busy() => return,
+            Event::Toggle | Event::Show(View::Panel) if crate::recording_overlay::is_active() => {
+                if crate::recording_overlay::focus_bar(cx) {
+                    self.show_recording_active_hint(cx);
+                } else {
+                    self.open(View::Panel, w, cx);
+                }
+            }
+            Event::Show(view) if view != View::Tray && crate::recording_overlay::is_active() => {
+                return;
+            }
             Event::Toggle
                 if self.view == View::Panel
                     && self.lifecycle.can_toggle_close(native::visible(w)) =>
@@ -3902,113 +3921,186 @@ impl Panel {
     }
 
     fn menu(&self, p: Palette, cx: &Context<Self>) -> Div {
+        #[derive(Clone, Copy)]
+        enum MenuAction {
+            StopRecording,
+            CancelRecording,
+            OpenPanel,
+            Screenshot,
+            ColorPicker,
+            Settings,
+            TogglePause,
+            ToggleTheme,
+            ToggleDock,
+            Quit,
+        }
+
         let tray = self.view == View::Tray;
         let en = self.en();
-        let labels = [
+        let mut items: Vec<(usize, MenuAction, &str)> = Vec::with_capacity(10);
+        if tray && crate::recording_overlay::is_active() {
+            if crate::recording_overlay::is_recording() {
+                items.push((
+                    100,
+                    MenuAction::StopRecording,
+                    tr(en, "停止并保存录屏", "Stop & Save Recording"),
+                ));
+            }
+            items.push((
+                101,
+                MenuAction::CancelRecording,
+                tr(en, "取消录屏", "Cancel Recording"),
+            ));
+        }
+        items.push((
+            0,
+            MenuAction::OpenPanel,
             tr(en, "打开完整面板", "Open full panel"),
-            tr(en, "截图", "Screenshot"),
-            tr(en, "屏幕取色", "Pick color"),
-            tr(en, "设置", "Settings"),
-            if self.paused {
-                tr(en, "恢复记录", "Resume recording")
-            } else {
-                tr(en, "暂停记录", "Pause recording")
-            },
-            if self.dark {
-                tr(en, "切换亮色主题", "Switch to Light")
-            } else {
-                tr(en, "切换暗色主题", "Switch to Dark")
-            },
+        ));
+        items.push((1, MenuAction::Screenshot, tr(en, "截图", "Screenshot")));
+        items.push((2, MenuAction::ColorPicker, tr(en, "屏幕取色", "Pick color")));
+        items.push((3, MenuAction::Settings, tr(en, "设置", "Settings")));
+        if !tray {
+            items.push((
+                4,
+                MenuAction::TogglePause,
+                if self.paused {
+                    tr(en, "恢复记录", "Resume recording")
+                } else {
+                    tr(en, "暂停记录", "Pause recording")
+                },
+            ));
+            items.push((
+                5,
+                MenuAction::ToggleTheme,
+                if self.dark {
+                    tr(en, "切换亮色主题", "Switch to Light")
+                } else {
+                    tr(en, "切换暗色主题", "Switch to Dark")
+                },
+            ));
+        }
+        items.push((
+            6,
+            MenuAction::ToggleDock,
             if native::dock_visible() {
                 tr(en, "隐藏悬浮红松鼠", "Hide desktop dock")
             } else {
                 tr(en, "显示悬浮红松鼠", "Show desktop dock")
             },
-            tr(en, "退出", "Quit"),
-        ];
-        let items: Vec<(usize, &str)> = labels
-            .into_iter()
-            .enumerate()
-            .filter(|(i, _)| !tray || !matches!(i, 4 | 5))
-            .collect();
+        ));
+        items.push((7, MenuAction::Quit, tr(en, "退出", "Quit")));
+
         let last_pos = items.len().saturating_sub(1);
         // §5.2.1：父菜单壳体 R=16、s=1、p=8 => d=9，首项上两角与末项下两角按公式匹配
         let end_r = nested_corner_radius(16.0, CONTROL, 9.0, TAB);
         col()
             .p(px(8.))
             .gap(px(4.))
-            .children(items.into_iter().enumerate().map(|(pos, (i, label))| {
-                let top_r = if pos == 0 { end_r } else { CONTROL };
-                let bot_r = if pos == last_pos { end_r } else { CONTROL };
-                row()
-                    .id(("menu", i))
-                    .h(px(TAB))
-                    .px(px(12.))
-                    .rounded_tl(px(top_r))
-                    .rounded_tr(px(top_r))
-                    .rounded_bl(px(bot_r))
-                    .rounded_br(px(bot_r))
-                    .text_size(px(12.))
-                    .cursor_pointer()
-                    .hover(move |v| v.bg(p.card).text_color(p.brand))
-                    .active(move |v| v.bg(p.pressed).opacity(0.92))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        if i == 0 {
-                            this.open(View::Panel, w, cx);
-                            return;
-                        }
-                        if i == 1 {
-                            this.dismiss_window_immediate(w, cx);
-                            let trigger = if tray {
-                                CaptureTrigger::TrayMenu
-                            } else {
-                                CaptureTrigger::PanelButton
-                            };
-                            this.launch_screenshot(trigger, cx);
-                            return;
-                        }
-                        if i == 2 {
-                            this.dismiss_window_immediate(w, cx);
-                            let trigger = if tray {
-                                CaptureTrigger::TrayMenu
-                            } else {
-                                CaptureTrigger::PanelButton
-                            };
-                            this.launch_color_picker(trigger, cx);
-                            return;
-                        }
-                        if i == 3 {
-                            this.open_settings_window(SettingsTab::General, w, cx);
-                            return;
-                        }
-                        if i >= 7 {
-                            this.dismiss_window_immediate(w, cx);
-                            native::quit(w);
-                            cx.quit();
-                            return;
-                        }
-                        this.dismiss_window(w, cx);
-                        match i {
-                            4 => this.set_paused(!this.paused, cx),
-                            5 => {
-                                let next_dark = !this.dark;
-                                this.set_dark(next_dark, w, cx);
-                                let mut next = this.settings.clone();
-                                next.theme = if next_dark {
-                                    crate::settings_model::ThemeMode::Dark
-                                } else {
-                                    crate::settings_model::ThemeMode::Light
-                                };
-                                let _ = this.actions.send(Action::SaveSettings(
-                                    Box::new((this.settings.clone(), next)),
-                                    0,
-                                ));
-                            }
-                            _ => this.change_dock(!native::dock_visible()),
-                        }
-                    }))
-            }))
+            .children(
+                items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(pos, (id, action, label))| {
+                        let top_r = if pos == 0 { end_r } else { CONTROL };
+                        let bot_r = if pos == last_pos { end_r } else { CONTROL };
+                        row()
+                            .id(("menu", id))
+                            .h(px(TAB))
+                            .px(px(12.))
+                            .rounded_tl(px(top_r))
+                            .rounded_tr(px(top_r))
+                            .rounded_bl(px(bot_r))
+                            .rounded_br(px(bot_r))
+                            .text_size(px(12.))
+                            .cursor_pointer()
+                            .hover(move |v| v.bg(p.card).text_color(p.brand))
+                            .active(move |v| v.bg(p.pressed).opacity(0.92))
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, w, cx| match action {
+                                MenuAction::StopRecording => {
+                                    this.dismiss_window_immediate(w, cx);
+                                    crate::recording_overlay::stop_from_external(cx);
+                                }
+                                MenuAction::CancelRecording => {
+                                    this.dismiss_window_immediate(w, cx);
+                                    crate::recording_overlay::cancel_from_external(cx);
+                                }
+                                MenuAction::OpenPanel => {
+                                    if crate::recording_overlay::is_active() {
+                                        this.dismiss_window_immediate(w, cx);
+                                        if crate::recording_overlay::focus_bar(cx) {
+                                            this.show_recording_active_hint(cx);
+                                            return;
+                                        }
+                                    }
+                                    this.open(View::Panel, w, cx);
+                                }
+                                MenuAction::Screenshot => {
+                                    this.dismiss_window_immediate(w, cx);
+                                    if crate::recording_overlay::is_active()
+                                        && crate::recording_overlay::focus_bar(cx)
+                                    {
+                                        this.show_recording_active_hint(cx);
+                                        return;
+                                    }
+                                    let trigger = if tray {
+                                        CaptureTrigger::TrayMenu
+                                    } else {
+                                        CaptureTrigger::PanelButton
+                                    };
+                                    this.launch_screenshot(trigger, cx);
+                                }
+                                MenuAction::ColorPicker => {
+                                    this.dismiss_window_immediate(w, cx);
+                                    if crate::recording_overlay::is_active()
+                                        && crate::recording_overlay::focus_bar(cx)
+                                    {
+                                        this.show_recording_active_hint(cx);
+                                        return;
+                                    }
+                                    let trigger = if tray {
+                                        CaptureTrigger::TrayMenu
+                                    } else {
+                                        CaptureTrigger::PanelButton
+                                    };
+                                    this.launch_color_picker(trigger, cx);
+                                }
+                                MenuAction::Settings => {
+                                    this.open_settings_window(SettingsTab::General, w, cx);
+                                }
+                                MenuAction::Quit => {
+                                    crate::recording_overlay::cancel_from_external(cx);
+                                    this.dismiss_window_immediate(w, cx);
+                                    native::quit(w);
+                                    cx.quit();
+                                }
+                                MenuAction::TogglePause => {
+                                    this.dismiss_window(w, cx);
+                                    this.set_paused(!this.paused, cx);
+                                }
+                                MenuAction::ToggleTheme => {
+                                    this.dismiss_window(w, cx);
+                                    let next_dark = !this.dark;
+                                    this.set_dark(next_dark, w, cx);
+                                    let mut next = this.settings.clone();
+                                    next.theme = if next_dark {
+                                        crate::settings_model::ThemeMode::Dark
+                                    } else {
+                                        crate::settings_model::ThemeMode::Light
+                                    };
+                                    let _ = this.actions.send(Action::SaveSettings(
+                                        Box::new((this.settings.clone(), next)),
+                                        0,
+                                    ));
+                                }
+                                MenuAction::ToggleDock => {
+                                    this.dismiss_window(w, cx);
+                                    this.change_dock(!native::dock_visible());
+                                }
+                            }))
+                    }),
+            )
     }
 
     fn drawer(
