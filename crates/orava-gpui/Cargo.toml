@@ -34,7 +34,7 @@ zeroize = "=1.9.2"
 gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
 gpui-component = "=1.1.0"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
 raw-window-handle = "0.6"
 windows = { workspace = true, features = [
     "Foundation",

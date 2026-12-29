@@ -14,7 +14,7 @@ pub enum QuickCardAction {
 }
 
 impl QuickCardAction {
-    /// 按剪贴板内容类型返回对应的悬停高频动作；`Kind::Files` 无专属高频动作。
+    /// 按剪贴板内容类型返回对应的悬停高频动作；普通多文件 `Kind::Files` 无专属高频动作。
     pub const fn for_kind(kind: Kind) -> Option<Self> {
         match kind {
             Kind::Image => Some(Self::OcrImage),
@@ -22,6 +22,15 @@ impl QuickCardAction {
             Kind::Color => Some(Self::CycleColorFormat),
             Kind::Text | Kind::Code | Kind::RichText => Some(Self::EditFullText),
             Kind::Files => None,
+        }
+    }
+
+    /// 按完整摘要判定悬停高频动作（单张本地图片文件同样拥有 OCR 提字入口）。
+    pub fn for_clip(clip: &ClipSummary) -> Option<Self> {
+        if crate::image_files::is_image_like_clip(clip) {
+            Some(Self::OcrImage)
+        } else {
+            Self::for_kind(clip.kind)
         }
     }
 
@@ -80,8 +89,31 @@ pub enum CardMenuEntry {
 }
 
 /// 按内容类型动态生成方案 C 右键 / `···` 菜单项（含 JSON 容器条件显示）。
+#[cfg(test)]
 pub fn build_card_menu(
     kind: Kind,
+    preview_text: &str,
+    pinned: bool,
+    en: bool,
+) -> Vec<CardMenuEntry> {
+    build_card_menu_inner(kind, false, preview_text, pinned, en)
+}
+
+/// 按完整 `ClipSummary` 动态生成右键 / `···` 菜单项（单张本地图片文件同样具备查看大图 / OCR / 钉图 / 另存能力）。
+pub fn build_card_menu_for_clip(clip: &ClipSummary, en: bool) -> Vec<CardMenuEntry> {
+    let is_image_file = crate::image_files::is_single_image_file(clip);
+    build_card_menu_inner(
+        clip.kind,
+        is_image_file,
+        &clip.preview_text,
+        clip.pinned,
+        en,
+    )
+}
+
+fn build_card_menu_inner(
+    kind: Kind,
+    is_single_image_file: bool,
     preview_text: &str,
     pinned: bool,
     en: bool,
@@ -93,7 +125,13 @@ pub fn build_card_menu(
         danger,
     };
 
-    match kind {
+    let effective_kind = if is_single_image_file {
+        Kind::Image
+    } else {
+        kind
+    };
+
+    match effective_kind {
         Kind::Image => {
             items.push(act(
                 CardMenuAction::PreviewImage,
@@ -406,6 +444,36 @@ mod tests {
             false,
         ));
         assert!(long_json_menu.contains(&CardMenuAction::FormatJsonCopy));
+
+        // 单张本地图片文件在方案 C 悬停图标与右键菜单中具备图片完整能力；多文件回退为普通文件
+        let single_img_file = make_clip(
+            Kind::Files,
+            "file:///C:/Users/demo/%E5%8F%91%E7%A5%A8.jpg",
+            false,
+            None,
+            None,
+        );
+        assert_eq!(
+            QuickCardAction::for_clip(&single_img_file),
+            Some(QuickCardAction::OcrImage)
+        );
+        let single_img_menu =
+            menu_actions(&super::build_card_menu_for_clip(&single_img_file, false));
+        assert!(single_img_menu.contains(&CardMenuAction::PreviewImage));
+        assert!(single_img_menu.contains(&CardMenuAction::OcrClip));
+        assert!(single_img_menu.contains(&CardMenuAction::PinImageClip));
+        assert!(single_img_menu.contains(&CardMenuAction::SaveImageClip));
+
+        let multi_files = make_clip(
+            Kind::Files,
+            "file:///C:/a.png\nfile:///C:/b.jpg",
+            false,
+            None,
+            None,
+        );
+        assert_eq!(QuickCardAction::for_clip(&multi_files), None);
+        let multi_menu = menu_actions(&super::build_card_menu_for_clip(&multi_files, false));
+        assert!(!multi_menu.contains(&CardMenuAction::PreviewImage));
     }
 
     #[test]

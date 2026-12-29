@@ -7,7 +7,7 @@ use chrono::{Duration, Local, NaiveTime, TimeZone};
 use gpui::{Image, ImageFormat};
 use orava_core::*;
 use orava_store::{BackupScope, Store, SyncMode};
-use std::{io::Cursor, path::PathBuf, sync::Arc, time::SystemTime};
+use std::{path::PathBuf, sync::Arc, time::SystemTime};
 use tokio::sync::mpsc::UnboundedSender;
 
 pub const MASCOT: &[u8] = include_bytes!("../assets/mascot-squirrel.png");
@@ -36,6 +36,13 @@ pub fn now() -> u64 {
 pub struct Card {
     pub clip: ClipSummary,
     pub preview: Option<Arc<Image>>,
+    pub dims: Option<(u32, u32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderPreviewTarget {
+    SplitPane,
+    HoverBubble(u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -88,7 +95,7 @@ pub enum Event {
     ScreenshotCopied,
     ColorPicked(String),
     Cards(Vec<Card>),
-    Preview(ClipId, Option<Arc<Image>>),
+    Preview(ClipId, Option<Arc<Image>>, Option<(u32, u32)>),
     Failed,
     Copied,
     CopiedOnly,
@@ -103,8 +110,20 @@ pub enum Event {
         id: ClipId,
         text: String,
     },
+    SplitTextLoaded {
+        id: ClipId,
+        text: String,
+    },
     ClipImageLoaded {
         id: ClipId,
+        png: Vec<u8>,
+        width: u32,
+        height: u32,
+        title: Option<String>,
+    },
+    ClipRenderImageLoaded {
+        id: ClipId,
+        target: RenderPreviewTarget,
         png: Vec<u8>,
         width: u32,
         height: u32,
@@ -167,7 +186,13 @@ pub enum Action {
         record_in_history: bool,
     },
     LoadClipText(ClipId),
+    LoadSplitText(ClipId),
     LoadClipImage(ClipId),
+    LoadClipRenderImage {
+        id: ClipId,
+        target: RenderPreviewTarget,
+        max_edge: u32,
+    },
     UpdateClipMeta {
         id: ClipId,
         title: Option<String>,
@@ -378,15 +403,7 @@ pub async fn seed_demo_clips(store: &Store, capture: &mut CaptureContext) -> any
     Ok(())
 }
 
-pub fn thumbnail(bytes: &[u8]) -> Option<Arc<Image>> {
-    let mut decoder = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(128 * 1024 * 1024);
-    decoder.limits(limits);
-    let image = decoder.decode().ok()?.thumbnail(420, 240);
-    let mut output = Cursor::new(Vec::new());
-    image.write_to(&mut output, image::ImageFormat::Png).ok()?;
-    Some(png(output.into_inner()))
+pub fn thumbnail_with_dims(bytes: &[u8]) -> Option<(Arc<Image>, (u32, u32))> {
+    let (thumb_png, w, h) = crate::image_files::decode_scaled_png_with_dims(bytes, 420, 240)?;
+    Some((png(thumb_png), (w, h)))
 }

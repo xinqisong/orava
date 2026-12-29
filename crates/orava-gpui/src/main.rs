@@ -7,7 +7,11 @@ mod card_actions;
 #[cfg(windows)]
 mod cards;
 #[cfg(windows)]
+mod hover_preview_window;
+#[cfg(windows)]
 mod icons;
+#[cfg(windows)]
+mod image_files;
 #[cfg(windows)]
 mod motion;
 #[cfg(windows)]
@@ -174,6 +178,7 @@ fn main() -> anyhow::Result<()> {
                     screenshot_pin::clear_if_pin_window(id);
                     ocr_window::clear_if_ocr_window(id);
                     preview_window::clear_if_preview_window(id);
+                    hover_preview_window::clear_if_hover_preview_window(id);
                     toast_window::clear_if_toast_window(id);
                 })
                 .detach();

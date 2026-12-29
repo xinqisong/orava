@@ -1358,6 +1358,7 @@ impl SyncEngine {
         let (field, value) = match &normalized {
             LocalMeta::Pinned(p) => (MetaField::Pinned, vec![u8::from(*p)]),
             LocalMeta::Deleted => (MetaField::Deleted, vec![1]),
+            LocalMeta::Touched => (MetaField::Touched, hlc.to_i64().to_be_bytes().to_vec()),
             LocalMeta::Title(t) => (
                 MetaField::Title,
                 t.as_deref().unwrap_or("").as_bytes().to_vec(),
@@ -1395,6 +1396,11 @@ impl SyncEngine {
             self.broadcast_committed(env);
         }
         Ok(LocalMetaCommit { won, synced })
+    }
+
+    /// 刷新某条记录的 `touched` 与 `sort_hlc` 并写入同步 `oplog`，使其在历史流中浮回第 1 位。
+    pub async fn touch_clip(&self, id: ClipId, now_ms: u64) -> Result<LocalMetaCommit, SyncError> {
+        self.change_meta(id, LocalMeta::Touched, now_ms).await
     }
 
     /// 设置或清空备注名并同步写入 `MetaField::Title`。

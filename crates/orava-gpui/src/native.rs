@@ -242,6 +242,7 @@ const PIN_SUBCLASS_ID: usize = 0x4f59;
 const DOCK_ANIM_TIMER_ID: usize = 0x4f60;
 const TOAST_SUBCLASS_ID: usize = 0x4f61;
 const TOOL_SUBCLASS_ID: usize = 0x4f62;
+const HOVER_SUBCLASS_ID: usize = 0x4f63;
 /// 主应用图标资源 ID，与 `build.rs` 中 `tauri_winres::WindowsResource::set_icon` 默认写入的 ID 一致。
 const APP_ICON_RES_ID: u16 = 32512;
 const APP_ICON_ICO: &[u8] = include_bytes!("../assets/icon.ico");
@@ -257,6 +258,7 @@ const DISMISS_OUTSIDE: u32 = WM_APP + 11;
 const PIN_FIT: u32 = WM_APP + 12;
 const TOAST_FIT: u32 = WM_APP + 13;
 const TOOL_FIT: u32 = WM_APP + 14;
+const HOVER_FIT: u32 = WM_APP + 15;
 thread_local! {
     static DOCK: RefCell<Option<Dock>> = const { RefCell::new(None) };
     static FOCUS_HISTORY: RefCell<FocusHistory> = RefCell::new(FocusHistory::default());
@@ -2371,6 +2373,8 @@ fn schedule_pin_bounds_inner(hwnd: HWND, rect: ScreenRect, show_and_focus: bool)
 thread_local! {
     static TOAST_BOUNDS: RefCell<std::collections::HashMap<isize, ScreenRect>> =
         RefCell::new(std::collections::HashMap::new());
+    static HOVER_BOUNDS: RefCell<std::collections::HashMap<isize, ScreenRect>> =
+        RefCell::new(std::collections::HashMap::new());
     static TOOL_WINDOWS: RefCell<std::collections::HashMap<isize, ToolWindowState>> =
         RefCell::new(std::collections::HashMap::new());
 }
@@ -2622,6 +2626,86 @@ pub fn configure_toast_window(window: &gpui::Window, rect: ScreenRect) {
     // SAFETY: 异步投递自定义消息到自有轻提示窗口消息队列，脱离 GPUI 回调借用栈。
     unsafe {
         let _ = PostMessageW(Some(hwnd), TOAST_FIT, WPARAM(0), LPARAM(0));
+    }
+}
+
+unsafe extern "system" fn hover_preview_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    // SAFETY: 仅处理本进程自建悬停预览气泡的点击穿透、防激活与异步物理定位，不借用任何 GPUI 状态。
+    unsafe {
+        match msg {
+            WM_NCCALCSIZE => return LRESULT(0),
+            WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            HOVER_FIT => {
+                let pending = HOVER_BOUNDS.with(|m| m.borrow_mut().remove(&(hwnd.0 as isize)));
+                if let Some(rect) = pending
+                    && let (Ok(w), Ok(h)) = (i32::try_from(rect.width), i32::try_from(rect.height))
+                {
+                    let _dpi = PhysicalDpiGuard::enter();
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        rect.x,
+                        rect.y,
+                        w,
+                        h,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
+                    );
+                }
+                return LRESULT(0);
+            }
+            WM_NCDESTROY => {
+                HOVER_BOUNDS.with(|m| {
+                    m.borrow_mut().remove(&(hwnd.0 as isize));
+                });
+                let _ = RemoveWindowSubclass(hwnd, Some(hover_preview_wndproc), HOVER_SUBCLASS_ID);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+}
+
+/// 配置独立点击穿透悬停预览气泡窗口：
+/// - 无边框、置顶、不抢焦点、不进任务栏、全窗口点击穿透（`WS_EX_NOACTIVATE | WS_EX_TRANSPARENT`）；
+/// - 通过 `HOVER_FIT` 异步对齐多屏异 DPI 与负坐标物理矩形，绝不重入 `WM_SIZE`。
+pub fn configure_hover_preview_window(window: &gpui::Window, rect: ScreenRect) {
+    let Ok(hwnd) = handle(window) else { return };
+    orava_platform::disable_window_transitions(hwnd.0 as isize);
+    // SAFETY: 仅设置本进程自建悬停预览气泡窗口的样式与子类，改位置/尺寸延后到 HOVER_FIT 执行。
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let strip = (WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME).0 as isize;
+        let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !strip) | (WS_POPUP.0 as isize));
+
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let add =
+            (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT).0 as isize;
+        let remove = (WS_EX_APPWINDOW | WS_EX_LAYERED).0 as isize;
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !remove) | add);
+
+        let _ = SetWindowSubclass(hwnd, Some(hover_preview_wndproc), HOVER_SUBCLASS_ID, 0);
+        disable_dwm_frame_artifacts(hwnd);
+    }
+    schedule_hover_preview_bounds(window, rect);
+}
+
+/// 异步更新悬停预览气泡的物理像素矩形（复用窗口切换到另一张图片卡时使用）。
+pub fn schedule_hover_preview_bounds(window: &gpui::Window, rect: ScreenRect) {
+    let Ok(hwnd) = handle(window) else { return };
+    HOVER_BOUNDS.with(|m| {
+        m.borrow_mut().insert(hwnd.0 as isize, rect);
+    });
+    // SAFETY: 异步投递自定义消息到自有悬停预览气泡窗口消息队列，脱离 GPUI 回调借用栈。
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), HOVER_FIT, WPARAM(0), LPARAM(0));
     }
 }
 

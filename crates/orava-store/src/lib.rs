@@ -122,6 +122,7 @@ type LocalWrite = Box<dyn FnOnce(&mut Connection, &Path) + Send>;
 pub enum LocalMeta {
     Pinned(bool),
     Deleted,
+    Touched,
     Title(Option<String>),
     Board(Option<String>),
 }
@@ -131,6 +132,7 @@ impl fmt::Debug for LocalMeta {
         match self {
             Self::Pinned(p) => f.debug_tuple("Pinned").field(p).finish(),
             Self::Deleted => f.write_str("Deleted"),
+            Self::Touched => f.write_str("Touched"),
             Self::Title(v) => f
                 .debug_tuple("Title")
                 .field(&v.as_ref().map(|s| s.chars().count()))
@@ -143,10 +145,11 @@ impl fmt::Debug for LocalMeta {
     }
 }
 
-fn encode_local_meta(change: &LocalMeta) -> (&'static str, Vec<u8>) {
+fn encode_local_meta(change: &LocalMeta, hlc: Hlc) -> (&'static str, Vec<u8>) {
     match change {
         LocalMeta::Pinned(p) => ("pinned", vec![u8::from(*p)]),
         LocalMeta::Deleted => ("deleted", vec![1]),
+        LocalMeta::Touched => ("touched", hlc.to_i64().to_be_bytes().to_vec()),
         LocalMeta::Title(raw) => (
             "title",
             normalize_clip_title(raw.as_deref())
@@ -422,7 +425,7 @@ impl Store {
     ) -> Result<(bool, Option<T>), StoreError> {
         self.local_transaction(move |tx, _| {
             let private = backup_local(tx, id)?;
-            let (field, value) = encode_local_meta(&change);
+            let (field, value) = encode_local_meta(&change, hlc);
             let won = sync::apply_meta(tx, id, field, &value, hlc, device, Hlc::MAX)?;
             let op = if let Some(encode) = encode
                 && won
@@ -569,6 +572,18 @@ impl Store {
         self.change_local_meta::<()>(id, LocalMeta::Pinned(pinned), hlc, device, None)
             .await
             .map(|_| ())
+    }
+
+    /// 刷新某条记录的 `touched` 与 `sort_hlc`，使其在按时间倒序的历史流中浮回第 1 位。
+    pub async fn touch_clip(
+        &self,
+        id: ClipId,
+        hlc: Hlc,
+        device: DeviceId,
+    ) -> Result<bool, StoreError> {
+        self.change_local_meta::<()>(id, LocalMeta::Touched, hlc, device, None)
+            .await
+            .map(|(won, _)| won)
     }
 
     /// 设置或清空剪贴记录备注名（规范化并截断至 40 字符，`None`/空白清空）。

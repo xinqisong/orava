@@ -5,7 +5,8 @@
 
 use crate::{
     backup,
-    cards::{self, Action, BackupFeedback, Card, Event, Events},
+    cards::{self, Action, BackupFeedback, Card, Event, Events, RenderPreviewTarget},
+    image_files,
     ocr::{self, OcrError},
     secrets,
     settings_model::{
@@ -832,6 +833,7 @@ impl Runtime {
             Action::Copy(id) => {
                 if self.copy_clip(id).await.is_ok() {
                     self.emit(Event::Copied);
+                    self.spawn_touch_and_publish(id);
                 } else {
                     self.emit(Event::Failed);
                 }
@@ -839,6 +841,7 @@ impl Runtime {
             Action::CopyPlainText(id) => {
                 if self.copy_clip_plain_text(id).await.is_ok() {
                     self.emit(Event::Copied);
+                    self.spawn_touch_and_publish(id);
                 } else {
                     self.emit(Event::Failed);
                 }
@@ -846,6 +849,7 @@ impl Runtime {
             Action::CopyOnly(id) => {
                 if self.copy_clip(id).await.is_ok() {
                     self.emit(Event::CopiedOnly);
+                    self.spawn_touch_and_publish(id);
                 } else {
                     self.emit(Event::Failed);
                 }
@@ -915,10 +919,26 @@ impl Runtime {
             Action::LoadClipText(id) => {
                 self.run_load_clip_text(id).await;
             }
+            Action::LoadSplitText(id) => {
+                let this = Arc::clone(self);
+                tokio::spawn(async move {
+                    this.run_load_split_text(id).await;
+                });
+            }
             Action::LoadClipImage(id) => {
                 let this = Arc::clone(self);
                 tokio::spawn(async move {
                     this.run_load_clip_image(id).await;
+                });
+            }
+            Action::LoadClipRenderImage {
+                id,
+                target,
+                max_edge,
+            } => {
+                let this = Arc::clone(self);
+                tokio::spawn(async move {
+                    this.run_load_clip_render_image(id, target, max_edge).await;
                 });
             }
             Action::UpdateClipMeta {
@@ -976,20 +996,10 @@ impl Runtime {
                 self.emit(Event::StartColorPicker { trigger });
             }
             Action::Preview(id) => {
-                let show_sensitive = self.settings_snapshot().show_sensitive_previews;
-                let preview = self
-                    .store
-                    .get_for_preview_with_policy(id, show_sensitive)
-                    .await
-                    .ok()
-                    .and_then(|detail| {
-                        detail
-                            .formats
-                            .iter()
-                            .find(|f| f.mime.starts_with("image/"))
-                            .and_then(|f| cards::thumbnail(&f.bytes))
-                    });
-                self.emit(Event::Preview(id, preview));
+                let this = Arc::clone(self);
+                tokio::spawn(async move {
+                    this.run_load_thumbnail(id).await;
+                });
             }
             Action::SaveSettings(boxed, seq) => {
                 let mut next = self.settings_snapshot();
@@ -1430,6 +1440,111 @@ impl Runtime {
         true
     }
 
+    fn spawn_touch_and_publish(self: &Arc<Self>, id: ClipId) {
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            this.touch_and_publish(id).await;
+        });
+    }
+
+    async fn touch_and_publish(&self, id: ClipId) {
+        match self.sync_engine.touch_clip(id, cards::now()).await {
+            Ok(_) => {
+                if let Err(err) = self.publish_cards().await {
+                    tracing::warn!(%err, "failed to publish cards after touch_clip");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%err, "failed to touch clip sort_hlc after reuse");
+            }
+        }
+    }
+
+    async fn run_load_thumbnail(&self, id: ClipId) {
+        let show_sensitive = self.settings_snapshot().show_sensitive_previews;
+        let Ok(detail) = self
+            .store
+            .get_for_preview_with_policy(id, show_sensitive)
+            .await
+        else {
+            self.emit(Event::Preview(id, None, None));
+            return;
+        };
+        if detail.summary.sensitive && !show_sensitive {
+            self.emit(Event::Preview(id, None, None));
+            return;
+        }
+        let decoded = tokio::task::spawn_blocking(move || {
+            let bytes = image_files::extract_image_bytes_from_detail(&detail)?;
+            cards::thumbnail_with_dims(&bytes)
+        })
+        .await
+        .ok()
+        .flatten();
+        match decoded {
+            Some((image, dims)) => self.emit(Event::Preview(id, Some(image), Some(dims))),
+            None => self.emit(Event::Preview(id, None, None)),
+        }
+    }
+
+    async fn run_load_split_text(&self, id: ClipId) {
+        let show_sensitive = self.settings_snapshot().show_sensitive_previews;
+        let Ok(detail) = self
+            .store
+            .get_for_preview_with_policy(id, show_sensitive)
+            .await
+        else {
+            return;
+        };
+        if detail.summary.sensitive && !show_sensitive {
+            return;
+        }
+        let text = extract_clip_full_text(&detail);
+        self.emit(Event::SplitTextLoaded { id, text });
+    }
+
+    async fn run_load_clip_render_image(
+        &self,
+        id: ClipId,
+        target: RenderPreviewTarget,
+        max_edge: u32,
+    ) {
+        let show_sensitive = self.settings_snapshot().show_sensitive_previews;
+        let Ok(detail) = self
+            .store
+            .get_for_preview_with_policy(id, show_sensitive)
+            .await
+        else {
+            return;
+        };
+        if detail.summary.sensitive && !show_sensitive {
+            return;
+        }
+        let title = detail
+            .summary
+            .title
+            .clone()
+            .or_else(|| image_files::single_image_file_name(&detail.summary));
+        let max_dim = max_edge.clamp(240, 2048);
+        let loaded = tokio::task::spawn_blocking(move || {
+            let bytes = image_files::extract_image_bytes_from_detail(&detail)?;
+            image_files::decode_scaled_png_with_dims(&bytes, max_dim, max_dim)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some((png, width, height)) = loaded {
+            self.emit(Event::ClipRenderImageLoaded {
+                id,
+                target,
+                png,
+                width,
+                height,
+                title,
+            });
+        }
+    }
+
     async fn copy_clip(&self, id: ClipId) -> anyhow::Result<()> {
         let detail = self.store.get(id).await?;
         let time = cards::now();
@@ -1487,23 +1602,12 @@ impl Runtime {
             );
             return;
         }
-        let Some(img_bytes) = detail
-            .formats
-            .iter()
-            .find(|f| f.normalized_mime() == "image/png")
-            .or_else(|| {
-                detail
-                    .formats
-                    .iter()
-                    .find(|f| f.normalized_mime().starts_with("image/"))
-            })
-            .map(|f| f.bytes.clone())
-        else {
-            self.emit_toast("当前记录不包含图片数据", "Clip has no image data", true);
-            return;
-        };
-
-        let result = tokio::task::spawn_blocking(move || ocr::recognize_png(&img_bytes)).await;
+        let result = tokio::task::spawn_blocking(move || {
+            let img_bytes = image_files::extract_image_bytes_from_detail(&detail)
+                .ok_or(OcrError::EmptyImage)?;
+            ocr::recognize_png(&img_bytes)
+        })
+        .await;
         self.finish_ocr_result(result, silent_copy).await;
     }
 
@@ -1583,12 +1687,18 @@ impl Runtime {
             );
             return;
         }
-        let title = detail.summary.title.clone();
-        let formats = detail.formats;
-        let loaded = tokio::task::spawn_blocking(move || extract_clip_png_with_size(&formats))
-            .await
-            .ok()
-            .flatten();
+        let title = detail
+            .summary
+            .title
+            .clone()
+            .or_else(|| image_files::single_image_file_name(&detail.summary));
+        let loaded = tokio::task::spawn_blocking(move || {
+            let bytes = image_files::extract_image_bytes_from_detail(&detail)?;
+            image_files::decode_full_png_with_dims(&bytes)
+        })
+        .await
+        .ok()
+        .flatten();
         match loaded {
             Some((png, width, height)) => {
                 self.emit(Event::ClipImageLoaded {
@@ -1619,11 +1729,13 @@ impl Runtime {
             );
             return;
         }
-        let formats = detail.formats;
-        let png = tokio::task::spawn_blocking(move || extract_clip_png_bytes(&formats))
-            .await
-            .ok()
-            .flatten();
+        let png = tokio::task::spawn_blocking(move || {
+            let bytes = image_files::extract_image_bytes_from_detail(&detail)?;
+            image_files::decode_full_png_with_dims(&bytes).map(|(png, _, _)| png)
+        })
+        .await
+        .ok()
+        .flatten();
         match png {
             Some(png) => self.emit(Event::PinImageReady { clip_id: id, png }),
             None => self.emit_toast("无法解析图片数据", "Could not decode image data", true),
@@ -1646,11 +1758,13 @@ impl Runtime {
             );
             return;
         }
-        let formats = detail.formats;
-        let png = tokio::task::spawn_blocking(move || extract_clip_png_bytes(&formats))
-            .await
-            .ok()
-            .flatten();
+        let png = tokio::task::spawn_blocking(move || {
+            let bytes = image_files::extract_image_bytes_from_detail(&detail)?;
+            image_files::decode_full_png_with_dims(&bytes).map(|(png, _, _)| png)
+        })
+        .await
+        .ok()
+        .flatten();
         let Some(png) = png else {
             self.emit_toast("无法解析图片数据", "Could not decode image data", true);
             return;
@@ -2096,13 +2210,14 @@ impl Runtime {
             cards.extend(page.items.into_iter().map(|clip| Card {
                 clip,
                 preview: None,
+                dims: None,
             }));
             cursor = page.next_cursor;
             if cursor.is_none() {
                 break;
             }
         }
-        cards.sort_by_key(|card| !card.clip.pinned);
+        // 历史流严格按 store 返回的 sort_hlc DESC, id DESC 倒序发布，新复制内容始终稳居第 1 位。
         self.emit(Event::Cards(cards));
         Ok(())
     }
@@ -2813,42 +2928,6 @@ impl Runtime {
             }
         }
     }
-}
-
-fn extract_clip_png_bytes(formats: &[Format]) -> Option<Vec<u8>> {
-    extract_clip_png_with_size(formats).map(|(png, _, _)| png)
-}
-
-fn extract_clip_png_with_size(formats: &[Format]) -> Option<(Vec<u8>, u32, u32)> {
-    if let Some(png) = formats.iter().find(|f| f.normalized_mime() == "image/png") {
-        let reader = image::ImageReader::with_format(
-            std::io::Cursor::new(&png.bytes),
-            image::ImageFormat::Png,
-        );
-        if let Ok((w, h)) = reader.into_dimensions()
-            && w > 0
-            && h > 0
-        {
-            return Some((png.bytes.clone(), w, h));
-        }
-    }
-    let img_fmt = formats
-        .iter()
-        .find(|f| f.normalized_mime().starts_with("image/"))?;
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(&img_fmt.bytes))
-        .with_guessed_format()
-        .ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(128 * 1024 * 1024);
-    reader.limits(limits);
-    let decoded = reader.decode().ok()?;
-    let (w, h) = (decoded.width(), decoded.height());
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let mut out = std::io::Cursor::new(Vec::new());
-    decoded.write_to(&mut out, image::ImageFormat::Png).ok()?;
-    Some((out.into_inner(), w, h))
 }
 
 fn extract_clip_full_text(detail: &orava_store::ClipDetail) -> String {
@@ -3697,6 +3776,225 @@ mod tests {
             assert!(!opened_ocr, "OCR failure must never open empty window");
             assert!(err_toast, "OCR failure must emit error toast");
         }
+
+        rt.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_orders_strictly_by_sort_hlc_and_reuse_touch_promotes_clip_to_top()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (bus, _) = broadcast::channel(32);
+        let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (commands, _) = tokio::sync::mpsc::unbounded_channel();
+        let identity = orava_sync::DeviceIdentity::generate();
+        let origin = identity.device_id();
+        let (rt, _) = Runtime::init(
+            dir.path().into(),
+            events,
+            bus,
+            commands,
+            identity,
+            GroupKey::generate(),
+        )
+        .await?;
+        let rt = Arc::new(rt);
+
+        let base_ms = cards::now();
+        // 1. 先插入一条旧记录并置顶
+        rt.handle_action(Action::Capture(RawClip {
+            formats: vec![Format::text("old pinned note")],
+            source_app: Some("notepad.exe".to_owned()),
+            is_sensitive: false,
+            captured_at_ms: base_ms,
+        }))
+        .await;
+        let old_id = rt
+            .store
+            .page(PageQuery {
+                limit: 1,
+                ..Default::default()
+            })
+            .await?
+            .items[0]
+            .id;
+        rt.handle_action(Action::Pin(old_id, true)).await;
+
+        // 2. 再插入两条更新的普通记录
+        rt.handle_action(Action::Capture(RawClip {
+            formats: vec![Format::text("middle clip")],
+            source_app: Some("notepad.exe".to_owned()),
+            is_sensitive: false,
+            captured_at_ms: base_ms + 10,
+        }))
+        .await;
+        let mid_id = rt
+            .store
+            .page(PageQuery {
+                limit: 1,
+                ..Default::default()
+            })
+            .await?
+            .items[0]
+            .id;
+
+        rt.handle_action(Action::Capture(RawClip {
+            formats: vec![Format::text("newest clip")],
+            source_app: Some("notepad.exe".to_owned()),
+            is_sensitive: false,
+            captured_at_ms: base_ms + 20,
+        }))
+        .await;
+        let newest_id = rt
+            .store
+            .page(PageQuery {
+                limit: 1,
+                ..Default::default()
+            })
+            .await?
+            .items[0]
+            .id;
+
+        while inbox.try_recv().is_ok() {}
+        rt.publish_cards().await?;
+        let mut published = Vec::new();
+        while let Ok(ev) = inbox.try_recv() {
+            if let Event::Cards(cards) = ev {
+                published = cards;
+            }
+        }
+        assert!(published.len() >= 3);
+        // 严格按 sort_hlc DESC 倒序：最新复制稳居第 1 位，老置顶不会把最新记录压在后面
+        assert_eq!(published[0].clip.id, newest_id);
+        assert_eq!(published[1].clip.id, mid_id);
+        assert_eq!(published[2].clip.id, old_id);
+        assert!(published[2].clip.pinned);
+
+        // 3. 复用旧记录（touch_and_publish）：刷新 sort_hlc 并写入同步 oplog，使其立刻浮回第 1 位
+        let ops_before = rt.store.count_ops_since_origin(origin, 0).await?;
+        let old_sort_before = rt.store.get(old_id).await?.summary.sort_hlc;
+        while inbox.try_recv().is_ok() {}
+
+        rt.touch_and_publish(old_id).await;
+        let old_sort_after = rt.store.get(old_id).await?.summary.sort_hlc;
+        assert!(old_sort_after > old_sort_before);
+        let ops_after = rt.store.count_ops_since_origin(origin, 0).await?;
+        assert!(
+            ops_after > ops_before,
+            "touch_clip should append MetaField::Touched op to oplog"
+        );
+
+        let mut after_touch = Vec::new();
+        while let Ok(ev) = inbox.try_recv() {
+            if let Event::Cards(cards) = ev {
+                after_touch = cards;
+            }
+        }
+        assert_eq!(after_touch[0].clip.id, old_id);
+        assert_eq!(after_touch[1].clip.id, newest_id);
+
+        // 4. 外部重复制旧记录（dedup）：同样自动浮回第 1 位
+        while inbox.try_recv().is_ok() {}
+        rt.handle_action(Action::Capture(RawClip {
+            formats: vec![Format::text("middle clip")],
+            source_app: Some("notepad.exe".to_owned()),
+            is_sensitive: false,
+            captured_at_ms: base_ms + 40,
+        }))
+        .await;
+        let mut after_recopy = Vec::new();
+        while let Ok(ev) = inbox.try_recv() {
+            if let Event::Cards(cards) = ev {
+                after_recopy = cards;
+            }
+        }
+        assert_eq!(after_recopy[0].clip.id, mid_id);
+
+        rt.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_image_file_supports_thumbnail_dims_and_render_preview() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let img_path = dir.path().join("报销发票.jpg");
+        let rgb_img = image::RgbImage::from_pixel(32, 20, image::Rgb([184, 82, 36]));
+        rgb_img.save_with_format(&img_path, image::ImageFormat::Jpeg)?;
+
+        let (bus, _) = broadcast::channel(32);
+        let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (commands, _) = tokio::sync::mpsc::unbounded_channel();
+        let identity = orava_sync::DeviceIdentity::generate();
+        let (rt, _) = Runtime::init(
+            dir.path().into(),
+            events,
+            bus,
+            commands,
+            identity,
+            GroupKey::generate(),
+        )
+        .await?;
+        let rt = Arc::new(rt);
+
+        let uri = url::Url::from_file_path(&img_path)
+            .map_err(|()| anyhow::anyhow!("file url"))?
+            .to_string();
+        rt.handle_action(Action::Capture(RawClip {
+            formats: vec![Format::new("text/uri-list", uri.into_bytes())],
+            source_app: Some("explorer.exe".to_owned()),
+            is_sensitive: false,
+            captured_at_ms: cards::now(),
+        }))
+        .await;
+        let clip_id = rt
+            .store
+            .page(PageQuery {
+                limit: 1,
+                ..Default::default()
+            })
+            .await?
+            .items[0]
+            .id;
+        assert_eq!(rt.store.get(clip_id).await?.summary.kind, Kind::Files);
+
+        while inbox.try_recv().is_ok() {}
+        rt.run_load_thumbnail(clip_id).await;
+        let mut got_thumb = false;
+        let mut got_dims = None;
+        while let Ok(ev) = inbox.try_recv() {
+            if let Event::Preview(id, img, dims) = ev
+                && id == clip_id
+            {
+                got_thumb = img.is_some();
+                got_dims = dims;
+            }
+        }
+        assert!(got_thumb);
+        assert_eq!(got_dims, Some((32, 20)));
+
+        while inbox.try_recv().is_ok() {}
+        rt.run_load_clip_render_image(clip_id, RenderPreviewTarget::SplitPane, 840)
+            .await;
+        let mut got_render = None;
+        while let Ok(ev) = inbox.try_recv() {
+            if let Event::ClipRenderImageLoaded {
+                id,
+                target: RenderPreviewTarget::SplitPane,
+                width,
+                height,
+                title,
+                png,
+            } = ev
+                && id == clip_id
+            {
+                got_render = Some((width, height, title, !png.is_empty()));
+            }
+        }
+        assert_eq!(
+            got_render,
+            Some((32, 20, Some("报销发票.jpg".to_owned()), true))
+        );
 
         rt.shutdown().await;
         Ok(())

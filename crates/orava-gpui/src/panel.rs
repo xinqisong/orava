@@ -1,10 +1,15 @@
 use crate::{
     card_actions::{
-        CardMenuAction, CardMenuEntry, CustomGroupFilter, QuickCardAction, build_card_menu,
-        clamp_menu_position, estimate_menu_height, matches_custom_filter, matches_search_query,
+        CardMenuAction, CardMenuEntry, CustomGroupFilter, QuickCardAction,
+        build_card_menu_for_clip, clamp_menu_position, estimate_menu_height, matches_custom_filter,
+        matches_search_query,
     },
-    cards::{self, Action, CaptureTrigger, Card, Event, Events, View, tab_labels},
+    cards::{
+        self, Action, CaptureTrigger, Card, Event, Events, RenderPreviewTarget, View, tab_labels,
+    },
+    hover_preview_window::{self, HOVER_PREVIEW_DELAY_MS, HoverAnchorMode, HoverPreviewScheduler},
     icons::*,
+    image_files,
     motion::{
         self, DURATION_BASE_MS, DURATION_FAST_MS, DURATION_INSTANT_MS, DURATION_PANEL_WIDTH_MS,
         Easing, SmoothScroller, Tween, lerp_rgba,
@@ -24,12 +29,12 @@ use gpui_component::{
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     tooltip::Tooltip,
 };
-use orava_core::{Kind, Paster};
+use orava_core::{ClipId, ClipSummary, Hlc, Kind, Paster};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     rc::Rc,
     sync::{Arc, mpsc::Sender},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::{broadcast, mpsc::UnboundedReceiver};
 
@@ -105,6 +110,64 @@ pub(crate) fn centered_list_viewport_height(shell_h: f32, has_group_bar: bool) -
     (shell_h - 2.0 - 12.0 - 12.0 - SEARCH - 8.0 - group_offset).max(0.0)
 }
 
+/// 居中列表左右分栏几何布局（默认壳宽 `840px`；可用宽 `< 700px` 时自动退化为单栏防挤压）。
+/// 竖向时间轴 `vertical_timeline` 紧贴放置在左侧 `list_strip` 右侧（列表与右侧实时预览区之间），
+/// 气泡向左弹出不遮挡右侧预览，且不与右侧独立滚动条混淆。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CenteredListSplitGeometry {
+    pub split_active: bool,
+    pub left_w: f32,
+    pub timeline_w: f32,
+    pub right_w: f32,
+}
+
+impl CenteredListSplitGeometry {
+    pub const fn left_group_w(self) -> f32 {
+        self.left_w + self.timeline_w
+    }
+}
+
+/// 纯函数：计算居中列表在当前壳宽下是否启用左右分栏、左侧列表宽度、中间竖向时间轴占位与右侧预览宽度。
+pub(crate) fn compute_centered_list_split(
+    shell_w: f32,
+    has_timeline: bool,
+) -> CenteredListSplitGeometry {
+    let inner_w = (shell_w - 2.0 * (PAD + 1.0)).max(280.0);
+    let timeline_w = if has_timeline {
+        TIMELINE_SIDE_W + 6.0
+    } else {
+        0.0
+    };
+    if shell_w < LIST_SPLIT_MIN_WIDTH {
+        return CenteredListSplitGeometry {
+            split_active: false,
+            left_w: (inner_w - timeline_w).max(200.0),
+            timeline_w,
+            right_w: 0.0,
+        };
+    }
+    let gap = 10.0;
+    let content_w = (inner_w - timeline_w - gap).max(480.0);
+    let left_w = LIST_LEFT_PANE_WIDTH.min((content_w * 0.48).max(260.0));
+    let right_w = (content_w - left_w).max(240.0);
+    CenteredListSplitGeometry {
+        split_active: true,
+        left_w,
+        timeline_w,
+        right_w,
+    }
+}
+
+/// 纯函数：判定收到新的 `Event::Cards` 时是否应把选中项与滚动条重置回第 0 位。
+/// 仅当顶部第 1 条记录的 `ClipId` 或 `sort_hlc` 发生变化且用户未打开编辑/备注/菜单弹层时重置。
+pub(crate) fn should_reset_to_top_on_cards_update(
+    prev_top: Option<(ClipId, Hlc)>,
+    next_top: Option<(ClipId, Hlc)>,
+    has_blocking_overlay: bool,
+) -> bool {
+    next_top.is_some() && prev_top != next_top && !has_blocking_overlay
+}
+
 /// `Space` / `Shift+Space` 在面板或抽屉内可触发的快速预览动作。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SpaceShortcutAction {
@@ -130,6 +193,22 @@ pub(crate) fn resolve_space_shortcut(
         Kind::Image => Some(SpaceShortcutAction::ImagePreview),
         _ => None,
     }
+}
+
+/// 兼容单张本地图片文件的 `Space` / `Shift+Space` 预览判定。
+pub(crate) fn resolve_space_shortcut_for_clip(
+    search_empty: bool,
+    shift: bool,
+    popover_open: bool,
+    clip: &ClipSummary,
+) -> Option<SpaceShortcutAction> {
+    if popover_open || !(search_empty || shift) {
+        return None;
+    }
+    if image_files::is_image_like_clip(clip) {
+        return Some(SpaceShortcutAction::ImagePreview);
+    }
+    resolve_space_shortcut(search_empty, shift, popover_open, clip.kind)
 }
 
 /// 兼容旧名：判定 `Space` / `Shift+Space` 是否应打开全文查看与编辑弹层。
@@ -569,6 +648,13 @@ pub struct Panel {
     last_tab_px: f32,
     hovered_clip: Option<orava_core::ClipId>,
     card_hover_tweens: std::collections::HashMap<orava_core::ClipId, Tween>,
+    hover_preview: HoverPreviewScheduler,
+    card_bounds: Rc<RefCell<std::collections::HashMap<ClipId, Bounds<Pixels>>>>,
+    split_preview_clip_id: Option<ClipId>,
+    split_preview_gen: u64,
+    split_preview_image: Option<(ClipId, Arc<RenderImage>, u32, u32)>,
+    split_preview_text: Option<(ClipId, String)>,
+    split_preview_scroll: ScrollHandle,
     selected: usize,
     scroll: ScrollHandle,
     group_bar_scroll: ScrollHandle,
@@ -741,6 +827,13 @@ impl Panel {
             last_tab_px: 0.0,
             hovered_clip: None,
             card_hover_tweens: Default::default(),
+            hover_preview: HoverPreviewScheduler::new(),
+            card_bounds: Rc::new(RefCell::new(std::collections::HashMap::new())),
+            split_preview_clip_id: None,
+            split_preview_gen: 0,
+            split_preview_image: None,
+            split_preview_text: None,
+            split_preview_scroll: ScrollHandle::new(),
             selected: 0,
             scroll: ScrollHandle::new(),
             group_bar_scroll: ScrollHandle::new(),
@@ -800,6 +893,30 @@ impl Panel {
         self.group_prompt = None;
     }
 
+    fn has_blocking_overlay(&self) -> bool {
+        self.kind_menu_open
+            || self.card_menu.is_some()
+            || self.group_menu.is_some()
+            || self.text_editor.is_some()
+            || self.meta_editor.is_some()
+            || self.group_prompt.is_some()
+    }
+
+    fn cancel_hover_preview(&mut self, cx: &mut App) {
+        self.hover_preview.cancel();
+        hover_preview_window::dismiss(cx);
+    }
+
+    fn clear_split_preview(&mut self, w: &mut Window) {
+        self.split_preview_gen = self.split_preview_gen.wrapping_add(1);
+        if let Some((_, old_img, _, _)) = self.split_preview_image.take() {
+            let _ = w.drop_image(old_img);
+        }
+        self.split_preview_clip_id = None;
+        self.split_preview_text = None;
+        self.split_preview_scroll.set_offset(Point::default());
+    }
+
     fn is_any_input_composing(&self, cx: &App) -> bool {
         if self.view == View::Panel && self.input.read(cx).is_composing() {
             return true;
@@ -845,6 +962,8 @@ impl Panel {
 
     /// 0ms 立即隐藏（用于粘贴、打开设置窗、启动截图或开启减少动态效果时，绝不留残影）。
     fn dismiss_window_immediate(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_hover_preview(cx);
+        self.clear_split_preview(w);
         self.lifecycle.hide_immediate();
         self.stop_idle_animations();
         self.close_all_overlays();
@@ -862,6 +981,8 @@ impl Panel {
         if !self.lifecycle.should_finish_exit(expected_gen) {
             return;
         }
+        self.cancel_hover_preview(cx);
+        self.clear_split_preview(w);
         self.lifecycle.phase = VisibilityPhase::Hidden;
         self.stop_idle_animations();
         native::set_outside_click_watch(false);
@@ -872,6 +993,7 @@ impl Panel {
 
     /// 常规交互收起：播 120ms `ease_exit` 退出动画后隐藏；减少动态或已隐藏时直接 0ms 收起。
     fn dismiss_window(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_hover_preview(cx);
         if !native::visible(w) {
             self.dismiss_window_immediate(w, cx);
             return;
@@ -972,6 +1094,7 @@ impl Panel {
         if crate::screenshot::is_busy() {
             return;
         }
+        self.cancel_hover_preview(cx);
         if trigger != CaptureTrigger::GlobalHotkey {
             self.lifecycle.hide_immediate();
             self.stop_idle_animations();
@@ -996,6 +1119,7 @@ impl Panel {
         if crate::screenshot::is_busy() {
             return;
         }
+        self.cancel_hover_preview(cx);
         if trigger != CaptureTrigger::GlobalHotkey {
             self.lifecycle.hide_immediate();
             self.stop_idle_animations();
@@ -1115,6 +1239,8 @@ impl Panel {
                     || self.settings.density != s.density;
                 let lang_changed = self.settings.is_english() != s.is_english();
                 if self.settings.show_sensitive_previews != s.show_sensitive_previews {
+                    self.cancel_hover_preview(cx);
+                    self.clear_split_preview(w);
                     self.requested.clear();
                     for card in &mut self.cards {
                         card.preview = None;
@@ -1133,6 +1259,8 @@ impl Panel {
                     self.dock_tab_lens.reset();
                 }
                 if layout_changed {
+                    self.cancel_hover_preview(cx);
+                    self.clear_split_preview(w);
                     self.kind_menu_open = false;
                     self.scroll.set_offset(Point::default());
                     self.smooth_scroll.snap(0.0);
@@ -1153,35 +1281,183 @@ impl Panel {
                     }
                 }
             }
-            Event::Preview(id, image) => {
+            Event::Preview(id, image, dims) => {
                 if self.requested.contains(&id)
                     && let Some(c) = self.cards.iter_mut().find(|c| c.clip.id == id)
                 {
-                    c.preview = image
+                    c.preview = image;
+                    if dims.is_some() {
+                        c.dims = dims;
+                    }
+                }
+            }
+            Event::SplitTextLoaded { id, text } => {
+                if self.split_preview_clip_id == Some(id) {
+                    self.split_preview_text = Some((id, text));
+                }
+            }
+            Event::ClipRenderImageLoaded {
+                id,
+                target,
+                png,
+                width,
+                height,
+                title,
+            } => {
+                if let Some(card) = self.cards.iter_mut().find(|c| c.clip.id == id) {
+                    card.dims = Some((width, height));
+                }
+                match target {
+                    RenderPreviewTarget::SplitPane => {
+                        if self.split_preview_clip_id == Some(id)
+                            && self.view == View::Panel
+                            && self.is_list()
+                            && native::visible(w)
+                        {
+                            self.split_preview_gen = self.split_preview_gen.wrapping_add(1);
+                            let req_gen = self.split_preview_gen;
+                            let bg = cx.background_executor().clone();
+                            cx.spawn_in(w, async move |weak, cx| {
+                                let decoded = bg
+                                    .spawn(async move {
+                                        hover_preview_window::decode_png_render_image(&png)
+                                    })
+                                    .await;
+                                let Some(render_img) = decoded else {
+                                    return;
+                                };
+                                let _ = weak.update_in(cx, |this, w, cx| {
+                                    if this.split_preview_gen == req_gen
+                                        && this.split_preview_clip_id == Some(id)
+                                        && this.view == View::Panel
+                                        && this.is_list()
+                                        && native::visible(w)
+                                    {
+                                        if let Some((_, old, _, _)) =
+                                            this.split_preview_image.take()
+                                        {
+                                            let _ = w.drop_image(old);
+                                        }
+                                        this.split_preview_image =
+                                            Some((id, render_img, width, height));
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
+                    }
+                    RenderPreviewTarget::HoverBubble(hover_gen) => {
+                        let allowed_view = self.view == View::Drawer
+                            || (self.view == View::Panel && !self.is_list());
+                        if !allowed_view
+                            || !native::visible(w)
+                            || self.has_blocking_overlay()
+                            || self.drag.is_some()
+                            || self.seeking
+                            || !self.hover_preview.should_fire(hover_gen, id)
+                        {
+                            return;
+                        }
+                        let Some(card) = self.cards.iter().find(|c| c.clip.id == id) else {
+                            return;
+                        };
+                        if card.clip.sensitive && !self.settings.show_sensitive_previews {
+                            return;
+                        }
+                        let Some(panel_phys) = native::window_physical_rect(w) else {
+                            return;
+                        };
+                        let Some(bounds) = self.card_bounds.borrow().get(&id).copied() else {
+                            return;
+                        };
+                        let scale = w.scale_factor().clamp(1.0, 4.0);
+                        let card_phys = orava_platform::screenshot::ScreenRect {
+                            x:
+                                panel_phys.x.saturating_add(
+                                    (f32::from(bounds.origin.x) * scale).round() as i32,
+                                ),
+                            y:
+                                panel_phys.y.saturating_add(
+                                    (f32::from(bounds.origin.y) * scale).round() as i32,
+                                ),
+                            width: (f32::from(bounds.size.width) * scale).round().max(1.0) as u32,
+                            height: (f32::from(bounds.size.height) * scale).round().max(1.0) as u32,
+                        };
+                        let meta_line = format!(
+                            "{width} × {height} · {}",
+                            format_bytes(card.clip.total_size)
+                        );
+                        let sub_line = title
+                            .filter(|t| !t.trim().is_empty())
+                            .or_else(|| {
+                                card.clip.source_app.as_deref().map(|a| {
+                                    a.rsplit(['/', '\\'])
+                                        .next()
+                                        .unwrap_or(a)
+                                        .trim_end_matches(".exe")
+                                        .to_owned()
+                                })
+                            })
+                            .filter(|s| !s.is_empty())
+                            .map(SharedString::from);
+                        let mode = if self.view == View::Drawer {
+                            HoverAnchorMode::BesideDrawer
+                        } else {
+                            HoverAnchorMode::AboveCard
+                        };
+                        hover_preview_window::show_or_update(
+                            png, width, height, meta_line, sub_line, card_phys, panel_phys, mode,
+                            self.dark, cx,
+                        );
+                    }
                 }
             }
             Event::Cards(mut cards) => {
-                let mut images: std::collections::HashMap<_, _> = self
+                let prev_top = self.cards.first().map(|c| (c.clip.id, c.clip.sort_hlc));
+                let mut cached: std::collections::HashMap<_, _> = self
                     .cards
                     .drain(..)
-                    .filter_map(|c| Some((c.clip.id, c.preview?)))
+                    .map(|c| (c.clip.id, (c.preview, c.dims)))
                     .collect();
                 for card in &mut cards {
-                    card.preview = images.remove(&card.clip.id);
+                    if let Some((preview, dims)) = cached.remove(&card.clip.id) {
+                        card.preview = preview;
+                        card.dims = dims;
+                    }
                 }
                 self.cards = cards;
                 self.reconcile_custom_group_filter();
                 self.failed = false;
+                let next_top = self.cards.first().map(|c| (c.clip.id, c.clip.sort_hlc));
+                if should_reset_to_top_on_cards_update(
+                    prev_top,
+                    next_top,
+                    self.has_blocking_overlay(),
+                ) {
+                    self.cancel_hover_preview(cx);
+                    self.selected = 0;
+                    self.scroll.set_offset(Point::default());
+                    self.smooth_scroll.snap(0.0);
+                    self.split_preview_scroll.set_offset(Point::default());
+                }
                 if let Some(hovered) = self.hovered_clip
                     && !self.cards.iter().any(|c| c.clip.id == hovered)
                 {
                     self.hovered_clip = None;
+                    self.cancel_hover_preview(cx);
                 }
-                if !self.card_hover_tweens.is_empty() || !self.color_cycle.is_empty() {
+                if !self.card_hover_tweens.is_empty()
+                    || !self.color_cycle.is_empty()
+                    || !self.card_bounds.borrow().is_empty()
+                {
                     let live: std::collections::HashSet<_> =
                         self.cards.iter().map(|c| c.clip.id).collect();
                     self.card_hover_tweens.retain(|id, _| live.contains(id));
                     self.color_cycle.retain(|id, _| live.contains(id));
+                    self.card_bounds
+                        .borrow_mut()
+                        .retain(|id, _| live.contains(id));
                 }
                 if !self.ready {
                     self.ready = true;
@@ -1318,6 +1594,8 @@ impl Panel {
             self.paster.remember_target();
             native::remember_foreground();
         }
+        self.cancel_hover_preview(cx);
+        self.clear_split_preview(w);
         let view_changed = self.view != view;
         self.view = view;
         self.drawer_pinned = false;
@@ -1362,9 +1640,11 @@ impl Panel {
     }
 
     fn reset(&mut self, cx: &mut Context<Self>) {
+        self.cancel_hover_preview(cx);
         self.selected = 0;
         self.scroll.set_offset(Point::default());
         self.smooth_scroll.snap(0.0);
+        self.split_preview_scroll.set_offset(Point::default());
         self.hovered_clip = None;
         self.card_hover_tweens.clear();
         self.drag = None;
@@ -1373,7 +1653,13 @@ impl Panel {
         cx.notify()
     }
 
-    fn set_card_hovered(&mut self, id: orava_core::ClipId, hovered: bool, cx: &mut Context<Self>) {
+    fn set_card_hovered(
+        &mut self,
+        id: orava_core::ClipId,
+        hovered: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let now = Instant::now();
         let reduce = motion::should_reduce_motion(cx);
         let dur = if reduce { 0.0 } else { DURATION_INSTANT_MS };
@@ -1390,10 +1676,53 @@ impl Panel {
                 .entry(id)
                 .or_insert_with(|| Tween::settled(0.0));
             tw.retarget(1.0, now, dur, Easing::Standard);
+
+            // 底部横卡与红松鼠抽屉：悬停图片 / 单张图片文件卡片约 250ms 后触发高清预览气泡
+            let can_hover_bubble = (self.view == View::Drawer
+                || (self.view == View::Panel && !self.is_list()))
+                && !self.has_blocking_overlay()
+                && self.drag.is_none()
+                && !self.seeking;
+            let image_eligible = can_hover_bubble
+                && self.cards.iter().any(|c| {
+                    c.clip.id == id
+                        && image_files::is_image_like_clip(&c.clip)
+                        && (!c.clip.sensitive || self.settings.show_sensitive_previews)
+                });
+            if image_eligible {
+                let hover_gen = self.hover_preview.begin_hover(id);
+                cx.spawn_in(w, async move |weak, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(HOVER_PREVIEW_DELAY_MS))
+                        .await;
+                    let _ = weak.update_in(cx, |this, w, _| {
+                        let allowed_view = this.view == View::Drawer
+                            || (this.view == View::Panel && !this.is_list());
+                        if allowed_view
+                            && native::visible(w)
+                            && !this.has_blocking_overlay()
+                            && this.drag.is_none()
+                            && !this.seeking
+                            && this.hovered_clip == Some(id)
+                            && this.hover_preview.should_fire(hover_gen, id)
+                        {
+                            let _ = this.actions.send(Action::LoadClipRenderImage {
+                                id,
+                                target: RenderPreviewTarget::HoverBubble(hover_gen),
+                                max_edge: 840,
+                            });
+                        }
+                    });
+                })
+                .detach();
+            } else {
+                self.cancel_hover_preview(cx);
+            }
             cx.notify();
         } else {
             if self.hovered_clip == Some(id) {
                 self.hovered_clip = None;
+                self.cancel_hover_preview(cx);
             }
             if let Some(tw) = self.card_hover_tweens.get_mut(&id) {
                 tw.retarget(0.0, now, dur, Easing::Standard);
@@ -1411,14 +1740,14 @@ impl Panel {
                 let c = &card.clip;
                 if self.view == View::Drawer {
                     return match self.dock_tab {
-                        1 => c.kind == Kind::Image,
+                        1 => image_files::is_image_like_clip(c),
                         2 => matches_custom_filter(c, &self.custom_group_filter),
                         _ => true,
                     };
                 }
                 let kind = match self.tab {
                     1 => matches!(c.kind, Kind::Text | Kind::RichText),
-                    2 => c.kind == Kind::Image,
+                    2 => image_files::is_image_like_clip(c),
                     3 => c.kind == Kind::Link,
                     4 => c.kind == Kind::Code,
                     5 => c.kind == Kind::Color,
@@ -1602,6 +1931,8 @@ impl Panel {
     }
 
     fn key(&mut self, event: &KeystrokeEvent, w: &mut Window, cx: &mut Context<Self>) {
+        // 按下任意键时立即取消悬停预览气泡，绝不干扰键盘浏览/搜索/输入
+        self.cancel_hover_preview(cx);
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
 
@@ -1729,10 +2060,10 @@ impl Panel {
                         .and_then(|hid| ids.iter().copied().find(|&i| self.cards[i].clip.id == hid))
                         .or_else(|| ids.get(self.selected).copied());
                     if let Some(idx) = target_idx {
-                        let clip_id = self.cards[idx].clip.id;
-                        let clip_kind = self.cards[idx].clip.kind;
+                        let clip = &self.cards[idx].clip;
+                        let clip_id = clip.id;
                         if let Some(action) =
-                            resolve_space_shortcut(true, mods.shift, popover_open, clip_kind)
+                            resolve_space_shortcut_for_clip(true, mods.shift, popover_open, clip)
                         {
                             self.close_popovers();
                             match action {
@@ -1760,8 +2091,13 @@ impl Panel {
             return;
         };
         let clip_id = self.cards[idx].clip.id;
-        let clip_kind = self.cards[idx].clip.kind;
         let clip_pinned = self.cards[idx].clip.pinned;
+        let space_action = resolve_space_shortcut_for_clip(
+            self.input.read(cx).value().is_empty(),
+            mods.shift,
+            popover_open,
+            &self.cards[idx].clip,
+        );
         let is_list = self.is_list();
         match key {
             "left" | "right" if !is_list => {
@@ -1788,22 +2124,9 @@ impl Panel {
                 self.selected = ids.len().saturating_sub(1);
                 self.scroll_selected_into_view(ids.len(), w, cx);
             }
-            "space"
-                if resolve_space_shortcut(
-                    self.input.read(cx).value().is_empty(),
-                    mods.shift,
-                    popover_open,
-                    clip_kind,
-                )
-                .is_some() =>
-            {
+            "space" if space_action.is_some() => {
                 self.close_popovers();
-                match resolve_space_shortcut(
-                    self.input.read(cx).value().is_empty(),
-                    mods.shift,
-                    popover_open,
-                    clip_kind,
-                ) {
+                match space_action {
                     Some(SpaceShortcutAction::FullTextEditor) => {
                         let _ = self.actions.send(Action::LoadClipText(clip_id));
                     }
@@ -2065,14 +2388,15 @@ impl Panel {
     }
 
     fn run_quick_action(&mut self, id: orava_core::ClipId, w: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_hover_preview(cx);
         self.close_popovers();
         let Some(card) = self.cards.iter().find(|c| c.clip.id == id) else {
             return;
         };
-        let kind = card.clip.kind;
+        let quick = QuickCardAction::for_clip(&card.clip);
         let preview = card.clip.preview_text.clone();
         let en = self.en();
-        match QuickCardAction::for_kind(kind) {
+        match quick {
             Some(QuickCardAction::OcrImage) => {
                 self.dismiss_for_external_card_action(w, cx);
                 let _ = self.actions.send(Action::OcrClip {
@@ -2129,6 +2453,7 @@ impl Panel {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_hover_preview(cx);
         self.close_popovers();
         let Some(card) = self.cards.iter().find(|c| c.clip.id == id) else {
             return;
@@ -2224,6 +2549,7 @@ impl Panel {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_hover_preview(cx);
         self.close_all_overlays();
         let textarea = cx.new(|cx| TextareaState::new(w, cx));
         textarea.update(cx, |state, cx| {
@@ -2244,6 +2570,7 @@ impl Panel {
         let cur_title = card.clip.title.clone().unwrap_or_default();
         let cur_board = card.clip.board.clone().unwrap_or_default();
         let en = self.en();
+        self.cancel_hover_preview(cx);
         self.close_all_overlays();
 
         let title_input = cx.new(|cx| {
@@ -2281,6 +2608,7 @@ impl Panel {
 
     fn open_group_prompt(&mut self, kind: GroupPromptKind, w: &mut Window, cx: &mut Context<Self>) {
         let en = self.en();
+        self.cancel_hover_preview(cx);
         self.close_all_overlays();
         let initial = match &kind {
             GroupPromptKind::Create => String::new(),
@@ -2481,12 +2809,7 @@ impl Panel {
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
         let card = self.cards.iter().find(|c| c.clip.id == menu.clip_id)?;
-        let entries = build_card_menu(
-            card.clip.kind,
-            &card.clip.preview_text,
-            card.clip.pinned,
-            self.en(),
-        );
+        let entries = build_card_menu_for_clip(&card.clip, self.en());
         let menu_h = estimate_menu_height(&entries);
         let max_menu_h = (shell_h - 16.0).max(120.0);
         let effective_h = menu_h.min(max_menu_h);
@@ -3712,6 +4035,9 @@ impl Panel {
                     .min_h_0()
                     .gap(px(ROW_GAP))
                     .overflow_y_scroll()
+                    .on_scroll(cx.listener(|this, _, _, cx| {
+                        this.cancel_hover_preview(cx);
+                    }))
                     .when(ids.is_empty(), |v| {
                         v.child(tr(en, "暂无记录", "No clips yet"))
                     })
@@ -3863,9 +4189,17 @@ fn swatch(value: &str) -> Option<Rgba> {
     }
 }
 
-fn body(card: &Card, dock: bool, p: Palette, m: Metrics) -> Div {
+fn format_image_dims(dims: Option<(u32, u32)>) -> Option<String> {
+    dims.map(|(w, h)| format!("{w}×{h}"))
+}
+
+fn body(card: &Card, dock: bool, en: bool, p: Palette, m: Metrics) -> Div {
     let c = &card.clip;
     let value = c.preview_text.trim();
+    let is_image_file = image_files::is_single_image_file(c);
+    let image_file_name = is_image_file
+        .then(|| image_files::single_image_file_name(c))
+        .flatten();
     let has_meta = c.title.is_some() || c.board.is_some();
     let meta_row = has_meta.then(|| {
         row()
@@ -3917,49 +4251,141 @@ fn body(card: &Card, dock: bool, p: Palette, m: Metrics) -> Div {
             .text_size(px(if dock { 12. } else { m.title }))
             .child(s)
     };
-    match c.kind {
-        Kind::Image => {
-            let size = format_bytes(c.total_size);
-            let preview_w = if dock {
-                40.
-            } else {
-                m.width - 2. * (m.pad + 1.)
-            };
-            let preview_h = if dock {
-                40.
-            } else {
-                m.height - HEAD - m.foot - 38.
-            };
-            let img_r = nested_corner_radius(CONTROL, 0., 0., preview_w.min(preview_h));
-            let preview = row()
-                .justify_center()
-                .rounded(px(CONTROL))
-                .overflow_hidden()
-                .bg(p.inset)
-                .when(dock, |v| v.size(px(40.)))
-                .when(!dock, |v| v.flex_1().min_h_0().w_full())
-                .when_some(card.preview.clone(), |v, image| {
-                    v.child(
-                        img(image)
-                            .flex_none()
-                            .w(px(preview_w))
-                            .aspect_ratio(if dock { 1. } else { preview_w / preview_h })
-                            .h(px(preview_h))
-                            .rounded(px(img_r))
-                            .object_fit(ObjectFit::Contain),
-                    )
-                });
-            body.when(dock, |v| v.flex_row().items_center())
-                .gap(px(4.))
+    if c.kind == Kind::Image || is_image_file {
+        let size = format_bytes(c.total_size);
+        let dims_and_size = match format_image_dims(card.dims) {
+            Some(dims) => format!("{dims} · {size}"),
+            None => size,
+        };
+        let preview_w = if dock {
+            40.
+        } else {
+            m.width - 2. * (m.pad + 1.)
+        };
+        let preview_h = if dock {
+            40.
+        } else if is_image_file {
+            (m.height - HEAD - m.foot - 54.).max(40.)
+        } else {
+            (m.height - HEAD - m.foot - 38.).max(48.)
+        };
+        let img_r = nested_corner_radius(CONTROL, 0., 0., preview_w.min(preview_h));
+        let preview = row()
+            .flex_none()
+            .justify_center()
+            .rounded(px(CONTROL))
+            .overflow_hidden()
+            .bg(p.inset)
+            .when(dock, |v| v.size(px(40.)))
+            .when(!dock, |v| v.flex_1().min_h_0().w_full())
+            .when_some(card.preview.clone(), |v, image| {
+                v.child(
+                    img(image)
+                        .flex_none()
+                        .w(px(preview_w))
+                        .aspect_ratio(if dock { 1. } else { preview_w / preview_h })
+                        .h(px(preview_h))
+                        .rounded(px(img_r))
+                        .object_fit(ObjectFit::Contain),
+                )
+            })
+            .when(card.preview.is_none(), |v| {
+                v.child(icon(IMAGE01, if dock { 18. } else { 22. }).text_color(p.muted))
+            });
+
+        let file_badge = is_image_file.then(|| {
+            div()
+                .flex_none()
+                .px(px(5.))
+                .py(px(1.))
+                .rounded_full()
+                .bg(p.nav_active)
+                .text_size(px(9.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.brand)
+                .child(tr(en, "文件图", "File"))
+        });
+
+        if dock {
+            return body
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
                 .child(preview)
                 .child(
-                    div()
-                        .text_color(p.muted)
-                        .text_size(px(SMALL))
-                        .line_height(px(14.))
-                        .child(size),
-                )
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .when_some(image_file_name, |v, fname| {
+                            v.child(
+                                row()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.ink)
+                                            .child(fname),
+                                    )
+                                    .when_some(file_badge, |r, b| r.child(b)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .truncate()
+                                .font(code_font())
+                                .text_color(p.muted)
+                                .text_size(px(SMALL))
+                                .line_height(px(14.))
+                                .child(dims_and_size),
+                        ),
+                );
         }
+
+        return body
+            .gap(px(4.))
+            .child(preview)
+            .when_some(image_file_name, |v, fname| {
+                v.child(
+                    row()
+                        .flex_none()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(SMALL))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.ink)
+                                .line_height(px(14.))
+                                .child(fname),
+                        )
+                        .when_some(file_badge, |r, b| r.child(b)),
+                )
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .truncate()
+                    .font(code_font())
+                    .text_color(p.muted)
+                    .text_size(px(SMALL))
+                    .line_height(px(14.))
+                    .child(dims_and_size),
+            );
+    }
+
+    match c.kind {
+        Kind::Image => body,
         Kind::Color => body
             .gap(px(4.))
             .when(dock, |v| v.flex_row().items_center())
@@ -4084,7 +4510,9 @@ impl Panel {
             .font_weight(FontWeight::SEMIBOLD)
             .child(source_initial(&app));
 
-        let quick_action = QuickCardAction::for_kind(c.kind);
+        let quick_action = QuickCardAction::for_clip(c);
+        let is_image_like = image_files::is_image_like_clip(c);
+        let bounds_map = self.card_bounds.clone();
         let more_tip = tr(en, "更多操作", "More actions");
         let pin_tip = if pinned {
             tr(en, "取消置顶", "Unpin")
@@ -4183,6 +4611,7 @@ impl Panel {
                                 .on_click(cx.listener(
                                     move |this, e: &ClickEvent, _, cx| {
                                         cx.stop_propagation();
+                                        this.cancel_hover_preview(cx);
                                         this.close_popovers();
                                         this.card_menu = Some(CardContextMenu {
                                             clip_id: id,
@@ -4293,6 +4722,7 @@ impl Panel {
                                     move |this, e: &ClickEvent, _, cx| {
                                         cx.stop_propagation();
                                         if !this.moved {
+                                            this.cancel_hover_preview(cx);
                                             this.close_popovers();
                                             this.card_menu = Some(CardContextMenu {
                                                 clip_id: id,
@@ -4368,16 +4798,30 @@ impl Panel {
                 v.border_2().border_color(p.brand).px(px(m.pad - 1.))
             })
             .active(move |v| v.bg(p.pressed))
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                this.set_card_hovered(id, *hovered, cx);
+            .on_hover(cx.listener(move |this, hovered: &bool, w, cx| {
+                this.set_card_hovered(id, *hovered, w, cx);
             }))
+            .when(is_image_like, |v| {
+                v.child(
+                    canvas(
+                        move |bounds, _, _| {
+                            bounds_map.borrow_mut().insert(id, bounds);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+                )
+            })
             .child(head)
-            .child(body(card, dock, p, m))
+            .child(body(card, dock, en, p, m))
             .when(!dock, |v| v.child(foot))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
+                    this.cancel_hover_preview(cx);
                     this.close_popovers();
                     if let Some(slot) = index {
                         this.selected = slot;
@@ -4393,6 +4837,7 @@ impl Panel {
                 if this.moved {
                     return;
                 }
+                this.cancel_hover_preview(cx);
                 this.close_popovers();
                 if dock || e.click_count() >= 2 {
                     let _ = this.actions.send(Action::Copy(id));
@@ -4403,8 +4848,7 @@ impl Panel {
             }))
     }
 
-    /// 居中列表单行条目（对齐 `panel.css` `.clip-list .clip-card`）：
-    /// 左侧 32×32 类型图标/缩略图/色块 + 中间首行主内容与次级来源/时间 + 右侧快捷键角标与悬停快捷按钮。
+    /// 居中列表单行条目（左栏升级为 48×38 清晰图片缩略图 + 分辨率/文件名/大小/来源/相对时间）。
     fn list_row(
         &self,
         i: usize,
@@ -4422,7 +4866,9 @@ impl Panel {
         let hover_t = self.card_hover_t(id, now);
         let action_opacity = if selected { 1.0 } else { hover_t };
         let show_actions = selected || hover_t > 0.01 || self.hovered_clip == Some(id);
-        let quick_action = QuickCardAction::for_kind(c.kind);
+        let quick_action = QuickCardAction::for_clip(c);
+        let is_image_file = image_files::is_single_image_file(c);
+        let is_image_like = c.kind == Kind::Image || is_image_file;
         let pin_tip = if pinned {
             tr(en, "取消置顶", "Unpin")
         } else {
@@ -4444,58 +4890,109 @@ impl Panel {
         let rel_time = format_relative_time(c.sort_hlc.physical_ms(), en);
         let value = c.preview_text.trim();
 
-        let leading = match c.kind {
-            Kind::Image => row()
+        // §5.2.1 嵌套圆角：父行 R=14、描边 1 + 内距 10 => d=11，短边 38 => 0.5R = 7.0
+        let thumb_frame_r = nested_corner_radius(CARD_RADIUS, CONTROL, 11.0, 38.0);
+        let thumb_img_r = nested_corner_radius(thumb_frame_r, 0.0, 0.0, 38.0);
+
+        let leading = if is_image_like {
+            row()
                 .flex_none()
-                .size(px(32.))
+                .w(px(48.))
+                .h(px(38.))
                 .justify_center()
-                .rounded(px(CONTROL))
+                .rounded(px(thumb_frame_r))
                 .overflow_hidden()
                 .bg(p.paper)
+                .border_1()
+                .border_color(p.line)
                 .when_some(card.preview.clone(), |v, image| {
-                    let thumb_r = nested_corner_radius(CONTROL, 0., 0., 32.);
                     v.child(
                         img(image)
-                            .size(px(32.))
-                            .rounded(px(thumb_r))
+                            .w(px(48.))
+                            .h(px(38.))
+                            .rounded(px(thumb_img_r))
                             .object_fit(ObjectFit::Cover),
                     )
                 })
                 .when(card.preview.is_none(), |v| {
-                    v.child(icon(glyph, 16.).text_color(color))
-                }),
-            Kind::Color => div()
-                .flex_none()
-                .size(px(32.))
-                .rounded(px(CONTROL))
-                .bg(swatch(value).unwrap_or(p.paper))
-                .border_1()
-                .border_color(p.line),
-            _ => row()
-                .flex_none()
-                .size(px(32.))
-                .justify_center()
-                .rounded(px(CONTROL))
-                .bg(p.paper)
-                .child(icon(glyph, 16.).text_color(color)),
+                    v.child(icon(IMAGE01, 18.).text_color(color))
+                })
+        } else {
+            match c.kind {
+                Kind::Color => div()
+                    .flex_none()
+                    .size(px(32.))
+                    .rounded(px(CONTROL))
+                    .bg(swatch(value).unwrap_or(p.paper))
+                    .border_1()
+                    .border_color(p.line),
+                _ => row()
+                    .flex_none()
+                    .size(px(32.))
+                    .justify_center()
+                    .rounded(px(CONTROL))
+                    .bg(p.paper)
+                    .child(icon(glyph, 16.).text_color(color)),
+            }
         };
 
-        let primary_text = match c.kind {
-            Kind::Image => format!("{} · {}", label, format_bytes(c.total_size)),
-            Kind::Link => {
-                let (domain, path) = parse_link(value);
-                if path.is_empty() {
-                    domain
-                } else {
-                    format!("{domain}{path}")
-                }
+        let dims_str = format_image_dims(card.dims);
+        let size_str = format_bytes(c.total_size);
+        let primary_text = if is_image_file {
+            let fname = image_files::single_image_file_name(c)
+                .unwrap_or_else(|| tr(en, "图片文件", "Image file").to_owned());
+            match &dims_str {
+                Some(d) => format!("{fname} · {d}"),
+                None => fname,
             }
-            _ => value
-                .lines()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or(value)
-                .trim()
-                .to_owned(),
+        } else {
+            match c.kind {
+                Kind::Image => match &dims_str {
+                    Some(d) => format!("{app} · {d}"),
+                    None => format!("{label} · {size_str}"),
+                },
+                Kind::Link => {
+                    let (domain, path) = parse_link(value);
+                    if path.is_empty() {
+                        domain
+                    } else {
+                        format!("{domain}{path}")
+                    }
+                }
+                Kind::Files => {
+                    let files = image_files::parse_file_list(value);
+                    if files.len() > 1 {
+                        if en {
+                            format!("{} files", files.len())
+                        } else {
+                            format!("{} 个文件", files.len())
+                        }
+                    } else {
+                        files
+                            .first()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| value.to_owned())
+                    }
+                }
+                _ => value
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or(value)
+                    .trim()
+                    .to_owned(),
+            }
+        };
+
+        let subtitle_text = if is_image_file {
+            format!(
+                "{} · {size_str} · {rel_time}",
+                tr(en, "文件图", "Image file")
+            )
+        } else if c.kind == Kind::Image {
+            format!("{size_str} · {app} · {rel_time}")
+        } else {
+            format!("{app} · {label} · {rel_time}")
         };
 
         let row_bg = if selected {
@@ -4515,7 +5012,7 @@ impl Panel {
             .flex_none()
             .w_full()
             .h(px(m.list_row))
-            .px(px(12.))
+            .px(px(10.))
             .gap(px(10.))
             .rounded(px(CARD_RADIUS))
             .bg(row_bg)
@@ -4524,8 +5021,8 @@ impl Panel {
             .shadow(vec![p.shadow()])
             .cursor_pointer()
             .active(move |v| v.bg(p.pressed))
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                this.set_card_hovered(id, *hovered, cx);
+            .on_hover(cx.listener(move |this, hovered: &bool, w, cx| {
+                this.set_card_hovered(id, *hovered, w, cx);
             }))
             .child(leading)
             .child(
@@ -4541,7 +5038,7 @@ impl Panel {
                             .when_some(c.title.as_ref(), |v, title_str| {
                                 v.child(
                                     div()
-                                        .max_w(px(180.))
+                                        .max_w(px(150.))
                                         .truncate()
                                         .text_size(px(BASE))
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -4553,7 +5050,7 @@ impl Panel {
                                 v.child(
                                     div()
                                         .flex_none()
-                                        .max_w(px(96.))
+                                        .max_w(px(84.))
                                         .truncate()
                                         .px(px(6.))
                                         .py(px(1.))
@@ -4598,7 +5095,7 @@ impl Panel {
                             .truncate()
                             .text_size(px(SMALL))
                             .text_color(p.muted)
-                            .child(format!("{app} · {label} · {rel_time}")),
+                            .child(subtitle_text),
                     ),
             )
             .child(
@@ -4852,7 +5349,7 @@ impl Panel {
         let mut needed = std::collections::HashSet::new();
         for &i in ids {
             let clip = &self.cards[i].clip;
-            if clip.kind == Kind::Image
+            if image_files::is_image_like_clip(clip)
                 && (!clip.sensitive || self.settings.show_sensitive_previews)
             {
                 needed.insert(clip.id);
@@ -4869,6 +5366,628 @@ impl Panel {
             }
             self.requested = needed;
         }
+    }
+
+    /// 居中列表右栏实时预览同步：切换选中项或退化单栏时立即 `w.drop_image` 释放旧纹理，按当前选中项后台按需加载高清预览/全文。
+    fn sync_split_preview(&mut self, selected_idx: Option<usize>, active: bool, w: &mut Window) {
+        if !active {
+            if self.split_preview_clip_id.is_some() || self.split_preview_image.is_some() {
+                self.clear_split_preview(w);
+            }
+            return;
+        }
+        let target_id = selected_idx.map(|idx| self.cards[idx].clip.id);
+        if self.split_preview_clip_id == target_id {
+            return;
+        }
+        self.clear_split_preview(w);
+        let Some(idx) = selected_idx else {
+            return;
+        };
+        let clip = &self.cards[idx].clip;
+        let cid = clip.id;
+        self.split_preview_clip_id = Some(cid);
+        if clip.sensitive && !self.settings.show_sensitive_previews {
+            return;
+        }
+        if image_files::is_image_like_clip(clip) {
+            let _ = self.actions.send(Action::LoadClipRenderImage {
+                id: cid,
+                target: RenderPreviewTarget::SplitPane,
+                max_edge: 1024,
+            });
+        } else if matches!(
+            clip.kind,
+            Kind::Text | Kind::RichText | Kind::Code | Kind::Link | Kind::Files
+        ) {
+            let _ = self.actions.send(Action::LoadSplitText(cid));
+        }
+    }
+
+    /// 居中列表右栏（Raycast / EcoPaste 风格实时预览区）：随 `self.selected` 0ms 切换，严格遵守暖灰暗色 `R >= B` 与 §5.2.1 嵌套圆角。
+    fn split_preview_pane(
+        &self,
+        selected_idx: Option<usize>,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let en = self.en();
+        let pane_pad = 12.0;
+        // §5.2.1 嵌套圆角：父面板右栏卡片 R=14、描边 1 + 内距 12 => d=13
+        let inner_r = nested_corner_radius(CARD_RADIUS, CONTROL, pane_pad + 1.0, 120.0);
+        let btn_r = nested_corner_radius(CARD_RADIUS, CONTROL, pane_pad + 1.0, 28.0);
+
+        let container = col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .p(px(pane_pad))
+            .gap(px(10.))
+            .rounded(px(CARD_RADIUS))
+            .bg(p.card)
+            .border_1()
+            .border_color(p.line)
+            .shadow(vec![p.shadow()])
+            .overflow_hidden();
+
+        let Some(idx) = selected_idx else {
+            return container.items_center().justify_center().child(
+                div().text_size(px(12.)).text_color(p.muted).child(tr(
+                    en,
+                    "选择左侧任意记录实时预览",
+                    "Select a clip to preview",
+                )),
+            );
+        };
+
+        let card = &self.cards[idx];
+        let c = &card.clip;
+        let id = c.id;
+        let is_image_file = image_files::is_single_image_file(c);
+        let is_image_like = c.kind == Kind::Image || is_image_file;
+        let (glyph, kind_color, kind_label) = p.kind_localized(c.kind, en);
+        let app = c
+            .source_app
+            .as_deref()
+            .unwrap_or(tr(en, "系统剪贴板", "System Clipboard"))
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(".exe")
+            .to_owned();
+        let rel_time = format_relative_time(c.sort_hlc.physical_ms(), en);
+        let size_str = format_bytes(c.total_size);
+        let sensitive_hidden = c.sensitive && !self.settings.show_sensitive_previews;
+
+        let action_btn = |el_id: &'static str,
+                          glyph_svg: &'static [u8],
+                          label: &'static str,
+                          primary: bool| {
+            row()
+                .id(el_id)
+                .flex_none()
+                .h(px(28.))
+                .px(px(10.))
+                .gap(px(5.))
+                .rounded(px(btn_r))
+                .cursor_pointer()
+                .text_size(px(SMALL + 0.5))
+                .font_weight(if primary {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .bg(if primary { p.brand } else { p.track })
+                .border_1()
+                .border_color(if primary { p.brand } else { p.line })
+                .text_color(if primary { p.switch_fg } else { p.ink })
+                .hover(move |s| {
+                    if primary {
+                        s.opacity(0.92)
+                    } else {
+                        s.bg(p.hover).border_color(p.brand).text_color(p.brand)
+                    }
+                })
+                .active(move |s| s.bg(p.pressed).opacity(0.9))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(icon(glyph_svg, 13.).text_color(if primary { p.switch_fg } else { p.brand }))
+                .child(label)
+        };
+
+        let meta_badges = row()
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .gap(px(6.))
+            .when_some(c.title.as_ref(), |v, t| {
+                v.child(
+                    div()
+                        .max_w(px(200.))
+                        .truncate()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.ink)
+                        .child(t.clone()),
+                )
+            })
+            .when_some(c.board.as_ref(), |v, b| {
+                v.child(
+                    div()
+                        .flex_none()
+                        .px(px(7.))
+                        .py(px(1.))
+                        .rounded_full()
+                        .bg(p.nav_active)
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.brand)
+                        .child(b.clone()),
+                )
+            })
+            .when(c.pinned, |v| {
+                v.child(
+                    row()
+                        .flex_none()
+                        .gap(px(3.))
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded_full()
+                        .bg(p.track)
+                        .text_size(px(10.5))
+                        .text_color(p.brand)
+                        .child(icon(PIN, 11.).text_color(p.brand))
+                        .child(tr(en, "置顶", "Pinned")),
+                )
+            });
+
+        if is_image_like {
+            let hi_res = self
+                .split_preview_image
+                .as_ref()
+                .filter(|(cid, _, _, _)| *cid == id);
+            let dims = hi_res.map(|(_, _, w, h)| (*w, *h)).or(card.dims);
+            let dims_text = dims.map(|(w, h)| format!("{w} × {h}"));
+            let file_name = is_image_file
+                .then(|| image_files::single_image_file_name(c))
+                .flatten();
+
+            let stage = row()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .justify_center()
+                .rounded(px(inner_r))
+                .bg(p.paper)
+                .border_1()
+                .border_color(p.line)
+                .overflow_hidden()
+                .p(px(8.))
+                .when(sensitive_hidden, |v| {
+                    v.child(
+                        col()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon(VIEW_OFF, 28.).text_color(p.muted))
+                            .child(div().text_size(px(12.)).text_color(p.muted).child(tr(
+                                en,
+                                "敏感图片已隐藏",
+                                "Sensitive image hidden",
+                            ))),
+                    )
+                })
+                .when(!sensitive_hidden, |v| {
+                    if let Some((_, render_img, _, _)) = hi_res {
+                        v.child(
+                            img(render_img.clone())
+                                .size_full()
+                                .rounded(px(nested_corner_radius(inner_r, 0.0, 8.0, 120.0)))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                    } else if let Some(thumb) = card.preview.clone() {
+                        v.child(
+                            img(thumb)
+                                .size_full()
+                                .rounded(px(nested_corner_radius(inner_r, 0.0, 8.0, 120.0)))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                    } else {
+                        v.child(icon(IMAGE01, 32.).text_color(p.muted))
+                    }
+                });
+
+            let mut info_parts = Vec::new();
+            if let Some(d) = dims_text {
+                info_parts.push(d);
+            }
+            info_parts.push(size_str);
+            if let Some(fname) = file_name {
+                info_parts.push(fname);
+            } else {
+                info_parts.push(app);
+            }
+            info_parts.push(rel_time);
+
+            return container
+                .child(stage)
+                .when(c.title.is_some() || c.board.is_some() || c.pinned, |v| {
+                    v.child(meta_badges)
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .truncate()
+                        .font(code_font())
+                        .text_size(px(SMALL))
+                        .text_color(p.muted)
+                        .child(info_parts.join(" · ")),
+                )
+                .child(
+                    row()
+                        .flex_none()
+                        .w_full()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .child(
+                            action_btn("split-img-ocr", OCR_SCAN, tr(en, "提字 OCR", "OCR"), false)
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    this.dismiss_for_external_card_action(w, cx);
+                                    let _ = this.actions.send(Action::OcrClip {
+                                        id,
+                                        silent_copy: false,
+                                    });
+                                })),
+                        )
+                        .child(
+                            action_btn("split-img-pin", PIN, tr(en, "钉到桌面", "Pin"), false)
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    this.dismiss_for_external_card_action(w, cx);
+                                    let _ = this.actions.send(Action::PinImageClip(id));
+                                })),
+                        )
+                        .child(
+                            action_btn(
+                                "split-img-zoom",
+                                ARROWEXPAND01,
+                                tr(en, "查看大图", "Zoom"),
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = this.actions.send(Action::LoadClipImage(id));
+                                },
+                            )),
+                        ),
+                );
+        }
+
+        if c.kind == Kind::Color {
+            let value = c.preview_text.trim();
+            let parsed_rgb = smart_actions::parse_color_rgb(value);
+            let swatch_bg = swatch(value).unwrap_or(p.paper);
+            let color_rows: Vec<(&'static str, String)> = if let Some(rgb_val) = parsed_rgb {
+                vec![
+                    ("HEX", smart_actions::format_hex(rgb_val)),
+                    ("RGB", smart_actions::format_rgb(rgb_val)),
+                    ("HSL", smart_actions::format_hsl(rgb_val)),
+                ]
+            } else {
+                vec![("RAW", value.to_owned())]
+            };
+
+            return container
+                .child(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .h(px(156.))
+                        .rounded(px(inner_r))
+                        .bg(swatch_bg)
+                        .border_1()
+                        .border_color(p.line),
+                )
+                .child(
+                    col().flex_1().min_h_0().w_full().gap(px(6.)).children(
+                        color_rows
+                            .into_iter()
+                            .enumerate()
+                            .map(|(r_idx, (fmt_label, val))| {
+                                let val_copy = val.clone();
+                                row()
+                                    .id(("split-color-row", r_idx))
+                                    .flex_none()
+                                    .w_full()
+                                    .h(px(34.))
+                                    .px(px(10.))
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .rounded(px(btn_r))
+                                    .bg(p.paper)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.hover).border_color(p.brand))
+                                    .active(move |s| s.bg(p.pressed))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let toast = if this.en() {
+                                            format!("Copied {fmt_label}: {val_copy}")
+                                        } else {
+                                            format!("已复制 {fmt_label}：{val_copy}")
+                                        };
+                                        let _ = this.actions.send(Action::CopyTextDirect {
+                                            text: val_copy.clone(),
+                                            paste: false,
+                                            toast: Some(toast),
+                                            record_in_history: false,
+                                        });
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .w(px(34.))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.muted)
+                                            .child(fmt_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font(code_font())
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.ink)
+                                            .child(val),
+                                    )
+                                    .child(icon(COPY01, 13.).text_color(p.muted))
+                            }),
+                    ),
+                )
+                .when(c.title.is_some() || c.board.is_some() || c.pinned, |v| {
+                    v.child(meta_badges)
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .truncate()
+                        .text_size(px(SMALL))
+                        .text_color(p.muted)
+                        .child(format!("{app} · {kind_label} · {rel_time}")),
+                );
+        }
+
+        if c.kind == Kind::Files {
+            let full_raw = self
+                .split_preview_text
+                .as_ref()
+                .filter(|(cid, _)| *cid == id)
+                .map(|(_, t)| t.as_str())
+                .unwrap_or(&c.preview_text);
+            let files = image_files::parse_file_list(full_raw);
+            let file_count_label = if en {
+                format!("{} files", files.len())
+            } else {
+                format!("{} 个文件", files.len())
+            };
+
+            return container
+                .child(
+                    row()
+                        .flex_none()
+                        .gap(px(6.))
+                        .child(icon(glyph, 15.).text_color(kind_color))
+                        .child(
+                            div()
+                                .text_size(px(BASE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.ink)
+                                .child(file_count_label),
+                        ),
+                )
+                .child(
+                    col()
+                        .id("split-files-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .p(px(8.))
+                        .gap(px(6.))
+                        .rounded(px(inner_r))
+                        .bg(p.paper)
+                        .border_1()
+                        .border_color(p.line)
+                        .track_scroll(&self.split_preview_scroll)
+                        .overflow_y_scroll()
+                        .children(files.into_iter().enumerate().map(|(f_idx, path)| {
+                            let fname = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string());
+                            let parent = path
+                                .parent()
+                                .map(|par| par.display().to_string())
+                                .unwrap_or_default();
+                            row()
+                                .id(("split-file-row", f_idx))
+                                .flex_none()
+                                .w_full()
+                                .gap(px(8.))
+                                .p(px(6.))
+                                .rounded(px(6.))
+                                .bg(p.card)
+                                .border_1()
+                                .border_color(p.line)
+                                .child(icon(FILE01, 15.).text_color(kind_color))
+                                .child(
+                                    col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(1.))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.ink)
+                                                .child(fname),
+                                        )
+                                        .when(!parent.is_empty(), |v| {
+                                            v.child(
+                                                div()
+                                                    .truncate()
+                                                    .font(code_font())
+                                                    .text_size(px(10.5))
+                                                    .text_color(p.muted)
+                                                    .child(parent),
+                                            )
+                                        }),
+                                )
+                        })),
+                )
+                .when(c.title.is_some() || c.board.is_some() || c.pinned, |v| {
+                    v.child(meta_badges)
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .truncate()
+                        .text_size(px(SMALL))
+                        .text_color(p.muted)
+                        .child(format!("{app} · {size_str} · {rel_time}")),
+                );
+        }
+
+        // 文本 / 富文本 / 代码 / 链接：实时展示完整多行内容 + 字符数/来源 + 编辑/打开动作
+        let full_text = if sensitive_hidden {
+            tr(en, "敏感内容已隐藏", "Sensitive content hidden").to_owned()
+        } else {
+            self.split_preview_text
+                .as_ref()
+                .filter(|(cid, _)| *cid == id)
+                .map(|(_, t)| t.clone())
+                .unwrap_or_else(|| c.preview_text.clone())
+        };
+        let char_count = full_text.chars().count();
+        let count_str = if en {
+            format!("{char_count} chars")
+        } else {
+            format!("{char_count} 字符")
+        };
+        let is_code = c.kind == Kind::Code;
+        let is_link = c.kind == Kind::Link;
+
+        container
+            .when(is_link && !sensitive_hidden, |v| {
+                let (domain, _) = parse_link(&full_text);
+                v.child(
+                    row()
+                        .flex_none()
+                        .gap(px(6.))
+                        .child(icon(glyph, 15.).text_color(kind_color))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.ink)
+                                .child(domain),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .id("split-text-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .p(px(10.))
+                    .rounded(px(inner_r))
+                    .bg(p.paper)
+                    .border_1()
+                    .border_color(p.line)
+                    .track_scroll(&self.split_preview_scroll)
+                    .overflow_y_scroll()
+                    .when(is_code || is_link, |v| v.font(code_font()))
+                    .text_size(px(if is_code { 12. } else { BASE }))
+                    .line_height(px(if is_code { 18. } else { 20. }))
+                    .text_color(if sensitive_hidden {
+                        p.muted
+                    } else if is_code {
+                        p.code
+                    } else {
+                        p.ink
+                    })
+                    .child(full_text),
+            )
+            .when(c.title.is_some() || c.board.is_some() || c.pinned, |v| {
+                v.child(meta_badges)
+            })
+            .child(
+                row()
+                    .flex_none()
+                    .w_full()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(SMALL))
+                            .text_color(p.muted)
+                            .child(format!("{count_str} · {app} · {rel_time}")),
+                    )
+                    .child(
+                        row()
+                            .flex_none()
+                            .gap(px(6.))
+                            .when(is_link, |v| {
+                                v.child(
+                                    action_btn(
+                                        "split-open-link",
+                                        LINK_SQUARE02,
+                                        tr(en, "浏览器打开", "Open"),
+                                        true,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, w, cx| {
+                                            cx.stop_propagation();
+                                            this.dismiss_for_external_card_action(w, cx);
+                                            let _ = this.actions.send(Action::OpenLink(id));
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(!is_link, |v| {
+                                v.child(
+                                    action_btn(
+                                        "split-edit-text",
+                                        PENCIL,
+                                        tr(en, "编辑", "Edit"),
+                                        false,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let _ = this.actions.send(Action::LoadClipText(id));
+                                        },
+                                    )),
+                                )
+                            }),
+                    ),
+            )
     }
 
     fn strip(
@@ -4896,6 +6015,7 @@ impl Panel {
             .track_scroll(&self.scroll)
             .overflow_x_scroll()
             .on_scroll(cx.listener(move |this, e: &ScrollEvent, _, cx| {
+                this.cancel_hover_preview(cx);
                 let d = e.delta.pixel_delta(px(48.));
                 cx.stop_propagation();
                 let delta = f32::from(if d.y.abs() > d.x.abs() { d.y } else { d.x });
@@ -4959,6 +6079,7 @@ impl Panel {
             .track_scroll(&self.scroll)
             .overflow_y_scroll()
             .on_scroll(cx.listener(move |this, e: &ScrollEvent, _, cx| {
+                this.cancel_hover_preview(cx);
                 let d = e.delta.pixel_delta(px(48.));
                 cx.stop_propagation();
                 let delta = f32::from(d.y);
@@ -5305,6 +6426,7 @@ impl Panel {
                             MouseButton::Left,
                             cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
+                                this.cancel_hover_preview(cx);
                                 this.seeking = true;
                                 let raw = ((f32::from(e.position.x) - track_origin_x) / rail)
                                     .clamp(0.0, 1.0);
@@ -5483,6 +6605,15 @@ impl Render for Panel {
             View::Drawer => self.previews(&ids),
             _ => {}
         }
+        let has_list_timeline = is_list && ids.len() > 1 && max_scroll > 1.0;
+        let split_geom = compute_centered_list_split(self.shell_width(w), has_list_timeline);
+        let selected_card_idx = ids.get(self.selected).copied();
+        let split_active = self.view == View::Panel
+            && is_list
+            && win_visible
+            && split_geom.split_active
+            && !ids.is_empty();
+        self.sync_split_preview(selected_card_idx, split_active, w);
         let rail = self.rail_length(w);
         let h_origin_x = self.horizontal_track_origin_x(w);
         let v_origin_y = self.vertical_track_origin_y();
@@ -5543,6 +6674,9 @@ impl Render for Panel {
                 if !is_list && let Some((start, offset)) = this.drag {
                     let d = e.position.x - start;
                     if this.moved || d.abs() > px(4.) {
+                        if !this.moved {
+                            this.cancel_hover_preview(cx);
+                        }
                         this.moved = true;
                         this.shift_with_max(offset + d, px(max_scroll), cx);
                     }
@@ -5689,18 +6823,48 @@ impl Render for Panel {
                     .child(self.header(ids.len(), panel_lens, p, w, cx))
                     .when(self.is_custom_tab(), |v| v.child(self.group_bar(p, cx)));
                 let shell = if is_list {
-                    shell.child(
-                        row()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .gap(px(6.))
-                            .items_stretch()
-                            .child(self.list_strip(&ids, range, max_scroll, now, p, cx))
-                            .when(ids.len() > 1 && max_scroll > 1.0, |v| {
-                                v.child(self.vertical_timeline(&model, max_scroll, p, w, cx))
-                            }),
-                    )
+                    if ids.is_empty() {
+                        shell.child(div().flex_1().min_h_0().w_full().child(self.empty(p, cx)))
+                    } else if split_geom.split_active {
+                        shell.child(
+                            row()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .gap(px(10.))
+                                .items_stretch()
+                                .child(
+                                    row()
+                                        .flex_none()
+                                        .w(px(split_geom.left_group_w()))
+                                        .h_full()
+                                        .gap(px(6.))
+                                        .items_stretch()
+                                        .child(self.list_strip(&ids, range, max_scroll, now, p, cx))
+                                        .when(has_list_timeline, |v| {
+                                            v.child(
+                                                self.vertical_timeline(
+                                                    &model, max_scroll, p, w, cx,
+                                                ),
+                                            )
+                                        }),
+                                )
+                                .child(self.split_preview_pane(selected_card_idx, p, cx)),
+                        )
+                    } else {
+                        shell.child(
+                            row()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .gap(px(6.))
+                                .items_stretch()
+                                .child(self.list_strip(&ids, range, max_scroll, now, p, cx))
+                                .when(has_list_timeline, |v| {
+                                    v.child(self.vertical_timeline(&model, max_scroll, p, w, cx))
+                                }),
+                        )
+                    }
                 } else {
                     shell
                         .child(self.strip(&ids, range, max_scroll, frame, p, cx))
@@ -6149,5 +7313,110 @@ mod tests {
         assert!(should_dismiss_on_external_card_action(View::Panel, true));
         assert!(should_dismiss_on_external_card_action(View::Drawer, false));
         assert!(!should_dismiss_on_external_card_action(View::Drawer, true));
+    }
+
+    #[test]
+    fn centered_list_split_geometry_degrades_cleanly_below_700px() {
+        use super::compute_centered_list_split;
+        use crate::theme::{
+            LIST_LEFT_PANE_WIDTH, LIST_SPLIT_MIN_WIDTH, LIST_WINDOW_WIDTH, PAD, TIMELINE_SIDE_W,
+        };
+
+        assert_eq!(LIST_WINDOW_WIDTH, 840.0);
+        assert_eq!(LIST_SPLIT_MIN_WIDTH, 700.0);
+
+        // 标准 840px 居中列表启用左右分栏，竖向时间轴紧贴在左侧 list_strip 与右侧预览区之间
+        let wide = compute_centered_list_split(840.0, true);
+        let inner_840 = 840.0 - 2.0 * (PAD + 1.0);
+        assert!(wide.split_active);
+        assert!((wide.left_w - LIST_LEFT_PANE_WIDTH).abs() < 1.0);
+        assert!((wide.timeline_w - (TIMELINE_SIDE_W + 6.0)).abs() < 0.01);
+        assert!((wide.left_group_w() - (wide.left_w + wide.timeline_w)).abs() < 0.01);
+        assert!(wide.right_w >= 360.0);
+        assert!(wide.left_group_w() + 10.0 + wide.right_w <= inner_840 + 0.01);
+
+        // 无滚动条时 timeline_w 为 0，释放空间给右栏预览
+        let wide_no_tl = compute_centered_list_split(840.0, false);
+        assert!(wide_no_tl.split_active);
+        assert_eq!(wide_no_tl.timeline_w, 0.0);
+        assert!(wide_no_tl.right_w > wide.right_w);
+
+        // 700px 临界宽度仍启用左右分栏
+        let edge = compute_centered_list_split(700.0, false);
+        assert!(edge.split_active);
+        assert!(edge.left_w >= 260.0);
+        assert!(edge.right_w >= 240.0);
+
+        // < 700px 窄屏自动退化为单栏防挤压，同时保留左侧列表右侧的竖向时间轴占位
+        let narrow = compute_centered_list_split(699.0, true);
+        assert!(!narrow.split_active);
+        assert_eq!(narrow.right_w, 0.0);
+        assert!((narrow.timeline_w - (TIMELINE_SIDE_W + 6.0)).abs() < 0.01);
+        assert!(narrow.left_w > 500.0);
+    }
+
+    #[test]
+    fn top_cards_update_resets_selection_only_when_top_changes_without_overlay() {
+        use super::{
+            SpaceShortcutAction, resolve_space_shortcut_for_clip,
+            should_reset_to_top_on_cards_update,
+        };
+        use orava_core::{ClipId, ClipSummary, Hlc, Kind};
+
+        let id1 = ClipId::from_bytes([1; 16]);
+        let id2 = ClipId::from_bytes([2; 16]);
+        let h1 = Hlc::new(1000, 0).unwrap_or_else(|e| panic!("hlc: {e}"));
+        let h2 = Hlc::new(2000, 0).unwrap_or_else(|e| panic!("hlc: {e}"));
+
+        // 顶部换新记录或同一条记录被重新触碰刷新 sort_hlc => 重置到第 0 位
+        assert!(should_reset_to_top_on_cards_update(
+            Some((id1, h1)),
+            Some((id2, h2)),
+            false
+        ));
+        assert!(should_reset_to_top_on_cards_update(
+            Some((id1, h1)),
+            Some((id1, h2)),
+            false
+        ));
+        // 顶部未变化 => 不重置
+        assert!(!should_reset_to_top_on_cards_update(
+            Some((id1, h1)),
+            Some((id1, h1)),
+            false
+        ));
+        // 弹层/右键菜单开启时绝不打断重置
+        assert!(!should_reset_to_top_on_cards_update(
+            Some((id1, h1)),
+            Some((id2, h2)),
+            true
+        ));
+
+        // 单张图片文件支持 Space 大图预览；多文件或非图片文件不触发
+        let single_img = ClipSummary {
+            id: id1,
+            kind: Kind::Files,
+            preview_text: r"C:\Users\demo\发票.jpg".to_owned(),
+            source_app: Some("explorer.exe".to_owned()),
+            created_hlc: h1,
+            sort_hlc: h1,
+            total_size: 4096,
+            pinned: false,
+            sensitive: false,
+            title: None,
+            board: None,
+        };
+        assert_eq!(
+            resolve_space_shortcut_for_clip(true, false, false, &single_img),
+            Some(SpaceShortcutAction::ImagePreview)
+        );
+        let multi_files = ClipSummary {
+            preview_text: "C:\\a.jpg\nC:\\b.png".to_owned(),
+            ..single_img
+        };
+        assert_eq!(
+            resolve_space_shortcut_for_clip(true, false, false, &multi_files),
+            None
+        );
     }
 }
