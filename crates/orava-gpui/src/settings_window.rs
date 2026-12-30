@@ -338,6 +338,8 @@ pub struct SettingsWindow {
     pub sync_port_input: Entity<InputState>,
 
     // Mailbox: 表单状态与密码显隐
+    pub mb_editor_open: bool,
+    pub mb_clear_confirm: bool,
     pub mb_provider: MailboxProviderSetting,
     pub mb_retention_days: u16,
     pub mb_poll_secs: u32,
@@ -563,6 +565,8 @@ impl SettingsWindow {
             custom_relay_input,
             relay_test_msg: None,
             sync_port_input,
+            mb_editor_open: false,
+            mb_clear_confirm: false,
             mb_provider,
             mb_retention_days,
             mb_poll_secs,
@@ -1290,6 +1294,49 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    pub fn reset_mailbox_editor_from_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.mb_provider = self.settings.mailbox_provider;
+        self.mb_retention_days = self.settings.mailbox_retention_days;
+        self.mb_poll_secs = self.settings.mailbox_poll_interval_secs;
+        self.mb_sync_config = self.settings.mailbox_sync_config;
+        self.mb_show_ak = false;
+        self.mb_show_sk = false;
+        self.mb_test_msg = None;
+        for (input, value) in [
+            (
+                &self.mb_bucket_input,
+                self.settings.mailbox_bucket.as_deref().unwrap_or_default(),
+            ),
+            (
+                &self.mb_account_id_input,
+                self.settings
+                    .mailbox_account_id
+                    .as_deref()
+                    .unwrap_or_default(),
+            ),
+            (
+                &self.mb_endpoint_input,
+                self.settings
+                    .mailbox_endpoint
+                    .as_deref()
+                    .unwrap_or_default(),
+            ),
+            (&self.mb_region_input, self.settings.mailbox_region.as_str()),
+            (&self.mb_prefix_input, self.settings.mailbox_prefix.as_str()),
+        ] {
+            input.update(cx, |inp, cx| inp.set_value(value.to_owned(), w, cx));
+        }
+        self.mb_ak_input
+            .update(cx, |inp, cx| inp.set_masked(true, w, cx));
+        self.mb_sk_input
+            .update(cx, |inp, cx| inp.set_masked(true, w, cx));
+        self.mb_ak_input
+            .update(cx, |inp, cx| inp.set_value("", w, cx));
+        self.mb_sk_input
+            .update(cx, |inp, cx| inp.set_value("", w, cx));
+        cx.notify();
+    }
+
     // ===== 接收后台运行时事件 =====
     fn on_runtime_event(&mut self, ev: Event, window: &mut Window, cx: &mut Context<Self>) {
         let en = self.settings.is_english();
@@ -1526,6 +1573,8 @@ impl SettingsWindow {
                 self.mb_busy = false;
                 match res {
                     Ok(msg) => {
+                        self.mb_editor_open = false;
+                        self.mb_clear_confirm = false;
                         self.mb_show_ak = false;
                         self.mb_show_sk = false;
                         self.mb_ak_input
@@ -1540,6 +1589,14 @@ impl SettingsWindow {
                         self.feedback = Some((false, msg));
                     }
                     Err(code) => {
+                        if matches!(
+                            code.as_str(),
+                            "mailbox_invalid_config"
+                                | "mailbox_auth_failed"
+                                | "mailbox_bucket_not_found"
+                        ) {
+                            self.mb_editor_open = true;
+                        }
                         self.mb_test_msg = Some((
                             true,
                             if en {

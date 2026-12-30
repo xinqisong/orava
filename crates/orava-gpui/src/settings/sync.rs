@@ -1,7 +1,7 @@
 //! 同步标签页：P2P 同步（orava-sync + orava-net）+ 离线加密信箱（orava-mailbox）。
 //! 对齐 SyncSettings.tsx + MailboxSettings.tsx。
 use crate::{
-    icons::{DELETE02, VIEW_ICON, VIEW_OFF},
+    icons::{ALERT_CIRCLE, DELETE02, SHIELD01, VIEW_ICON, VIEW_OFF},
     settings::{
         BadgeTone, ButtonVariant, alert_banner, badge, col, field_box, glass_button, glass_card,
         glass_icon_button, row, section_title, segmented_item, segmented_rail, setting_row,
@@ -9,8 +9,8 @@ use crate::{
     },
     settings_model::{
         ALLOWED_IMAGE_MAX_MB, ALLOWED_MAILBOX_POLL_SECS, ALLOWED_MAILBOX_RETENTION_DAYS,
-        ALLOWED_UCB_WINDOW_SECS, MailboxProviderSetting, MailboxRunPhase, RelayModeSetting,
-        current_default_sync_port, short_device_id,
+        ALLOWED_UCB_WINDOW_SECS, GpuiSettings, MailboxProviderSetting, MailboxRunPhase,
+        MailboxStatusSnapshot, RelayModeSetting, current_default_sync_port, short_device_id,
     },
     settings_window::{PairTab, SettingsWindow},
     theme::{BASE, CARD_RADIUS, CONTROL, Palette, SMALL, code_font, nested_corner_radius},
@@ -19,6 +19,95 @@ use gpui::{prelude::*, *};
 use gpui_component::input::Input;
 use orava_store::SyncMode;
 use orava_sync::{PeerConnectionState, RegularPath};
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum MailboxViewState {
+    Unconfigured,
+    Ready,
+    Syncing,
+    Backoff,
+    CircuitBroken,
+    Paused,
+}
+
+pub(crate) fn mailbox_is_configured(mb: &MailboxStatusSnapshot, settings: &GpuiSettings) -> bool {
+    mb.configured
+        || settings
+            .mailbox_bucket
+            .as_deref()
+            .is_some_and(|b| !b.trim().is_empty())
+}
+
+pub(crate) fn resolve_mailbox_view_state(
+    configured: bool,
+    enabled: bool,
+    phase: MailboxRunPhase,
+) -> MailboxViewState {
+    if !configured {
+        return MailboxViewState::Unconfigured;
+    }
+    if !enabled {
+        return MailboxViewState::Paused;
+    }
+    match phase {
+        MailboxRunPhase::Idle => MailboxViewState::Ready,
+        MailboxRunPhase::Syncing => MailboxViewState::Syncing,
+        MailboxRunPhase::Backoff => MailboxViewState::Backoff,
+        MailboxRunPhase::CircuitBroken => MailboxViewState::CircuitBroken,
+        MailboxRunPhase::Disabled => MailboxViewState::Paused,
+    }
+}
+
+fn format_mailbox_poll_interval(poll_secs: u32, en: bool) -> String {
+    match poll_secs {
+        30 => tr(en, "30 秒", "30s").to_owned(),
+        60 => tr(en, "60 秒", "60s").to_owned(),
+        180 => tr(en, "3 分钟", "3 min").to_owned(),
+        300 => tr(en, "5 分钟", "5 min").to_owned(),
+        other if other >= 60 && other.is_multiple_of(60) => {
+            let mins = other / 60;
+            if en {
+                format!("{mins} min")
+            } else {
+                format!("{mins} 分钟")
+            }
+        }
+        other => {
+            if en {
+                format!("{other}s")
+            } else {
+                format!("{other} 秒")
+            }
+        }
+    }
+}
+
+/// 返回脱敏后的离线加密信箱记录摘要：(后端名称, Bucket + 保留天数 + 检查间隔)。
+/// 绝不裸露 Account ID、Endpoint、Prefix、Access Key 或 Secret Key。
+pub(crate) fn format_mailbox_record_summary(
+    provider: MailboxProviderSetting,
+    bucket: Option<&str>,
+    retention_days: u16,
+    poll_secs: u32,
+    en: bool,
+) -> (String, String) {
+    let provider_name = match provider {
+        MailboxProviderSetting::R2 => "Cloudflare R2".to_owned(),
+        MailboxProviderSetting::CustomS3 => tr(en, "自定义 S3", "Custom S3").to_owned(),
+    };
+    let poll = format_mailbox_poll_interval(poll_secs, en);
+    let policy = if en {
+        format!("Retain {retention_days}d · Every {poll}")
+    } else {
+        format!("保留 {retention_days} 天 · 每 {poll}检查")
+    };
+    let clean_bucket = bucket.map(str::trim).filter(|b| !b.is_empty());
+    let detail = match clean_bucket {
+        Some(b) => format!("Bucket: {b} · {policy}"),
+        None => policy,
+    };
+    (provider_name, detail)
+}
 
 fn mailbox_error_text(code: &str, en: bool) -> &'static str {
     match code {
@@ -828,166 +917,724 @@ pub fn render(this: &mut SettingsWindow, p: Palette, cx: &mut Context<SettingsWi
         });
 
     // ===== 分组 5 · 离线加密信箱（Cloudflare R2 / 自定义 S3） =====
-    let (mb_badge_text, mb_badge_tone) = match mb.phase {
-        MailboxRunPhase::Disabled => (tr(en, "未启用", "Disabled"), BadgeTone::Neutral),
-        MailboxRunPhase::Idle => (tr(en, "已就绪", "Ready"), BadgeTone::Active),
-        MailboxRunPhase::Syncing => (tr(en, "同步中", "Syncing"), BadgeTone::Active),
-        MailboxRunPhase::Backoff => (tr(en, "等待重试", "Retrying"), BadgeTone::Warning),
-        MailboxRunPhase::CircuitBroken => (tr(en, "已暂停", "Paused"), BadgeTone::Danger),
+    let mb_configured = mailbox_is_configured(&mb, &this.settings);
+    let mb_view_state =
+        resolve_mailbox_view_state(mb_configured, this.settings.mailbox_enabled, mb.phase);
+    let (mb_header_badge_text, mb_header_badge_tone) = match mb_view_state {
+        MailboxViewState::Unconfigured => (tr(en, "未配置", "Not configured"), BadgeTone::Neutral),
+        MailboxViewState::Ready | MailboxViewState::Syncing => (
+            tr(en, "已配置 · 已启用", "Configured · Active"),
+            BadgeTone::Success,
+        ),
+        MailboxViewState::Paused => (
+            tr(en, "已配置 · 已暂停", "Configured · Paused"),
+            BadgeTone::Neutral,
+        ),
+        MailboxViewState::Backoff => (tr(en, "等待重试", "Retrying"), BadgeTone::Warning),
+        MailboxViewState::CircuitBroken => (tr(en, "凭据异常", "Auth error"), BadgeTone::Danger),
+    };
+    let (mb_phase_badge_text, mb_phase_badge_tone) = match mb_view_state {
+        MailboxViewState::Ready => (tr(en, "已就绪", "Ready"), BadgeTone::Success),
+        MailboxViewState::Syncing => (tr(en, "同步中", "Syncing"), BadgeTone::Success),
+        MailboxViewState::Backoff => (tr(en, "等待重试", "Retrying"), BadgeTone::Warning),
+        MailboxViewState::CircuitBroken => (tr(en, "凭据异常", "Auth error"), BadgeTone::Danger),
+        MailboxViewState::Paused | MailboxViewState::Unconfigured => {
+            (tr(en, "已暂停", "Paused"), BadgeTone::Neutral)
+        }
     };
 
-    let mb_provider_ctrl = segmented_rail(p)
-        .child(
-            segmented_item(
-                "mb-prov-r2",
-                "Cloudflare R2",
-                this.mb_provider == MailboxProviderSetting::R2,
-                false,
-                p,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.mb_provider = MailboxProviderSetting::R2;
-                this.mb_test_msg = None;
-                cx.notify();
-            })),
-        )
-        .child(
-            segmented_item(
-                "mb-prov-s3",
-                tr(en, "自定义 S3", "Custom S3"),
-                this.mb_provider == MailboxProviderSetting::CustomS3,
-                false,
-                p,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.mb_provider = MailboxProviderSetting::CustomS3;
-                this.mb_test_msg = None;
-                cx.notify();
-            })),
+    let mb_record_card = mb_configured.then(|| {
+        let (provider_name, summary_detail) = format_mailbox_record_summary(
+            this.settings.mailbox_provider,
+            this.settings.mailbox_bucket.as_deref(),
+            this.settings.mailbox_retention_days,
+            this.settings.mailbox_poll_interval_secs,
+            en,
         );
-
-    let mb_field = |label: &'static str, input: &Entity<gpui_component::input::InputState>| {
-        col()
-            .flex_1()
-            .min_w_0()
-            .gap(px(4.))
-            .child(
-                div()
-                    .text_size(px(SMALL))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.ink)
-                    .child(label),
+        let (bucket_chip, policy_chip) = if summary_detail.starts_with("Bucket: ") {
+            match summary_detail.split_once(" · ") {
+                Some((bucket_part, policy_part)) => {
+                    (Some(bucket_part.to_owned()), policy_part.to_owned())
+                }
+                None => (None, summary_detail),
+            }
+        } else {
+            (None, summary_detail)
+        };
+        let record_chip = |text: String, fg: Rgba| {
+            div()
+                .flex_none()
+                .px(px(8.))
+                .py(px(2.))
+                .rounded_full()
+                .bg(p.card)
+                .border_1()
+                .border_color(p.line)
+                .text_size(px(SMALL))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .whitespace_nowrap()
+                .child(text)
+        };
+        // §5.2.1：嵌套在 glass_card(R=14, s=1) 内部 p=16 => d=17，按公式取 7px
+        let record_radius = nested_corner_radius(CARD_RADIUS, CONTROL, 17.0, 64.0);
+        let has_below =
+            this.mb_clear_confirm || mb.last_error_code.is_some() || this.mb_editor_open;
+        let mb_switch = this
+            .render_animated_switch(
+                "mb-enabled-sw",
+                this.settings.mailbox_enabled,
+                this.mb_busy,
+                p,
+                cx,
             )
-            .child(
-                field_box(p).w_full().child(
-                    div().flex_1().min_w_0().child(
-                        Input::new(input)
-                            .appearance(false)
-                            .bordered(false)
-                            .text_size(px(12.)),
-                    ),
-                ),
-            )
-    };
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.settings.mailbox_enabled {
+                    this.mb_busy = true;
+                    let _ = this.actions.send(crate::cards::Action::MailboxDisable);
+                    cx.notify();
+                } else {
+                    this.submit_mailbox_save(cx);
+                }
+            }));
 
-    type ToggleSecretFn =
-        Box<dyn Fn(&mut SettingsWindow, &ClickEvent, &mut Window, &mut Context<SettingsWindow>)>;
-
-    let secret_field = |id: &'static str,
-                        label: &'static str,
-                        input: &Entity<gpui_component::input::InputState>,
-                        shown: bool,
-                        toggle: ToggleSecretFn| {
-        col()
-            .flex_1()
-            .min_w_0()
-            .gap(px(4.))
-            .child(
-                div()
-                    .text_size(px(SMALL))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.ink)
-                    .child(label),
-            )
+        div()
+            .w_full()
+            .px(px(16.))
+            .pb(px(if has_below { 12. } else { 16. }))
             .child(
                 row()
                     .w_full()
-                    .gap(px(6.))
+                    .p(px(12.))
+                    .gap(px(12.))
+                    .justify_between()
+                    .rounded(px(record_radius))
+                    .bg(p.paper)
+                    .border_1()
+                    .border_color(p.line)
                     .child(
-                        field_box(p).flex_1().min_w_0().child(
-                            div().flex_1().min_w_0().child(
-                                Input::new(input)
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .text_size(px(12.)),
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(6.))
+                            .child(
+                                row()
+                                    .flex_wrap()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(BASE))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.ink)
+                                            .child(provider_name),
+                                    )
+                                    .child(badge(mb_phase_badge_text, mb_phase_badge_tone, p))
+                                    .when(mb.enabled, |r| {
+                                        r.child(badge(
+                                            if en {
+                                                format!("{} pending", mb.pending_ops)
+                                            } else {
+                                                format!("待上传 {} 条", mb.pending_ops)
+                                            },
+                                            BadgeTone::Neutral,
+                                            p,
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                row()
+                                    .flex_wrap()
+                                    .gap(px(6.))
+                                    .when_some(bucket_chip, |r, chip| {
+                                        r.child(record_chip(chip, p.ink))
+                                    })
+                                    .child(record_chip(policy_chip, p.muted))
+                                    .child(record_chip(
+                                        if mb.configured {
+                                            tr(en, "钥匙串凭据已保存", "Keyring credentials saved")
+                                                .to_owned()
+                                        } else {
+                                            tr(en, "待补充凭据", "Credentials missing").to_owned()
+                                        },
+                                        if mb.configured { p.success } else { p.warning },
+                                    )),
                             ),
-                        ),
                     )
                     .child(
                         row()
-                            .id(id)
                             .flex_none()
-                            .size(px(32.))
-                            .justify_center()
-                            .rounded(px(CONTROL))
-                            .bg(p.paper)
-                            .border_1()
-                            .border_color(p.edge)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(p.hover).border_color(p.brand))
-                            .active(move |s| s.bg(p.pressed).mt(px(0.5)).opacity(0.92))
+                            .gap(px(6.))
                             .child(
-                                svg_icon(if shown { VIEW_OFF } else { VIEW_ICON }, 15.)
-                                    .text_color(p.ink),
+                                glass_button(
+                                    "mb-sync-now",
+                                    tr(en, "立即同步", "Sync now"),
+                                    ButtonVariant::Secondary,
+                                    !mb.enabled || !this.settings.sync_enabled || this.mb_busy,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.mb_busy = true;
+                                        let _ =
+                                            this.actions.send(crate::cards::Action::MailboxSyncNow);
+                                        cx.notify();
+                                    },
+                                )),
                             )
-                            .on_click(cx.listener(move |this, ev, w, cx| toggle(this, ev, w, cx))),
+                            .child(mb_switch)
+                            .child(
+                                glass_button(
+                                    "mb-edit-toggle",
+                                    if this.mb_editor_open {
+                                        tr(en, "收起", "Collapse")
+                                    } else {
+                                        tr(en, "编辑", "Edit")
+                                    },
+                                    ButtonVariant::Secondary,
+                                    false,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, w, cx| {
+                                        if this.mb_editor_open {
+                                            this.mb_editor_open = false;
+                                            this.reset_mailbox_editor_from_settings(w, cx);
+                                        } else {
+                                            this.mb_editor_open = true;
+                                            this.mb_clear_confirm = false;
+                                            this.mb_test_msg = None;
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
+                            )
+                            .child(
+                                glass_icon_button(
+                                    "mb-clear-btn",
+                                    DELETE02,
+                                    tr(en, "清除", "Clear"),
+                                    ButtonVariant::Destructive,
+                                    this.mb_busy,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.mb_clear_confirm = !this.mb_clear_confirm;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
                     ),
             )
-    };
+    });
 
-    let mb_retention_ctrl =
-        segmented_rail(p).children(ALLOWED_MAILBOX_RETENTION_DAYS.into_iter().map(|days| {
-            let label = if en {
-                format!("{days} days")
-            } else {
-                format!("{days} 天")
-            };
-            segmented_item(
-                ("mb-ret", days as usize),
-                label,
-                this.mb_retention_days == days,
+    let mb_clear_confirm_bar = (mb_configured && this.mb_clear_confirm).then(|| {
+        div()
+            .w_full()
+            .px(px(16.))
+            .pb(px(12.))
+            .child(
+                row()
+                    .w_full()
+                    .p(px(12.))
+                    .gap(px(10.))
+                    .justify_between()
+                    .rounded(px(CONTROL))
+                    .bg(p.paper)
+                    .border_1()
+                    .border_color(p.danger)
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(8.))
+                            .child(svg_icon(ALERT_CIRCLE, 16.).text_color(p.danger))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.))
+                                    .line_height(px(16.))
+                                    .text_color(p.ink)
+                                    .child(tr(
+                                        en,
+                                        "确认清除本地信箱配置与系统钥匙串中的凭据？云端已上传的加密批次不会被删除。",
+                                        "Clear local mailbox config and OS keyring credentials? Cloud data will not be deleted.",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .flex_none()
+                            .gap(px(6.))
+                            .child(
+                                glass_button(
+                                    "mb-clear-cancel",
+                                    tr(en, "取消", "Cancel"),
+                                    ButtonVariant::Secondary,
+                                    this.mb_busy,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.mb_clear_confirm = false;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                glass_button(
+                                    "mb-clear-confirm",
+                                    tr(en, "确认清除", "Confirm clear"),
+                                    ButtonVariant::Destructive,
+                                    this.mb_busy,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.mb_busy = true;
+                                    this.mb_clear_confirm = false;
+                                    let _ = this.actions.send(
+                                        crate::cards::Action::MailboxClearCredentials,
+                                    );
+                                    cx.notify();
+                                })),
+                            ),
+                    ),
+            )
+    });
+
+    let mb_error_banner = mb_configured
+        .then(|| mb.last_error_code.clone())
+        .flatten()
+        .map(|code| {
+            let danger = mb.phase == MailboxRunPhase::CircuitBroken;
+            let accent = if danger { p.danger } else { p.warning };
+            div()
+                .w_full()
+                .px(px(16.))
+                .pb(px(if this.mb_editor_open { 12. } else { 16. }))
+                .child(
+                    row()
+                        .w_full()
+                        .p(px(12.))
+                        .gap(px(10.))
+                        .justify_between()
+                        .rounded(px(CONTROL))
+                        .bg(p.paper)
+                        .border_1()
+                        .border_color(accent)
+                        .child(
+                            row()
+                                .flex_1()
+                                .min_w_0()
+                                .items_start()
+                                .gap(px(8.))
+                                .child(
+                                    svg_icon(if danger { ALERT_CIRCLE } else { SHIELD01 }, 16.)
+                                        .mt(px(1.))
+                                        .text_color(accent),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(12.))
+                                        .line_height(px(16.))
+                                        .text_color(if danger { p.danger } else { p.muted })
+                                        .child(mailbox_error_text(&code, en)),
+                                ),
+                        )
+                        .child(
+                            glass_button(
+                                "mb-fix-creds",
+                                tr(en, "修改凭据", "Fix credentials"),
+                                ButtonVariant::Secondary,
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.mb_editor_open = true;
+                                this.mb_clear_confirm = false;
+                                cx.notify();
+                            })),
+                        ),
+                )
+        });
+
+    let mb_editor_section = this.mb_editor_open.then(|| {
+        let mb_provider_ctrl = segmented_rail(p)
+            .child(
+                segmented_item(
+                    "mb-prov-r2",
+                    "Cloudflare R2",
+                    this.mb_provider == MailboxProviderSetting::R2,
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.mb_provider = MailboxProviderSetting::R2;
+                    this.mb_test_msg = None;
+                    cx.notify();
+                })),
+            )
+            .child(
+                segmented_item(
+                    "mb-prov-s3",
+                    tr(en, "自定义 S3", "Custom S3"),
+                    this.mb_provider == MailboxProviderSetting::CustomS3,
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.mb_provider = MailboxProviderSetting::CustomS3;
+                    this.mb_test_msg = None;
+                    cx.notify();
+                })),
+            );
+
+        let mb_field = |label: &'static str, input: &Entity<gpui_component::input::InputState>| {
+            col()
+                .flex_1()
+                .min_w_0()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(SMALL))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.ink)
+                        .child(label),
+                )
+                .child(
+                    field_box(p).w_full().child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(input)
+                                .appearance(false)
+                                .bordered(false)
+                                .text_size(px(12.)),
+                        ),
+                    ),
+                )
+        };
+
+        type ToggleSecretFn =
+            Box<dyn Fn(&mut SettingsWindow, &ClickEvent, &mut Window, &mut Context<SettingsWindow>)>;
+
+        let secret_field = |id: &'static str,
+                            label: &'static str,
+                            input: &Entity<gpui_component::input::InputState>,
+                            shown: bool,
+                            toggle: ToggleSecretFn| {
+            col()
+                .flex_1()
+                .min_w_0()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(SMALL))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.ink)
+                        .child(label),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(px(6.))
+                        .child(
+                            field_box(p).flex_1().min_w_0().child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(input)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .text_size(px(12.)),
+                                ),
+                            ),
+                        )
+                        .child(
+                            row()
+                                .id(id)
+                                .flex_none()
+                                .size(px(32.))
+                                .justify_center()
+                                .rounded(px(CONTROL))
+                                .bg(p.paper)
+                                .border_1()
+                                .border_color(p.edge)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.hover).border_color(p.brand))
+                                .active(move |s| s.bg(p.pressed).mt(px(0.5)).opacity(0.92))
+                                .child(
+                                    svg_icon(if shown { VIEW_OFF } else { VIEW_ICON }, 15.)
+                                        .text_color(p.ink),
+                                )
+                                .on_click(
+                                    cx.listener(move |this, ev, w, cx| toggle(this, ev, w, cx)),
+                                ),
+                        ),
+                )
+        };
+
+        let mb_retention_ctrl =
+            segmented_rail(p).children(ALLOWED_MAILBOX_RETENTION_DAYS.into_iter().map(|days| {
+                let label = if en {
+                    format!("{days} days")
+                } else {
+                    format!("{days} 天")
+                };
+                segmented_item(
+                    ("mb-ret", days as usize),
+                    label,
+                    this.mb_retention_days == days,
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.mb_retention_days = days;
+                    cx.notify();
+                }))
+            }));
+
+        let mb_poll_ctrl =
+            segmented_rail(p).children(ALLOWED_MAILBOX_POLL_SECS.into_iter().map(|secs| {
+                let label = format_mailbox_poll_interval(secs, en);
+                segmented_item(
+                    ("mb-poll", secs as usize),
+                    label,
+                    this.mb_poll_secs == secs,
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.mb_poll_secs = secs;
+                    cx.notify();
+                }))
+            }));
+
+        let mb_sync_cfg_switch = this
+            .render_animated_switch("mb-sync-cfg", this.mb_sync_config, false, p, cx)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.mb_sync_config = !this.mb_sync_config;
+                cx.notify();
+            }));
+
+        col()
+            .w_full()
+            .child(
+                col()
+                    .w_full()
+                    .p(px(16.))
+                    .gap(px(12.))
+                    .border_t_1()
+                    .border_color(p.line)
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(BASE))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.ink)
+                                    .child(tr(en, "存储后端", "Storage backend")),
+                            )
+                            .child(mb_provider_ctrl),
+                    )
+                    .child(alert_banner(
+                        Some(tr(en, "最小权限安全提醒", "Least-privilege token recommended").into()),
+                        tr(
+                            en,
+                            "请创建仅限单个专用 Bucket 的「Object Read & Write」最小权限 API Token；凭据仅存入系统钥匙串，绝不写入 SQLite。",
+                            "Use a single-bucket Object Read & Write API token; keys stay in OS keyring only.",
+                        )
+                        .into(),
+                        false,
+                        p,
+                    ))
+                    .when(this.mb_provider == MailboxProviderSetting::R2, |v| {
+                        v.child(
+                            row()
+                                .w_full()
+                                .gap(px(12.))
+                                .child(mb_field("Cloudflare Account ID", &this.mb_account_id_input))
+                                .child(mb_field(
+                                    tr(en, "存储桶名称（Bucket）", "Bucket"),
+                                    &this.mb_bucket_input,
+                                )),
+                        )
+                    })
+                    .when(this.mb_provider == MailboxProviderSetting::CustomS3, |v| {
+                        v.child(mb_field(
+                            tr(en, "公网 HTTPS 端点（Endpoint）", "HTTPS Endpoint"),
+                            &this.mb_endpoint_input,
+                        ))
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(px(12.))
+                                .child(mb_field(
+                                    tr(en, "区域（Region）", "Region"),
+                                    &this.mb_region_input,
+                                ))
+                                .child(mb_field(
+                                    tr(en, "存储桶名称（Bucket）", "Bucket"),
+                                    &this.mb_bucket_input,
+                                )),
+                        )
+                    })
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(px(12.))
+                            .child(secret_field(
+                                "mb-ak-eye",
+                                "Access Key ID",
+                                &this.mb_ak_input,
+                                this.mb_show_ak,
+                                Box::new(|this, _, w, cx| {
+                                    this.mb_show_ak = !this.mb_show_ak;
+                                    let masked = !this.mb_show_ak;
+                                    this.mb_ak_input
+                                        .update(cx, |inp, cx| inp.set_masked(masked, w, cx));
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(secret_field(
+                                "mb-sk-eye",
+                                "Secret Access Key",
+                                &this.mb_sk_input,
+                                this.mb_show_sk,
+                                Box::new(|this, _, w, cx| {
+                                    this.mb_show_sk = !this.mb_show_sk;
+                                    let masked = !this.mb_show_sk;
+                                    this.mb_sk_input
+                                        .update(cx, |inp, cx| inp.set_masked(masked, w, cx));
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(mb_field(
+                        tr(en, "对象前缀（Prefix，可选）", "Object prefix (optional)"),
+                        &this.mb_prefix_input,
+                    ))
+                    .when(mb.configured, |v| {
+                        v.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(p.muted)
+                                .child(tr(
+                                    en,
+                                    "系统钥匙串中已存有凭据，两项密钥留空即可沿用。",
+                                    "Credentials already saved in OS keyring; leave blank to reuse.",
+                                )),
+                        )
+                    }),
+            )
+            .child(setting_row(
+                tr(en, "云端保留天数", "Cloud retention"),
+                Some(
+                    tr(
+                        en,
+                        "自动清理超过保留天数的云端旧批次。",
+                        "Auto-prune expired encrypted batches in bucket.",
+                    )
+                    .into(),
+                ),
+                mb_retention_ctrl,
                 false,
                 p,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.mb_retention_days = days;
-                cx.notify();
-            }))
-        }));
-
-    let mb_poll_ctrl =
-        segmented_rail(p).children(ALLOWED_MAILBOX_POLL_SECS.into_iter().map(|secs| {
-            let label = match secs {
-                30 => tr(en, "30 秒", "30s"),
-                60 => tr(en, "60 秒", "60s"),
-                180 => tr(en, "3 分钟", "3 min"),
-                _ => tr(en, "5 分钟", "5 min"),
-            };
-            segmented_item(
-                ("mb-poll", secs as usize),
-                label,
-                this.mb_poll_secs == secs,
+            ))
+            .child(setting_row(
+                tr(en, "后台检查间隔", "Check interval"),
+                None,
+                mb_poll_ctrl,
                 false,
                 p,
+            ))
+            .child(setting_row(
+                tr(
+                    en,
+                    "将信箱配置加密同步到已配对设备",
+                    "Sync mailbox config to paired devices",
+                ),
+                Some(
+                    tr(
+                        en,
+                        "保存后与在线受信设备双向加密同步配置、凭据和启停状态。",
+                        "After saving, exchange settings, credentials and status with online trusted peers over E2E encryption.",
+                    )
+                    .into(),
+                ),
+                mb_sync_cfg_switch,
+                false,
+                p,
+            ))
+            .child(
+                col()
+                    .w_full()
+                    .p(px(16.))
+                    .gap(px(10.))
+                    .border_t_1()
+                    .border_color(p.line)
+                    .when_some(this.mb_test_msg.clone(), |v, (is_err, msg)| {
+                        v.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(if is_err { p.danger } else { p.success })
+                                .child(msg),
+                        )
+                    })
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                row()
+                                    .gap(px(8.))
+                                    .child(
+                                        glass_button(
+                                            "mb-test-btn",
+                                            if this.mb_busy {
+                                                tr(en, "测试中…", "Testing…")
+                                            } else {
+                                                tr(en, "测试连接", "Test connection")
+                                            },
+                                            ButtonVariant::Secondary,
+                                            this.mb_busy,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.submit_mailbox_test(cx);
+                                        })),
+                                    )
+                                    .child(
+                                        glass_button(
+                                            "mb-save-btn",
+                                            tr(en, "保存并启用", "Save & enable"),
+                                            ButtonVariant::Primary,
+                                            this.mb_busy,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.submit_mailbox_save(cx);
+                                        })),
+                                    ),
+                            )
+                            .child(
+                                glass_button(
+                                    "mb-editor-cancel",
+                                    tr(en, "取消", "Cancel"),
+                                    ButtonVariant::Ghost,
+                                    this.mb_busy,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.mb_editor_open = false;
+                                    this.reset_mailbox_editor_from_settings(w, cx);
+                                })),
+                            ),
+                    ),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.mb_poll_secs = secs;
-                cx.notify();
-            }))
-        }));
+    });
 
     let mailbox_card = glass_card(p)
-        // 状态观测条 + 启用开关 + 立即同步
         .child(
             row()
                 .w_full()
@@ -1009,14 +1656,7 @@ pub fn render(this: &mut SettingsWindow, p: Palette, cx: &mut Context<SettingsWi
                                         .text_color(p.ink)
                                         .child(tr(en, "离线加密信箱", "Offline encrypted mailbox")),
                                 )
-                                .child(badge(mb_badge_text, mb_badge_tone, p))
-                                .when(mb.enabled, |r| {
-                                    r.child(badge(
-                                        format!("待上传 {} 条", mb.pending_ops),
-                                        BadgeTone::Neutral,
-                                        p,
-                                    ))
-                                }),
+                                .child(badge(mb_header_badge_text, mb_header_badge_tone, p)),
                         )
                         .child(
                             div()
@@ -1030,273 +1670,40 @@ pub fn render(this: &mut SettingsWindow, p: Palette, cx: &mut Context<SettingsWi
                                 )),
                         ),
                 )
-                .child(
-                    row()
-                        .gap(px(8.))
-                        .child(
-                            glass_button(
-                                "mb-sync-now",
-                                tr(en, "立即同步", "Sync now"),
-                                ButtonVariant::Secondary,
-                                !mb.enabled || !this.settings.sync_enabled || this.mb_busy,
-                                p,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.mb_busy = true;
-                                let _ = this.actions.send(crate::cards::Action::MailboxSyncNow);
-                                cx.notify();
-                            })),
+                .when(!mb_configured, |r| {
+                    r.child(
+                        glass_button(
+                            "mb-configure-toggle",
+                            if this.mb_editor_open {
+                                tr(en, "收起", "Collapse")
+                            } else {
+                                tr(en, "+ 配置信箱", "+ Configure")
+                            },
+                            if this.mb_editor_open {
+                                ButtonVariant::Ghost
+                            } else {
+                                ButtonVariant::Primary
+                            },
+                            false,
+                            p,
                         )
-                        .child(
-                            this.render_animated_switch(
-                                "mb-enabled-sw",
-                                this.settings.mailbox_enabled,
-                                this.mb_busy,
-                                p,
-                                cx,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.settings.mailbox_enabled {
-                                    this.mb_busy = true;
-                                    let _ = this.actions.send(crate::cards::Action::MailboxDisable);
-                                    cx.notify();
-                                } else {
-                                    this.submit_mailbox_save(cx);
-                                }
-                            })),
-                        ),
-                ),
-        )
-        .when_some(mb.last_error_code.clone(), |v, code| {
-            v.child(
-                div().px(px(16.)).pb(px(12.)).child(alert_banner(
-                    None,
-                    mailbox_error_text(&code, en).into(),
-                    mb.phase == MailboxRunPhase::CircuitBroken,
-                    p,
-                )),
-            )
-        })
-        // 存储后端 + 最小权限横幅 + 表单字段
-        .child(
-            col()
-                .w_full()
-                .p(px(16.))
-                .gap(px(12.))
-                .border_t_1()
-                .border_color(p.line)
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(BASE))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.ink)
-                                .child(tr(en, "存储后端", "Storage backend")),
-                        )
-                        .child(mb_provider_ctrl),
-                )
-                .child(alert_banner(
-                    Some(tr(en, "最小权限安全提醒", "Least-privilege token recommended").into()),
-                    tr(
-                        en,
-                        "请创建仅限单个专用 Bucket 的「Object Read & Write」最小权限 API Token；凭据仅存入系统钥匙串，绝不写入 SQLite。",
-                        "Use a single-bucket Object Read & Write API token; keys stay in OS keyring only.",
-                    )
-                    .into(),
-                    false,
-                    p,
-                ))
-                // R2: Account ID + Bucket / Custom S3: Endpoint + Region + Bucket
-                .when(this.mb_provider == MailboxProviderSetting::R2, |v| {
-                    v.child(
-                        row()
-                            .w_full()
-                            .gap(px(12.))
-                            .child(mb_field("Cloudflare Account ID", &this.mb_account_id_input))
-                            .child(mb_field(tr(en, "存储桶名称（Bucket）", "Bucket"), &this.mb_bucket_input)),
-                    )
-                })
-                .when(this.mb_provider == MailboxProviderSetting::CustomS3, |v| {
-                    v.child(mb_field(
-                        tr(en, "公网 HTTPS 端点（Endpoint）", "HTTPS Endpoint"),
-                        &this.mb_endpoint_input,
-                    ))
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(px(12.))
-                            .child(mb_field(tr(en, "区域（Region）", "Region"), &this.mb_region_input))
-                            .child(mb_field(tr(en, "存储桶名称（Bucket）", "Bucket"), &this.mb_bucket_input)),
-                    )
-                })
-                // Access Key ID & Secret Access Key（带小眼睛显隐）
-                .child(
-                    row()
-                        .w_full()
-                        .gap(px(12.))
-                        .child(secret_field(
-                            "mb-ak-eye",
-                            "Access Key ID",
-                            &this.mb_ak_input,
-                            this.mb_show_ak,
-                            Box::new(|this, _, w, cx| {
-                                this.mb_show_ak = !this.mb_show_ak;
-                                let masked = !this.mb_show_ak;
-                                this.mb_ak_input
-                                    .update(cx, |inp, cx| inp.set_masked(masked, w, cx));
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            if this.mb_editor_open {
+                                this.mb_editor_open = false;
+                                this.reset_mailbox_editor_from_settings(w, cx);
+                            } else {
+                                this.mb_editor_open = true;
+                                this.mb_test_msg = None;
                                 cx.notify();
-                            }),
-                        ))
-                        .child(secret_field(
-                            "mb-sk-eye",
-                            "Secret Access Key",
-                            &this.mb_sk_input,
-                            this.mb_show_sk,
-                            Box::new(|this, _, w, cx| {
-                                this.mb_show_sk = !this.mb_show_sk;
-                                let masked = !this.mb_show_sk;
-                                this.mb_sk_input
-                                    .update(cx, |inp, cx| inp.set_masked(masked, w, cx));
-                                cx.notify();
-                            }),
-                        )),
-                )
-                .child(mb_field(
-                    tr(en, "对象前缀（Prefix，可选）", "Object prefix (optional)"),
-                    &this.mb_prefix_input,
-                ))
-                .when(mb.configured, |v| {
-                    v.child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(p.muted)
-                            .child(tr(
-                                en,
-                                "系统钥匙串中已存有凭据，两项密钥留空即可沿用。",
-                                "Credentials already saved in OS keyring; leave blank to reuse.",
-                            )),
+                            }
+                        })),
                     )
                 }),
         )
-        .child(setting_row(
-            tr(en, "云端保留天数", "Cloud retention"),
-            Some(tr(en, "自动清理超过保留天数的云端旧批次。", "Auto-prune expired encrypted batches in bucket.").into()),
-            mb_retention_ctrl,
-            false,
-            p,
-        ))
-        .child(setting_row(
-            tr(en, "后台检查间隔", "Check interval"),
-            None,
-            mb_poll_ctrl,
-            false,
-            p,
-        ))
-        .child(setting_row(
-            tr(en, "将信箱配置加密同步到已配对设备", "Sync mailbox config to paired devices"),
-            Some(tr(en, "保存后与在线受信设备双向加密同步配置、凭据和启停状态。", "After saving, exchange settings, credentials and status with online trusted peers over E2E encryption.").into()),
-            this.render_animated_switch("mb-sync-cfg", this.mb_sync_config, false, p, cx)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.mb_sync_config = !this.mb_sync_config;
-                    cx.notify();
-                })),
-            false,
-            p,
-        ))
-        // 操作按钮区
-        .child(
-            col()
-                .w_full()
-                .p(px(16.))
-                .gap(px(10.))
-                .border_t_1()
-                .border_color(p.line)
-                .when_some(this.mb_test_msg.clone(), |v, (is_err, msg)| {
-                    v.child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(if is_err { p.danger } else { p.success })
-                            .child(msg),
-                    )
-                })
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .gap(px(8.))
-                        .child(
-                            row()
-                                .gap(px(8.))
-                                .child(
-                                    glass_button(
-                                        "mb-test-btn",
-                                        if this.mb_busy {
-                                            tr(en, "测试中…", "Testing…")
-                                        } else {
-                                            tr(en, "测试连接", "Test connection")
-                                        },
-                                        ButtonVariant::Secondary,
-                                        this.mb_busy,
-                                        p,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_mailbox_test(cx);
-                                    })),
-                                )
-                                .child(
-                                    glass_button(
-                                        "mb-save-btn",
-                                        tr(en, "保存并启用", "Save & enable"),
-                                        ButtonVariant::Primary,
-                                        this.mb_busy,
-                                        p,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_mailbox_save(cx);
-                                    })),
-                                )
-                                .when(this.settings.mailbox_enabled, |r| {
-                                    r.child(
-                                        glass_button(
-                                            "mb-disable-btn",
-                                            tr(en, "关闭信箱", "Disable"),
-                                            ButtonVariant::Secondary,
-                                            this.mb_busy,
-                                            p,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.mb_busy = true;
-                                            let _ =
-                                                this.actions.send(crate::cards::Action::MailboxDisable);
-                                            cx.notify();
-                                        })),
-                                    )
-                                }),
-                        )
-                        .when(mb.configured || this.settings.mailbox_bucket.is_some(), |r| {
-                            r.child(
-                                glass_icon_button(
-                                    "mb-clear-btn",
-                                    DELETE02,
-                                    tr(en, "清除凭据", "Clear credentials"),
-                                    ButtonVariant::Destructive,
-                                    this.mb_busy,
-                                    p,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.mb_busy = true;
-                                    let _ = this
-                                        .actions
-                                        .send(crate::cards::Action::MailboxClearCredentials);
-                                    cx.notify();
-                                })),
-                            )
-                        }),
-                ),
-        );
+        .when_some(mb_record_card, |v, card| v.child(card))
+        .when_some(mb_clear_confirm_bar, |v, bar| v.child(bar))
+        .when_some(mb_error_banner, |v, banner| v.child(banner))
+        .when_some(mb_editor_section, |v, editor| v.child(editor));
 
     col()
         .w_full()
@@ -1351,4 +1758,124 @@ pub fn render(this: &mut SettingsWindow, p: Palette, cx: &mut Context<SettingsWi
                 ))
                 .child(mailbox_card),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MailboxViewState, format_mailbox_record_summary, mailbox_is_configured,
+        resolve_mailbox_view_state,
+    };
+    use crate::settings_model::{
+        GpuiSettings, MailboxProviderSetting, MailboxRunPhase, MailboxStatusSnapshot,
+    };
+
+    #[test]
+    fn resolve_mailbox_view_state_covers_all_states() {
+        assert_eq!(
+            resolve_mailbox_view_state(false, false, MailboxRunPhase::Disabled),
+            MailboxViewState::Unconfigured
+        );
+        assert_eq!(
+            resolve_mailbox_view_state(false, true, MailboxRunPhase::Idle),
+            MailboxViewState::Unconfigured
+        );
+        assert_eq!(
+            resolve_mailbox_view_state(true, false, MailboxRunPhase::Disabled),
+            MailboxViewState::Paused
+        );
+        assert_eq!(
+            resolve_mailbox_view_state(true, false, MailboxRunPhase::Idle),
+            MailboxViewState::Paused
+        );
+        assert_eq!(
+            resolve_mailbox_view_state(true, true, MailboxRunPhase::Disabled),
+            MailboxViewState::Paused
+        );
+        assert_eq!(
+            resolve_mailbox_view_state(true, true, MailboxRunPhase::Idle),
+            MailboxViewState::Ready
+        );
+        assert_eq!(
+            resolve_mailbox_view_state(true, true, MailboxRunPhase::Syncing),
+            MailboxViewState::Syncing
+        );
+        assert_eq!(
+            resolve_mailbox_view_state(true, true, MailboxRunPhase::Backoff),
+            MailboxViewState::Backoff
+        );
+        assert_eq!(
+            resolve_mailbox_view_state(true, true, MailboxRunPhase::CircuitBroken),
+            MailboxViewState::CircuitBroken
+        );
+    }
+
+    #[test]
+    fn mailbox_is_configured_checks_keyring_or_non_empty_bucket() {
+        let mut mb = MailboxStatusSnapshot::default();
+        let mut settings = GpuiSettings::default_for(true);
+
+        assert!(!mailbox_is_configured(&mb, &settings));
+
+        settings.mailbox_bucket = Some("   ".to_owned());
+        assert!(!mailbox_is_configured(&mb, &settings));
+
+        settings.mailbox_bucket = Some("orava-mailbox".to_owned());
+        assert!(mailbox_is_configured(&mb, &settings));
+
+        settings.mailbox_bucket = None;
+        mb.configured = true;
+        assert!(mailbox_is_configured(&mb, &settings));
+    }
+
+    #[test]
+    fn format_mailbox_record_summary_redacts_sensitive_fields() {
+        let (provider_zh, detail_zh) = format_mailbox_record_summary(
+            MailboxProviderSetting::R2,
+            Some("orava-prod"),
+            30,
+            60,
+            false,
+        );
+        assert_eq!(provider_zh, "Cloudflare R2");
+        assert_eq!(detail_zh, "Bucket: orava-prod · 保留 30 天 · 每 60 秒检查");
+
+        let (provider_en, detail_en) = format_mailbox_record_summary(
+            MailboxProviderSetting::CustomS3,
+            Some("my-s3-bucket"),
+            7,
+            180,
+            true,
+        );
+        assert_eq!(provider_en, "Custom S3");
+        assert_eq!(detail_en, "Bucket: my-s3-bucket · Retain 7d · Every 3 min");
+
+        let (_, detail_no_bucket) =
+            format_mailbox_record_summary(MailboxProviderSetting::R2, Some("  "), 14, 300, false);
+        assert_eq!(detail_no_bucket, "保留 14 天 · 每 5 分钟检查");
+
+        for combined in [
+            format!("{provider_zh} {detail_zh}"),
+            format!("{provider_en} {detail_en}"),
+            detail_no_bucket,
+        ] {
+            for forbidden in [
+                "account_id",
+                "Account ID",
+                "endpoint",
+                "https://",
+                "prefix",
+                "orava/",
+                "access_key",
+                "AKIA",
+                "secret_key",
+                "Secret",
+            ] {
+                assert!(
+                    !combined.contains(forbidden),
+                    "summary must not expose sensitive info `{forbidden}`: {combined}"
+                );
+            }
+        }
+    }
 }
