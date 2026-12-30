@@ -493,7 +493,7 @@ pub fn place_dock(
     let below = screen.height - rect.y - rect.height - gap - safe;
     let above = rect.y - gap - safe;
     let flip = below < reserve && above > below;
-    let max_left = (screen.width - safe - bar.width).max(safe);
+    let max_left = (screen.width - safe - bar.width).floor().max(safe);
     let mut left = (rect.x + rect.width - bar.width).clamp(safe, max_left);
     let mut top = if flip {
         rect.y - gap - bar.height
@@ -517,7 +517,7 @@ pub fn place_dock(
             } else {
                 rect.x + rect.width + gap
             };
-            let max_top = (screen.height - safe - bar.height).max(safe);
+            let max_top = (screen.height - safe - bar.height).floor().max(safe);
             top = (rect.y + rect.height - bar.height).clamp(safe, max_top);
             reverse = top + reserve + safe > screen.height;
             side = if room_left {
@@ -526,15 +526,16 @@ pub fn place_dock(
                 DockSide::Right
             };
         } else {
-            top = (screen.height - safe - bar.height).max(safe);
+            top = (screen.height - safe - bar.height).floor().max(safe);
             reverse = true;
             side = DockSide::Inside;
         }
     }
 
+    let max_top = (screen.height - safe - bar.height).floor().max(safe);
     DockPlacement {
-        left: left.round(),
-        top: top.round(),
+        left: left.floor().clamp(safe, max_left),
+        top: top.floor().clamp(safe, max_top),
         reverse,
         side,
     }
@@ -746,6 +747,90 @@ mod tests {
         );
         assert_eq!(inside.side, DockSide::Inside);
         assert!(inside.reverse);
+    }
+
+    #[test]
+    fn place_dock_right_edge_selection_never_clips_toolbar_across_all_sides() {
+        let screen = SizeF::new(1920.0, 1080.0);
+        let options = SizeF::new(280.0, 34.0);
+
+        for bar in [
+            SizeF::new(984.0, 38.0),
+            SizeF::new(989.6, 38.0),
+            SizeF::new(1050.4, 38.0),
+        ] {
+            let cases = [
+                // 贴最右侧中段 -> Bottom
+                (
+                    RectF {
+                        x: 1500.0,
+                        y: 220.0,
+                        width: 420.0,
+                        height: 360.0,
+                    },
+                    DockSide::Bottom,
+                ),
+                // 贴最右侧且贴底 -> Top
+                (
+                    RectF {
+                        x: 1520.0,
+                        y: 720.0,
+                        width: 400.0,
+                        height: 355.0,
+                    },
+                    DockSide::Top,
+                ),
+                // 贴最右侧且贯通上下 -> Left
+                (
+                    RectF {
+                        x: 1200.0,
+                        y: 10.0,
+                        width: 720.0,
+                        height: 1060.0,
+                    },
+                    DockSide::Left,
+                ),
+                // 贴最左侧且贯通上下 -> Right
+                (
+                    RectF {
+                        x: 0.0,
+                        y: 10.0,
+                        width: 420.0,
+                        height: 1060.0,
+                    },
+                    DockSide::Right,
+                ),
+                // 极宽贴右且贯通上下 -> Inside
+                (
+                    RectF {
+                        x: 500.0,
+                        y: 10.0,
+                        width: 1420.0,
+                        height: 1060.0,
+                    },
+                    DockSide::Inside,
+                ),
+            ];
+
+            for (rect, expected_side) in cases {
+                let place = place_dock(rect, screen, bar, options, PANEL_GAP, SAFE_MARGIN);
+                assert_eq!(place.side, expected_side, "unexpected side for {rect:?}");
+                assert!(
+                    place.left >= SAFE_MARGIN,
+                    "toolbar clipped on left: left={}, side={:?}",
+                    place.left,
+                    place.side
+                );
+                assert!(
+                    place.left + bar.width <= screen.width - SAFE_MARGIN,
+                    "toolbar right edge clipped: left={} + w={} > {} (side={:?})",
+                    place.left,
+                    bar.width,
+                    screen.width - SAFE_MARGIN,
+                    place.side
+                );
+            }
+        }
     }
 
     #[test]

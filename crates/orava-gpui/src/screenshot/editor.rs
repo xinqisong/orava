@@ -40,7 +40,35 @@ use gpui_component::{
 };
 use image::RgbaImage;
 use orava_platform::screenshot::ScreenRect;
-use std::sync::{Arc, mpsc::Sender};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::{Arc, mpsc::Sender},
+};
+
+const DOCK_BAR_ESTIMATED_W_ZH: f32 = 984.0;
+const DOCK_BAR_ESTIMATED_W_EN: f32 = 1050.0;
+
+pub(crate) const fn estimated_dock_bar_width(en: bool) -> f32 {
+    if en {
+        DOCK_BAR_ESTIMATED_W_EN
+    } else {
+        DOCK_BAR_ESTIMATED_W_ZH
+    }
+}
+
+pub(crate) fn effective_dock_bar_width(
+    en: bool,
+    measured: Option<f32>,
+    viewport_width: f32,
+) -> f32 {
+    let estimated = estimated_dock_bar_width(en);
+    let max_w = (viewport_width - 2.0 * SAFE_MARGIN).max(1.0);
+    measured
+        .filter(|w| w.is_finite() && *w > 100.0)
+        .unwrap_or(estimated)
+        .min(max_w)
+}
 
 #[derive(Clone, Copy)]
 struct ActiveDrag {
@@ -99,6 +127,7 @@ pub struct ScreenshotEditor {
     chrome_hidden: bool,
     peek: bool,
     busy: bool,
+    dock_measured_w: Rc<Cell<Option<f32>>>,
     status_msg: Option<(bool, SharedString)>,
     _restore: super::Restore,
     _keys: Subscription,
@@ -179,6 +208,7 @@ impl ScreenshotEditor {
             chrome_hidden: false,
             peek: false,
             busy: false,
+            dock_measured_w: Rc::new(Cell::new(None)),
             status_msg: None,
             _restore: restore,
             _keys: keys,
@@ -1968,6 +1998,7 @@ impl ScreenshotEditor {
             };
             div()
                 .id(id)
+                .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1989,7 +2020,30 @@ impl ScreenshotEditor {
 
         let divider = || div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(p.line);
 
+        let measured_slot = self.dock_measured_w.clone();
+        let weak_editor = cx.weak_entity();
+        let measure_canvas = canvas(
+            move |bounds, _window, cx| {
+                let measured = f32::from(bounds.size.width);
+                if measured.is_finite() && measured > 100.0 {
+                    let prev = measured_slot.get();
+                    if prev.is_none_or(|old| (old - measured).abs() > 1.0) {
+                        measured_slot.set(Some(measured));
+                        let weak = weak_editor.clone();
+                        cx.defer(move |cx| {
+                            let _ = weak.update(cx, |_, cx| cx.notify());
+                        });
+                    }
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .size_full();
+
         let mut main_strip = div()
+            .relative()
             .flex()
             .items_center()
             .gap(px(2.))
@@ -1999,6 +2053,7 @@ impl ScreenshotEditor {
             .border_1()
             .border_color(p.line)
             .shadow(vec![p.popover_shadow()])
+            .child(measure_canvas)
             .child(
                 icon_btn(
                     "cap-move",
@@ -2084,6 +2139,7 @@ impl ScreenshotEditor {
             .child(
                 div()
                     .id("cap-ocr")
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(4.))
@@ -2093,6 +2149,7 @@ impl ScreenshotEditor {
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.ink)
+                    .whitespace_nowrap()
                     .when(busy, |v| v.opacity(0.4))
                     .when(!busy, |v| {
                         v.cursor_pointer()
@@ -2108,6 +2165,7 @@ impl ScreenshotEditor {
             .child(
                 div()
                     .id("cap-color-picker")
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(4.))
@@ -2117,6 +2175,7 @@ impl ScreenshotEditor {
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.ink)
+                    .whitespace_nowrap()
                     .when(busy, |v| v.opacity(0.4))
                     .when(!busy, |v| {
                         v.cursor_pointer()
@@ -2141,6 +2200,7 @@ impl ScreenshotEditor {
                     || scroll_overlay::is_active();
                 div()
                     .id("cap-record")
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(4.))
@@ -2150,6 +2210,7 @@ impl ScreenshotEditor {
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.ink)
+                    .whitespace_nowrap()
                     .when(rec_disabled, |v| v.opacity(0.4))
                     .when(!rec_disabled, |v| {
                         v.cursor_pointer()
@@ -2170,6 +2231,7 @@ impl ScreenshotEditor {
                     || scroll_overlay::is_active();
                 div()
                     .id("cap-scroll")
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(4.))
@@ -2179,6 +2241,7 @@ impl ScreenshotEditor {
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.ink)
+                    .whitespace_nowrap()
                     .when(scroll_disabled, |v| v.opacity(0.4))
                     .when(!scroll_disabled, |v| {
                         v.cursor_pointer()
@@ -2199,6 +2262,7 @@ impl ScreenshotEditor {
             .child(
                 div()
                     .id("cap-pin")
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(4.))
@@ -2208,6 +2272,7 @@ impl ScreenshotEditor {
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.ink)
+                    .whitespace_nowrap()
                     .when(busy, |v| v.opacity(0.4))
                     .when(!busy, |v| {
                         v.cursor_pointer()
@@ -2222,6 +2287,7 @@ impl ScreenshotEditor {
             .child(
                 div()
                     .id("cap-save")
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(4.))
@@ -2231,6 +2297,7 @@ impl ScreenshotEditor {
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.ink)
+                    .whitespace_nowrap()
                     .when(busy, |v| v.opacity(0.4))
                     .when(!busy, |v| {
                         v.cursor_pointer()
@@ -2257,6 +2324,7 @@ impl ScreenshotEditor {
             .child(
                 div()
                     .id("cap-copy")
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(4.))
@@ -2267,6 +2335,7 @@ impl ScreenshotEditor {
                     .text_size(px(12.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.switch_fg)
+                    .whitespace_nowrap()
                     .when(busy, |v| v.opacity(0.4))
                     .when(!busy, |v| v.cursor_pointer().hover(|s| s.opacity(0.92)))
                     .child(svg().data(TICK02).size(px(16.)).text_color(p.switch_fg))
@@ -2530,7 +2599,8 @@ impl Render for ScreenshotEditor {
         let show_chrome =
             self.crop.is_some() && self.draft_crop.is_none() && !self.peek && !self.chrome_hidden;
 
-        let bar_size = SizeF::new(if self.en { 960.0 } else { 896.0 }, 38.0);
+        let bar_w = effective_dock_bar_width(self.en, self.dock_measured_w.get(), viewport.width);
+        let bar_size = SizeF::new(bar_w, 38.0);
         let opt_size = SizeF::new(280.0, 34.0);
         let dock_place = if show_chrome && let Some(crop) = self.crop {
             let vis = scale_rect(crop, self.source_size, viewport);
@@ -2764,5 +2834,59 @@ impl Render for ScreenshotEditor {
         }
 
         stage
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{effective_dock_bar_width, estimated_dock_bar_width};
+    use crate::screenshot::geometry::{PANEL_GAP, RectF, SAFE_MARGIN, SizeF, place_dock};
+
+    #[test]
+    fn dock_bar_width_calibration_prefers_measured_and_clamps_to_viewport() {
+        assert_eq!(estimated_dock_bar_width(false), 984.0);
+        assert_eq!(estimated_dock_bar_width(true), 1050.0);
+
+        // 无实测值时使用安全初始估算，有实测值时立即自校准到真实渲染宽
+        assert_eq!(effective_dock_bar_width(false, None, 1920.0), 984.0);
+        assert_eq!(effective_dock_bar_width(true, None, 1920.0), 1050.0);
+        assert_eq!(
+            effective_dock_bar_width(false, Some(1012.5), 1920.0),
+            1012.5
+        );
+        // 忽略非法或过小实测值，并钳位到视口安全宽度内
+        assert_eq!(
+            effective_dock_bar_width(false, Some(f32::NAN), 1920.0),
+            984.0
+        );
+        assert_eq!(effective_dock_bar_width(false, Some(40.0), 1920.0), 984.0);
+        assert_eq!(
+            effective_dock_bar_width(true, Some(1100.0), 1000.0),
+            1000.0 - 2.0 * SAFE_MARGIN
+        );
+
+        // 贴屏幕最右侧选区：结合实测宽度定位后最右端严格不越界
+        let viewport = SizeF::new(1920.0, 1080.0);
+        let actual_w = 1018.4;
+        let bar = SizeF::new(
+            effective_dock_bar_width(false, Some(actual_w), viewport.width),
+            38.0,
+        );
+        let right_edge_crop = RectF {
+            x: 1560.0,
+            y: 260.0,
+            width: 360.0,
+            height: 300.0,
+        };
+        let place = place_dock(
+            right_edge_crop,
+            viewport,
+            bar,
+            SizeF::new(280.0, 34.0),
+            PANEL_GAP,
+            SAFE_MARGIN,
+        );
+        assert!(place.left >= SAFE_MARGIN);
+        assert!(place.left + actual_w <= viewport.width - SAFE_MARGIN);
     }
 }
