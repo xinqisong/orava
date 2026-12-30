@@ -1,7 +1,7 @@
 //! Windows 滚动长截图抓帧与自动滚动后端：
 //! - 在后台抓帧线程启用 Per-Monitor Aware V2 物理 DPI 作用域，使用复用 32bpp DIB 的 GDI `BitBlt`
 //!   抓取物理选区（故意不叠加光标，避免鼠标指针被拼进长图）；
-//! - 自动滚动时若光标位于选区外，先将其温和移至选区中心，再按选区高度自适应发送向下 `MOUSEEVENTF_WHEEL`；
+//! - 自动滚动时只在用户启用时将选区外光标定位到中心，离开选区即停止，再按选区高度自适应发送向下 `MOUSEEVENTF_WHEEL`；
 //! - 严格遵守 UIPI 检查，避免向高权限窗口盲目注入输入。
 #![allow(unsafe_code)]
 
@@ -13,10 +13,12 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
+    VK_CONTROL, VK_LBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetPhysicalCursorPos, SetCursorPos, WHEEL_DELTA, WindowFromPoint,
+    GA_ROOT, GetAncestor, GetPhysicalCursorPos, GetWindowThreadProcessId, SetCursorPos,
+    WHEEL_DELTA, WindowFromPoint,
 };
 
 use crate::capture_placement::DpiScope;
@@ -38,9 +40,18 @@ pub(crate) fn start_windows_session(
             let dpi = DpiScope::physical().map_err(|_| {
                 PlatformError::ReadFailed("physical DPI context unavailable".to_owned())
             })?;
+            // SAFETY: 仅等待桌面合成器提交编辑器隐藏后的画面，避免暗遮罩进入首帧。
+            unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }
+                .map_err(|_| PlatformError::ReadFailed("compositor flush failed".into()))?;
             let mut grabber = GdiScrollGrabber::new(region, dpi)?;
             let grab: FrameGrabFn = Box::new(move || grabber.grab_rgba());
-            let wheel: AutoScrollFn = Box::new(move || send_wheel_down_at_region(region));
+            let mut target = None;
+            let wheel: AutoScrollFn = Box::new(move |initial| {
+                if initial {
+                    target = None;
+                }
+                send_wheel_down_at_region(region, &mut target)
+            });
             Ok((grab, wheel))
         }),
     )
@@ -193,47 +204,57 @@ pub(crate) const fn wheel_notches_for_height(height: u32) -> i32 {
     }
 }
 
-/// 向选区中心发送向下滚轮事件（若光标在选区外，先温和定位到选区中心，确保滚轮命中目标内容区）。
-fn send_wheel_down_at_region(region: ScreenRect) -> Result<(), PlatformError> {
-    let cx = region.x.saturating_add((region.width as i32) / 2);
-    let cy = region.y.saturating_add((region.height as i32) / 2);
-    let inner_left = region.x.saturating_add(4);
-    let inner_top = region.y.saturating_add(4);
-    let inner_right = region
-        .x
-        .saturating_add_unsigned(region.width)
-        .saturating_sub(4);
-    let inner_bottom = region
-        .y
-        .saturating_add_unsigned(region.height)
-        .saturating_sub(4);
+fn inside(region: ScreenRect, pt: POINT) -> bool {
+    pt.x >= region.x
+        && pt.y >= region.y
+        && pt.x < region.x.saturating_add_unsigned(region.width)
+        && pt.y < region.y.saturating_add_unsigned(region.height)
+}
 
-    // SAFETY: 仅查询物理光标与目标点顶层窗口句柄、温和定位光标并发送标准栈上 MOUSEEVENTF_WHEEL 输入。
+/// 仅在启动时定位一次。鼠标移出、按住修饰键、目标更换或丢失均立即退回手动。
+fn send_wheel_down_at_region(
+    region: ScreenRect,
+    target: &mut Option<windows::Win32::Foundation::HWND>,
+) -> Result<(), PlatformError> {
+    let stopped = || PlatformError::PasteFailed("auto-scroll target unavailable".into());
+    // SAFETY: 在物理 DPI 作用域内查询光标、按键和命中窗口，只向同一外部窗口发送栈上的标准滚轮输入。
     unsafe {
-        let mut cursor = POINT::default();
-        let cursor_inside = GetPhysicalCursorPos(&mut cursor).is_ok()
-            && cursor.x >= inner_left
-            && cursor.x <= inner_right
-            && cursor.y >= inner_top
-            && cursor.y <= inner_bottom;
-
-        let target_pt = if cursor_inside {
-            cursor
-        } else {
-            let _ = SetCursorPos(cx, cy);
-            POINT { x: cx, y: cy }
-        };
-
-        let hit = WindowFromPoint(target_pt);
-        if !hit.0.is_null() {
-            let root = GetAncestor(hit, GA_ROOT);
-            let check = if root.0.is_null() { hit } else { root };
-            if !crate::dock::can_inject_into(check) {
-                return Err(PlatformError::PasteFailed(
-                    "target window requires elevation (UIPI)".to_owned(),
-                ));
-            }
+        if [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LBUTTON, VK_RBUTTON]
+            .into_iter()
+            .any(|key| GetAsyncKeyState(i32::from(key.0)) < 0)
+        {
+            return Err(stopped());
         }
+        let mut cursor = POINT::default();
+        GetPhysicalCursorPos(&mut cursor).map_err(|_| stopped())?;
+        let move_once = !inside(region, cursor);
+        if move_once {
+            if target.is_some() {
+                return Err(stopped());
+            }
+            cursor = POINT {
+                x: region.x.saturating_add_unsigned(region.width / 2),
+                y: region.y.saturating_add_unsigned(region.height / 2),
+            };
+        }
+        let root = GetAncestor(WindowFromPoint(cursor), GA_ROOT);
+        let mut pid = 0;
+        if root.0.is_null()
+            || target.is_some_and(|old| old != root)
+            || GetWindowThreadProcessId(root, Some(&mut pid)) == 0
+            || pid == std::process::id()
+            || !crate::dock::can_inject_into(root)
+        {
+            return Err(stopped());
+        }
+        if move_once {
+            SetCursorPos(cursor.x, cursor.y).map_err(|_| stopped())?;
+        }
+        GetPhysicalCursorPos(&mut cursor).map_err(|_| stopped())?;
+        if !inside(region, cursor) || GetAncestor(WindowFromPoint(cursor), GA_ROOT) != root {
+            return Err(stopped());
+        }
+        *target = Some(root);
 
         let delta = -(wheel_notches_for_height(region.height) * WHEEL_DELTA as i32);
         let input = [INPUT {
@@ -266,6 +287,50 @@ fn send_wheel_down_at_region(region: ScreenRect) -> Result<(), PlatformError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_region_is_half_open_even_on_negative_monitors() {
+        let region = ScreenRect {
+            x: -1920,
+            y: -100,
+            width: 120,
+            height: 90,
+        };
+        assert!(inside(region, POINT { x: -1920, y: -100 }));
+        assert!(inside(region, POINT { x: -1801, y: -11 }));
+        assert!(!inside(region, POINT { x: -1800, y: -11 }));
+        assert!(!inside(region, POINT { x: -1801, y: -10 }));
+    }
+
+    #[test]
+    #[ignore = "需要交互桌面，在独立测试进程中检查 GDI 计数"]
+    fn gdi_scroll_hundred_frames_release_all_handles() {
+        use windows::Win32::System::Threading::{
+            GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources,
+        };
+        // SAFETY: 只读当前测试进程的 GDI 资源计数。
+        let count = || unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
+        let region = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 16,
+            height: 16,
+        };
+        let make = || GdiScrollGrabber::new(region, DpiScope::physical().unwrap()).unwrap();
+        drop(make());
+        let before = count();
+        let mut g = make();
+        let during = count();
+        for _ in 0..100 {
+            assert_eq!(g.grab_rgba().unwrap().len(), 1024);
+        }
+        assert_eq!(count(), during);
+        drop(g);
+        let after = count();
+        println!("GDI before={before} active={during} after={after}");
+        assert!(during > before);
+        assert_eq!(before, after);
+    }
 
     #[test]
     fn wheel_notches_scale_safely_with_region_height() {

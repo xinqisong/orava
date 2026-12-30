@@ -856,6 +856,12 @@ impl Panel {
             || self.group_prompt.is_some()
     }
 
+    fn request_image_preview(&mut self, id: ClipId, cx: &mut App) {
+        self.cancel_hover_preview(cx);
+        let req_gen = preview_window::begin_request();
+        let _ = self.actions.send(Action::LoadClipImage { id, req_gen });
+    }
+
     fn cancel_hover_preview(&mut self, cx: &mut App) {
         self.hover_preview_trigger = None;
         self.hover_preview.cancel();
@@ -908,6 +914,7 @@ impl Panel {
             _ => HOVER_PREVIEW_DELAY_MS,
         };
         let (max_w, max_h) = mode.decode_max_size();
+        hover_preview_window::dismiss(cx);
         self.hover_preview_trigger = Some(trigger);
         let hover_gen = self.hover_preview.begin_hover(id);
         cx.spawn_in(w, async move |weak, cx| {
@@ -1625,6 +1632,7 @@ impl Panel {
                 self.open_text_editor(id, text, w, cx);
             }
             Event::ClipImageLoaded {
+                req_gen,
                 id,
                 media,
                 width,
@@ -1632,8 +1640,12 @@ impl Panel {
                 title,
                 is_gif_file,
             } => {
+                if !preview_window::is_current(req_gen) {
+                    return;
+                }
                 self.cancel_hover_preview(cx);
                 preview_window::open_or_update(
+                    req_gen,
                     self.actions.clone(),
                     self.events.clone(),
                     id,
@@ -1652,29 +1664,47 @@ impl Panel {
                 let en = self.en();
                 let dark = self.dark;
                 let actions = self.actions.clone();
-                match crate::screenshot_pin::prepare_pin(png) {
-                    Ok(prepared) => {
-                        let (cx_pos, cy_pos) = native::cursor_physical_pos();
-                        let source_rect = orava_platform::screenshot::ScreenRect {
-                            x: cx_pos.saturating_sub(160),
-                            y: cy_pos.saturating_sub(120),
-                            width: 320,
-                            height: 240,
-                        };
-                        match crate::screenshot_pin::open_pin(
-                            actions,
-                            source_rect,
-                            prepared,
-                            dark,
-                            en,
-                            cx,
-                        ) {
-                            Ok(task) => task.detach(),
-                            Err(err) => self.show_toast(err.message(en), w, cx),
+                let (x, y) = native::cursor_physical_pos();
+                let source_rect = orava_platform::screenshot::ScreenRect {
+                    x: x.saturating_sub(160),
+                    y: y.saturating_sub(120),
+                    width: 320,
+                    height: 240,
+                };
+                let bg = cx.background_executor().clone();
+                cx.spawn(async move |_, cx| {
+                    let prepared = bg
+                        .spawn(async move { crate::screenshot_pin::prepare_pin(png) })
+                        .await;
+                    let task = cx.update(|cx| {
+                        match prepared.and_then(|pin| {
+                            crate::screenshot_pin::open_pin(actions, source_rect, pin, dark, en, cx)
+                        }) {
+                            Ok(task) => Some(task),
+                            Err(err) => {
+                                toast_window::show_global_toast(err.message(en), true, dark, cx);
+                                None
+                            }
                         }
+                    });
+                    if let Some(task) = task
+                        && !task.await
+                    {
+                        cx.update(|cx| {
+                            toast_window::show_global_toast(
+                                if en {
+                                    "Could not open pin window"
+                                } else {
+                                    "无法打开钉图窗口"
+                                },
+                                true,
+                                dark,
+                                cx,
+                            )
+                        });
                     }
-                    Err(err) => self.show_toast(err.message(en), w, cx),
-                }
+                })
+                .detach();
             }
             Event::RecordingTick(snap) => {
                 crate::recording_overlay::on_tick(snap, cx);
@@ -2201,7 +2231,7 @@ impl Panel {
                                     let _ = self.actions.send(Action::LoadClipText(clip_id));
                                 }
                                 SpaceShortcutAction::ImagePreview => {
-                                    let _ = self.actions.send(Action::LoadClipImage(clip_id));
+                                    self.request_image_preview(clip_id, cx);
                                 }
                             }
                             cx.stop_propagation();
@@ -2273,7 +2303,7 @@ impl Panel {
                         let _ = self.actions.send(Action::LoadClipText(clip_id));
                     }
                     Some(SpaceShortcutAction::ImagePreview) => {
-                        let _ = self.actions.send(Action::LoadClipImage(clip_id));
+                        self.request_image_preview(clip_id, cx);
                     }
                     None => {}
                 }
@@ -2607,7 +2637,7 @@ impl Panel {
 
         match action {
             CardMenuAction::PreviewImage => {
-                let _ = self.actions.send(Action::LoadClipImage(id));
+                self.request_image_preview(id, cx);
             }
             CardMenuAction::OcrClip => {
                 self.dismiss_for_external_card_action(w, cx);

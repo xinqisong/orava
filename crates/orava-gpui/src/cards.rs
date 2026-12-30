@@ -123,6 +123,7 @@ pub enum Event {
         text: String,
     },
     ClipImageLoaded {
+        req_gen: u64,
         id: ClipId,
         media: crate::image_files::PreviewMedia,
         width: u32,
@@ -229,7 +230,10 @@ pub enum Action {
         record_in_history: bool,
     },
     LoadClipText(ClipId),
-    LoadClipImage(ClipId),
+    LoadClipImage {
+        id: ClipId,
+        req_gen: u64,
+    },
     LoadClipRenderImage {
         id: ClipId,
         target: RenderPreviewTarget,

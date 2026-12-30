@@ -7,7 +7,9 @@
 
 use crate::{
     cards::{self, Action, Event, Events},
-    hover_preview_window::{next_gif_frame_index, should_run_gif_timer},
+    hover_preview_window::{
+        DecodedPreviewMedia, decode_preview_media, next_gif_frame_index, should_run_gif_timer,
+    },
     icons::{CANCEL01, COPY01, OCR_SCAN, PAUSE, PIN, PLAY},
     image_files::PreviewMedia,
     motion, native,
@@ -18,7 +20,6 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use gpui_component::Root;
-use image::{Frame, RgbaImage};
 use orava_core::ClipId;
 use orava_platform::screenshot::ScreenRect;
 use std::{
@@ -37,18 +38,6 @@ const PREVIEW_FOOTER_H: f32 = 54.0;
 const PREVIEW_CANVAS_PAD: f32 = 12.0;
 const PREVIEW_SHADOW_INSET: f32 = SETTINGS_SHADOW_INSET;
 
-#[derive(Clone)]
-struct DecodedPreviewMedia {
-    frames: Vec<(Arc<RenderImage>, u32)>,
-    total_frames: usize,
-}
-
-impl DecodedPreviewMedia {
-    fn is_animated(&self) -> bool {
-        self.frames.len() > 1
-    }
-}
-
 /// 纯函数：根据是否为原始 GIF 文件返回大图预览底栏复制按钮文案（原 GIF 不降级）。
 pub(crate) const fn copy_button_label(is_gif_file: bool, en: bool) -> &'static str {
     match (is_gif_file, en) {
@@ -66,24 +55,21 @@ pub(crate) fn format_gif_frame_counter(frame_index: usize, frame_count: usize) -
     format!("GIF · {current} / {total}")
 }
 
-struct PendingPreview {
-    clip_id: ClipId,
-    media: DecodedPreviewMedia,
-    width: u32,
-    height: u32,
-    title: Option<String>,
-    is_gif_file: bool,
-    phys_rect: ScreenRect,
-    dark: bool,
-    en: bool,
-}
-
 thread_local! {
     static PREVIEW_HANDLE: RefCell<Option<WindowHandle<Root>>> = const { RefCell::new(None) };
     static PREVIEW_VIEW: RefCell<Option<WeakEntity<ImagePreviewWindow>>> = const { RefCell::new(None) };
-    static PREVIEW_OPENING: Cell<bool> = const { Cell::new(false) };
     static PREVIEW_GEN: Cell<u64> = const { Cell::new(0) };
-    static PENDING_PREVIEW: RefCell<Option<PendingPreview>> = const { RefCell::new(None) };
+}
+
+// 在派发读取请求时编号，覆盖 Runtime、后台纹理转换与异步开窗三个阶段。
+pub fn begin_request() -> u64 {
+    let next = PREVIEW_GEN.get().wrapping_add(1);
+    PREVIEW_GEN.set(next);
+    next
+}
+
+pub fn is_current(req_gen: u64) -> bool {
+    PREVIEW_GEN.get() == req_gen
 }
 
 pub fn clear_if_preview_window(id: WindowId) -> bool {
@@ -92,7 +78,7 @@ pub fn clear_if_preview_window(id: WindowId) -> bool {
         if slot.as_ref().is_some_and(|h| h.window_id() == id) {
             *slot = None;
             PREVIEW_VIEW.with(|v| *v.borrow_mut() = None);
-            PENDING_PREVIEW.with(|p| *p.borrow_mut() = None);
+            begin_request();
             true
         } else {
             false
@@ -188,64 +174,9 @@ pub(crate) fn step_preview_zoom(current: f32, fit_zoom: f32, delta: f32) -> f32 
     }
 }
 
-fn decode_png_render_image(png: &[u8]) -> Option<Arc<RenderImage>> {
-    let mut reader =
-        image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png);
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(128 * 1024 * 1024);
-    reader.limits(limits);
-    let img = reader.decode().ok()?.into_rgba8();
-    let (w, h) = (img.width(), img.height());
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let mut bgra = img.into_raw();
-    for px in bgra.as_chunks_mut::<4>().0 {
-        px.swap(0, 2);
-    }
-    let bgra_img = RgbaImage::from_raw(w, h, bgra)?;
-    Some(Arc::new(RenderImage::new(vec![Frame::new(bgra_img)])))
-}
-
-fn decode_preview_media(media: PreviewMedia) -> Option<DecodedPreviewMedia> {
-    match media {
-        PreviewMedia::StaticPng(png) => {
-            let img = decode_png_render_image(&png)?;
-            Some(DecodedPreviewMedia {
-                frames: vec![(img, 0)],
-                total_frames: 1,
-            })
-        }
-        PreviewMedia::AnimatedGif {
-            frames,
-            total_frames,
-        } => {
-            let mut decoded = Vec::with_capacity(frames.len());
-            for frame in frames {
-                let Some(bgra_img) = RgbaImage::from_raw(frame.width, frame.height, frame.bgra)
-                else {
-                    continue;
-                };
-                decoded.push((
-                    Arc::new(RenderImage::new(vec![Frame::new(bgra_img)])),
-                    frame
-                        .delay_ms
-                        .max(crate::image_files::MIN_GIF_FRAME_DELAY_MS),
-                ));
-            }
-            if decoded.is_empty() {
-                return None;
-            }
-            Some(DecodedPreviewMedia {
-                total_frames: total_frames.max(decoded.len()),
-                frames: decoded,
-            })
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn open_or_update(
+    req_gen: u64,
     actions: Sender<Action>,
     events: Events,
     clip_id: ClipId,
@@ -258,18 +189,14 @@ pub fn open_or_update(
     en: bool,
     cx: &mut App,
 ) {
-    let req_gen = PREVIEW_GEN.with(|g| {
-        let next = g.get().wrapping_add(1);
-        g.set(next);
-        next
-    });
-
     // 在后台线程解码大图/多帧 GIF 并转为 BGRA RenderImage，避免阻塞 GPUI 主线程。
     let bg = cx.background_executor().clone();
     cx.spawn(async move |cx| {
-        let decoded = bg.spawn(async move { decode_preview_media(media) }).await;
+        let decoded = bg
+            .spawn(async move { decode_preview_media(media, is_gif_file) })
+            .await;
         cx.update(|cx| {
-            if PREVIEW_GEN.with(|g| g.get()) != req_gen {
+            if !is_current(req_gen) {
                 return;
             }
             let Some(decoded_media) = decoded else {
@@ -284,6 +211,7 @@ pub fn open_or_update(
                 return;
             };
             present_decoded_preview(
+                req_gen,
                 actions,
                 events,
                 clip_id,
@@ -303,6 +231,7 @@ pub fn open_or_update(
 
 #[allow(clippy::too_many_arguments)]
 fn present_decoded_preview(
+    req_gen: u64,
     actions: Sender<Action>,
     events: Events,
     clip_id: ClipId,
@@ -355,23 +284,6 @@ fn present_decoded_preview(
         PREVIEW_VIEW.with(|cell| *cell.borrow_mut() = None);
     }
 
-    if PREVIEW_OPENING.with(|f| f.replace(true)) {
-        PENDING_PREVIEW.with(|slot| {
-            *slot.borrow_mut() = Some(PendingPreview {
-                clip_id,
-                media,
-                width,
-                height,
-                title,
-                is_gif_file,
-                phys_rect,
-                dark,
-                en,
-            });
-        });
-        return;
-    }
-
     let bounds = Bounds::new(
         point(
             px(phys_rect.x as f32 / scale),
@@ -404,14 +316,19 @@ fn present_decoded_preview(
             } else {
                 "Orava · 图片预览"
             });
-            native::configure_tool_window(
-                window,
-                phys_rect,
-                true,
-                false,
-                PREVIEW_MIN_W + pad,
-                PREVIEW_MIN_H + pad,
-            );
+            let current = is_current(req_gen);
+            if current {
+                native::configure_tool_window(
+                    window,
+                    phys_rect,
+                    true,
+                    false,
+                    PREVIEW_MIN_W + pad,
+                    PREVIEW_MIN_H + pad,
+                );
+            } else {
+                window.remove_window();
+            }
             let view = cx.new(|cx| {
                 ImagePreviewWindow::new(
                     actions,
@@ -428,45 +345,33 @@ fn present_decoded_preview(
                     cx,
                 )
             });
-            PREVIEW_VIEW.with(|slot| *slot.borrow_mut() = Some(view.downgrade()));
+            if current {
+                PREVIEW_HANDLE
+                    .with(|slot| *slot.borrow_mut() = window.window_handle().downcast::<Root>());
+                PREVIEW_VIEW.with(|slot| *slot.borrow_mut() = Some(view.downgrade()));
+                let weak = view.downgrade();
+                window.on_window_should_close(cx, move |w, cx| {
+                    if let Some(v) = weak.upgrade() {
+                        v.update(cx, |this, _| this.drop_textures(w));
+                    }
+                    true
+                });
+            } else {
+                view.update(cx, |this, _| this.drop_textures(window));
+            }
             cx.new(|cx| Root::new(view, window, cx).bg(transparent_black()))
         },
     );
 
-    cx.spawn(async move |cx| {
-        let opened = task.await;
-        PREVIEW_OPENING.with(|f| f.set(false));
-        if let Ok(handle) = opened {
-            PREVIEW_HANDLE.with(|cell| *cell.borrow_mut() = Some(handle));
-            let pending = PENDING_PREVIEW.with(|slot| slot.borrow_mut().take());
-            let weak = PREVIEW_VIEW.with(|cell| cell.borrow().clone());
-            let _ = cx.update_window(handle.into(), |_, window, cx| {
-                if let Some(next) = pending
-                    && let Some(view) = weak.and_then(|w| w.upgrade())
-                {
-                    view.update(cx, |this, cx| {
-                        this.update_image(
-                            next.clip_id,
-                            next.media,
-                            next.width,
-                            next.height,
-                            next.title,
-                            next.is_gif_file,
-                            next.dark,
-                            next.en,
-                            window,
-                            cx,
-                        );
-                    });
-                    native::schedule_tool_window_bounds(window, next.phys_rect);
-                } else {
-                    native::bring_to_front(window);
-                }
+    cx.spawn(async move |cx| match task.await {
+        Ok(handle) if is_current(req_gen) => {
+            let _ = cx.update_window(handle.into(), |_, window, _| {
+                native::bring_to_front(window);
                 window.activate_window();
             });
-        } else {
-            PENDING_PREVIEW.with(|slot| *slot.borrow_mut() = None);
         }
+        Err(err) => tracing::warn!(%err,"could not open preview window"),
+        _ => {}
     })
     .detach();
 }
@@ -524,7 +429,7 @@ impl ImagePreviewWindow {
         });
 
         let reduce = motion::should_reduce_motion(cx);
-        let paused = media.is_animated() && reduce;
+        let paused = media.frames.len() > 1 && reduce;
         let mut this = Self {
             _keys: keys,
             actions,
@@ -568,7 +473,11 @@ impl ImagePreviewWindow {
 
     fn sync_animation(&mut self, cx: &mut Context<Self>) {
         self.stop_animation();
-        if !should_run_gif_timer(self.frames.len(), self.paused, false) {
+        if !should_run_gif_timer(
+            self.frames.len(),
+            self.paused,
+            motion::should_reduce_motion(cx),
+        ) {
             return;
         }
         let epoch = self.anim_gen;
@@ -608,7 +517,7 @@ impl ImagePreviewWindow {
     }
 
     fn toggle_playback(&mut self, cx: &mut Context<Self>) {
-        if !self.is_animated() {
+        if !self.is_animated() || motion::should_reduce_motion(cx) {
             return;
         }
         self.paused = !self.paused;
@@ -641,7 +550,7 @@ impl ImagePreviewWindow {
         self.drop_textures(w);
         self.clip_id = clip_id;
         let reduce = motion::should_reduce_motion(cx);
-        self.paused = media.is_animated() && reduce;
+        self.paused = media.frames.len() > 1 && reduce;
         self.frames = media.frames;
         self.frame_index = 0;
         self._total_frames = media.total_frames;
@@ -766,6 +675,11 @@ impl Render for ImagePreviewWindow {
 
         let shell_w = Self::shell_width(w);
         let is_animated = self.is_animated();
+        let reduce = is_animated && motion::should_reduce_motion(cx);
+        if reduce && self.anim_task.is_some() {
+            self.paused = true;
+            self.stop_animation();
+        }
         let show_footer_hint = !is_animated && shell_w >= if en { 640.0 } else { 540.0 };
         let show_footer_left = is_animated || show_footer_hint;
         let frame_counter =
@@ -1007,7 +921,7 @@ impl Render for ImagePreviewWindow {
                             .when(show_footer_left, |v| v.justify_between())
                             .when(!show_footer_left, |v| v.justify_end())
                             .gap(px(8.))
-                            .when(is_animated, |v| {
+                            .when(is_animated && !reduce, |v| {
                                 let paused = self.paused;
                                 v.child(
                                     div()
@@ -1317,6 +1231,16 @@ mod tests {
         assert!(four_k_laptop.width <= laptop.width && four_k_laptop.height <= laptop.height);
         let four_k_fit = compute_fit_zoom(3840, 2160, 1000.0, 480.0, 1.0);
         assert!((four_k_fit * 2160.0) <= 480.5);
+    }
+
+    #[test]
+    fn preview_requests_expire_before_runtime_returns_or_window_opens() {
+        let first = super::begin_request();
+        let second = super::begin_request();
+        assert!(!super::is_current(first));
+        assert!(super::is_current(second));
+        super::begin_request();
+        assert!(!super::is_current(second));
     }
 
     #[test]

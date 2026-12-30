@@ -61,7 +61,7 @@ struct StitchSegment {
     top_static: u32,
     effective_bottom: u32,
     /// 上一帧被冻结前的吸底固定栏像素（通常 0..80 行），用于精确无损撤回且避免保存整帧历史。
-    prev_footer_rgba: Vec<u8>,
+    prev_footer_rgba: Arc<[u8]>,
 }
 
 /// 纯 Rust 纵向滚动截图拼接器。
@@ -100,7 +100,7 @@ impl VerticalStitcher {
         let pixels = u64::from(width)
             .checked_mul(u64::from(height))
             .ok_or_else(|| PlatformError::ReadFailed("scroll frame pixel overflow".to_owned()))?;
-        if pixels > MAX_SCROLL_PIXELS {
+        if pixels > u64::from(PIXELS_MAX) {
             return Err(PlatformError::ReadFailed(
                 "scroll capture initial frame exceeds pixel budget".to_owned(),
             ));
@@ -175,7 +175,7 @@ impl VerticalStitcher {
             )));
         }
 
-        if self.segment_count() >= MAX_SEGMENTS || self.total_height() >= self.max_total_height {
+        if self.is_at_limit() {
             return Ok(StitchStepOutcome::LimitReached {
                 total_height: self.total_height(),
                 segments: self.segment_count(),
@@ -221,7 +221,34 @@ impl VerticalStitcher {
         let prev_prefix_rows = self.prefix_rows;
         let prev_tail_rows = self.tail_rows;
         let footer_byte_start = (freeze_end as usize) * self.row_bytes;
-        let prev_footer_rgba = self.last_frame[footer_byte_start..].to_vec();
+        // 固定栏通常逐帧相同。仅备份变化的栏，且限制极端动态底栏的撤回内存。
+        let footer = &self.last_frame[footer_byte_start..];
+        let prev_footer_rgba = if let Some(last) = self.segments.last()
+            && last.prev_footer_rgba.as_ref() == footer
+        {
+            Arc::clone(&last.prev_footer_rgba)
+        } else {
+            let saved_bytes = self
+                .segments
+                .iter()
+                .enumerate()
+                .filter(|(i, s)| {
+                    *i == 0
+                        || !Arc::ptr_eq(
+                            &s.prev_footer_rgba,
+                            &self.segments[*i - 1].prev_footer_rgba,
+                        )
+                })
+                .map(|(_, s)| s.prev_footer_rgba.len())
+                .sum::<usize>();
+            if saved_bytes + footer.len() > PIXELS_MAX as usize * 4 {
+                return Ok(StitchStepOutcome::LimitReached {
+                    total_height: self.total_height(),
+                    segments: self.segment_count(),
+                });
+            }
+            Arc::from(footer)
+        };
 
         if freeze_rows > 0 {
             let start_byte = (freeze_start as usize) * self.row_bytes;
@@ -746,9 +773,9 @@ fn find_scroll_match(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScrollCaptureConfig {
     pub region: ScreenRect,
-    /// 抓帧节拍（毫秒，默认 150ms，钳位 50..=1000ms）。
+    /// 抓帧节拍（毫秒，默认 150ms，钳位 20..=1000ms）。
     pub capture_interval_ms: u64,
-    /// 自动滚动节拍（毫秒，默认 280ms，钳位 100..=2000ms）。
+    /// 自动滚动节拍（毫秒，默认 280ms，钳位 30..=2000ms）。
     pub auto_scroll_interval_ms: u64,
     /// 自动滚动连续 `NoChange` 达到该次数后自动关闭自动滚动（默认 3）。
     pub auto_scroll_stall_limit: u32,
@@ -818,7 +845,8 @@ pub fn validate_scroll_region(region: ScreenRect) -> Result<(), PlatformError> {
 }
 
 pub(crate) type FrameGrabFn = Box<dyn FnMut() -> Result<Vec<u8>, PlatformError>>;
-pub(crate) type AutoScrollFn = Box<dyn FnMut() -> Result<(), PlatformError>>;
+// 参数仅在本次启用自动滚动的首个滚轮事件为 true。
+pub(crate) type AutoScrollFn = Box<dyn FnMut(bool) -> Result<(), PlatformError>>;
 pub(crate) type SessionBackendFactory =
     Box<dyn FnOnce() -> Result<(FrameGrabFn, AutoScrollFn), PlatformError> + Send + 'static>;
 
@@ -830,6 +858,7 @@ enum WorkerCommand {
 }
 
 struct SharedControl {
+    stopping: AtomicBool,
     auto_scrolling: AtomicBool,
     wake_lock: Mutex<bool>,
     wake_cv: Condvar,
@@ -838,6 +867,7 @@ struct SharedControl {
 impl SharedControl {
     fn new() -> Self {
         Self {
+            stopping: AtomicBool::new(false),
             auto_scrolling: AtomicBool::new(false),
             wake_lock: Mutex::new(false),
             wake_cv: Condvar::new(),
@@ -899,9 +929,7 @@ impl ScrollCaptureSession {
         #[cfg(not(target_os = "windows"))]
         {
             let _ = (config, callbacks);
-            Err(PlatformError::Unsupported(
-                "scroll capture is only supported on Windows".to_owned(),
-            ))
+            Err(PlatformError::Unsupported)
         }
     }
 
@@ -910,7 +938,7 @@ impl ScrollCaptureSession {
         config: ScrollCaptureConfig,
         callbacks: ScrollCaptureCallbacks,
         grab_frame: G,
-        send_wheel: W,
+        mut send_wheel: W,
     ) -> Result<Self, PlatformError>
     where
         G: FnMut() -> Result<Vec<u8>, PlatformError> + Send + 'static,
@@ -919,7 +947,7 @@ impl ScrollCaptureSession {
         Self::start_with_factory(
             config,
             callbacks,
-            Box::new(move || Ok((Box::new(grab_frame), Box::new(send_wheel)))),
+            Box::new(move || Ok((Box::new(grab_frame), Box::new(move |_| send_wheel())))),
         )
     }
 
@@ -995,6 +1023,7 @@ impl ScrollCaptureSession {
     /// 结束采集并合成最终完整 RGBA 长图成品。
     pub fn finish(mut self) -> Result<ScrollCaptureOutput, PlatformError> {
         self.done = true;
+        self.shared.stopping.store(true, Ordering::Release);
         let _ = self.cmd_tx.send(WorkerCommand::Finish);
         self.shared.notify();
         let exit = self
@@ -1022,6 +1051,7 @@ impl ScrollCaptureSession {
     }
 
     fn cancel_inner(&mut self) {
+        self.shared.stopping.store(true, Ordering::Release);
         let _ = self.cmd_tx.send(WorkerCommand::Cancel);
         self.shared.notify();
         if let Some(worker) = self.worker.take() {
@@ -1107,6 +1137,17 @@ fn scroll_worker_main(
     let mut last_capture = Instant::now();
     let mut last_auto_scroll = Instant::now();
     let mut pending_auto_scroll_check = false;
+    let mut undo_hold: Option<Vec<u8>> = None;
+    let mut inject = |initial| {
+        if shared.stopping.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Err(err) = send_wheel(initial) {
+            tracing::warn!(%err, "auto scroll stopped, continuing manual capture");
+            return false;
+        }
+        true
+    };
 
     emit_progress(
         &stitcher,
@@ -1123,18 +1164,14 @@ fn scroll_worker_main(
                 WorkerCommand::SetAutoScroll(enabled) => {
                     let next = enabled && !limit_reached;
                     if next != auto_scrolling {
-                        auto_scrolling = next;
+                        auto_scrolling = next && inject(true);
                         consecutive_stalls = 0;
-                        pending_auto_scroll_check = false;
+                        pending_auto_scroll_check = auto_scrolling;
                         shared
                             .auto_scrolling
                             .store(auto_scrolling, Ordering::Release);
                         if auto_scrolling {
-                            if let Err(err) = send_wheel() {
-                                tracing::warn!(%err, "auto scroll wheel injection failed");
-                            }
                             last_auto_scroll = Instant::now();
-                            pending_auto_scroll_check = true;
                         }
                         emit_progress(
                             &stitcher,
@@ -1147,8 +1184,15 @@ fn scroll_worker_main(
                     }
                 }
                 WorkerCommand::Undo(reply) => {
+                    // 撤回不会让目标应用滚回原位。静止期间保留撤回结果，直到页面再次变化。
+                    if stitcher.can_undo() && undo_hold.is_none() {
+                        undo_hold = Some(stitcher.last_frame.clone());
+                    }
                     let undone = stitcher.undo_last_segment();
                     if undone {
+                        auto_scrolling = false;
+                        pending_auto_scroll_check = false;
+                        shared.auto_scrolling.store(false, Ordering::Release);
                         limit_reached = stitcher.is_at_limit();
                         consecutive_stalls = 0;
                         emit_progress(
@@ -1179,14 +1223,22 @@ fn scroll_worker_main(
             }
         }
 
+        if limit_reached {
+            // 等待撤回、完成或取消，触顶后不再重复抓取同一屏。
+            shared.wait_timeout(Duration::from_secs(60));
+            continue;
+        }
         let now = Instant::now();
 
         if auto_scrolling
             && !pending_auto_scroll_check
             && now.duration_since(last_auto_scroll) >= auto_interval
         {
-            if let Err(err) = send_wheel() {
-                tracing::warn!(%err, "auto scroll wheel injection failed");
+            if !inject(false) {
+                auto_scrolling = false;
+                shared.auto_scrolling.store(false, Ordering::Release);
+                emit_progress(&stitcher, &config, &callbacks, false, limit_reached, false);
+                continue;
             }
             last_auto_scroll = now;
             pending_auto_scroll_check = true;
@@ -1217,7 +1269,13 @@ fn scroll_worker_main(
                 }
             };
 
-            match stitcher.push_frame(&frame) {
+            let outcome = if undo_hold.as_deref() == Some(frame.as_slice()) {
+                Ok(StitchStepOutcome::NoChange)
+            } else {
+                undo_hold = None;
+                stitcher.push_frame(&frame)
+            };
+            match outcome {
                 Ok(StitchStepOutcome::Appended { .. }) => {
                     consecutive_stalls = 0;
                     limit_reached = stitcher.is_at_limit();
@@ -1618,6 +1676,140 @@ mod tests {
         ));
     }
 
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn native_scroll_capture_reports_unsupported() {
+        let config = ScrollCaptureConfig::new(ScreenRect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        });
+        let callbacks = ScrollCaptureCallbacks {
+            on_progress: Box::new(|_| {}),
+            on_error: Box::new(|_| {}),
+        };
+        assert!(matches!(
+            ScrollCaptureSession::start(config, callbacks),
+            Err(PlatformError::Unsupported)
+        ));
+    }
+
+    #[test]
+    fn scroll_worker_stops_on_first_injection_failure() {
+        let (tx, rx) = mpsc::channel();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let mut cfg = ScrollCaptureConfig::new(ScreenRect {
+            x: -20,
+            y: -30,
+            width: 100,
+            height: 80,
+        });
+        cfg.auto_scroll_interval_ms = 35;
+        cfg.capture_interval_ms = 20;
+        let session = ScrollCaptureSession::start_with_hooks(
+            cfg,
+            ScrollCaptureCallbacks {
+                on_progress: Box::new(move |p| {
+                    let _ = tx.send(p.auto_scrolling);
+                }),
+                on_error: Box::new(|_| panic!("manual capture should remain usable")),
+            },
+            || Ok(vec![0; 100 * 80 * 4]),
+            move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                Err(PlatformError::PasteFailed("target lost".into()))
+            },
+        )
+        .unwrap();
+        assert!(!rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        session.set_auto_scroll(true);
+        while rx.recv_timeout(Duration::from_secs(2)).unwrap() {}
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(!session.is_auto_scrolling());
+        assert_eq!(session.finish().unwrap().segments, 1);
+    }
+
+    #[test]
+    fn scroll_height_and_segment_caps_are_inclusive() {
+        let (w, h) = (96, 180);
+        let doc = make_synthetic_document(w, MAX_SCROLL_HEIGHT_PX + 200);
+        let frame = |y| capture_viewport(&doc, w, h, y, 0, 0, None);
+        for step in [36, 110] {
+            let mut stitcher = VerticalStitcher::new(w, h, frame(0)).unwrap();
+            let mut y = 0;
+            while !stitcher.is_at_limit() {
+                let dy = step.min(MAX_SCROLL_HEIGHT_PX - h - y);
+                y += dy;
+                assert!(
+                    matches!(stitcher.push_frame(&frame(y)),Ok(StitchStepOutcome::Appended{dy:d,..}) if d==dy),
+                    "offset {y}"
+                );
+            }
+            if step == 36 {
+                assert_eq!(stitcher.segment_count(), MAX_SEGMENTS);
+            } else {
+                assert_eq!(stitcher.total_height(), MAX_SCROLL_HEIGHT_PX);
+            }
+            assert!(matches!(
+                stitcher.push_frame(&frame(y)),
+                Ok(StitchStepOutcome::LimitReached { .. })
+            ));
+            let (_, height, rgba) = stitcher.finalize_rgba();
+            assert_eq!(rgba.len(), (w * height * 4) as usize);
+            assert!(stitcher.undo_last_segment());
+            assert!(!stitcher.is_at_limit());
+        }
+    }
+
+    #[test]
+    fn scroll_limits_and_rollback_preserve_sealed_output() {
+        let (w, h) = (240, 180);
+        let doc = make_synthetic_document(w, 700);
+        let frame = |y| capture_viewport(&doc, w, h, y, 16, 14, Some(20 + y / 5));
+        let mut s = VerticalStitcher::new(w, h, frame(0)).unwrap();
+        for y in [50, 100, 150] {
+            assert!(matches!(
+                s.push_frame(&frame(y)),
+                Ok(StitchStepOutcome::Appended { dy: 50, .. })
+            ));
+        }
+        let snapshot = s.finalize_rgba();
+        assert_eq!(
+            s.push_frame(&frame(100)).unwrap(),
+            StitchStepOutcome::NoChange
+        );
+        assert_eq!(s.finalize_rgba(), snapshot);
+        assert!(matches!(
+            s.push_frame(&frame(200)),
+            Ok(StitchStepOutcome::Appended { dy: 50, .. })
+        ));
+        for _ in 0..3 {
+            assert!(s.undo_last_segment());
+        }
+        for y in [100, 150] {
+            s.push_frame(&frame(y)).unwrap();
+        }
+        assert_eq!(s.finalize_rgba(), snapshot);
+        s.max_total_height = s.total_height() + MIN_SCROLL_STEP_PX - 1;
+        assert!(s.is_at_limit());
+        assert!(matches!(
+            s.push_frame(&frame(150)),
+            Ok(StitchStepOutcome::LimitReached { .. })
+        ));
+        assert_eq!(s.finalize_rgba(), snapshot);
+        assert!(
+            validate_scroll_region(ScreenRect {
+                x: i32::MAX,
+                y: 0,
+                width: 2,
+                height: 1
+            })
+            .is_err()
+        );
+    }
+
     #[test]
     fn session_supports_auto_scroll_stall_stop_undo_and_finish() {
         let width = 200u32;
@@ -1664,7 +1856,7 @@ mod tests {
                     let i = idx_grab.load(Ordering::Acquire).min(f_src.len() - 1);
                     Ok(f_src[i].clone())
                 });
-                let wheel: AutoScrollFn = Box::new(move || {
+                let wheel: AutoScrollFn = Box::new(move |_| {
                     wheels.fetch_add(1, Ordering::AcqRel);
                     let _ = idx_wheel.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
                         Some((v + 1).min(2))
@@ -1692,10 +1884,11 @@ mod tests {
             !session.is_auto_scrolling(),
             "auto scroll should auto-stop after consecutive stalls at bottom"
         );
-        assert!(wheel_calls.load(Ordering::Acquire) >= 4);
+        assert_eq!(wheel_calls.load(Ordering::Acquire), 5);
 
         // 撤回上一屏后完成，高度应从 vh+100 回退为 vh+50
         assert!(session.undo());
+        thread::sleep(Duration::from_millis(100));
         let out = session
             .finish()
             .unwrap_or_else(|e| panic!("finish session: {e}"));

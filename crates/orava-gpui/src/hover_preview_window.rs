@@ -362,15 +362,15 @@ pub fn compute_hover_preview_rect(
 }
 
 #[derive(Clone)]
-struct DecodedHoverMedia {
-    frames: Vec<(Arc<RenderImage>, u32)>,
-    total_frames: usize,
+pub(crate) struct DecodedPreviewMedia {
+    pub frames: Vec<(Arc<RenderImage>, u32)>,
+    pub total_frames: usize,
     is_gif: bool,
 }
 
 struct PendingHoverPreview {
     req_gen: u64,
-    media: DecodedHoverMedia,
+    media: DecodedPreviewMedia,
     shell_w: f32,
     shell_h: f32,
     img_w: f32,
@@ -422,6 +422,7 @@ pub fn clear_if_hover_preview_window(id: WindowId) -> bool {
         let mut slot = cell.borrow_mut();
         if slot.as_ref().is_some_and(|h| h.window_id() == id) {
             *slot = None;
+            HOVER_GEN.set(HOVER_GEN.get().wrapping_add(1));
             HOVER_VIEW.with(|v| *v.borrow_mut() = None);
             PENDING_HOVER.with(|p| *p.borrow_mut() = None);
             true
@@ -469,11 +470,14 @@ pub(crate) fn decode_png_render_image(png: &[u8]) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![Frame::new(bgra_img)])))
 }
 
-fn decode_hover_media(media: PreviewMedia, is_gif_file: bool) -> Option<DecodedHoverMedia> {
+pub(crate) fn decode_preview_media(
+    media: PreviewMedia,
+    is_gif_file: bool,
+) -> Option<DecodedPreviewMedia> {
     match media {
         PreviewMedia::StaticPng(png) => {
             let img = decode_png_render_image(&png)?;
-            Some(DecodedHoverMedia {
+            Some(DecodedPreviewMedia {
                 frames: vec![(img, 0)],
                 total_frames: 1,
                 is_gif: is_gif_file,
@@ -485,10 +489,7 @@ fn decode_hover_media(media: PreviewMedia, is_gif_file: bool) -> Option<DecodedH
         } => {
             let mut decoded = Vec::with_capacity(frames.len());
             for frame in frames {
-                let Some(bgra_img) = RgbaImage::from_raw(frame.width, frame.height, frame.bgra)
-                else {
-                    continue;
-                };
+                let bgra_img = RgbaImage::from_raw(frame.width, frame.height, frame.bgra)?;
                 decoded.push((
                     Arc::new(RenderImage::new(vec![Frame::new(bgra_img)])),
                     frame
@@ -499,7 +500,7 @@ fn decode_hover_media(media: PreviewMedia, is_gif_file: bool) -> Option<DecodedH
             if decoded.is_empty() {
                 return None;
             }
-            Some(DecodedHoverMedia {
+            Some(DecodedPreviewMedia {
                 total_frames: total_frames.max(decoded.len()),
                 is_gif: is_gif_file || decoded.len() > 1,
                 frames: decoded,
@@ -532,7 +533,7 @@ pub fn show_or_update(
 
     cx.spawn(async move |cx| {
         let decoded = bg
-            .spawn(async move { decode_hover_media(media, is_gif_file) })
+            .spawn(async move { decode_preview_media(media, is_gif_file) })
             .await;
         cx.update(|cx| {
             if HOVER_GEN.with(|g| g.get()) != req_gen {
@@ -562,7 +563,7 @@ pub fn show_or_update(
 #[allow(clippy::too_many_arguments)]
 fn present_hover_preview(
     req_gen: u64,
-    media: DecodedHoverMedia,
+    media: DecodedPreviewMedia,
     orig_w: u32,
     orig_h: u32,
     meta_line: SharedString,
@@ -701,6 +702,14 @@ fn present_hover_preview(
                 v
             });
             if decision != HoverOpenDecision::DiscardAndClose {
+                let weak = view.downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    native::cancel_hover_preview_bounds(window);
+                    if let Some(view) = weak.upgrade() {
+                        view.update(cx, |this, _| this.drop_texture(window));
+                    }
+                    true
+                });
                 HOVER_VIEW.with(|slot| *slot.borrow_mut() = Some(view.downgrade()));
             }
             cx.new(|cx| Root::new(view, window, cx).bg(transparent_black()))
@@ -851,7 +860,7 @@ impl HoverPreviewView {
     #[allow(clippy::too_many_arguments)]
     fn update_content(
         &mut self,
-        media: DecodedHoverMedia,
+        media: DecodedPreviewMedia,
         shell_w: f32,
         shell_h: f32,
         img_w: f32,
@@ -924,7 +933,10 @@ impl HoverPreviewView {
 }
 
 impl Render for HoverPreviewView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.anim_task.is_some() && motion::should_reduce_motion(cx) {
+            self.stop_animation();
+        }
         let p = Palette::new(self.dark);
         let shell_short = self.shell_w.min(self.shell_h).max(8.0);
         let shell_r = CARD_RADIUS.min(shell_short * 0.5);

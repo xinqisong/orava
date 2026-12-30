@@ -2839,6 +2839,54 @@ pub fn move_pin_pos(window: &gpui::Window, x: i32, y: i32) {
 /// 调整窗口全局不透明度（DirectComposition 钉图窗口在渲染树内控制透明度，避免与 `WS_EX_NOREDIRECTIONBITMAP` 冲突）。
 pub fn set_window_opacity(_window: &gpui::Window, _opacity: f32) {}
 
+thread_local! {
+    static SCROLL_PICKER_CANCEL: RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// owner=0 的系统对话框没有父窗随之关闭。只在模态消息循环期间检查本次会话的取消标志。
+pub fn pick_scroll_png_save_path(
+    default_name: &str,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Option<PathBuf> {
+    unsafe extern "system" fn cancel_dialog(_: HWND, _: u32, _: usize, _: u32) {
+        if !SCROLL_PICKER_CANCEL.with(|c| {
+            c.borrow()
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        }) {
+            return;
+        }
+        // SAFETY: 仅向运行当前模态对话框的工作线程上的活动系统对话框投递关闭消息。
+        unsafe {
+            let hwnd = GetActiveWindow();
+            let mut class = [0u16; 16];
+            if !hwnd.0.is_null()
+                && GetWindowThreadProcessId(hwnd, None) == GetCurrentThreadId()
+                && GetClassNameW(hwnd, &mut class) == 6
+                && class[..6].iter().copied().eq("#32770".encode_utf16())
+            {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    // SAFETY: 系统分配线程定时器 ID，回调使用线程局部状态，对话框退出立即撤销。
+    let timer = unsafe { SetTimer(None, 0, 100, Some(cancel_dialog)) };
+    if timer == 0 {
+        return None;
+    }
+    SCROLL_PICKER_CANCEL.with(|c| *c.borrow_mut() = Some(cancelled));
+    let path = pick_png_save_path(0, default_name);
+    SCROLL_PICKER_CANCEL.with(|c| c.borrow_mut().take());
+    // SAFETY: 仅注销本线程创建的定时器。
+    unsafe {
+        let _ = KillTimer(None, timer);
+    }
+    path
+}
+
 /// 打开 Windows 原生「另存为 PNG」文件保存对话框。
 pub fn pick_png_save_path(owner: isize, default_name: &str) -> Option<PathBuf> {
     let mut buffer = vec![0u16; 32_768];
@@ -3238,6 +3286,15 @@ pub fn schedule_recording_bar_bounds(window: &gpui::Window, rect: ScreenRect) {
     // SAFETY: 异步投递自定义消息到自有录屏控制条消息队列，脱离 GPUI 回调借用栈。
     unsafe {
         let _ = PostMessageW(Some(hwnd), RECORDING_BAR_FIT, WPARAM(0), LPARAM(0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn request_test_window_close(window: &gpui::Window) {
+    let hwnd = handle(window).unwrap();
+    // SAFETY: 仅向隔离测试进程自己创建的窗口异步投递系统关闭请求。
+    unsafe {
+        PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
     }
 }
 

@@ -48,8 +48,8 @@ const PREVIEW_STRIP_RADIUS: f32 = 14.0;
 const PREVIEW_STRIP_PAD: f32 = 6.0;
 
 /// 自动滚动活跃态柔和暖绿边框色（语义绿）。
-const AUTO_SCROLL_GREEN_DARK: u32 = 0x52c48c;
-const AUTO_SCROLL_GREEN_LIGHT: u32 = 0x2d9b67;
+const AUTO_SCROLL_GREEN_DARK: u32 = 0xa0c47a;
+const AUTO_SCROLL_GREEN_LIGHT: u32 = 0x52752d;
 
 /// 滚动长截图覆盖层单例状态机相位。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -253,6 +253,8 @@ struct ScrollSession {
     bar_view: Option<Entity<ScrollBarView>>,
     preview_window: Option<WindowHandle<Root>>,
     preview_view: Option<Entity<ScrollPreviewStripView>>,
+    session_gen: u64,
+    started: bool,
     preview_gen: u64,
     cancelling: bool,
     actions: Option<Sender<Action>>,
@@ -270,6 +272,8 @@ impl Default for ScrollSession {
             bar_view: None,
             preview_window: None,
             preview_view: None,
+            session_gen: 0,
+            started: false,
             preview_gen: 0,
             cancelling: false,
             actions: None,
@@ -311,12 +315,14 @@ struct RecoveredScrollWindows {
 fn recover_missing_bar() -> RecoveredScrollWindows {
     SESSION.with(|s| {
         let mut st = s.borrow_mut();
-        if st.phase.is_active()
-            && let Some(tx) = st.actions.as_ref()
-        {
-            let _ = tx.send(Action::CancelScrollCapture);
+        if st.phase.is_active() {
+            st.cancelling = st.started
+                && st
+                    .actions
+                    .as_ref()
+                    .is_some_and(|tx| tx.send(Action::CancelScrollCapture).is_ok());
         }
-        st.cancelling = false;
+        st.started = false;
         st.phase.reset_idle();
         st.preview_gen = st.preview_gen.wrapping_add(1).max(1);
         st.frame_view = None;
@@ -392,6 +398,7 @@ pub fn clear_if_scroll_window(id: WindowId, cx: &mut App) -> bool {
             st.frame_view = None;
         }
         if preview {
+            st.preview_gen = st.preview_gen.wrapping_add(1);
             st.preview_window = None;
             st.preview_view = None;
         }
@@ -433,6 +440,7 @@ fn close_frame_and_preview_windows(cx: &mut App) {
 fn close_all_scroll_windows(cx: &mut App) {
     let (frame, bar, preview, preview_view) = SESSION.with(|s| {
         let mut st = s.borrow_mut();
+        st.started = false;
         st.phase.reset_idle();
         st.preview_gen = st.preview_gen.wrapping_add(1).max(1);
         st.frame_view = None;
@@ -465,26 +473,56 @@ fn cancel_windows(cx: &mut App) {
     SESSION.with(|s| {
         let mut st = s.borrow_mut();
         if st.phase.is_active() {
-            st.cancelling = st
-                .actions
-                .as_ref()
-                .is_some_and(|tx| tx.send(Action::CancelScrollCapture).is_ok());
+            st.cancelling = st.started
+                && st
+                    .actions
+                    .as_ref()
+                    .is_some_and(|tx| tx.send(Action::CancelScrollCapture).is_ok());
         }
     });
     close_all_scroll_windows(cx);
 }
 
 fn finish_with_target(target: ScrollFinishTarget, cx: &mut App) {
+    if target == ScrollFinishTarget::Pin
+        && let Some((msg, dark)) = SESSION.with(|s| {
+            let st = s.borrow();
+            let ScrollPhase::Active { width, height, .. } = st.phase else {
+                return None;
+            };
+            let msg = if width.max(height) > crate::screenshot_pin::PIN_MAX_EDGE {
+                if st.en {
+                    "Image exceeds 4096 px. Copy or save it instead."
+                } else {
+                    "长图超过 4096 像素，请改用复制或另存"
+                }
+            } else if !crate::screenshot_pin::can_accept_new_pin() {
+                crate::screenshot_pin::PinLimitError::TooManyPins.message(st.en)
+            } else {
+                return None;
+            };
+            Some((msg, st.dark))
+        })
+    {
+        toast_window::show_global_toast(msg, true, dark, cx);
+        return;
+    }
     let sent = SESSION.with(|s| {
         let mut st = s.borrow_mut();
-        if !st.phase.enter_finishing(target) {
-            return false;
+        if !st.started || !st.phase.enter_finishing(target) {
+            return None;
         }
-        st.actions
-            .as_ref()
-            .is_some_and(|tx| tx.send(Action::FinishScrollCapture(target)).is_ok())
+        Some(
+            st.actions
+                .as_ref()
+                .is_some_and(|tx| tx.send(Action::FinishScrollCapture(target)).is_ok()),
+        )
     });
+    let Some(sent) = sent else {
+        return;
+    };
     if !sent {
+        close_all_scroll_windows(cx);
         return;
     }
     close_frame_and_preview_windows(cx);
@@ -534,6 +572,20 @@ fn notify_bar_and_frame(cx: &mut App, resize_bar: bool) {
     }
 }
 
+fn overlaps(a: ScreenRect, b: ScreenRect) -> bool {
+    a.x < b.x.saturating_add_unsigned(b.width)
+        && b.x < a.x.saturating_add_unsigned(a.width)
+        && a.y < b.y.saturating_add_unsigned(b.height)
+        && b.y < a.y.saturating_add_unsigned(a.height)
+}
+
+fn opening(session_gen: u64) -> bool {
+    SESSION.with(|s| {
+        let st = s.borrow();
+        st.session_gen == session_gen && matches!(st.phase, ScrollPhase::Active { .. })
+    })
+}
+
 /// 启动滚动长截图覆盖层：打开 3px 外扩点击穿透细框 + 框外迷你控制条 + 侧边实时缩略预览条，
 /// 并向 Runtime 发送 `Action::StartScrollCapture { region }`。
 /// 与 `recording_overlay` 双向互斥；若已有活跃录屏或长截屏返回 `false`。
@@ -544,7 +596,9 @@ pub fn open(
     en: bool,
     cx: &mut App,
 ) -> bool {
-    if crate::recording_overlay::is_active() {
+    if crate::recording_overlay::is_active()
+        || orava_platform::scroll_capture::validate_scroll_region(region).is_err()
+    {
         return false;
     }
     let entered = SESSION.with(|s| {
@@ -552,6 +606,8 @@ pub fn open(
         if st.cancelling || !st.phase.enter_active(region) {
             return false;
         }
+        st.session_gen = st.session_gen.wrapping_add(1);
+        st.started = false;
         st.actions = Some(actions.clone());
         st.dark = dark;
         st.en = en;
@@ -575,7 +631,13 @@ pub fn open(
     let phase_snapshot = SESSION.with(|s| s.borrow().phase.clone());
     let (bar_w_log, bar_h_log) = bar_logical_size(&phase_snapshot, en);
     let bar_rect = compute_recording_bar_rect(region, work, bar_w_log, bar_h_log, scale);
-    let preview_rect = compute_scroll_preview_strip_rect(region, work, scale);
+    if overlaps(bar_rect, region) || bar_rect.width < (bar_w_log * scale).round() as u32 {
+        close_all_scroll_windows(cx);
+        return false;
+    }
+    let preview_rect = compute_scroll_preview_strip_rect(region, work, scale)
+        .filter(|r| !overlaps(*r, bar_rect) && !overlaps(*r, region));
+    let session_gen = SESSION.with(|s| s.borrow().session_gen);
 
     // 1. 外扩 3px 点击穿透细边框窗（不启用 WDA_EXCLUDEFROMCAPTURE）
     let frame_bounds = Bounds::new(
@@ -604,12 +666,12 @@ pub fn open(
         },
         move |window, cx| {
             window.set_window_title("Orava · Scroll Frame");
-            if !SESSION.with(|s| s.borrow().phase.is_active()) {
+            if !opening(session_gen) {
                 window.remove_window();
             } else if !native::configure_scroll_frame_window(window, frame_rect, border_phys) {
                 window.remove_window();
                 cx.defer(move |cx| {
-                    if is_active() {
+                    if opening(session_gen) {
                         cancel_windows(cx);
                         toast_window::show_global_toast(
                             if en {
@@ -631,6 +693,9 @@ pub fn open(
             let view_clone = view.clone();
             SESSION.with(|s| {
                 let mut st = s.borrow_mut();
+                if st.session_gen != session_gen || !st.phase.is_active() {
+                    return;
+                }
                 st.frame_window = window.window_handle().downcast::<Root>();
                 st.frame_view = Some(view_clone);
             });
@@ -660,12 +725,12 @@ pub fn open(
         },
         move |window, cx| {
             window.set_window_title("Orava · Scroll Controls");
-            if !SESSION.with(|s| s.borrow().phase.is_active()) {
+            if !opening(session_gen) {
                 window.remove_window();
             } else if !native::configure_scroll_bar_window(window, bar_rect) {
                 window.remove_window();
                 cx.defer(move |cx| {
-                    if is_active() {
+                    if opening(session_gen) {
                         cancel_windows(cx);
                         toast_window::show_global_toast(
                             if en {
@@ -685,6 +750,9 @@ pub fn open(
             let view_clone = view.clone();
             SESSION.with(|s| {
                 let mut st = s.borrow_mut();
+                if st.session_gen != session_gen || !st.phase.is_active() {
+                    return;
+                }
                 st.bar_window = window.window_handle().downcast::<Root>();
                 st.bar_view = Some(view_clone);
             });
@@ -719,10 +787,10 @@ pub fn open(
             },
             move |window, cx| {
                 window.set_window_title("Orava · Scroll Preview");
-                if !SESSION.with(|s| s.borrow().phase.is_active()) {
+                if !opening(session_gen)
+                    || !native::configure_scroll_preview_window(window, strip_rect)
+                {
                     window.remove_window();
-                } else {
-                    let _ = native::configure_scroll_preview_window(window, strip_rect);
                 }
                 let view = cx.new(|_| ScrollPreviewStripView {
                     image: None,
@@ -732,9 +800,19 @@ pub fn open(
                     dark,
                     en,
                 });
+                let weak = view.downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    if let Some(view) = weak.upgrade() {
+                        view.update(cx, |this, _| this.drop_texture(window));
+                    }
+                    true
+                });
                 let view_clone = view.clone();
                 SESSION.with(|s| {
                     let mut st = s.borrow_mut();
+                    if st.session_gen != session_gen || !st.phase.is_active() {
+                        return;
+                    }
                     st.preview_window = window.window_handle().downcast::<Root>();
                     st.preview_view = Some(view_clone);
                 });
@@ -743,20 +821,21 @@ pub fn open(
         )
     });
 
-    // 启动后台滚动长截图引擎
-    if actions.send(Action::StartScrollCapture { region }).is_err() {
-        close_all_scroll_windows(cx);
-        return false;
-    }
-
+    // 等编辑器退场、覆盖窗完成注册后再采首帧，避免采到遮罩或丢失首张预览。
     cx.spawn(async move |cx| {
         let frame = frame_task.await;
         let bar = bar_task.await;
         if let Some(pt) = preview_task {
             let _ = pt.await;
         }
-        if frame.is_err() || bar.is_err() {
-            cx.update(|cx| {
+        cx.update(|cx| {
+            if !opening(session_gen) {
+                return;
+            }
+            if frame.is_err()
+                || bar.is_err()
+                || actions.send(Action::StartScrollCapture { region }).is_err()
+            {
                 cancel_windows(cx);
                 toast_window::show_global_toast(
                     if en {
@@ -768,8 +847,10 @@ pub fn open(
                     dark,
                     cx,
                 );
-            });
-        }
+            } else {
+                SESSION.with(|s| s.borrow_mut().started = true);
+            }
+        });
     })
     .detach();
 
@@ -860,8 +941,31 @@ pub fn on_failed(msg: String, dark: bool, _en: bool, cx: &mut App) {
 
 /// 收到后台 `Event::ScrollCaptureCancelled`：静默清理全部覆盖窗。
 pub fn on_cancelled(cx: &mut App) {
-    SESSION.with(|s| s.borrow_mut().cancelling = false);
+    let unsaved = SESSION.with(|s| {
+        let mut st = s.borrow_mut();
+        st.cancelling = false;
+        matches!(
+            st.phase,
+            ScrollPhase::Finishing {
+                target: ScrollFinishTarget::SavePng,
+                ..
+            }
+        )
+        .then_some((st.en, st.dark))
+    });
     close_all_scroll_windows(cx);
+    if let Some((en, dark)) = unsaved {
+        toast_window::show_global_toast(
+            if en {
+                "Capture ended without saving."
+            } else {
+                "长截屏已结束，图片未保存"
+            },
+            false,
+            dark,
+            cx,
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1417,10 +1521,6 @@ impl Render for ScrollBarView {
                     .border_1()
                     .border_color(p.shell_border())
                     .shadow(p.compact_shell_shadows())
-                    .cursor_grab()
-                    .on_mouse_down(MouseButton::Left, |_, w, _| {
-                        native::start_window_drag(w);
-                    })
                     .child(content),
             )
     }
@@ -1536,7 +1636,8 @@ impl Render for ScrollPreviewStripView {
                                 div()
                                     .size_full()
                                     .overflow_hidden()
-                                    .rounded(px(inner_r))
+                                    .rounded_t(px(CONTROL))
+                                    .rounded_b(px(inner_r))
                                     .bg(p.paper)
                                     .border_1()
                                     .border_color(p.line)
@@ -1573,6 +1674,98 @@ mod tests {
         theme::{CONTROL, Palette, nested_corner_radius},
     };
     use orava_platform::screenshot::ScreenRect;
+
+    // 独立测试进程，仅合成进度，不启动 Runtime、监听器、热键或真实输入。
+    #[test]
+    #[ignore = "需要交互桌面，单独运行以验证系统关窗"]
+    fn isolated_scroll_overlay_system_close() {
+        use crate::cards::Action;
+        use std::time::Duration;
+        let dark = std::env::var("ORAVA_TEST_THEME").as_deref() != Ok("light");
+        let (result, done) = std::sync::mpsc::channel();
+        gpui_platform::application()
+            .with_quit_mode(gpui::QuitMode::Explicit)
+            .run(move |cx| {
+                gpui_component::init(cx);
+                cx.on_window_closed(|cx, id| {
+                    super::clear_if_scroll_window(id, cx);
+                })
+                .detach();
+                let (tx, rx) = std::sync::mpsc::channel();
+                let region = ScreenRect {
+                    x: 160,
+                    y: 120,
+                    width: 400,
+                    height: 256,
+                };
+                let opened = super::open(tx, region, dark, false, cx);
+                let png = crate::screenshot::render::encode_png(&image::RgbaImage::from_pixel(
+                    40,
+                    51,
+                    image::Rgba([186, 140, 110, 255]),
+                ))
+                .unwrap();
+                cx.spawn(async move |cx| {
+                    let mut started = false;
+                    let mut cancelled = false;
+                    for tick in 0..100 {
+                        if tick == 22
+                            && let Some(bar) = super::SESSION.with(|s| s.borrow().bar_window)
+                        {
+                            cx.update(|cx| {
+                                let _ = bar.update(cx, |_, w, _| {
+                                    crate::native::request_test_window_close(w)
+                                });
+                            });
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                        match rx.try_recv() {
+                            Ok(Action::StartScrollCapture { .. }) => {
+                                started = true;
+                                cx.update(|cx| {
+                                    super::on_progress(
+                                        400,
+                                        512,
+                                        2,
+                                        true,
+                                        false,
+                                        Some(png.clone()),
+                                        cx,
+                                    );
+                                    super::on_progress(
+                                        400,
+                                        600,
+                                        3,
+                                        true,
+                                        false,
+                                        Some(png.clone()),
+                                        cx,
+                                    );
+                                });
+                            }
+                            Ok(Action::CancelScrollCapture) => {
+                                cancelled = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let clean = super::SESSION.with(|s| {
+                        let st = s.borrow();
+                        !st.phase.is_active()
+                            && st.frame_window.is_none()
+                            && st.preview_window.is_none()
+                            && st.bar_window.is_none()
+                    });
+                    let _ = result.send((opened, started, cancelled, clean));
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+        assert_eq!(done.try_recv().unwrap(), (true, true, true, true));
+    }
 
     #[test]
     fn scroll_phase_state_machine_transitions_and_guards() {
@@ -1624,6 +1817,26 @@ mod tests {
 
         phase.reset_idle();
         assert!(!phase.is_active());
+    }
+
+    #[test]
+    fn full_monitor_selection_cannot_hide_the_controls_inside_capture() {
+        let work = ScreenRect {
+            x: -1920,
+            y: -100,
+            width: 1920,
+            height: 1040,
+        };
+        let bar = super::compute_recording_bar_rect(work, work, 720., 58., 1.5);
+        assert!(super::overlaps(bar, work));
+        let region = ScreenRect {
+            height: 800,
+            ..work
+        };
+        assert!(!super::overlaps(
+            super::compute_recording_bar_rect(region, work, 720., 58., 1.5),
+            region
+        ));
     }
 
     #[test]
@@ -1705,11 +1918,18 @@ mod tests {
             let mut st = s.borrow_mut();
             st.phase = ScrollPhase::Idle;
             st.cancelling = false;
+            st.started = true;
             st.actions = Some(tx);
             assert!(st.phase.enter_active(region));
         });
         assert!(is_active());
         let _ = recover_missing_bar();
+        super::SESSION.with(|s| {
+            let mut st = s.borrow_mut();
+            assert_eq!(st.phase, ScrollPhase::Idle);
+            assert!(st.cancelling);
+            st.cancelling = false;
+        });
         assert!(!is_active());
         assert!(matches!(
             rx.try_recv(),
@@ -1732,6 +1952,12 @@ mod tests {
             None
         );
 
+        for rgb in [
+            super::AUTO_SCROLL_GREEN_DARK,
+            super::AUTO_SCROLL_GREEN_LIGHT,
+        ] {
+            assert!(rgb >> 16 >= rgb & 255, "cold tint {rgb:#x}");
+        }
         let dark = Palette::new(true);
         assert!(dark.frost.r >= dark.frost.b);
         assert!(dark.paper.r >= dark.paper.b);

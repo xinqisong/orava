@@ -511,9 +511,18 @@ impl ScreenshotEditor {
             scroll_overlay::open(self.actions.clone(), screen_rect, self.dark, self.en, cx);
         if opened {
             self._restore.suppress();
+            native::hide(w);
             self.close_editor(w, cx);
         } else {
-            self.status_msg = Some((true, copy.scroll_busy.into()));
+            self.status_msg = Some((
+                true,
+                if self.en {
+                    "Leave space outside the selection for scroll controls."
+                } else {
+                    "请缩小选区，为长截屏控制条留出空间"
+                }
+                .into(),
+            ));
             cx.notify();
         }
     }

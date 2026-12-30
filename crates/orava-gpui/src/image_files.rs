@@ -35,7 +35,7 @@ pub struct DecodedGifFrame {
     pub height: u32,
     /// 预转换为 GPUI RenderImage 所需的 BGRA 像素缓冲，避免 UI 线程重复换通道。
     pub bgra: Vec<u8>,
-    /// 按浏览器规范钳位后的帧延迟（毫秒，范围 20..=5000；原延迟 < 20ms 时规整为 100ms）。
+    /// 抽帧后累计播放时长（毫秒），仅对合并前的各源帧钳位。
     pub delay_ms: u32,
 }
 
@@ -92,7 +92,7 @@ pub fn normalize_gif_delay_ms(raw_ms: u64) -> u32 {
     }
 }
 
-/// 判定文件扩展名是否为受支持的本地图片格式（忽略大小写；`.gif` 解码首帧用于缩略图与预览）。
+/// 判定文件扩展名是否为受支持的本地图片格式（忽略大小写；`.gif` 缩略图使用首帧）。
 pub fn is_supported_image_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
@@ -240,6 +240,26 @@ pub fn read_safe_image_file(path: &Path) -> Option<Vec<u8>> {
     if !is_local_disk_absolute_path(path) || !is_supported_image_extension(path) {
         return None;
     }
+    // 文件句柄的 OPEN_REPARSE_POINT 不覆盖祖先目录，先从盘根逐层拒绝联接与符号链接。
+    for parent in path
+        .ancestors()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        let meta = std::fs::symlink_metadata(parent).ok()?;
+        if !meta.is_dir() {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return None;
+            }
+        }
+    }
     let sym_meta = std::fs::symlink_metadata(path).ok()?;
     if !sym_meta.is_file() {
         return None;
@@ -358,7 +378,7 @@ fn count_gif_image_descriptors(bytes: &[u8]) -> Option<usize> {
     let mut frames = 0usize;
     while pos < bytes.len() {
         match bytes[pos] {
-            0x3B => break, // Trailer
+            0x3B => return Some(frames), // Trailer
             0x21 => {
                 // Extension introducer + label + sub-blocks
                 pos = pos.checked_add(2)?;
@@ -401,7 +421,7 @@ fn count_gif_image_descriptors(bytes: &[u8]) -> Option<usize> {
             _ => break,
         }
     }
-    Some(frames)
+    None // 没有完整的 Trailer，不能按残缺的帧数规划播放。
 }
 
 fn fit_scaled_dims(orig_w: u32, orig_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
@@ -426,7 +446,7 @@ pub fn decode_gif_animation_frames(
     max_w: u32,
     max_h: u32,
 ) -> Option<(Vec<DecodedGifFrame>, u32, u32, usize)> {
-    if !is_gif_bytes(bytes) {
+    if bytes.len() as u64 > MAX_IMAGE_FILE_BYTES || !is_gif_bytes(bytes) {
         return None;
     }
     let pre_count = count_gif_image_descriptors(bytes)?;
@@ -462,7 +482,12 @@ pub fn decode_gif_animation_frames(
         return None;
     }
 
-    let planned_total = pre_count.max(2);
+    // 即使大量子帧只有一个像素，解码器仍须逐帧合成整个画布。限制总像素工作量。
+    const MAX_CANVAS_PIXELS: u64 = 1_000_000_000;
+    if u64::from(orig_w) * u64::from(orig_h) * pre_count as u64 > MAX_CANVAS_PIXELS {
+        return None;
+    }
+    let planned_total = pre_count;
     let mut kept: Vec<DecodedGifFrame> = Vec::with_capacity(planned_total.min(max_kept));
     let mut actual_total = 0usize;
 
@@ -506,14 +531,11 @@ pub fn decode_gif_animation_frames(
                 delay_ms,
             });
         } else if let Some(last) = kept.last_mut() {
-            last.delay_ms = last
-                .delay_ms
-                .saturating_add(delay_ms)
-                .clamp(MIN_GIF_FRAME_DELAY_MS, MAX_GIF_FRAME_DELAY_MS);
+            last.delay_ms = last.delay_ms.checked_add(delay_ms)?;
         }
     }
 
-    if kept.len() < 2 {
+    if kept.len() < 2 || actual_total != planned_total {
         return None;
     }
     Some((kept, orig_w, orig_h, actual_total))
@@ -731,6 +753,51 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn gif_sampling_preserves_long_holds_and_rejects_truncated_tail() {
+        let bytes = encode_test_gif(2, 1, &vec![([32, 64, 128, 255], 5000); 361]);
+        let (frames, _, _, total) = decode_gif_animation_frames(&bytes, 2, 1).unwrap();
+        assert_eq!(total, 361);
+        assert_eq!(frames.len(), MAX_GIF_PREVIEW_FRAMES);
+        assert_eq!(frames.iter().map(|f| f.delay_ms).sum::<u32>(), 361 * 5000);
+        assert!(decode_gif_animation_frames(&bytes[..bytes.len() - 1], 2, 1).is_none());
+    }
+
+    #[test]
+    fn gif_subframes_restore_previous_and_clear_background() {
+        // 2×1 画布，全局色表为透明黑、红、蓝、绿。逐帧只更新一个像素。
+        let mut bytes = b"GIF89a\x02\0\x01\0\x81\0\0\0\0\0\xff\0\0\0\0\xff\0\xff\0".to_vec();
+        for (x, index, disposal) in [(0, 1, 1), (0, 2, 3), (1, 3, 2), (0, 0, 1)] {
+            bytes.extend([0x21, 0xf9, 4, disposal * 4 + 1, 5, 0, 0, 0]);
+            bytes.extend([
+                0x2c,
+                x,
+                0,
+                0,
+                0,
+                1,
+                0,
+                1,
+                0,
+                0,
+                2,
+                2,
+                4 | (index << 3) | 64,
+                1,
+                0,
+            ]);
+        }
+        bytes.push(0x3b);
+        let (frames, w, h, _) = decode_gif_animation_frames(&bytes, 2, 1).unwrap();
+        assert_eq!((w, h), (2, 1));
+        let red = [0, 0, 255, 255];
+        let clear = [0; 4];
+        assert_eq!(frames[0].bgra, [red, clear].concat());
+        assert_eq!(frames[1].bgra, [[255, 0, 0, 255], clear].concat());
+        assert_eq!(frames[2].bgra, [red, [0, 255, 0, 255]].concat());
+        assert_eq!(frames[3].bgra, [red, clear].concat());
     }
 
     #[test]
