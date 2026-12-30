@@ -1748,17 +1748,27 @@ impl Panel {
                 width,
                 height,
                 segments,
+                direction,
+                auto_scroll_direction,
                 auto_scrolling,
+                super_long,
                 limit_reached,
+                stalled_hint,
                 preview_png,
             } => {
                 crate::scroll_overlay::on_progress(
-                    width,
-                    height,
-                    segments,
-                    auto_scrolling,
-                    limit_reached,
-                    preview_png,
+                    crate::scroll_overlay::ScrollProgressUpdate {
+                        width,
+                        height,
+                        segments,
+                        direction,
+                        auto_scroll_direction,
+                        auto_scrolling,
+                        super_long,
+                        limit_reached,
+                        stalled_hint,
+                        preview_png,
+                    },
                     cx,
                 );
                 return;
@@ -4020,6 +4030,7 @@ impl Panel {
             StopRecording,
             CancelRecording,
             FinishScrollCopy,
+            FinishScrollSave,
             CancelScroll,
             OpenPanel,
             Screenshot,
@@ -4049,11 +4060,19 @@ impl Panel {
             ));
         }
         if tray && crate::scroll_overlay::is_active() {
-            items.push((
-                102,
-                MenuAction::FinishScrollCopy,
-                tr(en, "完成并复制长截屏", "Finish & Copy Scroll"),
-            ));
+            if crate::scroll_overlay::is_super_long() {
+                items.push((
+                    102,
+                    MenuAction::FinishScrollSave,
+                    tr(en, "另存超长截图 (PNG)", "Save Super-Long PNG"),
+                ));
+            } else {
+                items.push((
+                    102,
+                    MenuAction::FinishScrollCopy,
+                    tr(en, "完成并复制长截屏", "Finish & Copy Scroll"),
+                ));
+            }
             items.push((
                 103,
                 MenuAction::CancelScroll,
@@ -4137,6 +4156,10 @@ impl Panel {
                                 MenuAction::FinishScrollCopy => {
                                     this.dismiss_window_immediate(w, cx);
                                     crate::scroll_overlay::finish_copy_from_external(cx);
+                                }
+                                MenuAction::FinishScrollSave => {
+                                    this.dismiss_window_immediate(w, cx);
+                                    crate::scroll_overlay::finish_save_from_external(cx);
                                 }
                                 MenuAction::CancelScroll => {
                                     this.dismiss_window_immediate(w, cx);

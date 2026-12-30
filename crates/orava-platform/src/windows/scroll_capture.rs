@@ -1,12 +1,16 @@
-//! Windows 滚动长截图抓帧与自动滚动后端：
+//! Windows 滚动长截图抓帧与双向自动滚动后端：
 //! - 在后台抓帧线程启用 Per-Monitor Aware V2 物理 DPI 作用域，使用复用 32bpp DIB 的 GDI `BitBlt`
 //!   抓取物理选区（故意不叠加光标，避免鼠标指针被拼进长图）；
-//! - 自动滚动时只在用户启用时将选区外光标定位到中心，离开选区即停止，再按选区高度自适应发送向下 `MOUSEEVENTF_WHEEL`；
+//! - 自动滚动支持 `Down`（负向 `WHEEL_DELTA`）与 `Up`（正向 `WHEEL_DELTA`）；首次启动宽容等待点击左键松开并将选区外光标定位到中心，
+//!   后续兼容远程桌面（仅在人工按键、点击、主动大幅移出选区 > 40px、目标窗口变化或连续无新增时礼貌停滚）；
 //! - 严格遵守 UIPI 检查，避免向高权限窗口盲目注入输入。
 #![allow(unsafe_code)]
 
+use std::thread;
+use std::time::Duration;
+
 use orava_core::PlatformError;
-use windows::Win32::Foundation::POINT;
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HDC, HGDIOBJ, ReleaseDC, SRCCOPY,
@@ -14,7 +18,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
-    VK_CONTROL, VK_LBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT,
+    VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_MENU, VK_NEXT, VK_PRIOR, VK_RBUTTON,
+    VK_RETURN, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GetAncestor, GetPhysicalCursorPos, GetWindowThreadProcessId, SetCursorPos,
@@ -26,7 +31,19 @@ use crate::recording::crop_bgra_to_rgba_scaled;
 use crate::screenshot::ScreenRect;
 use crate::scroll_capture::{
     AutoScrollFn, FrameGrabFn, ScrollCaptureCallbacks, ScrollCaptureConfig, ScrollCaptureSession,
+    ScrollDirection,
 };
+
+/// 自动滚动期间允许的光标越界容差（物理像素，超出且为主动移动才礼貌停止）。
+const CURSOR_LEAVE_TOLERANCE_PX: i32 = 40;
+/// 首次注入时对点击按钮后左键释放延迟的宽容等待次数（每次 15ms，总计最多 150ms）。
+const INITIAL_LBUTTON_WAIT_RETRIES: u32 = 10;
+
+#[derive(Default)]
+struct AutoScrollState {
+    target: Option<HWND>,
+    anchor_cursor: Option<POINT>,
+}
 
 pub(crate) fn start_windows_session(
     config: ScrollCaptureConfig,
@@ -45,12 +62,9 @@ pub(crate) fn start_windows_session(
                 .map_err(|_| PlatformError::ReadFailed("compositor flush failed".into()))?;
             let mut grabber = GdiScrollGrabber::new(region, dpi)?;
             let grab: FrameGrabFn = Box::new(move || grabber.grab_rgba());
-            let mut target = None;
-            let wheel: AutoScrollFn = Box::new(move |initial| {
-                if initial {
-                    target = None;
-                }
-                send_wheel_down_at_region(region, &mut target)
+            let mut state = AutoScrollState::default();
+            let wheel: AutoScrollFn = Box::new(move |initial, direction| {
+                send_wheel_at_region(region, initial, direction, &mut state)
             });
             Ok((grab, wheel))
         }),
@@ -193,7 +207,7 @@ impl Drop for GdiScrollGrabber {
     }
 }
 
-/// 根据选区高度计算自适应向下滚动格数，避免矮选区单次滚动跨度过大导致无重叠区。
+/// 根据选区高度计算自适应滚轮格数，避免矮选区单次滚动跨度过大导致无重叠区。
 pub(crate) const fn wheel_notches_for_height(height: u32) -> i32 {
     if height < 360 {
         1
@@ -204,6 +218,15 @@ pub(crate) const fn wheel_notches_for_height(height: u32) -> i32 {
     }
 }
 
+/// 根据滚动方向与选区高度计算 `MOUSEEVENTF_WHEEL` 增量：`Down` 为负，`Up` 为正。
+pub(crate) const fn wheel_delta_for_direction(height: u32, direction: ScrollDirection) -> i32 {
+    let magnitude = wheel_notches_for_height(height) * WHEEL_DELTA as i32;
+    match direction {
+        ScrollDirection::Down => -magnitude,
+        ScrollDirection::Up => magnitude,
+    }
+}
+
 fn inside(region: ScreenRect, pt: POINT) -> bool {
     pt.x >= region.x
         && pt.y >= region.y
@@ -211,52 +234,135 @@ fn inside(region: ScreenRect, pt: POINT) -> bool {
         && pt.y < region.y.saturating_add_unsigned(region.height)
 }
 
-/// 仅在启动时定位一次。鼠标移出、按住修饰键、目标更换或丢失均立即退回手动。
-fn send_wheel_down_at_region(
+/// 计算点到半开物理选区矩形的切比雪夫越界距离（框内为 `0`）。
+fn distance_outside_region(region: ScreenRect, pt: POINT) -> i32 {
+    let right = region.x.saturating_add_unsigned(region.width);
+    let bottom = region.y.saturating_add_unsigned(region.height);
+    let dx = if pt.x < region.x {
+        region.x.saturating_sub(pt.x)
+    } else if pt.x >= right {
+        pt.x.saturating_sub(right).saturating_add(1)
+    } else {
+        0
+    };
+    let dy = if pt.y < region.y {
+        region.y.saturating_sub(pt.y)
+    } else if pt.y >= bottom {
+        pt.y.saturating_sub(bottom).saturating_add(1)
+    } else {
+        0
+    };
+    dx.max(dy)
+}
+
+fn region_center(region: ScreenRect) -> POINT {
+    POINT {
+        x: region.x.saturating_add_unsigned(region.width / 2),
+        y: region.y.saturating_add_unsigned(region.height / 2),
+    }
+}
+
+/// 双向自动滚动注入：
+/// - 首次启动时宽容等待点击按钮后的左键松开，并将选区外光标一次性定位到选区中心、记录目标根窗口；
+/// - 后续兼容远程桌面光标同步，仅在人工按键、点击、主动移出选区超过 40px 或目标窗口变更/无权限时礼貌退回手动。
+fn send_wheel_at_region(
     region: ScreenRect,
-    target: &mut Option<windows::Win32::Foundation::HWND>,
+    initial: bool,
+    direction: ScrollDirection,
+    state: &mut AutoScrollState,
 ) -> Result<(), PlatformError> {
     let stopped = || PlatformError::PasteFailed("auto-scroll target unavailable".into());
     // SAFETY: 在物理 DPI 作用域内查询光标、按键和命中窗口，只向同一外部窗口发送栈上的标准滚轮输入。
     unsafe {
-        if [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LBUTTON, VK_RBUTTON]
-            .into_iter()
-            .any(|key| GetAsyncKeyState(i32::from(key.0)) < 0)
-        {
-            return Err(stopped());
-        }
-        let mut cursor = POINT::default();
-        GetPhysicalCursorPos(&mut cursor).map_err(|_| stopped())?;
-        let move_once = !inside(region, cursor);
-        if move_once {
-            if target.is_some() {
+        if initial {
+            state.target = None;
+            state.anchor_cursor = None;
+
+            // 点击控制条按钮在远程桌面下左键释放可能晚 ~40ms 上报，短暂等待松开而不直接秒停。
+            let mut lbutton_held = GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0;
+            for _ in 0..INITIAL_LBUTTON_WAIT_RETRIES {
+                if !lbutton_held {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+                lbutton_held = GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0;
+            }
+            if lbutton_held
+                || [VK_CONTROL, VK_SHIFT, VK_MENU, VK_RBUTTON, VK_ESCAPE]
+                    .into_iter()
+                    .any(|key| GetAsyncKeyState(i32::from(key.0)) < 0)
+            {
                 return Err(stopped());
             }
-            cursor = POINT {
-                x: region.x.saturating_add_unsigned(region.width / 2),
-                y: region.y.saturating_add_unsigned(region.height / 2),
-            };
-        }
-        let root = GetAncestor(WindowFromPoint(cursor), GA_ROOT);
-        let mut pid = 0;
-        if root.0.is_null()
-            || target.is_some_and(|old| old != root)
-            || GetWindowThreadProcessId(root, Some(&mut pid)) == 0
-            || pid == std::process::id()
-            || !crate::dock::can_inject_into(root)
-        {
-            return Err(stopped());
-        }
-        if move_once {
-            SetCursorPos(cursor.x, cursor.y).map_err(|_| stopped())?;
-        }
-        GetPhysicalCursorPos(&mut cursor).map_err(|_| stopped())?;
-        if !inside(region, cursor) || GetAncestor(WindowFromPoint(cursor), GA_ROOT) != root {
-            return Err(stopped());
-        }
-        *target = Some(root);
 
-        let delta = -(wheel_notches_for_height(region.height) * WHEEL_DELTA as i32);
+            let center = region_center(region);
+            let mut cursor = POINT::default();
+            GetPhysicalCursorPos(&mut cursor).map_err(|_| stopped())?;
+            let probe = if inside(region, cursor) {
+                cursor
+            } else {
+                center
+            };
+            let root = GetAncestor(WindowFromPoint(probe), GA_ROOT);
+            let mut pid = 0;
+            if root.0.is_null()
+                || GetWindowThreadProcessId(root, Some(&mut pid)) == 0
+                || pid == std::process::id()
+                || !crate::dock::can_inject_into(root)
+            {
+                return Err(stopped());
+            }
+            if !inside(region, cursor) {
+                let _ = SetCursorPos(center.x, center.y);
+            }
+            let mut post_cursor = probe;
+            let _ = GetPhysicalCursorPos(&mut post_cursor);
+            state.target = Some(root);
+            state.anchor_cursor = Some(post_cursor);
+        } else {
+            if [
+                VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_CONTROL, VK_SHIFT, VK_MENU, VK_ESCAPE,
+                VK_SPACE, VK_RETURN, VK_UP, VK_DOWN, VK_PRIOR, VK_NEXT,
+            ]
+            .into_iter()
+            .any(|key| GetAsyncKeyState(i32::from(key.0)) < 0)
+            {
+                return Err(stopped());
+            }
+
+            let mut cursor = POINT::default();
+            GetPhysicalCursorPos(&mut cursor).map_err(|_| stopped())?;
+            let outside_dist = distance_outside_region(region, cursor);
+            let moved_from_anchor = state.anchor_cursor.is_none_or(|anchor| {
+                cursor
+                    .x
+                    .saturating_sub(anchor.x)
+                    .abs()
+                    .max(cursor.y.saturating_sub(anchor.y).abs())
+                    > CURSOR_LEAVE_TOLERANCE_PX
+            });
+            if outside_dist > CURSOR_LEAVE_TOLERANCE_PX && moved_from_anchor {
+                return Err(stopped());
+            }
+
+            let probe = if inside(region, cursor) {
+                cursor
+            } else {
+                region_center(region)
+            };
+            let root = GetAncestor(WindowFromPoint(probe), GA_ROOT);
+            let mut pid = 0;
+            if root.0.is_null()
+                || state.target != Some(root)
+                || GetWindowThreadProcessId(root, Some(&mut pid)) == 0
+                || pid == std::process::id()
+                || !crate::dock::can_inject_into(root)
+            {
+                return Err(stopped());
+            }
+        }
+
+        let delta = wheel_delta_for_direction(region.height, direction);
         let input = [INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -300,6 +406,18 @@ mod tests {
         assert!(inside(region, POINT { x: -1801, y: -11 }));
         assert!(!inside(region, POINT { x: -1800, y: -11 }));
         assert!(!inside(region, POINT { x: -1801, y: -10 }));
+        assert_eq!(
+            distance_outside_region(region, POINT { x: -1920, y: -100 }),
+            0
+        );
+        assert_eq!(
+            distance_outside_region(region, POINT { x: -1800, y: -50 }),
+            1
+        );
+        assert_eq!(
+            distance_outside_region(region, POINT { x: -1961, y: -50 }),
+            41
+        );
     }
 
     #[test]
@@ -333,9 +451,17 @@ mod tests {
     }
 
     #[test]
-    fn wheel_notches_scale_safely_with_region_height() {
+    fn wheel_notches_and_direction_delta_scale_safely() {
         assert_eq!(wheel_notches_for_height(200), 1);
         assert_eq!(wheel_notches_for_height(500), 2);
         assert_eq!(wheel_notches_for_height(900), 3);
+        assert_eq!(
+            wheel_delta_for_direction(500, ScrollDirection::Down),
+            -(2 * WHEEL_DELTA as i32)
+        );
+        assert_eq!(
+            wheel_delta_for_direction(500, ScrollDirection::Up),
+            2 * WHEEL_DELTA as i32
+        );
     }
 }

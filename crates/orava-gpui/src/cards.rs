@@ -177,13 +177,16 @@ pub enum Event {
     RecordingSavedOnly(orava_platform::recording::RecordOutput),
     RecordingFailed(String),
     RecordingCancelled,
-    #[allow(dead_code)] // 第 2 棒滚动长截图浮窗与控制条 UI 接入
     ScrollCaptureProgress {
         width: u32,
         height: u32,
         segments: u32,
+        direction: Option<orava_platform::scroll_capture::ScrollDirection>,
+        auto_scroll_direction: orava_platform::scroll_capture::ScrollDirection,
         auto_scrolling: bool,
+        super_long: bool,
         limit_reached: bool,
+        stalled_hint: bool,
         preview_png: Option<Vec<u8>>,
     },
     #[allow(dead_code)] // 第 2 棒滚动长截图控制条 UI 接入
@@ -287,17 +290,13 @@ pub enum Action {
         owner_hwnd: isize,
     },
     RevealRecordedFile(PathBuf),
-    #[allow(dead_code)] // 第 2 棒滚动长截图入口与控制条 UI 接入
     StartScrollCapture {
         region: orava_platform::screenshot::ScreenRect,
     },
-    #[allow(dead_code)] // 第 2 棒滚动长截图控制条 UI 接入
     SetScrollAutoScroll(bool),
-    #[allow(dead_code)] // 第 2 棒滚动长截图控制条 UI 接入
+    SetScrollAutoScrollDirection(orava_platform::scroll_capture::ScrollDirection),
     UndoScrollCapture,
-    #[allow(dead_code)] // 第 2 棒滚动长截图控制条 UI 接入
     FinishScrollCapture(ScrollFinishTarget),
-    #[allow(dead_code)] // 第 2 棒滚动长截图控制条 UI 接入
     CancelScrollCapture,
     Preview(ClipId),
     Pause(bool),

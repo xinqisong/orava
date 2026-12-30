@@ -23,6 +23,7 @@ use crate::{
 use gpui::{prelude::*, *};
 use gpui_component::{Root, tooltip::Tooltip};
 use orava_platform::screenshot::ScreenRect;
+use orava_platform::scroll_capture::ScrollDirection;
 use std::{
     cell::RefCell,
     sync::{Arc, mpsc::Sender},
@@ -32,8 +33,8 @@ const BAR_SHADOW_INSET: f32 = 8.0;
 const BAR_OUTER_RADIUS: f32 = 14.0;
 const BAR_INNER_PAD: f32 = 6.0;
 
-const BAR_ACTIVE_W_ZH: f32 = 720.0;
-const BAR_ACTIVE_W_EN: f32 = 776.0;
+const BAR_ACTIVE_W_ZH: f32 = 780.0;
+const BAR_ACTIVE_W_EN: f32 = 820.0;
 const BAR_ACTIVE_H: f32 = 58.0;
 
 const BAR_FINISHING_W: f32 = 300.0;
@@ -51,6 +52,20 @@ const PREVIEW_STRIP_PAD: f32 = 6.0;
 const AUTO_SCROLL_GREEN_DARK: u32 = 0xa0c47a;
 const AUTO_SCROLL_GREEN_LIGHT: u32 = 0x52752d;
 
+/// 后台进度快照载荷（传给 [`on_progress`] 更新覆盖层三窗状态）。
+pub struct ScrollProgressUpdate {
+    pub width: u32,
+    pub height: u32,
+    pub segments: u32,
+    pub direction: Option<ScrollDirection>,
+    pub auto_scroll_direction: ScrollDirection,
+    pub auto_scrolling: bool,
+    pub super_long: bool,
+    pub limit_reached: bool,
+    pub stalled_hint: bool,
+    pub preview_png: Option<Vec<u8>>,
+}
+
 /// 滚动长截图覆盖层单例状态机相位。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScrollPhase {
@@ -60,8 +75,12 @@ pub enum ScrollPhase {
         width: u32,
         height: u32,
         segments: u32,
+        direction: Option<ScrollDirection>,
+        auto_scroll_direction: ScrollDirection,
         auto_scrolling: bool,
+        super_long: bool,
         limit_reached: bool,
+        stalled_hint: bool,
         dash_phase: u32,
     },
     Finishing {
@@ -78,6 +97,16 @@ impl ScrollPhase {
         !matches!(self, Self::Idle)
     }
 
+    pub fn is_super_long(&self) -> bool {
+        matches!(
+            self,
+            Self::Active {
+                super_long: true,
+                ..
+            }
+        )
+    }
+
     #[cfg(test)]
     pub fn is_finishing(&self) -> bool {
         matches!(self, Self::Finishing { .. })
@@ -92,36 +121,53 @@ impl ScrollPhase {
             width: region.width.max(1),
             height: region.height.max(1),
             segments: 1,
+            direction: None,
+            auto_scroll_direction: ScrollDirection::Down,
             auto_scrolling: false,
+            super_long: false,
             limit_reached: false,
+            stalled_hint: false,
             dash_phase: 0,
         };
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_progress(
         &mut self,
         width: u32,
         height: u32,
         segments: u32,
+        direction: Option<ScrollDirection>,
+        auto_scroll_direction: ScrollDirection,
         auto_scrolling: bool,
+        super_long: bool,
         limit_reached: bool,
+        stalled_hint: bool,
     ) -> bool {
         match self {
             Self::Active {
                 width: cur_w,
                 height: cur_h,
                 segments: cur_seg,
+                direction: cur_dir,
+                auto_scroll_direction: cur_auto_dir,
                 auto_scrolling: cur_auto,
+                super_long: cur_super,
                 limit_reached: cur_limit,
+                stalled_hint: cur_stalled,
                 dash_phase,
                 ..
             } => {
                 *cur_w = width.max(1);
                 *cur_h = height.max(1);
                 *cur_seg = segments.max(1);
+                *cur_dir = direction;
+                *cur_auto_dir = auto_scroll_direction;
                 *cur_auto = auto_scrolling;
+                *cur_super = super_long;
                 *cur_limit = limit_reached;
+                *cur_stalled = stalled_hint;
                 *dash_phase = dash_phase.wrapping_add(1);
                 true
             }
@@ -295,6 +341,11 @@ pub fn is_active() -> bool {
     })
 }
 
+/// 当前滚动长截图是否已进入 L2 超长模式（仅允许另存 PNG）。
+pub fn is_super_long() -> bool {
+    SESSION.with(|s| s.borrow().phase.is_super_long())
+}
+
 /// 同步语言与主题。
 pub fn sync_settings(settings: &GpuiSettings, dark: bool) {
     SESSION.with(|s| {
@@ -366,9 +417,19 @@ pub fn focus_bar(cx: &mut App) -> bool {
     false
 }
 
-/// 外部入口（如托盘菜单）完成并复制当前长截图。
+/// 外部入口（如托盘菜单）完成并复制当前长截图（若已进入超长模式则自动转另存 PNG）。
 pub fn finish_copy_from_external(cx: &mut App) {
-    finish_with_target(ScrollFinishTarget::Copy, cx);
+    let target = if is_super_long() {
+        ScrollFinishTarget::SavePng
+    } else {
+        ScrollFinishTarget::Copy
+    };
+    finish_with_target(target, cx);
+}
+
+/// 外部入口（如托盘菜单）另存当前超长截图为 PNG。
+pub fn finish_save_from_external(cx: &mut App) {
+    finish_with_target(ScrollFinishTarget::SavePng, cx);
 }
 
 /// 外部入口（如托盘菜单或应用退出）取消当前滚动长截图并关闭全部覆盖窗。
@@ -484,24 +545,41 @@ fn cancel_windows(cx: &mut App) {
 }
 
 fn finish_with_target(target: ScrollFinishTarget, cx: &mut App) {
-    if target == ScrollFinishTarget::Pin
+    if target != ScrollFinishTarget::SavePng
         && let Some((msg, dark)) = SESSION.with(|s| {
             let st = s.borrow();
-            let ScrollPhase::Active { width, height, .. } = st.phase else {
+            let ScrollPhase::Active {
+                width,
+                height,
+                super_long,
+                ..
+            } = st.phase
+            else {
                 return None;
             };
-            let msg = if width.max(height) > crate::screenshot_pin::PIN_MAX_EDGE {
-                if st.en {
-                    "Image exceeds 4096 px. Copy or save it instead."
+            if super_long {
+                let msg = if st.en {
+                    "Super-long mode (>15,000 px or 36M px) only supports Save PNG."
                 } else {
-                    "长图超过 4096 像素，请改用复制或另存"
-                }
-            } else if !crate::screenshot_pin::can_accept_new_pin() {
-                crate::screenshot_pin::PinLimitError::TooManyPins.message(st.en)
-            } else {
-                return None;
-            };
-            Some((msg, st.dark))
+                    "超长模式（超过 15,000px 或 3,600 万像素）仅支持另存为 PNG"
+                };
+                return Some((msg, st.dark));
+            }
+            if target == ScrollFinishTarget::Pin {
+                let msg = if width.max(height) > crate::screenshot_pin::PIN_MAX_EDGE {
+                    if st.en {
+                        "Image exceeds 4096 px. Copy or save it instead."
+                    } else {
+                        "长图超过 4096 像素，请改用复制或另存"
+                    }
+                } else if !crate::screenshot_pin::can_accept_new_pin() {
+                    crate::screenshot_pin::PinLimitError::TooManyPins.message(st.en)
+                } else {
+                    return None;
+                };
+                return Some((msg, st.dark));
+            }
+            None
         })
     {
         toast_window::show_global_toast(msg, true, dark, cx);
@@ -797,6 +875,9 @@ pub fn open(
                     img_w: region.width.max(1),
                     img_h: region.height.max(1),
                     segments: 1,
+                    direction: None,
+                    super_long: false,
+                    stalled_hint: false,
                     dark,
                     en,
                 });
@@ -857,25 +938,53 @@ pub fn open(
     true
 }
 
-/// 收到后台 `Event::ScrollCaptureProgress`：更新计数芯片、边框态与侧边缩略预览条。
-pub fn on_progress(
-    width: u32,
-    height: u32,
-    segments: u32,
-    auto_scrolling: bool,
-    limit_reached: bool,
-    preview_png: Option<Vec<u8>>,
-    cx: &mut App,
-) {
+/// 收到后台 `Event::ScrollCaptureProgress`：更新计数芯片、方向、超长态、滞后提示与侧边缩略预览条。
+pub fn on_progress(update: ScrollProgressUpdate, cx: &mut App) {
+    let ScrollProgressUpdate {
+        width,
+        height,
+        segments,
+        direction,
+        auto_scroll_direction,
+        auto_scrolling,
+        super_long,
+        limit_reached,
+        stalled_hint,
+        preview_png,
+    } = update;
     let changed = SESSION.with(|s| {
-        s.borrow_mut()
-            .phase
-            .apply_progress(width, height, segments, auto_scrolling, limit_reached)
+        s.borrow_mut().phase.apply_progress(
+            width,
+            height,
+            segments,
+            direction,
+            auto_scroll_direction,
+            auto_scrolling,
+            super_long,
+            limit_reached,
+            stalled_hint,
+        )
     });
     if !changed {
         return;
     }
     notify_bar_and_frame(cx, false);
+
+    // 同步预览条的方向锚定与超长/滞后状态，即使本帧未重绘缩略图也立即刷新头部状态。
+    let preview_target = SESSION.with(|s| {
+        let st = s.borrow();
+        Some((st.preview_window?, st.preview_view.clone()?))
+    });
+    if let Some((win, view)) = preview_target {
+        let _ = win.update(cx, |_, _, cx| {
+            view.update(cx, |this, cx| {
+                this.direction = direction;
+                this.super_long = super_long;
+                this.stalled_hint = stalled_hint;
+                cx.notify();
+            });
+        });
+    }
 
     if let Some(png) = preview_png {
         let has_preview = SESSION.with(|s| s.borrow().preview_window.is_some());
@@ -904,7 +1013,17 @@ pub fn on_progress(
                 if let Some((win, view)) = target {
                     let _ = win.update(cx, |_, window, cx| {
                         view.update(cx, |this, cx| {
-                            this.update_preview(render_img, width, height, segments, window, cx);
+                            this.update_preview(
+                                render_img,
+                                width,
+                                height,
+                                segments,
+                                direction,
+                                super_long,
+                                stalled_hint,
+                                window,
+                                cx,
+                            );
                         });
                     });
                 }
@@ -983,11 +1102,14 @@ impl Render for ScrollFrameView {
             ScrollPhase::Active {
                 auto_scrolling,
                 limit_reached,
+                stalled_hint,
                 dash_phase,
                 ..
             } => {
                 if *limit_reached {
                     (rgb(PAUSED_AMBER_RGB), false)
+                } else if *stalled_hint {
+                    (rgb(PAUSED_AMBER_RGB), true)
                 } else if *auto_scrolling {
                     let base = if self.dark {
                         AUTO_SCROLL_GREEN_DARK
@@ -1098,9 +1220,14 @@ impl ScrollBarView {
                 cx.defer(cancel_windows);
             }
             "enter" if !ctrl && !mods.alt => {
-                if matches!(self.phase, ScrollPhase::Active { .. }) {
+                if let ScrollPhase::Active { super_long, .. } = self.phase {
                     cx.stop_propagation();
-                    cx.defer(|cx| finish_with_target(ScrollFinishTarget::Copy, cx));
+                    let target = if super_long {
+                        ScrollFinishTarget::SavePng
+                    } else {
+                        ScrollFinishTarget::Copy
+                    };
+                    cx.defer(move |cx| finish_with_target(target, cx));
                 }
             }
             "z" if !ctrl && !mods.alt => {
@@ -1141,33 +1268,90 @@ impl Render for ScrollBarView {
                 width,
                 height,
                 segments,
+                direction,
+                auto_scroll_direction,
                 auto_scrolling,
+                super_long,
                 limit_reached,
+                stalled_hint,
                 ..
             } => {
                 let segs = *segments;
+                let locked_dir = *direction;
+                let auto_dir = *auto_scroll_direction;
                 let auto_on = *auto_scrolling;
+                let is_super_long = *super_long;
                 let at_limit = *limit_reached;
+                let stalled = *stalled_hint;
                 let undo_disabled = segs <= 1;
                 let auto_disabled = at_limit && !auto_on;
+                let dir_toggle_locked = locked_dir.is_some();
 
+                let dir_tag = match locked_dir {
+                    None => {
+                        if en {
+                            "↕ Any"
+                        } else {
+                            "上下皆可"
+                        }
+                    }
+                    Some(ScrollDirection::Down) => {
+                        if en {
+                            "↓ Down"
+                        } else {
+                            "↓ 向下"
+                        }
+                    }
+                    Some(ScrollDirection::Up) => {
+                        if en {
+                            "↑ Up"
+                        } else {
+                            "↑ 向上"
+                        }
+                    }
+                };
                 let stats_text = if en {
-                    format!("{segs} seg · {width}×{height} px")
+                    format!("{segs} seg · {width}×{height} · {dir_tag}")
                 } else {
-                    format!("已拼 {segs} 段 · {width}×{height} px")
+                    format!("已拼 {segs} 段 · {width}×{height} · {dir_tag}")
                 };
                 let auto_label = if auto_on {
-                    if en { "Stop auto" } else { "停止自动滚" }
+                    if en { "Stop" } else { "停滚" }
                 } else if en {
-                    "Auto scroll"
+                    "Auto"
                 } else {
-                    "自动滚动"
+                    "自动滚"
+                };
+                let auto_dir_glyph = match auto_dir {
+                    ScrollDirection::Down => "↓",
+                    ScrollDirection::Up => "↑",
+                };
+                let next_auto_dir = match auto_dir {
+                    ScrollDirection::Down => ScrollDirection::Up,
+                    ScrollDirection::Up => ScrollDirection::Down,
                 };
                 let auto_green = rgb(if self.dark {
                     AUTO_SCROLL_GREEN_DARK
                 } else {
                     AUTO_SCROLL_GREEN_LIGHT
                 });
+                let amber_badge: Option<&'static str> = if at_limit {
+                    Some(if en { "Limit" } else { "已达上限" })
+                } else if stalled {
+                    Some(if en {
+                        "Too fast — scroll back"
+                    } else {
+                        "滚太快，略微回滚"
+                    })
+                } else if is_super_long {
+                    Some(if en {
+                        "Super-long · Save only"
+                    } else {
+                        "超长模式 · 仅另存"
+                    })
+                } else {
+                    None
+                };
 
                 div()
                     .w_full()
@@ -1176,30 +1360,33 @@ impl Render for ScrollBarView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.))
-                    // 左侧：实时计数芯片 + 达上限暖橙提示
+                    .gap(px(5.))
+                    // 左侧：实时计数芯片 + 方向态 + 暖琥珀提示徽标
                     .child(
                         div()
-                            .flex_none()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(px(5.))
                             .child(
                                 div()
                                     .h(px(28.))
                                     .px(px(8.))
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.))
+                                    .gap(px(5.))
                                     .rounded(px(btn_r))
                                     .bg(p.track)
-                                    .child(div().size(px(7.)).rounded_full().bg(if at_limit {
-                                        rgb(PAUSED_AMBER_RGB)
-                                    } else if auto_on {
-                                        auto_green
-                                    } else {
-                                        rgb(READY_ORANGE_RGB)
-                                    }))
+                                    .child(div().size(px(7.)).flex_none().rounded_full().bg(
+                                        if at_limit || stalled || is_super_long {
+                                            rgb(PAUSED_AMBER_RGB)
+                                        } else if auto_on {
+                                            auto_green
+                                        } else {
+                                            rgb(READY_ORANGE_RGB)
+                                        },
+                                    ))
                                     .child(
                                         div()
                                             .font(code_font())
@@ -1210,7 +1397,7 @@ impl Render for ScrollBarView {
                                             .child(stats_text),
                                     ),
                             )
-                            .when(at_limit, |v| {
+                            .when_some(amber_badge, |v, badge_text| {
                                 v.child(
                                     div()
                                         .h(px(24.))
@@ -1225,26 +1412,26 @@ impl Render for ScrollBarView {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(PAUSED_AMBER_RGB))
                                         .whitespace_nowrap()
-                                        .child(if en { "Limit" } else { "已达上限" }),
+                                        .child(badge_text),
                                 )
                             }),
                     )
-                    // 右侧：自动滚动 + 撤回 + 1A 一步直出（完成复制 / 钉图 / 另存 / 取消）
+                    // 右侧：自动滚动 + 方向切换 + 撤回 + 1A 一步直出（钉图 / 另存 / 取消 / 完成复制）
                     .child(
                         div()
                             .flex_none()
                             .flex()
                             .items_center()
-                            .gap(px(5.))
+                            .gap(px(4.))
                             // 自动滚动开关
                             .child(
                                 div()
                                     .id("scroll-auto-btn")
                                     .h(px(30.))
-                                    .px(px(9.))
+                                    .px(px(8.))
                                     .flex()
                                     .items_center()
-                                    .gap(px(5.))
+                                    .gap(px(4.))
                                     .rounded(px(btn_r))
                                     .bg(if auto_on {
                                         rgba((AUTO_SCROLL_GREEN_DARK << 8) | 0x28)
@@ -1286,12 +1473,64 @@ impl Render for ScrollBarView {
                                     )
                                     .child(auto_label),
                             )
+                            // 紧凑方向切换按钮（↓ / ↑）
+                            .child(
+                                div()
+                                    .id("scroll-dir-btn")
+                                    .w(px(26.))
+                                    .h(px(30.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(btn_r))
+                                    .bg(p.card)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .font(code_font())
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.ink)
+                                    .when(dir_toggle_locked, |v| v.opacity(0.48))
+                                    .when(!dir_toggle_locked, |v| {
+                                        v.cursor_pointer()
+                                            .hover(move |s| {
+                                                s.bg(p.hover)
+                                                    .border_color(p.brand)
+                                                    .text_color(p.brand)
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                let _ = this.actions.send(
+                                                    Action::SetScrollAutoScrollDirection(
+                                                        next_auto_dir,
+                                                    ),
+                                                );
+                                            }))
+                                    })
+                                    .tooltip(move |w, cx| {
+                                        Tooltip::new(if dir_toggle_locked {
+                                            if en {
+                                                "Direction locked — undo to first screen to switch"
+                                            } else {
+                                                "方向已锁定，撤回至首屏可切换"
+                                            }
+                                        } else if en {
+                                            "Switch auto-scroll direction (Down / Up)"
+                                        } else {
+                                            "切换自动滚动方向（向下 / 向上）"
+                                        })
+                                        .build(w, cx)
+                                    })
+                                    .child(auto_dir_glyph),
+                            )
                             // 撤回上一屏
                             .child(
                                 div()
                                     .id("scroll-undo-btn")
                                     .h(px(30.))
-                                    .px(px(8.))
+                                    .px(px(7.))
                                     .flex()
                                     .items_center()
                                     .gap(px(4.))
@@ -1332,12 +1571,12 @@ impl Render for ScrollBarView {
                             )
                             // 分隔线
                             .child(div().w(px(1.)).h(px(18.)).bg(p.divider))
-                            // 钉图
+                            // 钉图（L2 超长模式下置灰禁用）
                             .child(
                                 div()
                                     .id("scroll-pin-btn")
                                     .h(px(30.))
-                                    .px(px(8.))
+                                    .px(px(7.))
                                     .flex()
                                     .items_center()
                                     .gap(px(4.))
@@ -1349,41 +1588,73 @@ impl Render for ScrollBarView {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.ink)
                                     .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .hover(move |s| {
-                                        s.bg(p.hover).border_color(p.brand).text_color(p.brand)
+                                    .when(is_super_long, |v| v.opacity(0.36))
+                                    .when(!is_super_long, |v| {
+                                        v.cursor_pointer()
+                                            .hover(move |s| {
+                                                s.bg(p.hover)
+                                                    .border_color(p.brand)
+                                                    .text_color(p.brand)
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.defer(|cx| {
+                                                    finish_with_target(
+                                                        ScrollFinishTarget::Pin,
+                                                        cx,
+                                                    );
+                                                });
+                                            }))
                                     })
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
+                                    .tooltip(move |w, cx| {
+                                        Tooltip::new(if is_super_long {
+                                            if en {
+                                                "Super-long mode (>15,000 px or 36M px): Save PNG only"
+                                            } else {
+                                                "超过 15,000px 或 3,600 万像素已进入超长模式，仅支持另存 PNG"
+                                            }
+                                        } else if en {
+                                            "Pin to desktop"
+                                        } else {
+                                            "钉到桌面"
+                                        })
+                                        .build(w, cx)
                                     })
-                                    .on_click(cx.listener(|_, _, _, cx| {
-                                        cx.defer(|cx| {
-                                            finish_with_target(ScrollFinishTarget::Pin, cx);
-                                        });
-                                    }))
                                     .child(svg().data(PIN).size(px(14.)).text_color(p.ink))
                                     .child(if en { "Pin" } else { "钉图" }),
                             )
-                            // 另存
+                            // 另存 PNG（L2 超长模式下升格为主高亮按钮，Enter 触发）
                             .child(
                                 div()
                                     .id("scroll-save-btn")
                                     .h(px(30.))
-                                    .px(px(8.))
+                                    .px(px(if is_super_long { 10. } else { 7. }))
                                     .flex()
                                     .items_center()
                                     .gap(px(4.))
                                     .rounded(px(btn_r))
-                                    .bg(p.card)
+                                    .bg(if is_super_long { p.brand } else { p.card })
                                     .border_1()
-                                    .border_color(p.line)
+                                    .border_color(if is_super_long { p.brand } else { p.line })
                                     .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.ink)
+                                    .font_weight(if is_super_long {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if is_super_long { p.switch_fg } else { p.ink })
                                     .whitespace_nowrap()
                                     .cursor_pointer()
                                     .hover(move |s| {
-                                        s.bg(p.hover).border_color(p.brand).text_color(p.brand)
+                                        if is_super_long {
+                                            s.opacity(0.92)
+                                        } else {
+                                            s.bg(p.hover)
+                                                .border_color(p.brand)
+                                                .text_color(p.brand)
+                                        }
                                     })
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
@@ -1393,8 +1664,30 @@ impl Render for ScrollBarView {
                                             finish_with_target(ScrollFinishTarget::SavePng, cx);
                                         });
                                     }))
-                                    .child(svg().data(DOWNLOAD01).size(px(14.)).text_color(p.ink))
-                                    .child(if en { "Save" } else { "另存" }),
+                                    .tooltip(move |w, cx| {
+                                        Tooltip::new(if is_super_long {
+                                            if en {
+                                                "Save super-long PNG · Enter"
+                                            } else {
+                                                "另存超长 PNG · Enter"
+                                            }
+                                        } else if en {
+                                            "Save as PNG"
+                                        } else {
+                                            "另存为 PNG"
+                                        })
+                                        .build(w, cx)
+                                    })
+                                    .child(svg().data(DOWNLOAD01).size(px(14.)).text_color(
+                                        if is_super_long { p.switch_fg } else { p.ink },
+                                    ))
+                                    .child(if is_super_long {
+                                        if en { "Save PNG" } else { "另存 PNG" }
+                                    } else if en {
+                                        "Save"
+                                    } else {
+                                        "另存"
+                                    }),
                             )
                             // 取消 (Esc)
                             .child(
@@ -1426,38 +1719,58 @@ impl Render for ScrollBarView {
                                     })
                                     .child(svg().data(CANCEL01).size(px(14.)).text_color(p.muted)),
                             )
-                            // 完成并复制 (Enter) 主按钮
+                            // 完成并复制（L2 超长模式下置灰禁用）
                             .child(
                                 div()
                                     .id("scroll-copy-btn")
                                     .h(px(30.))
-                                    .px(px(11.))
+                                    .px(px(10.))
                                     .flex()
                                     .items_center()
-                                    .gap(px(5.))
+                                    .gap(px(4.))
                                     .rounded(px(btn_r))
-                                    .bg(p.brand)
+                                    .bg(if is_super_long { p.card } else { p.brand })
+                                    .border_1()
+                                    .border_color(if is_super_long { p.line } else { p.brand })
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.switch_fg)
+                                    .text_color(if is_super_long { p.muted } else { p.switch_fg })
                                     .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .hover(|s| s.opacity(0.92))
-                                    .active(|s| s.opacity(0.84))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
+                                    .when(is_super_long, |v| v.opacity(0.38))
+                                    .when(!is_super_long, |v| {
+                                        v.cursor_pointer()
+                                            .hover(|s| s.opacity(0.92))
+                                            .active(|s| s.opacity(0.84))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.defer(|cx| {
+                                                    finish_with_target(
+                                                        ScrollFinishTarget::Copy,
+                                                        cx,
+                                                    );
+                                                });
+                                            }))
                                     })
-                                    .on_click(cx.listener(|_, _, _, cx| {
-                                        cx.defer(|cx| {
-                                            finish_with_target(ScrollFinishTarget::Copy, cx);
-                                        });
-                                    }))
-                                    .child(svg().data(TICK02).size(px(14.)).text_color(p.switch_fg))
-                                    .child(if en {
-                                        "Finish & Copy"
-                                    } else {
-                                        "完成并复制"
-                                    }),
+                                    .tooltip(move |w, cx| {
+                                        Tooltip::new(if is_super_long {
+                                            if en {
+                                                "Super-long mode (>15,000 px or 36M px): Save PNG only"
+                                            } else {
+                                                "超过 15,000px 或 3,600 万像素已进入超长模式，仅支持另存 PNG"
+                                            }
+                                        } else if en {
+                                            "Finish & Copy · Enter"
+                                        } else {
+                                            "完成并复制 · Enter"
+                                        })
+                                        .build(w, cx)
+                                    })
+                                    .child(svg().data(TICK02).size(px(14.)).text_color(
+                                        if is_super_long { p.muted } else { p.switch_fg },
+                                    ))
+                                    .child(if en { "Copy" } else { "完成复制" }),
                             ),
                     )
             }
@@ -1535,6 +1848,9 @@ struct ScrollPreviewStripView {
     img_w: u32,
     img_h: u32,
     segments: u32,
+    direction: Option<ScrollDirection>,
+    super_long: bool,
+    stalled_hint: bool,
     dark: bool,
     en: bool,
 }
@@ -1546,12 +1862,16 @@ impl ScrollPreviewStripView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_preview(
         &mut self,
         image: Arc<RenderImage>,
         img_w: u32,
         img_h: u32,
         segments: u32,
+        direction: Option<ScrollDirection>,
+        super_long: bool,
+        stalled_hint: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1560,6 +1880,9 @@ impl ScrollPreviewStripView {
         self.img_w = img_w.max(1);
         self.img_h = img_h.max(1);
         self.segments = segments.max(1);
+        self.direction = direction;
+        self.super_long = super_long;
+        self.stalled_hint = stalled_hint;
         cx.notify();
     }
 }
@@ -1573,7 +1896,7 @@ impl Render for ScrollPreviewStripView {
         let inner_w = (shell_w - 2.0 * PREVIEW_STRIP_PAD).max(40.0);
         let inner_h = (shell_h - PREVIEW_STRIP_HEADER_H - 2.0 * PREVIEW_STRIP_PAD).max(40.0);
 
-        // 保持长图真实比例并撑满预览条宽度；若高度超过视口则底部锚定显示最新拼接进展
+        // 保持长图真实比例并撑满预览条宽度；向上模式锚定顶部、向下模式锚定底部显示最新拼接进展
         let ratio = (self.img_h.max(1) as f32) / (self.img_w.max(1) as f32);
         let disp_w = inner_w;
         let disp_h = (inner_w * ratio).max(24.0);
@@ -1583,11 +1906,38 @@ impl Render for ScrollPreviewStripView {
             1.0 + PREVIEW_STRIP_PAD,
             inner_w.min(inner_h),
         );
+        let anchor_top = self.direction == Some(ScrollDirection::Up);
 
+        let dir_arrow = match self.direction {
+            Some(ScrollDirection::Down) => " ↓",
+            Some(ScrollDirection::Up) => " ↑",
+            None => "",
+        };
         let header_label = if self.en {
-            format!("Preview · {}", self.segments)
+            format!("Preview · {}{dir_arrow}", self.segments)
         } else {
-            format!("长图预览 · {} 段", self.segments)
+            format!("长图预览 · {} 段{dir_arrow}", self.segments)
+        };
+        let hint_text: Option<(&'static str, bool)> = if self.stalled_hint {
+            Some((
+                if self.en {
+                    "Too fast — scroll back"
+                } else {
+                    "滚太快，请略微回滚"
+                },
+                true,
+            ))
+        } else if self.segments == 1 {
+            Some((
+                if self.en {
+                    "Scroll inside frame"
+                } else {
+                    "在框内上下滚即可拼接"
+                },
+                false,
+            ))
+        } else {
+            None
         };
 
         div()
@@ -1604,7 +1954,11 @@ impl Render for ScrollPreviewStripView {
                     .rounded(px(PREVIEW_STRIP_RADIUS))
                     .bg(p.frost)
                     .border_1()
-                    .border_color(p.shell_border())
+                    .border_color(if self.stalled_hint {
+                        rgb(PAUSED_AMBER_RGB)
+                    } else {
+                        p.shell_border()
+                    })
                     .shadow(p.compact_shell_shadows())
                     .child(
                         div()
@@ -1614,6 +1968,7 @@ impl Render for ScrollPreviewStripView {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(4.))
                             .border_b_1()
                             .border_color(p.divider)
                             .child(
@@ -1624,7 +1979,21 @@ impl Render for ScrollPreviewStripView {
                                     .text_color(p.muted)
                                     .truncate()
                                     .child(header_label),
-                            ),
+                            )
+                            .when(self.super_long, |v| {
+                                v.child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(rgba((PAUSED_AMBER_RGB << 8) | 0x2a))
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(PAUSED_AMBER_RGB))
+                                        .child(if self.en { "L2" } else { "超长" }),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -1632,9 +2001,14 @@ impl Render for ScrollPreviewStripView {
                             .min_h_0()
                             .w_full()
                             .p(px(PREVIEW_STRIP_PAD))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
                             .child(
                                 div()
-                                    .size_full()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
                                     .overflow_hidden()
                                     .rounded_t(px(CONTROL))
                                     .rounded_b(px(inner_r))
@@ -1643,8 +2017,8 @@ impl Render for ScrollPreviewStripView {
                                     .border_color(p.line)
                                     .flex()
                                     .flex_col()
-                                    // 始终锚定底部，确保用户一眼看到最新拼接进展
-                                    .justify_end()
+                                    .when(anchor_top, |v| v.justify_start())
+                                    .when(!anchor_top, |v| v.justify_end())
                                     .items_center()
                                     .when_some(self.image.clone(), |v, render_img| {
                                         v.child(
@@ -1655,7 +2029,27 @@ impl Render for ScrollPreviewStripView {
                                                 .object_fit(ObjectFit::Fill),
                                         )
                                     }),
-                            ),
+                            )
+                            .when_some(hint_text, |v, (text, is_warn)| {
+                                v.child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(4.))
+                                        .text_size(px(10.5))
+                                        .font_weight(if is_warn {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if is_warn {
+                                            rgb(PAUSED_AMBER_RGB)
+                                        } else {
+                                            p.muted
+                                        })
+                                        .truncate()
+                                        .child(text),
+                                )
+                            }),
                     ),
             )
     }
@@ -1664,7 +2058,7 @@ impl Render for ScrollPreviewStripView {
 #[cfg(test)]
 mod tests {
     use super::{
-        PREVIEW_STRIP_RADIUS, PREVIEW_STRIP_SHELL_W, ScrollPhase,
+        PREVIEW_STRIP_RADIUS, PREVIEW_STRIP_SHELL_W, ScrollPhase, ScrollProgressUpdate,
         compute_scroll_preview_strip_rect, format_scroll_finished_toast, is_active,
         recover_missing_bar,
     };
@@ -1673,7 +2067,7 @@ mod tests {
         recording_overlay::{PAUSED_AMBER_RGB, READY_ORANGE_RGB},
         theme::{CONTROL, Palette, nested_corner_radius},
     };
-    use orava_platform::screenshot::ScreenRect;
+    use orava_platform::{screenshot::ScreenRect, scroll_capture::ScrollDirection};
 
     // 独立测试进程，仅合成进度，不启动 Runtime、监听器、热键或真实输入。
     #[test]
@@ -1726,21 +2120,33 @@ mod tests {
                                 started = true;
                                 cx.update(|cx| {
                                     super::on_progress(
-                                        400,
-                                        512,
-                                        2,
-                                        true,
-                                        false,
-                                        Some(png.clone()),
+                                        ScrollProgressUpdate {
+                                            width: 400,
+                                            height: 512,
+                                            segments: 2,
+                                            direction: Some(ScrollDirection::Down),
+                                            auto_scroll_direction: ScrollDirection::Down,
+                                            auto_scrolling: true,
+                                            super_long: false,
+                                            limit_reached: false,
+                                            stalled_hint: false,
+                                            preview_png: Some(png.clone()),
+                                        },
                                         cx,
                                     );
                                     super::on_progress(
-                                        400,
-                                        600,
-                                        3,
-                                        true,
-                                        false,
-                                        Some(png.clone()),
+                                        ScrollProgressUpdate {
+                                            width: 400,
+                                            height: 600,
+                                            segments: 3,
+                                            direction: Some(ScrollDirection::Down),
+                                            auto_scroll_direction: ScrollDirection::Down,
+                                            auto_scrolling: true,
+                                            super_long: false,
+                                            limit_reached: false,
+                                            stalled_hint: false,
+                                            preview_png: Some(png.clone()),
+                                        },
                                         cx,
                                     );
                                 });
@@ -1777,8 +2183,19 @@ mod tests {
         };
         let mut phase = ScrollPhase::Idle;
         assert!(!phase.is_active());
+        assert!(!phase.is_super_long());
         assert!(!phase.is_finishing());
-        assert!(!phase.apply_progress(800, 900, 2, false, false));
+        assert!(!phase.apply_progress(
+            800,
+            900,
+            2,
+            Some(ScrollDirection::Down),
+            ScrollDirection::Down,
+            false,
+            false,
+            false,
+            false
+        ));
         assert!(!phase.enter_finishing(ScrollFinishTarget::Copy));
 
         // 进入活跃态后拒绝重复进入
@@ -1786,23 +2203,73 @@ mod tests {
         assert!(phase.is_active());
         assert!(!phase.enter_active(region));
 
-        // 进度更新与自动滚动/上限标记
-        assert!(phase.apply_progress(800, 1400, 3, true, false));
+        // 进度更新、D1 向上方向、滞后提示与 L2 超长模式切换与回落
+        assert!(phase.apply_progress(
+            800,
+            1400,
+            3,
+            Some(ScrollDirection::Up),
+            ScrollDirection::Up,
+            true,
+            false,
+            false,
+            true
+        ));
         assert!(matches!(
             phase,
             ScrollPhase::Active {
                 width: 800,
                 height: 1400,
                 segments: 3,
+                direction: Some(ScrollDirection::Up),
+                auto_scroll_direction: ScrollDirection::Up,
                 auto_scrolling: true,
+                super_long: false,
                 limit_reached: false,
+                stalled_hint: true,
                 ..
             }
         ));
-        assert!(phase.apply_progress(800, 20_000, 42, false, true));
+        assert!(phase.apply_progress(
+            800,
+            16_000,
+            30,
+            Some(ScrollDirection::Up),
+            ScrollDirection::Up,
+            false,
+            true,
+            false,
+            false
+        ));
+        assert!(phase.is_super_long());
+        assert!(phase.apply_progress(
+            800,
+            14_800,
+            29,
+            Some(ScrollDirection::Up),
+            ScrollDirection::Up,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!phase.is_super_long());
+
+        assert!(phase.apply_progress(
+            800,
+            50_000,
+            120,
+            Some(ScrollDirection::Up),
+            ScrollDirection::Up,
+            false,
+            true,
+            true,
+            false
+        ));
         assert!(matches!(
             phase,
             ScrollPhase::Active {
+                super_long: true,
                 limit_reached: true,
                 auto_scrolling: false,
                 ..
@@ -1810,9 +2277,19 @@ mod tests {
         ));
 
         // 进入收尾态后忽略迟到的进度更新
-        assert!(phase.enter_finishing(ScrollFinishTarget::Copy));
+        assert!(phase.enter_finishing(ScrollFinishTarget::SavePng));
         assert!(phase.is_finishing());
-        assert!(!phase.apply_progress(800, 20_000, 43, false, true));
+        assert!(!phase.apply_progress(
+            800,
+            50_000,
+            121,
+            Some(ScrollDirection::Up),
+            ScrollDirection::Up,
+            false,
+            true,
+            true,
+            false
+        ));
         assert!(!phase.enter_finishing(ScrollFinishTarget::Pin));
 
         phase.reset_idle();

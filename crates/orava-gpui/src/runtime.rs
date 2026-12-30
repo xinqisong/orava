@@ -252,6 +252,7 @@ impl ActiveRecording {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScrollCommand {
     SetAutoScroll(bool),
+    SetAutoScrollDirection(orava_platform::scroll_capture::ScrollDirection),
     Undo,
     Finish(ScrollFinishTarget),
     WorkerFailed,
@@ -1157,6 +1158,9 @@ impl Runtime {
             Action::SetScrollAutoScroll(enabled) => {
                 self.scroll_command(ScrollCommand::SetAutoScroll(enabled));
             }
+            Action::SetScrollAutoScrollDirection(direction) => {
+                self.scroll_command(ScrollCommand::SetAutoScrollDirection(direction));
+            }
             Action::UndoScrollCapture => {
                 self.scroll_command(ScrollCommand::Undo);
             }
@@ -1882,21 +1886,34 @@ impl Runtime {
             );
             return;
         }
-        let is_gif_path = image_files::single_image_file_path_from_detail(&detail)
-            .is_some_and(|p| image_files::is_gif_extension(&p));
+        let single_file_path = image_files::single_image_file_path_from_detail(&detail);
+        let is_gif_path = single_file_path
+            .as_ref()
+            .is_some_and(|p| image_files::is_gif_extension(p));
         let title = detail
             .summary
             .title
             .clone()
             .or_else(|| image_files::single_image_file_name(&detail.summary));
+        enum LoadClipImageErr {
+            MissingLocalFile,
+            DecodeFailed,
+        }
         let loaded = tokio::task::spawn_blocking(move || {
-            let bytes = image_files::extract_image_bytes_from_detail(&detail)?;
+            if detail.summary.kind == Kind::Files
+                && let Some(path) = single_file_path.as_ref()
+                && !path.exists()
+            {
+                return Err(LoadClipImageErr::MissingLocalFile);
+            }
+            let bytes = image_files::extract_image_bytes_from_detail(&detail)
+                .ok_or(LoadClipImageErr::DecodeFailed)?;
             let is_gif_file = is_gif_path || image_files::is_gif_bytes(&bytes);
             if is_gif_file
                 && let Some((frames, width, height, total_frames)) =
                     image_files::decode_gif_animation_frames(&bytes, 1280, 960)
             {
-                return Some((
+                return Ok((
                     PreviewMedia::AnimatedGif {
                         frames,
                         total_frames,
@@ -1907,17 +1924,18 @@ impl Runtime {
                 ));
             }
             let (png, width, height) = if is_gif_file {
-                image_files::decode_scaled_png_with_dims(&bytes, 1280, 960)?
+                image_files::decode_scaled_png_with_dims(&bytes, 1280, 960)
+                    .ok_or(LoadClipImageErr::DecodeFailed)?
             } else {
-                image_files::decode_full_png_with_dims(&bytes)?
+                image_files::decode_full_png_with_dims(&bytes)
+                    .ok_or(LoadClipImageErr::DecodeFailed)?
             };
-            Some((PreviewMedia::StaticPng(png), width, height, is_gif_file))
+            Ok((PreviewMedia::StaticPng(png), width, height, is_gif_file))
         })
         .await
-        .ok()
-        .flatten();
+        .unwrap_or(Err(LoadClipImageErr::DecodeFailed));
         match loaded {
-            Some((media, width, height, is_gif_file)) => {
+            Ok((media, width, height, is_gif_file)) => {
                 self.emit(Event::ClipImageLoaded {
                     req_gen,
                     id,
@@ -1928,7 +1946,14 @@ impl Runtime {
                     is_gif_file,
                 });
             }
-            None => self.emit_toast("无法解析图片数据", "Could not decode image data", true),
+            Err(LoadClipImageErr::MissingLocalFile) => self.emit_toast(
+                "原图片文件不存在（可能已删除或来自其他设备）",
+                "Original image file not found (deleted or from another device)",
+                true,
+            ),
+            Err(LoadClipImageErr::DecodeFailed) => {
+                self.emit_toast("无法解析图片数据", "Could not decode image data", true)
+            }
         }
     }
 
@@ -2663,8 +2688,12 @@ impl Runtime {
                                 width: p.width,
                                 height: p.height,
                                 segments: p.segments,
+                                direction: p.direction,
+                                auto_scroll_direction: p.auto_scroll_direction,
                                 auto_scrolling: p.auto_scrolling,
+                                super_long: p.super_long,
                                 limit_reached: p.limit_reached,
+                                stalled_hint: p.stalled_hint,
                                 preview_png,
                             });
                         }),
@@ -2691,10 +2720,23 @@ impl Runtime {
                         Some(ScrollCommand::SetAutoScroll(enabled)) => {
                             session.set_auto_scroll(enabled);
                         }
+                        Some(ScrollCommand::SetAutoScrollDirection(direction)) => {
+                            session.set_auto_scroll_direction(direction);
+                        }
                         Some(ScrollCommand::Undo) => {
                             let _ = session.undo();
                         }
-                        Some(ScrollCommand::Finish(target)) => break target,
+                        Some(ScrollCommand::Finish(target)) => {
+                            if target != ScrollFinishTarget::SavePng && session.is_super_long() {
+                                rt.emit_toast(
+                                    "超长模式（超过 15,000px 或 3,600 万像素）仅支持另存为 PNG",
+                                    "Super-long mode (>15,000 px or 36M px) only supports Save PNG",
+                                    true,
+                                );
+                                continue;
+                            }
+                            break target;
+                        }
                         Some(ScrollCommand::Cancel) | None => {
                             tokio::task::spawn_blocking(move || session.cancel()).await?;
                             return Ok::<_, anyhow::Error>(Event::ScrollCaptureCancelled);
@@ -2704,6 +2746,16 @@ impl Runtime {
                 rx.close();
 
                 let output = tokio::task::spawn_blocking(move || session.finish()).await??;
+                if output.super_long && finish_target != ScrollFinishTarget::SavePng {
+                    return Ok(Event::ScrollCaptureFailed(
+                        if settings.is_english() {
+                            "Super-long mode (>15,000 px or 36M px) only supports Save PNG."
+                        } else {
+                            "超长模式（超过 15,000px 或 3,600 万像素）仅支持另存为 PNG"
+                        }
+                        .into(),
+                    ));
+                }
                 let (width, height, rgba) = (output.width, output.height, output.rgba);
                 let png = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
                     let img = image::RgbaImage::from_raw(width, height, rgba)
@@ -5229,8 +5281,12 @@ mod tests {
                 width: 120,
                 height: 100,
                 segments: 1,
+                direction: None,
+                auto_scroll_direction: orava_platform::scroll_capture::ScrollDirection::Down,
                 auto_scrolling: false,
+                super_long: false,
                 limit_reached: false,
+                stalled_hint: false,
                 preview_png: Some(_),
             })
         ));
@@ -5451,6 +5507,243 @@ mod tests {
         rt.shutdown().await;
         assert!(rt.active_recording.lock().unwrap().is_none());
         assert!(rt.active_scroll_capture.lock().unwrap().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scroll_capture_super_long_blocks_copy_and_pin_allows_save_png() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (bus, _) = broadcast::channel(64);
+        let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (commands, _) = tokio::sync::mpsc::unbounded_channel();
+        let (rt, _) = Runtime::init(
+            dir.path().into(),
+            events,
+            bus,
+            commands,
+            orava_sync::DeviceIdentity::generate(),
+            GroupKey::generate(),
+        )
+        .await?;
+        let rt = Arc::new(rt);
+
+        // 120x2000 选区连续滚动 8 步（每步 1700px）达到 120x15,600 (> 15,000px 进入 L2 超长模式)
+        let w = 120u32;
+        let h = 2000u32;
+        let doc_h = 15_800u32;
+        let row_bytes = (w as usize) * 4;
+        let mut doc = vec![0u8; (doc_h as usize) * row_bytes];
+        for y in 0..doc_h {
+            let band = y / 18;
+            let in_band = y % 18;
+            for x in 0..w {
+                let off = (y as usize) * row_bytes + (x as usize) * 4;
+                if (4..14).contains(&in_band) && x >= 10 && x < w - 20 {
+                    doc[off] = ((band * 53 + x * 3) % 210) as u8;
+                    doc[off + 1] = ((band * 97 + in_band * 11) % 210) as u8;
+                    doc[off + 2] = ((band * 29 + (x / 4) * 7) % 210) as u8;
+                } else {
+                    doc[off] = 248;
+                    doc[off + 1] = 246;
+                    doc[off + 2] = 242;
+                }
+                doc[off + 3] = 255;
+            }
+        }
+        let crop = |sy: u32| -> Vec<u8> {
+            doc[(sy as usize) * row_bytes..((sy + h) as usize) * row_bytes].to_vec()
+        };
+        let frames = Arc::new((0..=8u32).map(|step| crop(step * 1700)).collect::<Vec<_>>());
+        let grab_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let save_dest = dir.path().join("super-long.png");
+        let save_dest_clone = save_dest.clone();
+        let copy_called = Arc::new(AtomicBool::new(false));
+        let copy_flag = Arc::clone(&copy_called);
+
+        let rect = orava_platform::screenshot::ScreenRect {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        };
+        rt.start_scroll_capture_with(
+            rect,
+            Box::new(move |mut cfg, cbs| {
+                cfg.capture_interval_ms = 20;
+                cfg.preview_max_width = 0;
+                cfg.preview_max_height = 0;
+                let f_src = Arc::clone(&frames);
+                let idx = Arc::clone(&grab_idx);
+                orava_platform::scroll_capture::ScrollCaptureSession::start_with_hooks(
+                    cfg,
+                    cbs,
+                    move || {
+                        let cur = idx.fetch_add(1, Ordering::AcqRel).min(f_src.len() - 1);
+                        Ok(f_src[cur].clone())
+                    },
+                    || Ok(()),
+                )
+            }),
+            Box::new(move |_| {
+                copy_flag.store(true, Ordering::Release);
+                Ok(())
+            }),
+            Box::new(move |_| Some(save_dest_clone)),
+        );
+
+        // 等待进入超长模式（height == 15_600, super_long == true）
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut saw_super_long = false;
+        let mut log = Vec::new();
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), inbox.recv()).await {
+                Ok(Some(Event::ScrollCaptureProgress {
+                    height,
+                    segments,
+                    super_long,
+                    stalled_hint,
+                    ..
+                })) => {
+                    log.push((height, segments, super_long, stalled_hint));
+                    if super_long && height >= 15_600 {
+                        saw_super_long = true;
+                        break;
+                    }
+                }
+                Ok(Some(Event::ScrollCaptureFailed(msg))) => {
+                    panic!("unexpected ScrollCaptureFailed: {msg}");
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_super_long,
+            "session should enter L2 super-long mode, log={log:?}"
+        );
+
+        // 1. Copy 被后端硬拦截，不写剪贴板，会话保持存活
+        rt.handle_action(Action::FinishScrollCapture(ScrollFinishTarget::Copy))
+            .await;
+        let toast_copy = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(Event::Toast {
+                    message,
+                    is_error: true,
+                }) = inbox.recv().await
+                {
+                    break message;
+                }
+            }
+        })
+        .await?;
+        assert!(toast_copy.contains("超长模式"));
+        assert!(!copy_called.load(Ordering::Acquire));
+
+        // 2. Pin 同样被后端硬拦截，不发 PinImageReady
+        rt.handle_action(Action::FinishScrollCapture(ScrollFinishTarget::Pin))
+            .await;
+        let toast_pin = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match inbox.recv().await {
+                    Some(Event::PinImageReady { .. }) => {
+                        panic!("super-long must not emit PinImageReady")
+                    }
+                    Some(Event::Toast {
+                        message,
+                        is_error: true,
+                    }) => break message,
+                    _ => {}
+                }
+            }
+        })
+        .await?;
+        assert!(toast_pin.contains("超长模式"));
+
+        // 3. SavePng 正常放行并落盘有效 PNG
+        rt.handle_action(Action::FinishScrollCapture(ScrollFinishTarget::SavePng))
+            .await;
+        let mut saw_saved = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), inbox.recv()).await {
+                Ok(Some(Event::ScrollCaptureFinished {
+                    target: ScrollFinishTarget::SavePng,
+                    width: 120,
+                    height: 15_600,
+                })) => {
+                    saw_saved = true;
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(saw_saved);
+        assert!(std::fs::read(&save_dest)?.starts_with(b"\x89PNG"));
+        assert!(!copy_called.load(Ordering::Acquire));
+
+        rt.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_load_clip_image_reports_missing_local_gif_file_accurately() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (bus, _) = broadcast::channel(32);
+        let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (commands, _) = tokio::sync::mpsc::unbounded_channel();
+        let (rt, _) = Runtime::init(
+            dir.path().into(),
+            events,
+            bus,
+            commands,
+            orava_sync::DeviceIdentity::generate(),
+            GroupKey::generate(),
+        )
+        .await?;
+        let rt = Arc::new(rt);
+
+        let missing_gif = dir.path().join("from-another-device-missing.gif");
+        assert!(!missing_gif.exists());
+        let uri = url::Url::from_file_path(&missing_gif)
+            .map_err(|()| anyhow::anyhow!("file url"))?
+            .to_string();
+        rt.handle_action(Action::Capture(RawClip {
+            formats: vec![Format::new("text/uri-list", uri.into_bytes())],
+            source_app: Some("explorer.exe".to_owned()),
+            is_sensitive: false,
+            captured_at_ms: cards::now(),
+        }))
+        .await;
+        let clip_id = rt
+            .store
+            .page(PageQuery {
+                limit: 1,
+                ..Default::default()
+            })
+            .await?
+            .items[0]
+            .id;
+
+        while inbox.try_recv().is_ok() {}
+        rt.run_load_clip_image(clip_id, 7).await;
+
+        let mut toast_msg = None;
+        while let Ok(ev) = inbox.try_recv() {
+            if let Event::Toast {
+                message,
+                is_error: true,
+            } = ev
+            {
+                toast_msg = Some(message);
+            }
+        }
+        assert_eq!(
+            toast_msg.as_deref(),
+            Some("原图片文件不存在（可能已删除或来自其他设备）")
+        );
+
+        rt.shutdown().await;
         Ok(())
     }
 }
