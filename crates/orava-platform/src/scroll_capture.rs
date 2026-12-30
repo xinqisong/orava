@@ -44,16 +44,35 @@ const STATIC_ROW_MAD_THRESHOLD: f32 = 2.5;
 const PREFILTER_DIFF_THRESHOLD: u8 = 12;
 const PREFILTER_DIFF_RATIO_MIN: f32 = 0.004;
 const PREFILTER_MEAN_DIFF_MIN: f32 = 0.35;
-const COARSE_CANDIDATE_MAD_CUTOFF: f32 = 28.0;
-const MAX_FINE_TRIMMED_MAD: f32 = 7.5;
-const FINE_GOOD_ROW_MAD: f32 = 8.0;
-const FINE_GOOD_ROW_RATIO_MIN: f32 = 0.68;
+
+/// 行纹理判定门槛：行内通道跨度或相邻行跳变 >= 16 才视为活跃纹理行（排除纯色空白行）。
+const ROW_TEXTURE_CONTRAST_MIN: u8 = 16;
+/// 粗筛行签名采样列数（32 字节/行，配合全 96 列纹理行标记，兼顾稀疏文字覆盖率与高吞吐）。
 const SIG_SAMPLES: usize = 32;
 const COARSE_ROW_SAMPLES: usize = 47;
+const COARSE_TEXTURED_SAMPLES: usize = 32;
+const COARSE_NCC_CUTOFF: f32 = 0.45;
 const FINE_ROW_SAMPLES: usize = 160;
+const FINE_TEXTURED_ROW_SAMPLES: usize = 120;
 const FINE_COL_SAMPLES: usize = 96;
 const ACTIVE_COL_BLOCKS: usize = 8;
 const TOP_CANDIDATES: usize = 24;
+
+/// 精验三重硬门槛：
+/// 1. 全局重叠区零均值归一化互相关 NCC >= 0.88（存在 ≤15% 悬停高亮等局部突变时要求好行占比 >= 82% 且好行 NCC >= 0.92 且全局 NCC >= 0.72）；
+/// 2. 活跃纹理行校验：至少存在 2 行活跃纹理行，且 >= 82% 活跃纹理行满足 row_mad <= 8.0 与行内 NCC >= 0.85；
+/// 3. 显著优于原位 (dy = 0)：防静止/微抖误拼。
+const FINE_MIN_NCC: f32 = 0.88;
+const FINE_HOVER_MIN_FULL_NCC: f32 = 0.78;
+const FINE_HOVER_MIN_INLIER_NCC: f32 = 0.95;
+const FINE_HOVER_MIN_UNION_TEX_RATIO: f32 = 0.72;
+const FINE_TEXTURED_ROW_MAD_MAX: f32 = 8.0;
+const FINE_TEXTURED_ROW_NCC_MIN: f32 = 0.85;
+const FINE_TEXTURED_GOOD_RATIO_MIN: f32 = 0.82;
+const FINE_MIN_TEXTURED_ROWS: usize = 2;
+const FINE_MIN_VAR_PER_CHANNEL: f64 = 4.0;
+const FINE_ROW_MIN_VAR_PER_CHANNEL: f64 = 12.0;
+
 const STALLED_HINT_THRESHOLD: u32 = 3;
 
 /// 滚动长截图方向（D1：首滚自动锁定，支持向下追加或向上前插）。
@@ -96,19 +115,25 @@ struct StitchSegment {
     other_static: u32,
     /// `Down` 模式下为实际生效的吸底固定栏行数；`Up` 模式下为实际生效的吸顶固定栏行数。
     effective_bar: u32,
+    /// 上一段之前的吸顶/吸底固定栏记录与视口追踪锚点，供撤回无损还原。
+    prev_top_bar: u32,
+    prev_bottom_bar: u32,
+    prev_viewport_pos: Option<u32>,
     /// 上一帧被冻结前的固定栏像素（`Down` 为底栏、`Up` 为顶栏），相邻同帧共享 `Arc<[u8]>` 供无损撤回。
     prev_bar_rgba: Arc<[u8]>,
     /// `Up` 模式下本段是否向 `up_suffix_chunks` 推入了新块。
     pushed_up_chunk: bool,
 }
 
-/// 纯 Rust 双向纵向滚动截图拼接器（D1 双向 + L2 两段式上限）。
+/// 纯 Rust 双向纵向滚动截图拼接器（D1 双向 + L2 两段式上限 + 画布窗口 NCC 追踪）。
 ///
 /// 不变量：
 /// - `Down` 模式：成品等价于 `down_prefix` + `last_frame[(frame_height - tail_rows) .. frame_height]`；
 /// - `Up` 模式：成品等价于 `last_frame[0 .. head_rows]` + `up_suffix_chunks.iter().rev()`；
 /// - `None`（首屏）：成品等价于 `last_frame`（即 `first_frame`）；
 /// - 向上前插与向下追加均为 O(Δy) 增量开销，不做整图搬运；
+/// - 锁定方向后在已拼画布边缘滑动窗口（`min(total_height, 2 * frame_height)` + `viewport_pos ± frame_height` 追踪窗）内以 NCC + 活跃纹理行校验定位，
+///   落回画布内部的来回滚动零拼接、零重复，只有真正越过边界的新内容才增量拼接；
 /// - 撤回至首屏自动解锁方向为 `None`，允许重新向任意方向滚动。
 pub struct VerticalStitcher {
     width: u32,
@@ -123,6 +148,13 @@ pub struct VerticalStitcher {
     suffix_rows: u32,
     head_rows: u32,
     last_frame: Vec<u8>,
+    /// 最近一段确认的顶部/底部固定栏行数。
+    last_top_bar: u32,
+    last_bottom_bar: u32,
+    /// 当前视口在画布内的追踪锚点：
+    /// - `Down` 模式：当前视口顶边在画布中的行号 `canvas_y`；
+    /// - `Up` 模式：当前视口顶边距画布底部的距离 `total_height - canvas_y`（前插新行时不变量恒定）。
+    viewport_pos: Option<u32>,
     segments: Vec<StitchSegment>,
     max_total_height: u32,
     unmatched_change_streak: u32,
@@ -179,6 +211,9 @@ impl VerticalStitcher {
             suffix_rows: 0,
             head_rows: height,
             last_frame: first_rgba,
+            last_top_bar: 0,
+            last_bottom_bar: 0,
+            viewport_pos: None,
             segments: Vec::new(),
             max_total_height,
             unmatched_change_streak: 0,
@@ -272,15 +307,13 @@ impl VerticalStitcher {
             });
         }
 
-        let matched = match find_scroll_match(
-            &self.last_frame,
-            rgba,
-            self.width,
-            self.frame_height,
-            self.row_bytes,
-            self.direction,
-        ) {
+        let matched = match self.match_frame_against_canvas(rgba) {
             MatchOutcome::Matched(m) => m,
+            MatchOutcome::InsideCanvas { viewport_pos } => {
+                self.viewport_pos = Some(viewport_pos);
+                self.unmatched_change_streak = 0;
+                return Ok(StitchStepOutcome::NoChange);
+            }
             MatchOutcome::Static | MatchOutcome::Rollback => {
                 self.unmatched_change_streak = 0;
                 return Ok(StitchStepOutcome::NoChange);
@@ -342,6 +375,9 @@ impl VerticalStitcher {
 
         let prev_prefix_rows = self.prefix_rows;
         let prev_tail_rows = self.tail_rows;
+        let prev_top_bar = self.last_top_bar;
+        let prev_bottom_bar = self.last_bottom_bar;
+        let prev_viewport_pos = self.viewport_pos;
         if freeze_rows > 0 {
             let start_byte = (freeze_start as usize) * self.row_bytes;
             let end_byte = (freeze_end as usize) * self.row_bytes;
@@ -357,11 +393,17 @@ impl VerticalStitcher {
             prev_live_rows: prev_tail_rows,
             other_static: matched.top_static,
             effective_bar: effective_bottom,
+            prev_top_bar,
+            prev_bottom_bar,
+            prev_viewport_pos,
             prev_bar_rgba,
             pushed_up_chunk: false,
         });
         self.last_frame.copy_from_slice(rgba);
         self.tail_rows = new_tail_rows;
+        self.last_top_bar = matched.top_static;
+        self.last_bottom_bar = effective_bottom;
+        self.viewport_pos = Some(self.total_height().saturating_sub(self.frame_height));
 
         StitchStepOutcome::Appended {
             dy: matched.dy,
@@ -407,6 +449,9 @@ impl VerticalStitcher {
 
         let prev_suffix_rows = self.suffix_rows;
         let prev_head_rows = self.head_rows;
+        let prev_top_bar = self.last_top_bar;
+        let prev_bottom_bar = self.last_bottom_bar;
+        let prev_viewport_pos = self.viewport_pos;
         let mut pushed_up_chunk = false;
         if freeze_rows > 0 {
             let start_byte = (freeze_start as usize) * self.row_bytes;
@@ -429,11 +474,18 @@ impl VerticalStitcher {
             prev_live_rows: prev_head_rows,
             other_static: matched.bottom_static,
             effective_bar: effective_top,
+            prev_top_bar,
+            prev_bottom_bar,
+            prev_viewport_pos,
             prev_bar_rgba,
             pushed_up_chunk,
         });
         self.last_frame.copy_from_slice(rgba);
         self.head_rows = new_head_rows;
+        self.last_top_bar = effective_top;
+        self.last_bottom_bar = matched.bottom_static;
+        // `Up` 模式下当前视口紧贴画布顶部 `0`，其距画布底部距离恰好等于 `total_height`。
+        self.viewport_pos = Some(self.total_height());
 
         StitchStepOutcome::Appended {
             dy: matched.dy,
@@ -457,6 +509,9 @@ impl VerticalStitcher {
             self.suffix_rows = 0;
             self.head_rows = self.frame_height;
             self.last_frame.copy_from_slice(&self.first_frame);
+            self.last_top_bar = 0;
+            self.last_bottom_bar = 0;
+            self.viewport_pos = None;
             self.direction = None;
             return true;
         }
@@ -540,6 +595,9 @@ impl VerticalStitcher {
                 self.head_rows = seg.prev_live_rows;
             }
         }
+        self.last_top_bar = seg.prev_top_bar;
+        self.last_bottom_bar = seg.prev_bottom_bar;
+        self.viewport_pos = seg.prev_viewport_pos;
         true
     }
 
@@ -674,6 +732,7 @@ impl VerticalStitcher {
     }
 }
 
+#[cfg_attr(test, derive(Debug))]
 struct ScrollMatch {
     direction: ScrollDirection,
     top_static: u32,
@@ -681,11 +740,35 @@ struct ScrollMatch {
     dy: u32,
 }
 
+#[cfg_attr(test, derive(Debug))]
 enum MatchOutcome {
     Matched(ScrollMatch),
+    /// 新帧精准落回已拼画布内部（用户来回滚动未越过已拼边界）：零拼接、零重复、不触发 stalled_hint。
+    InsideCanvas {
+        viewport_pos: u32,
+    },
     Static,
     Rollback,
     UnmatchedChange,
+}
+
+#[derive(Clone, Copy)]
+enum RowSource<'a> {
+    Frame { rgba: &'a [u8], row_bytes: usize },
+    Canvas(&'a VerticalStitcher),
+}
+
+impl<'a> RowSource<'a> {
+    #[inline]
+    fn row(&self, y: u32) -> &'a [u8] {
+        match self {
+            Self::Frame { rgba, row_bytes } => {
+                let off = (y as usize) * *row_bytes;
+                &rgba[off..off + *row_bytes]
+            }
+            Self::Canvas(s) => s.row_slice(y),
+        }
+    }
 }
 
 fn active_x_range(width: u32) -> (u32, u32) {
@@ -829,53 +912,21 @@ fn subsample_columns(cols: &[u32], max_samples: usize) -> Vec<u32> {
         .collect()
 }
 
-fn row_mad_between(a: &[u8], ay: u32, b: &[u8], by: u32, row_bytes: usize, xs: &[u32]) -> f32 {
+fn row_mad_slices(row_a: &[u8], row_b: &[u8], xs: &[u32]) -> f32 {
     if xs.is_empty() {
         return 0.0;
     }
-    let a_off = (ay as usize) * row_bytes;
-    let b_off = (by as usize) * row_bytes;
     let mut sum = 0u64;
     for &x in xs {
         let xo = (x as usize) * 4;
-        sum += u64::from(a[a_off + xo].abs_diff(b[b_off + xo]));
-        sum += u64::from(a[a_off + xo + 1].abs_diff(b[b_off + xo + 1]));
-        sum += u64::from(a[a_off + xo + 2].abs_diff(b[b_off + xo + 2]));
+        sum += u64::from(row_a[xo].abs_diff(row_b[xo]));
+        sum += u64::from(row_a[xo + 1].abs_diff(row_b[xo + 1]));
+        sum += u64::from(row_a[xo + 2].abs_diff(row_b[xo + 2]));
     }
     sum as f32 / (xs.len() as f32 * 3.0)
 }
 
-/// 第 1 步（定位位移前）：计算受限的顶部/底部静止行安全带，单边 ≤ height/3 且总和 ≤ height/2，
-/// 绝不把大片页面留白误切到无法搜索。
-fn detect_raw_static_margins(
-    prev: &[u8],
-    curr: &[u8],
-    height: u32,
-    row_bytes: usize,
-    xs: &[u32],
-) -> (u32, u32) {
-    let max_bar = height / 3;
-    let mut top = 0u32;
-    while top < max_bar
-        && row_mad_between(prev, top, curr, top, row_bytes, xs) <= STATIC_ROW_MAD_THRESHOLD
-    {
-        top += 1;
-    }
-    let mut bottom = 0u32;
-    while bottom < max_bar
-        && top + bottom < height
-        && row_mad_between(
-            prev,
-            height - 1 - bottom,
-            curr,
-            height - 1 - bottom,
-            row_bytes,
-            xs,
-        ) <= STATIC_ROW_MAD_THRESHOLD
-    {
-        bottom += 1;
-    }
-
+fn clamp_combined_static_margins(mut top: u32, mut bottom: u32, height: u32) -> (u32, u32) {
     // 保证中部活跃搜索带至少保留 height / 2，防止上下大留白同时挤占搜索区。
     let max_combined = height / 2;
     if top.saturating_add(bottom) > max_combined {
@@ -896,34 +947,88 @@ fn detect_raw_static_margins(
     (top, bottom)
 }
 
-/// 第 3 步（找到精确位移 `dy` 后）：逐行反查真正不随内容移动的吸顶/吸底固定栏行数；
-/// 纯色页面留白在偏移位置同样平齐，会自动缩减回 `0`，绝不误切为固定栏。
-fn refine_static_bars(
-    prev: &[u8],
+/// 第 1 步（定位位移前）：计算受限的顶部/底部静止行安全带，单边 ≤ height/3 且总和 ≤ height/2，
+/// 绝不把大片页面留白误切到无法搜索。
+fn detect_raw_static_margins(
+    top_src: RowSource<'_>,
+    bottom_src: RowSource<'_>,
+    bottom_src_height: u32,
     curr: &[u8],
     height: u32,
+    row_bytes: usize,
+    xs: &[u32],
+) -> (u32, u32) {
+    let curr_src = RowSource::Frame {
+        rgba: curr,
+        row_bytes,
+    };
+    let max_bar = height / 3;
+    let mut top = 0u32;
+    while top < max_bar
+        && row_mad_slices(top_src.row(top), curr_src.row(top), xs) <= STATIC_ROW_MAD_THRESHOLD
+    {
+        top += 1;
+    }
+    let mut bottom = 0u32;
+    let max_bot = max_bar.min(bottom_src_height);
+    while bottom < max_bot
+        && top + bottom < height
+        && row_mad_slices(
+            bottom_src.row(bottom_src_height - 1 - bottom),
+            curr_src.row(height - 1 - bottom),
+            xs,
+        ) <= STATIC_ROW_MAD_THRESHOLD
+    {
+        bottom += 1;
+    }
+    clamp_combined_static_margins(top, bottom, height)
+}
+
+/// 第 3 步（找到精确位移 `dy` 后）：逐行反查真正不随内容移动的吸顶/吸底固定栏行数；
+/// 纯色页面留白在偏移位置同样平齐，会自动缩减回 `0`，绝不误切为固定栏。
+#[allow(clippy::too_many_arguments)]
+fn refine_static_bars(
+    top_ref_src: RowSource<'_>,
+    canvas_src: RowSource<'_>,
+    canvas_h: u32,
+    curr: &[u8],
+    frame_h: u32,
     row_bytes: usize,
     xs: &[u32],
     direction: ScrollDirection,
     dy: u32,
 ) -> (u32, u32) {
-    let max_bar = height / 3;
+    let curr_src = RowSource::Frame {
+        rgba: curr,
+        row_bytes,
+    };
+    let max_bar = frame_h / 3;
     let shift_match_tol = STATIC_ROW_MAD_THRESHOLD + 1.0;
 
     let mut top = 0u32;
     while top < max_bar
-        && row_mad_between(prev, top, curr, top, row_bytes, xs) <= STATIC_ROW_MAD_THRESHOLD
+        && row_mad_slices(top_ref_src.row(top), curr_src.row(top), xs) <= STATIC_ROW_MAD_THRESHOLD
     {
         top += 1;
     }
     while top > 0 {
         let y = top - 1;
         let shifted_consistent = match direction {
-            ScrollDirection::Down => y.checked_add(dy).is_some_and(|py| {
-                py < height && row_mad_between(prev, py, curr, y, row_bytes, xs) <= shift_match_tol
-            }),
+            ScrollDirection::Down => {
+                // Down 模式下 curr[y] 若为正文，在画布中对应 canvas_h - frame_h + dy + y。
+                canvas_h
+                    .saturating_sub(frame_h)
+                    .checked_add(dy)
+                    .and_then(|base| base.checked_add(y))
+                    .is_some_and(|py| {
+                        py < canvas_h
+                            && row_mad_slices(canvas_src.row(py), curr_src.row(y), xs)
+                                <= shift_match_tol
+                    })
+            }
             ScrollDirection::Up => y.checked_add(dy).is_some_and(|cy| {
-                cy < height && row_mad_between(prev, y, curr, cy, row_bytes, xs) <= shift_match_tol
+                cy < frame_h
+                    && row_mad_slices(canvas_src.row(y), curr_src.row(cy), xs) <= shift_match_tol
             }),
         };
         if shifted_consistent {
@@ -934,27 +1039,30 @@ fn refine_static_bars(
     }
 
     let mut bottom = 0u32;
-    while bottom < max_bar
-        && top + bottom < height
-        && row_mad_between(
-            prev,
-            height - 1 - bottom,
-            curr,
-            height - 1 - bottom,
-            row_bytes,
+    let max_bot = max_bar.min(canvas_h);
+    while bottom < max_bot
+        && top + bottom < frame_h
+        && row_mad_slices(
+            match direction {
+                ScrollDirection::Down => canvas_src.row(canvas_h - 1 - bottom),
+                ScrollDirection::Up => top_ref_src.row(frame_h - 1 - bottom),
+            },
+            curr_src.row(frame_h - 1 - bottom),
             xs,
         ) <= STATIC_ROW_MAD_THRESHOLD
     {
         bottom += 1;
     }
     while bottom > 0 {
-        let y = height - bottom;
+        let y = frame_h - bottom;
         let shifted_consistent = match direction {
             ScrollDirection::Down => y.checked_sub(dy).is_some_and(|cy| {
-                row_mad_between(prev, y, curr, cy, row_bytes, xs) <= shift_match_tol
+                row_mad_slices(canvas_src.row(canvas_h - bottom), curr_src.row(cy), xs)
+                    <= shift_match_tol
             }),
             ScrollDirection::Up => y.checked_sub(dy).is_some_and(|py| {
-                row_mad_between(prev, py, curr, y, row_bytes, xs) <= shift_match_tol
+                py < canvas_h
+                    && row_mad_slices(canvas_src.row(py), curr_src.row(y), xs) <= shift_match_tol
             }),
         };
         if shifted_consistent {
@@ -967,97 +1075,321 @@ fn refine_static_bars(
     (top, bottom)
 }
 
-type RowSig = [u8; SIG_SAMPLES];
-
-fn compute_row_signatures(
-    rgba: &[u8],
-    active_top: u32,
-    active_h: u32,
-    row_bytes: usize,
-    sig_xs: &[u32],
-) -> Vec<RowSig> {
-    let mut sigs = Vec::with_capacity(active_h as usize);
-    for r in 0..active_h {
-        let row_off = ((active_top + r) as usize) * row_bytes;
-        let mut sig = [0u8; SIG_SAMPLES];
-        for (i, &x) in sig_xs.iter().enumerate() {
-            let off = row_off + (x as usize) * 4;
-            // 轻量整数亮度签名（32 字节/行），粗筛阶段提速 3 倍，精验阶段仍走全 RGB 96 列。
-            let luma =
-                (u16::from(rgba[off]) + u16::from(rgba[off + 1]) * 2 + u16::from(rgba[off + 2]))
-                    >> 2;
-            sig[i] = luma as u8;
-        }
-        sigs.push(sig);
-    }
-    sigs
+#[derive(Clone, Copy)]
+struct RowSignature {
+    luma: [u8; SIG_SAMPLES],
+    sum: u32,
+    sq_sum: u32,
+    /// 该行在活跃列上存在真实水平纹理或与上一行的强纵向跳变边（纯色空白行为 `false`）。
+    textured: bool,
 }
 
-fn coarse_shift_mad(
-    prev_sigs: &[RowSig],
-    curr_sigs: &[RowSig],
-    prev_start: usize,
-    curr_start: usize,
+fn compute_row_signatures(
+    src: RowSource<'_>,
+    y_start: u32,
+    rows: u32,
+    sig_xs: &[u32],
+    fine_xs: &[u32],
+) -> (Vec<RowSignature>, Vec<usize>) {
+    let mut sigs = Vec::with_capacity(rows as usize);
+    let mut textured_indices = Vec::new();
+    let mut prev_luma_row: Option<[u8; SIG_SAMPLES]> = None;
+
+    for r in 0..rows {
+        let row = src.row(y_start + r);
+        let mut luma = [0u8; SIG_SAMPLES];
+        let mut sum = 0u32;
+        let mut sq_sum = 0u32;
+        for (i, &x) in sig_xs.iter().enumerate() {
+            let off = (x as usize) * 4;
+            let v = ((u16::from(row[off]) + u16::from(row[off + 1]) * 2 + u16::from(row[off + 2]))
+                >> 2) as u8;
+            luma[i] = v;
+            let vu = u32::from(v);
+            sum += vu;
+            sq_sum += vu * vu;
+        }
+
+        // 在全量活跃列 fine_xs 上判别水平对比度，避免极窄细文字漏过 64 列签名采样。
+        let mut min_r = u8::MAX;
+        let mut max_r = 0u8;
+        let mut min_g = u8::MAX;
+        let mut max_g = 0u8;
+        let mut min_b = u8::MAX;
+        let mut max_b = 0u8;
+        for &x in fine_xs {
+            let off = (x as usize) * 4;
+            let rv = row[off];
+            let gv = row[off + 1];
+            let bv = row[off + 2];
+            min_r = min_r.min(rv);
+            max_r = max_r.max(rv);
+            min_g = min_g.min(gv);
+            max_g = max_g.max(gv);
+            min_b = min_b.min(bv);
+            max_b = max_b.max(bv);
+        }
+        let horiz_contrast = (max_r.saturating_sub(min_r))
+            .max(max_g.saturating_sub(min_g))
+            .max(max_b.saturating_sub(min_b));
+        let vert_edge = prev_luma_row.is_some_and(|prev_l| {
+            let mut max_diff = 0u8;
+            for i in 0..sig_xs.len() {
+                max_diff = max_diff.max(luma[i].abs_diff(prev_l[i]));
+            }
+            max_diff >= ROW_TEXTURE_CONTRAST_MIN
+        });
+        let textured = horiz_contrast >= ROW_TEXTURE_CONTRAST_MIN || vert_edge;
+        if textured {
+            textured_indices.push(r as usize);
+        }
+        prev_luma_row = Some(luma);
+        sigs.push(RowSignature {
+            luma,
+            sum,
+            sq_sum,
+            textured,
+        });
+    }
+    (sigs, textured_indices)
+}
+
+#[inline]
+fn calc_ncc(sum_a: u64, sum_b: u64, sq_a: u64, sq_b: u64, sum_ab: u64, count: u64) -> f32 {
+    if count < 2 {
+        return 0.0;
+    }
+    let n = count as f64;
+    let sa = sum_a as f64;
+    let sb = sum_b as f64;
+    let var_a = (sq_a as f64) - (sa * sa) / n;
+    let var_b = (sq_b as f64) - (sb * sb) / n;
+    let min_total_var = FINE_MIN_VAR_PER_CHANNEL * n;
+    if var_a < min_total_var || var_b < min_total_var {
+        return 0.0;
+    }
+    let cov = (sum_ab as f64) - (sa * sb) / n;
+    let denom = (var_a * var_b).sqrt();
+    if denom <= 0.0 || !denom.is_finite() {
+        return 0.0;
+    }
+    (cov / denom).clamp(-1.0, 1.0) as f32
+}
+
+/// 预选粗筛行采样表：优先瞄准 `b_sigs` 在重叠区内的活跃纹理行（最多 32 行）+ 全局素数抖动补充采样（总计 ≤ 47 行），
+/// 彻底避免 85%+ 纯白文字页稀释误差以及等行高代码/列表页的等距混叠假峰。
+fn pick_coarse_rows(
+    b_textured_rows: &[usize],
+    b_start: usize,
+    overlap: usize,
+) -> ([usize; COARSE_ROW_SAMPLES], usize) {
+    let mut picked = [0usize; COARSE_ROW_SAMPLES];
+    let mut picked_len = 0usize;
+
+    let b_end = b_start + overlap;
+    let tex_lo = b_textured_rows.partition_point(|&idx| idx < b_start);
+    let tex_hi = b_textured_rows.partition_point(|&idx| idx < b_end);
+    let tex_span = tex_hi.saturating_sub(tex_lo);
+    if tex_span > 0 {
+        let take = tex_span.min(COARSE_TEXTURED_SAMPLES);
+        for i in 0..take {
+            let lo = (i * tex_span) / take;
+            let hi = ((i + 1) * tex_span) / take;
+            let bucket = hi.saturating_sub(lo).max(1);
+            let idx = tex_lo + lo + ((i * 29 + 7) % bucket);
+            picked[picked_len] = b_textured_rows[idx] - b_start;
+            picked_len += 1;
+        }
+    }
+
+    let rem = COARSE_ROW_SAMPLES.saturating_sub(picked_len).min(overlap);
+    for i in 0..rem {
+        let lo = (i * overlap) / rem;
+        let hi = ((i + 1) * overlap) / rem;
+        let bucket = hi.saturating_sub(lo).max(1);
+        let r = lo + ((i * 29 + 7) % bucket);
+        picked[picked_len] = r;
+        picked_len += 1;
+    }
+
+    (picked, picked_len)
+}
+
+#[inline]
+fn coarse_shift_ncc_with_rows(
+    a_sigs: &[RowSignature],
+    b_sigs: &[RowSignature],
+    a_start: usize,
+    b_start: usize,
+    picked: &[usize],
+    sample_count: usize,
+) -> f32 {
+    if picked.is_empty() || sample_count == 0 {
+        return -1.0;
+    }
+
+    let mut sum_a = 0u64;
+    let mut sum_b = 0u64;
+    let mut sq_a = 0u64;
+    let mut sq_b = 0u64;
+    let mut sum_ab = 0u64;
+    let mut b_vert_diff = 0u64;
+    let mut last_b_idx: Option<usize> = None;
+
+    for &r in picked {
+        let sa = &a_sigs[a_start + r];
+        let sb = &b_sigs[b_start + r];
+        sum_a += u64::from(sa.sum);
+        sum_b += u64::from(sb.sum);
+        sq_a += u64::from(sa.sq_sum);
+        sq_b += u64::from(sb.sq_sum);
+        let mut dot = 0u32;
+        for j in 0..sample_count {
+            dot += u32::from(sa.luma[j]) * u32::from(sb.luma[j]);
+        }
+        sum_ab += u64::from(dot);
+
+        if let Some(prev_r) = last_b_idx {
+            let pb = &b_sigs[b_start + prev_r];
+            for j in 0..sample_count {
+                b_vert_diff += u64::from(sb.luma[j].abs_diff(pb.luma[j]));
+            }
+        }
+        last_b_idx = Some(r);
+    }
+
+    if picked.len() >= 2 && b_vert_diff == 0 {
+        return -1.0;
+    }
+    let total_n = (picked.len() as u64) * (sample_count as u64);
+    calc_ncc(sum_a, sum_b, sq_a, sq_b, sum_ab, total_n)
+}
+
+/// 粗筛 NCC：优先瞄准 `curr` 在重叠区内的活跃纹理行（最多 32 行）+ 全局素数抖动补充采样（总计 ≤ 47 行），
+/// 彻底避免 85%+ 纯白文字页稀释误差以及等行高代码/列表页的等距混叠假峰。
+#[allow(clippy::too_many_arguments)]
+fn coarse_shift_ncc(
+    a_sigs: &[RowSignature],
+    b_sigs: &[RowSignature],
+    b_textured_rows: &[usize],
+    a_start: usize,
+    b_start: usize,
     overlap: usize,
     sample_count: usize,
 ) -> f32 {
     if overlap == 0 || sample_count == 0 {
-        return f32::MAX;
+        return -1.0;
     }
-    let rows = overlap.min(COARSE_ROW_SAMPLES);
-    let mut sum = 0u64;
-    let mut curr_vert_diff = 0u64;
-    let mut last_b: Option<&[u8]> = None;
-
-    // 使用素数采样数 + 桶内非周期抖动，彻底消除等行高代码/文档页（18/20/24px）的等距混叠假零点。
-    for i in 0..rows {
-        let lo = (i * overlap) / rows;
-        let hi = ((i + 1) * overlap) / rows;
-        let span = hi.saturating_sub(lo).max(1);
-        let r = lo + ((i * 29 + 7) % span);
-        let a = &prev_sigs[prev_start + r][..sample_count];
-        let b = &curr_sigs[curr_start + r][..sample_count];
-        for j in 0..sample_count {
-            sum += u64::from(a[j].abs_diff(b[j]));
-        }
-        if let Some(prev_b) = last_b {
-            for j in 0..sample_count {
-                curr_vert_diff += u64::from(b[j].abs_diff(prev_b[j]));
-            }
-        }
-        last_b = Some(b);
-    }
-    if rows >= 2 && curr_vert_diff == 0 {
-        return f32::MAX;
-    }
-    sum as f32 / (rows as f32 * sample_count as f32)
+    let (picked, picked_len) = pick_coarse_rows(b_textured_rows, b_start, overlap);
+    coarse_shift_ncc_with_rows(
+        a_sigs,
+        b_sigs,
+        a_start,
+        b_start,
+        &picked[..picked_len],
+        sample_count,
+    )
 }
 
+#[derive(Clone, Copy)]
 struct FineCheck {
+    full_ncc: f32,
+    inlier_ncc: f32,
+    effective_ncc: f32,
     mad: f32,
-    trimmed_mad: f32,
-    good_row_ratio: f32,
     diff_ratio: f32,
+    good_row_ratio: f32,
+    textured_rows: usize,
+    textured_good_ratio: f32,
+    a_textured_rows: usize,
+    a_textured_good_ratio: f32,
+    b_textured_rows: usize,
+    b_textured_good_ratio: f32,
     has_vertical_texture: bool,
 }
 
+fn select_fine_row_offsets(
+    a_sigs: Option<&[RowSignature]>,
+    b_sigs: Option<&[RowSignature]>,
+    a_sig_start: usize,
+    b_sig_start: usize,
+    overlap: u32,
+) -> Vec<u32> {
+    let ov = overlap as usize;
+    if ov == 0 {
+        return Vec::new();
+    }
+    if ov <= FINE_ROW_SAMPLES {
+        return (0..overlap).collect();
+    }
+
+    let (Some(asigs), Some(bsigs)) = (a_sigs, b_sigs) else {
+        return build_sample_indices(0, overlap, FINE_ROW_SAMPLES);
+    };
+
+    // 取两侧活跃纹理行的并集，保证无论哪一侧的文字笔画错位都必定接受审查。
+    let mut tex_rows = Vec::new();
+    let mut flat_rows = Vec::new();
+    for r in 0..ov {
+        if asigs[a_sig_start + r].textured || bsigs[b_sig_start + r].textured {
+            tex_rows.push(r as u32);
+        } else {
+            flat_rows.push(r as u32);
+        }
+    }
+
+    let mut out = Vec::with_capacity(FINE_ROW_SAMPLES);
+    let tex_take = tex_rows.len().min(FINE_TEXTURED_ROW_SAMPLES);
+    if tex_take == tex_rows.len() {
+        out.extend_from_slice(&tex_rows);
+    } else if tex_take > 0 {
+        for i in 0..tex_take {
+            out.push(tex_rows[(i * tex_rows.len()) / tex_take]);
+        }
+    }
+
+    let rem = FINE_ROW_SAMPLES.saturating_sub(out.len());
+    let flat_take = flat_rows.len().min(rem);
+    if flat_take == flat_rows.len() {
+        out.extend_from_slice(&flat_rows);
+    } else if flat_take > 0 {
+        for i in 0..flat_take {
+            out.push(flat_rows[(i * flat_rows.len()) / flat_take]);
+        }
+    }
+
+    out.sort_unstable();
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
-fn fine_verify_shift(
-    prev: &[u8],
-    curr: &[u8],
-    row_bytes: usize,
-    prev_y_start: u32,
-    curr_y_start: u32,
+fn fine_verify_rows(
+    src_a: RowSource<'_>,
+    src_b: RowSource<'_>,
+    a_y_start: u32,
+    b_y_start: u32,
     overlap: u32,
     fine_xs: &[u32],
+    a_sigs: Option<&[RowSignature]>,
+    b_sigs: Option<&[RowSignature]>,
+    a_sig_start: usize,
+    b_sig_start: usize,
 ) -> FineCheck {
-    let row_offsets = build_sample_indices(0, overlap, FINE_ROW_SAMPLES);
+    let row_offsets = select_fine_row_offsets(a_sigs, b_sigs, a_sig_start, b_sig_start, overlap);
     if row_offsets.is_empty() || fine_xs.is_empty() {
         return FineCheck {
+            full_ncc: 0.0,
+            inlier_ncc: 0.0,
+            effective_ncc: 0.0,
             mad: f32::MAX,
-            trimmed_mad: f32::MAX,
-            good_row_ratio: 0.0,
             diff_ratio: 0.0,
+            good_row_ratio: 0.0,
+            textured_rows: 0,
+            textured_good_ratio: 0.0,
+            a_textured_rows: 0,
+            a_textured_good_ratio: 0.0,
+            b_textured_rows: 0,
+            b_textured_good_ratio: 0.0,
             has_vertical_texture: false,
         };
     }
@@ -1067,94 +1399,365 @@ fn fine_verify_shift(
     let mut diff_points = 0u64;
     let mut total_points = 0u64;
     let mut good_rows = 0usize;
-    let mut row_mads = Vec::with_capacity(row_offsets.len());
+    let mut textured_rows = 0usize;
+    let mut good_textured_rows = 0usize;
+    let mut a_textured_rows = 0usize;
+    let mut good_a_textured_rows = 0usize;
+    let mut b_textured_rows = 0usize;
+    let mut good_b_textured_rows = 0usize;
+
+    let mut full_sum_a = 0u64;
+    let mut full_sum_b = 0u64;
+    let mut full_sq_a = 0u64;
+    let mut full_sq_b = 0u64;
+    let mut full_ab = 0u64;
+
+    let mut inlier_sum_a = 0u64;
+    let mut inlier_sum_b = 0u64;
+    let mut inlier_sq_a = 0u64;
+    let mut inlier_sq_b = 0u64;
+    let mut inlier_ab = 0u64;
+    let mut inlier_channels = 0u64;
+
     let mut vert_contrast_pairs = 0u64;
     let mut vert_total_pairs = 0u64;
     let mut vert_diff_sum = 0u64;
 
+    let row_channels = (fine_xs.len() as u64) * 3;
+    let row_min_total_var = FINE_ROW_MIN_VAR_PER_CHANNEL * (row_channels as f64);
+
     for (idx, &r) in row_offsets.iter().enumerate() {
-        let py = (prev_y_start + r) as usize;
-        let cy = (curr_y_start + r) as usize;
-        let p_row = py * row_bytes;
-        let c_row = cy * row_bytes;
+        let row_a = src_a.row(a_y_start + r);
+        let row_b = src_b.row(b_y_start + r);
+
+        let mut r_sum_a = 0u64;
+        let mut r_sum_b = 0u64;
+        let mut r_sq_a = 0u64;
+        let mut r_sq_b = 0u64;
+        let mut r_ab = 0u64;
         let mut row_diff = 0u64;
 
+        let mut a_min_r = u8::MAX;
+        let mut a_max_r = 0u8;
+        let mut a_min_g = u8::MAX;
+        let mut a_max_g = 0u8;
+        let mut a_min_b = u8::MAX;
+        let mut a_max_b = 0u8;
+
+        let mut b_min_r = u8::MAX;
+        let mut b_max_r = 0u8;
+        let mut b_min_g = u8::MAX;
+        let mut b_max_g = 0u8;
+        let mut b_min_b = u8::MAX;
+        let mut b_max_b = 0u8;
+
         for &x in fine_xs {
-            let x_off = (x as usize) * 4;
-            let po = p_row + x_off;
-            let co = c_row + x_off;
-            let dr = prev[po].abs_diff(curr[co]);
-            let dg = prev[po + 1].abs_diff(curr[co + 1]);
-            let db = prev[po + 2].abs_diff(curr[co + 2]);
+            let xo = (x as usize) * 4;
+            let ar = row_a[xo];
+            let ag = row_a[xo + 1];
+            let ab = row_a[xo + 2];
+            let br = row_b[xo];
+            let bg = row_b[xo + 1];
+            let bb = row_b[xo + 2];
+
+            a_min_r = a_min_r.min(ar);
+            a_max_r = a_max_r.max(ar);
+            a_min_g = a_min_g.min(ag);
+            a_max_g = a_max_g.max(ag);
+            a_min_b = a_min_b.min(ab);
+            a_max_b = a_max_b.max(ab);
+
+            b_min_r = b_min_r.min(br);
+            b_max_r = b_max_r.max(br);
+            b_min_g = b_min_g.min(bg);
+            b_max_g = b_max_g.max(bg);
+            b_min_b = b_min_b.min(bb);
+            b_max_b = b_max_b.max(bb);
+
+            let dr = ar.abs_diff(br);
+            let dg = ag.abs_diff(bg);
+            let db = ab.abs_diff(bb);
             if dr.max(dg).max(db) >= PREFILTER_DIFF_THRESHOLD {
                 diff_points += 1;
             }
             row_diff += u64::from(dr) + u64::from(dg) + u64::from(db);
+
+            let aru = u64::from(ar);
+            let agu = u64::from(ag);
+            let abu = u64::from(ab);
+            let bru = u64::from(br);
+            let bgu = u64::from(bg);
+            let bbu = u64::from(bb);
+
+            r_sum_a += aru + agu + abu;
+            r_sum_b += bru + bgu + bbu;
+            r_sq_a += aru * aru + agu * agu + abu * abu;
+            r_sq_b += bru * bru + bgu * bgu + bbu * bbu;
+            r_ab += aru * bru + agu * bgu + abu * bbu;
         }
 
-        let row_channels = (fine_xs.len() as u64) * 3;
         let row_mad = row_diff as f32 / row_channels as f32;
-        row_mads.push(row_mad);
-        if row_mad <= FINE_GOOD_ROW_MAD {
-            good_rows += 1;
-        }
-        total_diff += row_diff;
-        total_channels += row_channels;
-        total_points += fine_xs.len() as u64;
+        let a_horiz_contrast = (a_max_r.saturating_sub(a_min_r))
+            .max(a_max_g.saturating_sub(a_min_g))
+            .max(a_max_b.saturating_sub(a_min_b));
+        let b_horiz_contrast = (b_max_r.saturating_sub(b_min_r))
+            .max(b_max_g.saturating_sub(b_min_g))
+            .max(b_max_b.saturating_sub(b_min_b));
 
-        // 检测重叠区域在纵向是否存在真实内容变化（拒绝纯色白底/灰底或纯竖条纹误拼）。
+        let mut a_vert_edge = false;
+        let mut b_vert_edge = false;
         if idx > 0 {
-            let prev_c_row = ((curr_y_start + row_offsets[idx - 1]) as usize) * row_bytes;
+            let prev_r = row_offsets[idx - 1];
+            let prev_row_a = src_a.row(a_y_start + prev_r);
+            let prev_row_b = src_b.row(b_y_start + prev_r);
+            let mut max_a_vd = 0u8;
+            let mut max_b_vd = 0u8;
             for &x in fine_xs {
-                let x_off = (x as usize) * 4;
-                let a = prev_c_row + x_off;
-                let b = c_row + x_off;
-                let dr = curr[a].abs_diff(curr[b]);
-                let dg = curr[a + 1].abs_diff(curr[b + 1]);
-                let db = curr[a + 2].abs_diff(curr[b + 2]);
+                let xo = (x as usize) * 4;
+                let adb = prev_row_a[xo]
+                    .abs_diff(row_a[xo])
+                    .max(prev_row_a[xo + 1].abs_diff(row_a[xo + 1]))
+                    .max(prev_row_a[xo + 2].abs_diff(row_a[xo + 2]));
+                max_a_vd = max_a_vd.max(adb);
+
+                let dr = prev_row_b[xo].abs_diff(row_b[xo]);
+                let dg = prev_row_b[xo + 1].abs_diff(row_b[xo + 1]);
+                let db = prev_row_b[xo + 2].abs_diff(row_b[xo + 2]);
                 let max_d = dr.max(dg).max(db);
+                max_b_vd = max_b_vd.max(max_d);
                 if max_d >= PREFILTER_DIFF_THRESHOLD {
                     vert_contrast_pairs += 1;
                 }
                 vert_diff_sum += u64::from(dr) + u64::from(dg) + u64::from(db);
                 vert_total_pairs += 1;
             }
+            // 仅当紧邻两行（或采样步长内）出现清晰色块/横分隔线跳变时计为纵向纹理边。
+            a_vert_edge = max_a_vd >= ROW_TEXTURE_CONTRAST_MIN;
+            b_vert_edge = max_b_vd >= ROW_TEXTURE_CONTRAST_MIN;
         }
+
+        let n_f = row_channels as f64;
+        let var_a = (r_sq_a as f64) - (r_sum_a as f64) * (r_sum_a as f64) / n_f;
+        let var_b = (r_sq_b as f64) - (r_sum_b as f64) * (r_sum_b as f64) / n_f;
+        let a_has_var = var_a >= row_min_total_var;
+        let b_has_var = var_b >= row_min_total_var;
+        let a_is_textured = a_horiz_contrast >= ROW_TEXTURE_CONTRAST_MIN || a_vert_edge;
+        let b_is_textured = b_horiz_contrast >= ROW_TEXTURE_CONTRAST_MIN || b_vert_edge;
+        let is_textured = a_is_textured || b_is_textured;
+
+        // 活跃纹理行校验：若任一侧含显著水平文字/边缘方差，则必须同时满足行 MAD <= 8.0 且行内 NCC >= 0.85；
+        // 若两侧均为整行单色横线（无水平方差），要求行 MAD <= 4.0。
+        let row_good = if a_has_var || b_has_var {
+            if a_has_var && b_has_var && row_mad <= FINE_TEXTURED_ROW_MAD_MAX {
+                let cov = (r_ab as f64) - (r_sum_a as f64) * (r_sum_b as f64) / n_f;
+                let denom = (var_a * var_b).sqrt();
+                denom > 0.0 && (cov / denom) as f32 >= FINE_TEXTURED_ROW_NCC_MIN
+            } else {
+                false
+            }
+        } else if is_textured {
+            row_mad <= 4.0
+        } else {
+            row_mad <= FINE_TEXTURED_ROW_MAD_MAX
+        };
+
+        if row_good {
+            good_rows += 1;
+            inlier_sum_a += r_sum_a;
+            inlier_sum_b += r_sum_b;
+            inlier_sq_a += r_sq_a;
+            inlier_sq_b += r_sq_b;
+            inlier_ab += r_ab;
+            inlier_channels += row_channels;
+        }
+        if a_is_textured {
+            a_textured_rows += 1;
+            if row_good {
+                good_a_textured_rows += 1;
+            }
+        }
+        if b_is_textured {
+            b_textured_rows += 1;
+            if row_good {
+                good_b_textured_rows += 1;
+            }
+        }
+        if is_textured {
+            textured_rows += 1;
+            if row_good {
+                good_textured_rows += 1;
+            }
+        }
+
+        full_sum_a += r_sum_a;
+        full_sum_b += r_sum_b;
+        full_sq_a += r_sq_a;
+        full_sq_b += r_sq_b;
+        full_ab += r_ab;
+        total_diff += row_diff;
+        total_channels += row_channels;
+        total_points += fine_xs.len() as u64;
     }
 
-    row_mads.sort_by(f32::total_cmp);
-    let keep = ((row_mads.len() * 80) / 100).max(1);
-    let trimmed_mad = row_mads[..keep].iter().copied().sum::<f32>() / keep as f32;
-
+    let full_ncc = calc_ncc(
+        full_sum_a,
+        full_sum_b,
+        full_sq_a,
+        full_sq_b,
+        full_ab,
+        total_channels,
+    );
+    let inlier_ncc = calc_ncc(
+        inlier_sum_a,
+        inlier_sum_b,
+        inlier_sq_a,
+        inlier_sq_b,
+        inlier_ab,
+        inlier_channels,
+    );
     let mad = total_diff as f32 / total_channels.max(1) as f32;
     let good_row_ratio = good_rows as f32 / row_offsets.len() as f32;
     let diff_ratio = diff_points as f32 / total_points.max(1) as f32;
+    let textured_good_ratio = if textured_rows > 0 {
+        good_textured_rows as f32 / textured_rows as f32
+    } else {
+        0.0
+    };
+    let a_textured_good_ratio = if a_textured_rows > 0 {
+        good_a_textured_rows as f32 / a_textured_rows as f32
+    } else {
+        0.0
+    };
+    let b_textured_good_ratio = if b_textured_rows > 0 {
+        good_b_textured_rows as f32 / b_textured_rows as f32
+    } else {
+        0.0
+    };
     let vert_mad = vert_diff_sum as f32 / (vert_total_pairs.max(1) as f32 * 3.0);
     let vert_contrast_ratio = vert_contrast_pairs as f32 / vert_total_pairs.max(1) as f32;
     let has_vertical_texture = vert_mad >= 0.6 || vert_contrast_ratio >= 0.003;
 
+    let effective_ncc = if full_ncc >= FINE_MIN_NCC {
+        full_ncc
+    } else if good_row_ratio >= FINE_TEXTURED_GOOD_RATIO_MIN
+        && textured_good_ratio >= FINE_HOVER_MIN_UNION_TEX_RATIO
+        && full_ncc >= FINE_HOVER_MIN_FULL_NCC
+        && inlier_ncc >= FINE_HOVER_MIN_INLIER_NCC
+    {
+        full_ncc.max(inlier_ncc * 0.96)
+    } else {
+        full_ncc
+    };
+
     FineCheck {
+        full_ncc,
+        inlier_ncc,
+        effective_ncc,
         mad,
-        trimmed_mad,
-        good_row_ratio,
         diff_ratio,
+        good_row_ratio,
+        textured_rows,
+        textured_good_ratio,
+        a_textured_rows,
+        a_textured_good_ratio,
+        b_textured_rows,
+        b_textured_good_ratio,
         has_vertical_texture,
     }
 }
 
+fn passes_fine_thresholds(check: &FineCheck) -> bool {
+    if !check.has_vertical_texture
+        || check.textured_rows < FINE_MIN_TEXTURED_ROWS
+        || check.good_row_ratio < FINE_TEXTURED_GOOD_RATIO_MIN
+    {
+        return false;
+    }
+    if check.textured_good_ratio >= FINE_TEXTURED_GOOD_RATIO_MIN && check.full_ncc >= FINE_MIN_NCC {
+        return true;
+    }
+    // 局部 ≤15% 鼠标悬停高亮卡片容忍：高亮块会把单侧空白行染成卡片色并拉高并集分母，
+    // 因此允许单侧自身纹理行 >= 82% 且并集 >= 72%，同时强制好行子集具备高纹理相关性 (inlier_ncc >= 0.95)。
+    let single_side_tex_ok = (check.a_textured_rows >= FINE_MIN_TEXTURED_ROWS
+        && check.a_textured_good_ratio >= FINE_TEXTURED_GOOD_RATIO_MIN)
+        || (check.b_textured_rows >= FINE_MIN_TEXTURED_ROWS
+            && check.b_textured_good_ratio >= FINE_TEXTURED_GOOD_RATIO_MIN);
+    single_side_tex_ok
+        && check.textured_good_ratio >= FINE_HOVER_MIN_UNION_TEX_RATIO
+        && check.inlier_ncc >= FINE_HOVER_MIN_INLIER_NCC
+        && check.full_ncc >= FINE_HOVER_MIN_FULL_NCC
+}
+
+fn beats_zero_baseline(check: &FineCheck, zero: &FineCheck) -> bool {
+    check.effective_ncc >= zero.full_ncc + 0.12
+        || (check.effective_ncc >= 0.95 && zero.full_ncc < 0.90)
+        || (check.effective_ncc >= 0.98
+            && zero.full_ncc < 0.95
+            && check.textured_good_ratio >= zero.textured_good_ratio + 0.15)
+}
+
 #[derive(Clone, Copy)]
 struct VerifiedShift {
-    trimmed_mad: f32,
+    ncc: f32,
+    textured_good_ratio: f32,
     mad: f32,
     dy: u32,
 }
 
+#[derive(Clone, Copy)]
+struct VerifiedCanvasPos {
+    ncc: f32,
+    textured_good_ratio: f32,
+    mad: f32,
+    /// 对 `Down` 模式为 `curr_active_top` 对齐到的画布行号；
+    /// 对 `Up` 模式：内部候选为非负画布行号，扩展候选为 `canvas_search_start - net_new`（可能为负）。
+    canvas_y: i32,
+    net_new: u32,
+}
+
+fn compare_verified_quality(
+    ncc_a: f32,
+    tex_a: f32,
+    mad_a: f32,
+    ncc_b: f32,
+    tex_b: f32,
+    mad_b: f32,
+) -> std::cmp::Ordering {
+    ncc_b
+        .total_cmp(&ncc_a)
+        .then_with(|| tex_b.total_cmp(&tex_a))
+        .then_with(|| mad_a.total_cmp(&mad_b))
+}
+
+fn candidate_clearly_better(a: VerifiedShift, b: VerifiedShift) -> bool {
+    a.ncc >= b.ncc + 0.03
+        || ((a.ncc - b.ncc).abs() < 0.03 && a.textured_good_ratio >= b.textured_good_ratio + 0.05)
+        || ((a.ncc - b.ncc).abs() < 0.015 && a.mad + 0.8 < b.mad)
+}
+
+fn ext_overwhelmingly_beats_inside(ext: VerifiedCanvasPos, inside: VerifiedCanvasPos) -> bool {
+    // 仅当边缘扩展在像素精度上压倒性胜过内部匹配（典型场景：高度同构的模板卡片/日志列表，
+    // 新一屏与旧卡片结构 95%~99% 相似，而边缘接缝处逐像素严丝合缝）时才放行扩展；
+    // 其余任何等价或内部占优情形一律按 InsideCanvas 拒拼，严防重复。
+    if ext.ncc < 0.985 || ext.textured_good_ratio < 0.95 {
+        return false;
+    }
+    let clear_margin = ext.ncc >= inside.ncc + 0.012 && ext.mad + 0.4 < inside.mad;
+    let pixel_exact_wins = ext.ncc >= 0.995
+        && ext.mad <= 0.25
+        && ext.textured_good_ratio >= 0.98
+        && inside.mad >= ext.mad + 0.25
+        && ext.ncc >= inside.ncc + 0.003;
+    clear_margin || pixel_exact_wins
+}
+
 #[allow(clippy::too_many_arguments)]
-fn search_best_direction_shift(
+fn search_initial_direction_shift(
     prev: &[u8],
     curr: &[u8],
-    prev_sigs: &[RowSig],
-    curr_sigs: &[RowSig],
+    prev_sigs: &[RowSignature],
+    curr_sigs: &[RowSignature],
+    curr_textured_rows: &[usize],
     sig_count: usize,
     row_bytes: usize,
     active_top: u32,
@@ -1171,35 +1774,56 @@ fn search_best_direction_shift(
             ScrollDirection::Down => (dy as usize, 0),
             ScrollDirection::Up => (0, dy as usize),
         };
-        let mad = coarse_shift_mad(prev_sigs, curr_sigs, p_start, c_start, overlap, sig_count);
-        if mad <= COARSE_CANDIDATE_MAD_CUTOFF {
-            candidates.push((mad, dy));
+        let ncc = coarse_shift_ncc(
+            prev_sigs,
+            curr_sigs,
+            curr_textured_rows,
+            p_start,
+            c_start,
+            overlap,
+            sig_count,
+        );
+        if ncc >= COARSE_NCC_CUTOFF {
+            candidates.push((ncc, dy));
         }
     }
     if candidates.is_empty() {
         return None;
     }
-    candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     candidates.truncate(TOP_CANDIDATES);
 
+    let prev_src = RowSource::Frame {
+        rgba: prev,
+        row_bytes,
+    };
+    let curr_src = RowSource::Frame {
+        rgba: curr,
+        row_bytes,
+    };
     let mut verified: Vec<VerifiedShift> = Vec::new();
     for (_, dy) in candidates {
         let overlap = active_h - dy;
-        let (prev_y, curr_y) = match direction {
-            ScrollDirection::Down => (active_top + dy, active_top),
-            ScrollDirection::Up => (active_top, active_top + dy),
+        let (prev_y, curr_y, p_sig, c_sig) = match direction {
+            ScrollDirection::Down => (active_top + dy, active_top, dy as usize, 0usize),
+            ScrollDirection::Up => (active_top, active_top + dy, 0usize, dy as usize),
         };
-        let check = fine_verify_shift(prev, curr, row_bytes, prev_y, curr_y, overlap, fine_xs);
-        let better_than_zero = check.trimmed_mad < zero_check.trimmed_mad * 0.72
-            || check.mad < zero_check.mad * 0.72
-            || (check.trimmed_mad <= 2.5 && zero_check.diff_ratio >= 0.008);
-        if check.has_vertical_texture
-            && check.good_row_ratio >= FINE_GOOD_ROW_RATIO_MIN
-            && check.trimmed_mad <= MAX_FINE_TRIMMED_MAD
-            && better_than_zero
-        {
+        let check = fine_verify_rows(
+            prev_src,
+            curr_src,
+            prev_y,
+            curr_y,
+            overlap,
+            fine_xs,
+            Some(prev_sigs),
+            Some(curr_sigs),
+            p_sig,
+            c_sig,
+        );
+        if passes_fine_thresholds(&check) && beats_zero_baseline(&check, zero_check) {
             verified.push(VerifiedShift {
-                trimmed_mad: check.trimmed_mad,
+                ncc: check.effective_ncc,
+                textured_good_ratio: check.textured_good_ratio,
                 mad: check.mad,
                 dy,
             });
@@ -1210,150 +1834,147 @@ fn search_best_direction_shift(
     }
 
     verified.sort_by(|a, b| {
-        a.trimmed_mad
-            .total_cmp(&b.trimmed_mad)
-            .then_with(|| a.mad.total_cmp(&b.mad))
-            .then_with(|| a.dy.cmp(&b.dy))
+        compare_verified_quality(
+            a.ncc,
+            a.textured_good_ratio,
+            a.mad,
+            b.ncc,
+            b.textured_good_ratio,
+            b.mad,
+        )
+        .then_with(|| a.dy.cmp(&b.dy))
     });
     let best = verified[0];
-    // 在误差等价带内优先取最小位移（最大重叠区，防止周期性重复元素误跨屏）。
+    // 在高质量等价带内优先取最小位移（最大重叠区，防止周期性重复元素跨屏误跳）。
     verified
         .into_iter()
-        .filter(|v| v.trimmed_mad <= best.trimmed_mad + 0.5 && v.mad <= best.mad + 1.0)
+        .filter(|v| v.ncc >= best.ncc - 0.015 && v.mad <= best.mad + 1.0)
         .min_by_key(|v| v.dy)
 }
 
-fn candidate_clearly_better(a: VerifiedShift, b: VerifiedShift) -> bool {
-    a.trimmed_mad + 0.5 < b.trimmed_mad
-        || ((a.trimmed_mad - b.trimmed_mad).abs() <= 0.5 && a.mad + 0.8 < b.mad)
-}
+impl VerticalStitcher {
+    fn match_frame_against_canvas(&self, curr: &[u8]) -> MatchOutcome {
+        let (x_start, x_end) = active_x_range(self.width);
+        if x_end <= x_start {
+            return MatchOutcome::Static;
+        }
 
-fn find_scroll_match(
-    prev: &[u8],
-    curr: &[u8],
-    width: u32,
-    height: u32,
-    row_bytes: usize,
-    locked_direction: Option<ScrollDirection>,
-) -> MatchOutcome {
-    let (x_start, x_end) = active_x_range(width);
-    if x_end <= x_start {
-        return MatchOutcome::Static;
+        // 第 0 步：极低开销网格快筛，静止帧直接返回。
+        if !prefilter_has_change(
+            &self.last_frame,
+            curr,
+            self.frame_height,
+            self.row_bytes,
+            x_start,
+            x_end,
+        ) {
+            return MatchOutcome::Static;
+        }
+
+        // 第 1 步：选出真正发生滚动的活跃列（自动排除固定侧边栏与滚动条带）。
+        let fine_xs = select_active_columns(
+            &self.last_frame,
+            curr,
+            self.frame_height,
+            self.row_bytes,
+            x_start,
+            x_end,
+        );
+        if fine_xs.is_empty() {
+            return MatchOutcome::Static;
+        }
+
+        match self.direction {
+            None => self.match_initial_direction(curr, &fine_xs),
+            Some(ScrollDirection::Down) => self.match_in_down_canvas(curr, &fine_xs),
+            Some(ScrollDirection::Up) => self.match_in_up_canvas(curr, &fine_xs),
+        }
     }
 
-    // 第 0 步：极低开销网格快筛，静止帧直接返回。
-    if !prefilter_has_change(prev, curr, height, row_bytes, x_start, x_end) {
-        return MatchOutcome::Static;
-    }
+    fn match_initial_direction(&self, curr: &[u8], fine_xs: &[u32]) -> MatchOutcome {
+        let vh = self.frame_height;
+        let prev_src = RowSource::Frame {
+            rgba: &self.last_frame,
+            row_bytes: self.row_bytes,
+        };
+        let curr_src = RowSource::Frame {
+            rgba: curr,
+            row_bytes: self.row_bytes,
+        };
+        let (raw_top, raw_bottom) =
+            detect_raw_static_margins(prev_src, prev_src, vh, curr, vh, self.row_bytes, fine_xs);
+        let active_top = raw_top;
+        let active_bottom = vh.saturating_sub(raw_bottom);
+        let active_h = active_bottom.saturating_sub(active_top);
 
-    // 第 1 步：选出真正发生滚动的活跃列（自动排除固定侧边栏与滚动条带）。
-    let fine_xs = select_active_columns(prev, curr, height, row_bytes, x_start, x_end);
-    if fine_xs.is_empty() {
-        return MatchOutcome::Static;
-    }
+        let min_overlap = (active_h / 6).clamp(32, 110).min(active_h / 2);
+        if active_h < MIN_SCROLL_STEP_PX.saturating_add(min_overlap) {
+            return MatchOutcome::Static;
+        }
+        let max_dy = active_h - min_overlap;
 
-    let (raw_top, raw_bottom) = detect_raw_static_margins(prev, curr, height, row_bytes, &fine_xs);
-    let active_top = raw_top;
-    let active_bottom = height.saturating_sub(raw_bottom);
-    let active_h = active_bottom.saturating_sub(active_top);
+        let sig_xs = subsample_columns(fine_xs, SIG_SAMPLES);
+        let (prev_sigs, _) =
+            compute_row_signatures(prev_src, active_top, active_h, &sig_xs, fine_xs);
+        let (curr_sigs, curr_textured_rows) =
+            compute_row_signatures(curr_src, active_top, active_h, &sig_xs, fine_xs);
+        if curr_textured_rows.len() < FINE_MIN_TEXTURED_ROWS {
+            return MatchOutcome::Static;
+        }
 
-    let min_overlap = (active_h / 8).clamp(24, 64).min(active_h / 2);
-    if active_h < MIN_SCROLL_STEP_PX.saturating_add(min_overlap) {
-        return MatchOutcome::Static;
-    }
-    let max_dy = active_h - min_overlap;
+        let zero_check = fine_verify_rows(
+            prev_src,
+            curr_src,
+            active_top,
+            active_top,
+            active_h,
+            fine_xs,
+            Some(&prev_sigs),
+            Some(&curr_sigs),
+            0,
+            0,
+        );
+        if zero_check.diff_ratio < PREFILTER_DIFF_RATIO_MIN
+            && zero_check.mad < PREFILTER_MEAN_DIFF_MIN
+        {
+            return MatchOutcome::Static;
+        }
+        if !zero_check.has_vertical_texture {
+            return MatchOutcome::Static;
+        }
 
-    let zero_check = fine_verify_shift(
-        prev, curr, row_bytes, active_top, active_top, active_h, &fine_xs,
-    );
-    if zero_check.diff_ratio < PREFILTER_DIFF_RATIO_MIN && zero_check.mad < PREFILTER_MEAN_DIFF_MIN
-    {
-        return MatchOutcome::Static;
-    }
-    if !zero_check.has_vertical_texture {
-        return MatchOutcome::Static;
-    }
-
-    let sig_xs = subsample_columns(&fine_xs, SIG_SAMPLES);
-    let prev_sigs = compute_row_signatures(prev, active_top, active_h, row_bytes, &sig_xs);
-    let curr_sigs = compute_row_signatures(curr, active_top, active_h, row_bytes, &sig_xs);
-
-    let best_down = match locked_direction {
-        Some(ScrollDirection::Up) => None,
-        None | Some(ScrollDirection::Down) => search_best_direction_shift(
-            prev,
+        let best_down = search_initial_direction_shift(
+            &self.last_frame,
             curr,
             &prev_sigs,
             &curr_sigs,
+            &curr_textured_rows,
             sig_xs.len(),
-            row_bytes,
+            self.row_bytes,
             active_top,
             active_h,
             max_dy,
-            &fine_xs,
+            fine_xs,
             &zero_check,
             ScrollDirection::Down,
-        ),
-    };
-    let skip_opposite_for_down = matches!(locked_direction, Some(ScrollDirection::Down))
-        && best_down.is_some_and(|d| d.trimmed_mad <= 0.4 && d.mad <= 0.7);
-    let best_up = if skip_opposite_for_down {
-        None
-    } else {
-        search_best_direction_shift(
-            prev,
+        );
+        let best_up = search_initial_direction_shift(
+            &self.last_frame,
             curr,
             &prev_sigs,
             &curr_sigs,
+            &curr_textured_rows,
             sig_xs.len(),
-            row_bytes,
+            self.row_bytes,
             active_top,
             active_h,
             max_dy,
-            &fine_xs,
+            fine_xs,
             &zero_check,
             ScrollDirection::Up,
-        )
-    };
-    let best_down = if matches!(locked_direction, Some(ScrollDirection::Up))
-        && !best_up.is_some_and(|u| u.trimmed_mad <= 0.4 && u.mad <= 0.7)
-    {
-        search_best_direction_shift(
-            prev,
-            curr,
-            &prev_sigs,
-            &curr_sigs,
-            sig_xs.len(),
-            row_bytes,
-            active_top,
-            active_h,
-            max_dy,
-            &fine_xs,
-            &zero_check,
-            ScrollDirection::Down,
-        )
-    } else {
-        best_down
-    };
+        );
 
-    let chosen = match locked_direction {
-        Some(ScrollDirection::Down) => match (best_down, best_up) {
-            (Some(down), Some(up)) if candidate_clearly_better(up, down) => {
-                return MatchOutcome::Rollback;
-            }
-            (Some(down), _) => (ScrollDirection::Down, down),
-            (None, Some(_)) => return MatchOutcome::Rollback,
-            (None, None) => return MatchOutcome::UnmatchedChange,
-        },
-        Some(ScrollDirection::Up) => match (best_up, best_down) {
-            (Some(up), Some(down)) if candidate_clearly_better(down, up) => {
-                return MatchOutcome::Rollback;
-            }
-            (Some(up), _) => (ScrollDirection::Up, up),
-            (None, Some(_)) => return MatchOutcome::Rollback,
-            (None, None) => return MatchOutcome::UnmatchedChange,
-        },
-        None => match (best_down, best_up) {
+        let chosen = match (best_down, best_up) {
             (Some(down), None) => (ScrollDirection::Down, down),
             (None, Some(up)) => (ScrollDirection::Up, up),
             (Some(down), Some(up)) => {
@@ -1366,26 +1987,978 @@ fn find_scroll_match(
                 }
             }
             (None, None) => return MatchOutcome::UnmatchedChange,
-        },
-    };
+        };
 
-    // 第 3 步：拿到精确位移后再精确界定吸顶/吸底固定栏，纯色页面留白不会误切。
-    let (top_static, bottom_static) = refine_static_bars(
-        prev,
-        curr,
-        height,
-        row_bytes,
-        &fine_xs,
-        chosen.0,
-        chosen.1.dy,
-    );
+        let (top_static, bottom_static) = refine_static_bars(
+            prev_src,
+            prev_src,
+            vh,
+            curr,
+            vh,
+            self.row_bytes,
+            fine_xs,
+            chosen.0,
+            chosen.1.dy,
+        );
 
-    MatchOutcome::Matched(ScrollMatch {
-        direction: chosen.0,
-        top_static,
-        bottom_static,
-        dy: chosen.1.dy,
-    })
+        MatchOutcome::Matched(ScrollMatch {
+            direction: chosen.0,
+            top_static,
+            bottom_static,
+            dy: chosen.1.dy,
+        })
+    }
+
+    fn match_in_down_canvas(&self, curr: &[u8], fine_xs: &[u32]) -> MatchOutcome {
+        let vh = self.frame_height;
+        let total_h = self.total_height();
+        let last_src = RowSource::Frame {
+            rgba: &self.last_frame,
+            row_bytes: self.row_bytes,
+        };
+        let canvas_src = RowSource::Canvas(self);
+        let curr_src = RowSource::Frame {
+            rgba: curr,
+            row_bytes: self.row_bytes,
+        };
+
+        let (raw_top, raw_bottom) = detect_raw_static_margins(
+            last_src,
+            canvas_src,
+            total_h,
+            curr,
+            vh,
+            self.row_bytes,
+            fine_xs,
+        );
+        let (curr_active_top, trim_bot) = clamp_combined_static_margins(
+            raw_top,
+            raw_bottom.max(self.last_bottom_bar).min(vh / 3),
+            vh,
+        );
+        let curr_active_bottom = vh.saturating_sub(trim_bot);
+        let active_h = curr_active_bottom.saturating_sub(curr_active_top);
+
+        let min_overlap = (active_h / 6).clamp(32, 110).min(active_h / 2);
+        if active_h < MIN_SCROLL_STEP_PX.saturating_add(min_overlap) {
+            return MatchOutcome::Static;
+        }
+        let canvas_body_start = self.last_top_bar.min(total_h);
+        let canvas_search_end = total_h.saturating_sub(trim_bot);
+        if canvas_search_end < canvas_body_start.saturating_add(min_overlap) {
+            return MatchOutcome::Static;
+        }
+
+        let sig_xs = subsample_columns(fine_xs, SIG_SAMPLES);
+        let (curr_sigs, curr_textured_rows) =
+            compute_row_signatures(curr_src, curr_active_top, active_h, &sig_xs, fine_xs);
+        if curr_textured_rows.len() < FINE_MIN_TEXTURED_ROWS {
+            return MatchOutcome::Static;
+        }
+
+        // 原位基线：比较 last_frame 与 curr 同活跃带，防静止/微抖误拼。
+        let (last_sigs, _) =
+            compute_row_signatures(last_src, curr_active_top, active_h, &sig_xs, fine_xs);
+        let zero_check = fine_verify_rows(
+            last_src,
+            curr_src,
+            curr_active_top,
+            curr_active_top,
+            active_h,
+            fine_xs,
+            Some(&last_sigs),
+            Some(&curr_sigs),
+            0,
+            0,
+        );
+        if zero_check.diff_ratio < PREFILTER_DIFF_RATIO_MIN
+            && zero_check.mad < PREFILTER_MEAN_DIFF_MIN
+        {
+            return MatchOutcome::Static;
+        }
+        if !zero_check.has_vertical_texture {
+            return MatchOutcome::Static;
+        }
+
+        let max_canvas_y = canvas_search_end.saturating_sub(min_overlap);
+        let edge_win_start = canvas_search_end
+            .saturating_sub(vh.saturating_mul(2))
+            .max(canvas_body_start);
+
+        // 将画布底端 `min(total_h, 2 * vh)` 主边缘窗与 `viewport_pos ± vh` 回滚追踪窗统一合并考量：
+        // 绝不能在尚未确认是否落回追踪窗内部前，就采信底端短重叠扩展，彻底杜绝深度回滚重复拼接！
+        let merged_start = if let Some(vp) = self.viewport_pos {
+            let vp_active_y = vp.saturating_add(curr_active_top);
+            let vp_lo = vp_active_y.saturating_sub(vh).max(canvas_body_start);
+            let vp_hi = vp_active_y.saturating_add(vh).min(max_canvas_y);
+            if vp_hi.saturating_add(1) >= edge_win_start {
+                // 两窗口重叠或紧邻：合并为单次连续搜索，零重复签名计算。
+                edge_win_start.min(vp_lo)
+            } else {
+                edge_win_start
+            }
+        } else {
+            edge_win_start
+        };
+
+        // 若追踪窗与主边缘窗分离（用户回滚超过 3 屏深），先验证追踪窗内是否命中画布内部！
+        if let Some(vp) = self.viewport_pos {
+            let vp_active_y = vp.saturating_add(curr_active_top);
+            let vp_lo = vp_active_y.saturating_sub(vh).max(canvas_body_start);
+            let vp_hi = vp_active_y
+                .saturating_add(vh)
+                .min(merged_start.saturating_sub(1))
+                .min(max_canvas_y);
+            if vp_lo <= vp_hi {
+                let deep_end = vp_hi.saturating_add(active_h).min(canvas_search_end);
+                if deep_end >= vp_lo.saturating_add(min_overlap)
+                    && let Some(MatchOutcome::InsideCanvas { viewport_pos }) = self
+                        .search_down_canvas_range(
+                            curr_src,
+                            &curr_sigs,
+                            &curr_textured_rows,
+                            &sig_xs,
+                            fine_xs,
+                            curr_active_top,
+                            active_h,
+                            vp_lo,
+                            deep_end,
+                            vp_hi,
+                            &zero_check,
+                        )
+                {
+                    return MatchOutcome::InsideCanvas { viewport_pos };
+                }
+            }
+        }
+
+        // 搜索合并后的画布底部滑动窗口（优先判定内部命中，无内部命中时才允许底端净新增扩展）。
+        if let Some(outcome) = self.search_down_canvas_range(
+            curr_src,
+            &curr_sigs,
+            &curr_textured_rows,
+            &sig_xs,
+            fine_xs,
+            curr_active_top,
+            active_h,
+            merged_start,
+            canvas_search_end,
+            max_canvas_y,
+            &zero_check,
+        ) {
+            return outcome;
+        }
+
+        // 3. 检测是否逆向向上滚过了首屏起点（不拼接且不误报 stalled_hint）。
+        if self.is_reverse_past_down_top(
+            curr_src,
+            &curr_sigs,
+            &curr_textured_rows,
+            &sig_xs,
+            fine_xs,
+            curr_active_top,
+            active_h,
+            canvas_body_start,
+            canvas_search_end,
+            min_overlap,
+        ) {
+            return MatchOutcome::Rollback;
+        }
+
+        MatchOutcome::UnmatchedChange
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_down_canvas_range(
+        &self,
+        curr_src: RowSource<'_>,
+        curr_sigs: &[RowSignature],
+        curr_textured_rows: &[usize],
+        sig_xs: &[u32],
+        fine_xs: &[u32],
+        curr_active_top: u32,
+        active_h: u32,
+        win_start: u32,
+        win_end: u32,
+        max_canvas_y: u32,
+        zero_check: &FineCheck,
+    ) -> Option<MatchOutcome> {
+        if win_start > max_canvas_y || win_end <= win_start {
+            return None;
+        }
+        let canvas_src = RowSource::Canvas(self);
+        let canvas_rows = win_end - win_start;
+        let (canvas_sigs, _) =
+            compute_row_signatures(canvas_src, win_start, canvas_rows, sig_xs, fine_xs);
+        let canvas_search_end = self
+            .total_height()
+            .saturating_sub(self.frame_height.saturating_sub(curr_active_top + active_h));
+
+        let mut inside_cands: Vec<(f32, u32)> = Vec::new();
+        let mut ext_cands: Vec<(f32, u32, u32)> = Vec::new();
+
+        let (full_picked, full_picked_len) =
+            pick_coarse_rows(curr_textured_rows, 0, active_h as usize);
+
+        for canvas_y in win_start..=max_canvas_y {
+            let overlap_u32 = canvas_search_end.saturating_sub(canvas_y).min(active_h);
+            let net_new = canvas_y
+                .saturating_add(active_h)
+                .saturating_sub(canvas_search_end);
+            let c_sig_start = (canvas_y - win_start) as usize;
+            if c_sig_start + (overlap_u32 as usize) > canvas_sigs.len() {
+                continue;
+            }
+            let ncc = if overlap_u32 == active_h {
+                coarse_shift_ncc_with_rows(
+                    &canvas_sigs,
+                    curr_sigs,
+                    c_sig_start,
+                    0,
+                    &full_picked[..full_picked_len],
+                    sig_xs.len(),
+                )
+            } else {
+                coarse_shift_ncc(
+                    &canvas_sigs,
+                    curr_sigs,
+                    curr_textured_rows,
+                    c_sig_start,
+                    0,
+                    overlap_u32 as usize,
+                    sig_xs.len(),
+                )
+            };
+            if ncc >= COARSE_NCC_CUTOFF {
+                if net_new < MIN_SCROLL_STEP_PX {
+                    inside_cands.push((ncc, canvas_y));
+                } else {
+                    ext_cands.push((ncc, canvas_y, net_new));
+                }
+            }
+        }
+
+        // 强制把当前视口追踪位置与 last_frame 位置纳入内部精验，确保静止/微抖零漏检。
+        for anchor_y in [
+            self.viewport_pos
+                .map(|vp| vp.saturating_add(curr_active_top)),
+            Some(canvas_search_end.saturating_sub(active_h)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if anchor_y >= win_start
+                && anchor_y <= max_canvas_y
+                && anchor_y.saturating_add(active_h) <= canvas_search_end
+                && !inside_cands.iter().any(|&(_, y)| y == anchor_y)
+            {
+                inside_cands.push((0.0, anchor_y));
+            }
+        }
+
+        inside_cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        inside_cands.truncate(TOP_CANDIDATES);
+        ext_cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+        ext_cands.truncate(TOP_CANDIDATES);
+
+        let mut best_inside: Option<VerifiedCanvasPos> = None;
+        for (_, canvas_y) in inside_cands {
+            let overlap = canvas_search_end.saturating_sub(canvas_y).min(active_h);
+            let c_sig_start = (canvas_y - win_start) as usize;
+            if c_sig_start + (overlap as usize) > canvas_sigs.len() {
+                continue;
+            }
+            let check = fine_verify_rows(
+                canvas_src,
+                curr_src,
+                canvas_y,
+                curr_active_top,
+                overlap,
+                fine_xs,
+                Some(&canvas_sigs),
+                Some(curr_sigs),
+                c_sig_start,
+                0,
+            );
+            if passes_fine_thresholds(&check) {
+                let cand = VerifiedCanvasPos {
+                    ncc: check.effective_ncc,
+                    textured_good_ratio: check.textured_good_ratio,
+                    mad: check.mad,
+                    canvas_y: canvas_y as i32,
+                    net_new: 0,
+                };
+                if best_inside.is_none_or(|b| {
+                    compare_verified_quality(
+                        cand.ncc,
+                        cand.textured_good_ratio,
+                        cand.mad,
+                        b.ncc,
+                        b.textured_good_ratio,
+                        b.mad,
+                    )
+                    .is_lt()
+                }) {
+                    best_inside = Some(cand);
+                }
+            }
+        }
+
+        let mut verified_ext: Vec<VerifiedCanvasPos> = Vec::new();
+        for (_, canvas_y, net_new) in ext_cands {
+            let overlap = active_h.saturating_sub(net_new);
+            let c_sig_start = (canvas_y - win_start) as usize;
+            if c_sig_start + (overlap as usize) > canvas_sigs.len() {
+                continue;
+            }
+            let check = fine_verify_rows(
+                canvas_src,
+                curr_src,
+                canvas_y,
+                curr_active_top,
+                overlap,
+                fine_xs,
+                Some(&canvas_sigs),
+                Some(curr_sigs),
+                c_sig_start,
+                0,
+            );
+            if passes_fine_thresholds(&check) && beats_zero_baseline(&check, zero_check) {
+                verified_ext.push(VerifiedCanvasPos {
+                    ncc: check.effective_ncc,
+                    textured_good_ratio: check.textured_good_ratio,
+                    mad: check.mad,
+                    canvas_y: canvas_y as i32,
+                    net_new,
+                });
+            }
+        }
+
+        verified_ext.sort_by(|a, b| {
+            compare_verified_quality(
+                a.ncc,
+                a.textured_good_ratio,
+                a.mad,
+                b.ncc,
+                b.textured_good_ratio,
+                b.mad,
+            )
+            .then_with(|| a.net_new.cmp(&b.net_new))
+        });
+        let best_ext = verified_ext.first().copied().and_then(|top| {
+            verified_ext
+                .into_iter()
+                .filter(|v| v.ncc >= top.ncc - 0.015 && v.mad <= top.mad + 1.0)
+                .min_by_key(|v| v.net_new)
+        });
+
+        // 防重复铁律：只要新帧精准落回已拼画布内部（整屏重叠且通过三重硬门槛），
+        // 除非边缘扩展在像素精度上压倒性胜出（防重复模板卡片误锁内部），一律按 InsideCanvas 零拼接！
+        if let Some(inside) = best_inside
+            && !best_ext.is_some_and(|ext| ext_overwhelmingly_beats_inside(ext, inside))
+        {
+            let new_vp = (inside.canvas_y as u32).saturating_sub(curr_active_top);
+            return Some(MatchOutcome::InsideCanvas {
+                viewport_pos: new_vp,
+            });
+        }
+
+        let ext = best_ext?;
+        let last_src = RowSource::Frame {
+            rgba: &self.last_frame,
+            row_bytes: self.row_bytes,
+        };
+        let curr_slice = match curr_src {
+            RowSource::Frame { rgba, .. } => rgba,
+            RowSource::Canvas(_) => return None,
+        };
+        let (top_static, bottom_static) = refine_static_bars(
+            last_src,
+            canvas_src,
+            self.total_height(),
+            curr_slice,
+            self.frame_height,
+            self.row_bytes,
+            fine_xs,
+            ScrollDirection::Down,
+            ext.net_new,
+        );
+        Some(MatchOutcome::Matched(ScrollMatch {
+            direction: ScrollDirection::Down,
+            top_static,
+            bottom_static,
+            dy: ext.net_new,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn is_reverse_past_down_top(
+        &self,
+        curr_src: RowSource<'_>,
+        curr_sigs: &[RowSignature],
+        curr_textured_rows: &[usize],
+        sig_xs: &[u32],
+        fine_xs: &[u32],
+        curr_active_top: u32,
+        active_h: u32,
+        canvas_body_start: u32,
+        canvas_search_end: u32,
+        min_overlap: u32,
+    ) -> bool {
+        let reverse_min_overlap = min_overlap.max(active_h / 4);
+        let top_rows = canvas_search_end
+            .saturating_sub(canvas_body_start)
+            .min(active_h);
+        if top_rows < reverse_min_overlap {
+            return false;
+        }
+        let canvas_src = RowSource::Canvas(self);
+        let (top_sigs, _) =
+            compute_row_signatures(canvas_src, canvas_body_start, top_rows, sig_xs, fine_xs);
+        let max_up = active_h.saturating_sub(reverse_min_overlap);
+        let mut cands: Vec<(f32, u32)> = Vec::new();
+        for up_dy in MIN_SCROLL_STEP_PX..=max_up {
+            let overlap = active_h.saturating_sub(up_dy).min(top_rows);
+            if overlap < reverse_min_overlap {
+                continue;
+            }
+            let ncc = coarse_shift_ncc(
+                &top_sigs,
+                curr_sigs,
+                curr_textured_rows,
+                0,
+                up_dy as usize,
+                overlap as usize,
+                sig_xs.len(),
+            );
+            if ncc >= COARSE_NCC_CUTOFF {
+                cands.push((ncc, up_dy));
+            }
+        }
+        cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+        cands.truncate(8);
+        for (_, up_dy) in cands {
+            let overlap = active_h.saturating_sub(up_dy).min(top_rows);
+            let check = fine_verify_rows(
+                canvas_src,
+                curr_src,
+                canvas_body_start,
+                curr_active_top + up_dy,
+                overlap,
+                fine_xs,
+                Some(&top_sigs),
+                Some(curr_sigs),
+                0,
+                up_dy as usize,
+            );
+            if passes_fine_thresholds(&check) && check.full_ncc >= 0.90 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn match_in_up_canvas(&self, curr: &[u8], fine_xs: &[u32]) -> MatchOutcome {
+        let vh = self.frame_height;
+        let total_h = self.total_height();
+        let last_src = RowSource::Frame {
+            rgba: &self.last_frame,
+            row_bytes: self.row_bytes,
+        };
+        let canvas_src = RowSource::Canvas(self);
+        let curr_src = RowSource::Frame {
+            rgba: curr,
+            row_bytes: self.row_bytes,
+        };
+
+        let (raw_top, raw_bottom) =
+            detect_raw_static_margins(canvas_src, last_src, vh, curr, vh, self.row_bytes, fine_xs);
+        let (trim_top, curr_bottom_trim) = clamp_combined_static_margins(
+            raw_top.max(self.last_top_bar).min(vh / 3),
+            raw_bottom,
+            vh,
+        );
+        let curr_active_top = trim_top;
+        let curr_active_bottom = vh.saturating_sub(curr_bottom_trim);
+        let active_h = curr_active_bottom.saturating_sub(curr_active_top);
+
+        let min_overlap = (active_h / 6).clamp(32, 110).min(active_h / 2);
+        if active_h < MIN_SCROLL_STEP_PX.saturating_add(min_overlap) {
+            return MatchOutcome::Static;
+        }
+        let canvas_search_start = trim_top.min(total_h);
+        let canvas_body_end = total_h.saturating_sub(self.last_bottom_bar);
+        if canvas_body_end < canvas_search_start.saturating_add(min_overlap) {
+            return MatchOutcome::Static;
+        }
+
+        let sig_xs = subsample_columns(fine_xs, SIG_SAMPLES);
+        let (curr_sigs, curr_textured_rows) =
+            compute_row_signatures(curr_src, curr_active_top, active_h, &sig_xs, fine_xs);
+        if curr_textured_rows.len() < FINE_MIN_TEXTURED_ROWS {
+            return MatchOutcome::Static;
+        }
+
+        let (last_sigs, _) =
+            compute_row_signatures(last_src, curr_active_top, active_h, &sig_xs, fine_xs);
+        let zero_check = fine_verify_rows(
+            last_src,
+            curr_src,
+            curr_active_top,
+            curr_active_top,
+            active_h,
+            fine_xs,
+            Some(&last_sigs),
+            Some(&curr_sigs),
+            0,
+            0,
+        );
+        if zero_check.diff_ratio < PREFILTER_DIFF_RATIO_MIN
+            && zero_check.mad < PREFILTER_MEAN_DIFF_MIN
+        {
+            return MatchOutcome::Static;
+        }
+        if !zero_check.has_vertical_texture {
+            return MatchOutcome::Static;
+        }
+
+        // 将画布顶端 `min(total_h, 2 * vh)` 主边缘窗与 `viewport_pos ± vh` 回滚追踪窗统一合并考量，
+        // 绝不在尚未确认是否落回追踪窗内部前采信顶端短重叠扩展！
+        let edge_win_end = canvas_search_start
+            .saturating_add(vh.saturating_mul(2))
+            .min(canvas_body_end);
+        let merged_end = if let Some(vp_from_bottom) = self.viewport_pos {
+            let vp_top_y = total_h.saturating_sub(vp_from_bottom);
+            let vp_active_y = vp_top_y.saturating_add(curr_active_top);
+            let vp_lo = vp_active_y.saturating_sub(vh).max(canvas_search_start);
+            let vp_end = vp_active_y
+                .saturating_add(vh)
+                .saturating_add(active_h)
+                .min(canvas_body_end);
+            if vp_lo <= edge_win_end {
+                edge_win_end.max(vp_end)
+            } else {
+                edge_win_end
+            }
+        } else {
+            edge_win_end
+        };
+
+        // 若追踪窗与主边缘窗分离（用户向下回滚超过 3 屏深），先验证追踪窗内是否命中画布内部！
+        if let Some(vp_from_bottom) = self.viewport_pos {
+            let vp_top_y = total_h.saturating_sub(vp_from_bottom);
+            let vp_active_y = vp_top_y.saturating_add(curr_active_top);
+            let vp_lo = vp_active_y.saturating_sub(vh).max(canvas_search_start);
+            let vp_end = vp_active_y
+                .saturating_add(vh)
+                .saturating_add(active_h)
+                .min(canvas_body_end);
+            if vp_lo > merged_end
+                && vp_end >= vp_lo.saturating_add(min_overlap)
+                && let Some(MatchOutcome::InsideCanvas { viewport_pos }) = self
+                    .search_up_canvas_range(
+                        curr_src,
+                        &curr_sigs,
+                        &curr_textured_rows,
+                        &sig_xs,
+                        fine_xs,
+                        curr_active_top,
+                        active_h,
+                        vp_lo,
+                        vp_end,
+                        canvas_body_end,
+                        min_overlap,
+                        false,
+                        &zero_check,
+                    )
+            {
+                return MatchOutcome::InsideCanvas { viewport_pos };
+            }
+        }
+
+        // 搜索合并后的画布顶部滑动窗口（优先判定内部命中，无内部命中时才允许顶端净新增前插）。
+        if let Some(outcome) = self.search_up_canvas_range(
+            curr_src,
+            &curr_sigs,
+            &curr_textured_rows,
+            &sig_xs,
+            fine_xs,
+            curr_active_top,
+            active_h,
+            canvas_search_start,
+            merged_end,
+            canvas_body_end,
+            min_overlap,
+            true,
+            &zero_check,
+        ) {
+            return outcome;
+        }
+
+        // 3. 检测是否逆向向下滚过了首屏底端（不拼接且不误报 stalled_hint）。
+        if self.is_reverse_past_up_bottom(
+            curr_src,
+            &curr_sigs,
+            &curr_textured_rows,
+            &sig_xs,
+            fine_xs,
+            curr_active_top,
+            active_h,
+            canvas_search_start,
+            canvas_body_end,
+            min_overlap,
+        ) {
+            return MatchOutcome::Rollback;
+        }
+
+        MatchOutcome::UnmatchedChange
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_up_canvas_range(
+        &self,
+        curr_src: RowSource<'_>,
+        curr_sigs: &[RowSignature],
+        curr_textured_rows: &[usize],
+        sig_xs: &[u32],
+        fine_xs: &[u32],
+        curr_active_top: u32,
+        active_h: u32,
+        win_start: u32,
+        win_end: u32,
+        canvas_body_end: u32,
+        min_overlap: u32,
+        allow_top_extension: bool,
+        zero_check: &FineCheck,
+    ) -> Option<MatchOutcome> {
+        if win_end < win_start.saturating_add(min_overlap) {
+            return None;
+        }
+        let canvas_src = RowSource::Canvas(self);
+        let canvas_rows = win_end - win_start;
+        let (canvas_sigs, _) =
+            compute_row_signatures(canvas_src, win_start, canvas_rows, sig_xs, fine_xs);
+        let total_h = self.total_height();
+
+        let mut inside_cands: Vec<(f32, u32)> = Vec::new();
+        let mut ext_cands: Vec<(f32, u32)> = Vec::new();
+
+        // 内部候选：curr 活跃带落在画布 [win_start .. win_end] 内（零新增）。
+        let max_inside_y = win_end
+            .saturating_sub(active_h)
+            .min(canvas_body_end.saturating_sub(min_overlap));
+        if win_start <= max_inside_y {
+            for canvas_y in win_start..=max_inside_y {
+                let overlap_u32 = canvas_body_end.saturating_sub(canvas_y).min(active_h);
+                if overlap_u32 < min_overlap {
+                    continue;
+                }
+                let c_sig_start = (canvas_y - win_start) as usize;
+                if c_sig_start + (overlap_u32 as usize) > canvas_sigs.len() {
+                    continue;
+                }
+                let ncc = coarse_shift_ncc(
+                    &canvas_sigs,
+                    curr_sigs,
+                    curr_textured_rows,
+                    c_sig_start,
+                    0,
+                    overlap_u32 as usize,
+                    sig_xs.len(),
+                );
+                if ncc >= COARSE_NCC_CUTOFF {
+                    inside_cands.push((ncc, canvas_y));
+                }
+            }
+        }
+        // 也覆盖接近 win_end 尾部但仍在画布内的偏移（保证内部无漏检）。
+        let tail_inside_lo = max_inside_y.saturating_add(1).max(win_start);
+        let tail_inside_hi = win_end
+            .saturating_sub(min_overlap)
+            .min(canvas_body_end.saturating_sub(active_h));
+        if tail_inside_lo <= tail_inside_hi {
+            for canvas_y in tail_inside_lo..=tail_inside_hi {
+                let overlap_u32 = win_end.saturating_sub(canvas_y).min(active_h);
+                if overlap_u32 < min_overlap {
+                    continue;
+                }
+                let c_sig_start = (canvas_y - win_start) as usize;
+                let ncc = coarse_shift_ncc(
+                    &canvas_sigs,
+                    curr_sigs,
+                    curr_textured_rows,
+                    c_sig_start,
+                    0,
+                    overlap_u32 as usize,
+                    sig_xs.len(),
+                );
+                if ncc >= COARSE_NCC_CUTOFF {
+                    inside_cands.push((ncc, canvas_y));
+                }
+            }
+        }
+
+        // 强制将顶端原位与当前追踪视口纳入内部精验。
+        let vp_anchor = self.viewport_pos.map(|from_bot| {
+            total_h
+                .saturating_sub(from_bot)
+                .saturating_add(curr_active_top)
+        });
+        for anchor_y in [vp_anchor, Some(curr_active_top)].into_iter().flatten() {
+            if anchor_y >= win_start
+                && anchor_y.saturating_add(min_overlap) <= win_end
+                && anchor_y.saturating_add(min_overlap) <= canvas_body_end
+                && !inside_cands.iter().any(|&(_, y)| y == anchor_y)
+            {
+                inside_cands.push((0.0, anchor_y));
+            }
+        }
+
+        // 顶端扩展候选：真正向上越过画布顶端边界（净新增 net_new >= MIN_SCROLL_STEP_PX）。
+        if allow_top_extension {
+            let max_dy = active_h.saturating_sub(min_overlap);
+            for net_new in MIN_SCROLL_STEP_PX..=max_dy {
+                let overlap_u32 = active_h.saturating_sub(net_new);
+                if (overlap_u32 as usize) > canvas_sigs.len() {
+                    continue;
+                }
+                let ncc = coarse_shift_ncc(
+                    &canvas_sigs,
+                    curr_sigs,
+                    curr_textured_rows,
+                    0,
+                    net_new as usize,
+                    overlap_u32 as usize,
+                    sig_xs.len(),
+                );
+                if ncc >= COARSE_NCC_CUTOFF {
+                    ext_cands.push((ncc, net_new));
+                }
+            }
+        }
+
+        inside_cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        inside_cands.truncate(TOP_CANDIDATES);
+        ext_cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        ext_cands.truncate(TOP_CANDIDATES);
+
+        let mut best_inside: Option<VerifiedCanvasPos> = None;
+        for (_, canvas_y) in inside_cands {
+            let overlap = win_end
+                .min(canvas_body_end)
+                .saturating_sub(canvas_y)
+                .min(active_h);
+            if overlap < min_overlap {
+                continue;
+            }
+            let c_sig_start = (canvas_y - win_start) as usize;
+            if c_sig_start + (overlap as usize) > canvas_sigs.len() {
+                continue;
+            }
+            let check = fine_verify_rows(
+                canvas_src,
+                curr_src,
+                canvas_y,
+                curr_active_top,
+                overlap,
+                fine_xs,
+                Some(&canvas_sigs),
+                Some(curr_sigs),
+                c_sig_start,
+                0,
+            );
+            if passes_fine_thresholds(&check) {
+                let cand = VerifiedCanvasPos {
+                    ncc: check.effective_ncc,
+                    textured_good_ratio: check.textured_good_ratio,
+                    mad: check.mad,
+                    canvas_y: canvas_y as i32,
+                    net_new: 0,
+                };
+                if best_inside.is_none_or(|b| {
+                    compare_verified_quality(
+                        cand.ncc,
+                        cand.textured_good_ratio,
+                        cand.mad,
+                        b.ncc,
+                        b.textured_good_ratio,
+                        b.mad,
+                    )
+                    .is_lt()
+                }) {
+                    best_inside = Some(cand);
+                }
+            }
+        }
+
+        let mut verified_ext: Vec<VerifiedCanvasPos> = Vec::new();
+        for (_, net_new) in ext_cands {
+            let overlap = active_h.saturating_sub(net_new);
+            if (overlap as usize) > canvas_sigs.len() {
+                continue;
+            }
+            let check = fine_verify_rows(
+                canvas_src,
+                curr_src,
+                win_start,
+                curr_active_top + net_new,
+                overlap,
+                fine_xs,
+                Some(&canvas_sigs),
+                Some(curr_sigs),
+                0,
+                net_new as usize,
+            );
+            if passes_fine_thresholds(&check) && beats_zero_baseline(&check, zero_check) {
+                verified_ext.push(VerifiedCanvasPos {
+                    ncc: check.effective_ncc,
+                    textured_good_ratio: check.textured_good_ratio,
+                    mad: check.mad,
+                    canvas_y: (win_start as i32) - (net_new as i32),
+                    net_new,
+                });
+            }
+        }
+
+        verified_ext.sort_by(|a, b| {
+            compare_verified_quality(
+                a.ncc,
+                a.textured_good_ratio,
+                a.mad,
+                b.ncc,
+                b.textured_good_ratio,
+                b.mad,
+            )
+            .then_with(|| a.net_new.cmp(&b.net_new))
+        });
+        let best_ext = verified_ext.first().copied().and_then(|top| {
+            verified_ext
+                .into_iter()
+                .filter(|v| v.ncc >= top.ncc - 0.015 && v.mad <= top.mad + 1.0)
+                .min_by_key(|v| v.net_new)
+        });
+
+        // 防重复铁律：只要新帧精准落回已拼画布内部（整屏重叠且通过三重硬门槛），
+        // 除非顶端扩展在像素精度上压倒性胜出（防重复模板卡片误锁内部），一律按 InsideCanvas 零前插！
+        if let Some(inside) = best_inside
+            && !best_ext.is_some_and(|ext| ext_overwhelmingly_beats_inside(ext, inside))
+        {
+            let top_y = (inside.canvas_y as u32).saturating_sub(curr_active_top);
+            let vp_from_bottom = total_h.saturating_sub(top_y);
+            return Some(MatchOutcome::InsideCanvas {
+                viewport_pos: vp_from_bottom,
+            });
+        }
+
+        let ext = best_ext?;
+        let last_src = RowSource::Frame {
+            rgba: &self.last_frame,
+            row_bytes: self.row_bytes,
+        };
+        let curr_slice = match curr_src {
+            RowSource::Frame { rgba, .. } => rgba,
+            RowSource::Canvas(_) => return None,
+        };
+        let (top_static, bottom_static) = refine_static_bars(
+            canvas_src,
+            canvas_src,
+            total_h,
+            curr_slice,
+            self.frame_height,
+            self.row_bytes,
+            fine_xs,
+            ScrollDirection::Up,
+            ext.net_new,
+        );
+        // Up 模式下 bottom_static 应参考 last_frame 与 curr 的底部静止行。
+        let (_, bottom_static_from_last) = refine_static_bars(
+            last_src,
+            canvas_src,
+            total_h,
+            curr_slice,
+            self.frame_height,
+            self.row_bytes,
+            fine_xs,
+            ScrollDirection::Up,
+            ext.net_new,
+        );
+        Some(MatchOutcome::Matched(ScrollMatch {
+            direction: ScrollDirection::Up,
+            top_static,
+            bottom_static: bottom_static.min(bottom_static_from_last),
+            dy: ext.net_new,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn is_reverse_past_up_bottom(
+        &self,
+        curr_src: RowSource<'_>,
+        curr_sigs: &[RowSignature],
+        curr_textured_rows: &[usize],
+        sig_xs: &[u32],
+        fine_xs: &[u32],
+        curr_active_top: u32,
+        active_h: u32,
+        canvas_search_start: u32,
+        canvas_body_end: u32,
+        min_overlap: u32,
+    ) -> bool {
+        let reverse_min_overlap = min_overlap.max(active_h / 4);
+        let bot_start = canvas_body_end
+            .saturating_sub(active_h)
+            .max(canvas_search_start);
+        let bot_rows = canvas_body_end.saturating_sub(bot_start);
+        if bot_rows < reverse_min_overlap {
+            return false;
+        }
+        let canvas_src = RowSource::Canvas(self);
+        let (bot_sigs, _) =
+            compute_row_signatures(canvas_src, bot_start, bot_rows, sig_xs, fine_xs);
+        let max_down = active_h.saturating_sub(reverse_min_overlap);
+        let mut cands: Vec<(f32, u32)> = Vec::new();
+        for down_dy in MIN_SCROLL_STEP_PX..=max_down {
+            let overlap = active_h.saturating_sub(down_dy).min(bot_rows);
+            if overlap < reverse_min_overlap {
+                continue;
+            }
+            let c_start = (bot_rows - overlap) as usize;
+            let ncc = coarse_shift_ncc(
+                &bot_sigs,
+                curr_sigs,
+                curr_textured_rows,
+                c_start,
+                0,
+                overlap as usize,
+                sig_xs.len(),
+            );
+            if ncc >= COARSE_NCC_CUTOFF {
+                cands.push((ncc, down_dy));
+            }
+        }
+        cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+        cands.truncate(8);
+        for (_, down_dy) in cands {
+            let overlap = active_h.saturating_sub(down_dy).min(bot_rows);
+            let c_start = (bot_rows - overlap) as usize;
+            let check = fine_verify_rows(
+                canvas_src,
+                curr_src,
+                bot_start + (c_start as u32),
+                curr_active_top,
+                overlap,
+                fine_xs,
+                Some(&bot_sigs),
+                Some(curr_sigs),
+                c_start,
+                0,
+            );
+            if passes_fine_thresholds(&check) && check.full_ncc >= 0.90 {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// 滚动长截图会话配置。
@@ -3217,5 +4790,336 @@ mod tests {
         );
         let out = session.finish().unwrap();
         assert_eq!((out.width, out.height, out.segments), (width, vh + 120, 3));
+    }
+
+    fn make_sparse_text_document(width: u32, doc_height: u32, bg: [u8; 3], fg: [u8; 3]) -> Vec<u8> {
+        let row_bytes = (width as usize) * 4;
+        let mut doc = vec![0u8; (doc_height as usize) * row_bytes];
+        for y in 0..doc_height {
+            for x in 0..width {
+                let off = (y as usize) * row_bytes + (x as usize) * 4;
+                doc[off..off + 3].copy_from_slice(&bg);
+                doc[off + 3] = 255;
+            }
+            // 每 28px 仅绘 3px 细文字（~90% 纯白/纯暗留白）
+            if y % 28 < 3 {
+                let line_id = y / 28;
+                let start_x = 28 + ((line_id * 23) % 72);
+                let end_x = (start_x + 110 + ((line_id * 53) % 240)).min(width - 36);
+                for x in start_x..end_x {
+                    let hash = line_id
+                        .wrapping_mul(2654435761)
+                        .wrapping_add((x / 3).wrapping_mul(2246822519))
+                        ^ (line_id.rotate_left(13));
+                    if ((hash >> 16) & 1) == 0 {
+                        let off = (y as usize) * row_bytes + (x as usize) * 4;
+                        doc[off..off + 3].copy_from_slice(&fg);
+                    }
+                }
+            }
+        }
+        doc
+    }
+
+    #[test]
+    fn rejects_disjoint_sparse_light_and_dark_text_pages_without_false_match() {
+        let width = 640u32;
+        let vh = 400u32;
+        let doc_h = 2000u32;
+
+        for (bg, fg) in [
+            ([255u8, 255, 255], [38u8, 38, 38]),
+            ([26u8, 25, 23], [224u8, 220, 212]),
+        ] {
+            let doc = make_sparse_text_document(width, doc_h, bg, fg);
+            let f0 = capture_viewport(&doc, width, vh, 0, 0, 0, None);
+            let f_disjoint = capture_viewport(&doc, width, vh, 980, 0, 0, None);
+            let f_real_next = capture_viewport(&doc, width, vh, 140, 0, 0, None);
+            let f_disjoint_after_lock = capture_viewport(&doc, width, vh, 1300, 0, 0, None);
+
+            // 1. 首屏未锁方向：喂完全不重叠的稀疏文字页必须被 NCC + 纹理行校验彻底拒绝，
+            //    绝不能靠 90% 空白行稀释误差误拼，且连续 3 帧应准确上报 stalled_hint！
+            let mut stitcher = VerticalStitcher::new(width, vh, f0).unwrap();
+            for step in 0..3 {
+                assert_eq!(
+                    stitcher.push_frame(&f_disjoint).unwrap(),
+                    StitchStepOutcome::NoChange,
+                    "disjoint sparse frame must never false-match at step {step}"
+                );
+            }
+            assert_eq!(stitcher.total_height(), vh);
+            assert_eq!(stitcher.direction(), None);
+            assert!(
+                stitcher.stalled_hint(),
+                "disjoint sparse frames should trigger UnmatchedChange -> stalled_hint"
+            );
+
+            // 2. 喂入真正重叠的一屏后立即正确拼接并清零 stalled_hint
+            assert_eq!(
+                stitcher.push_frame(&f_real_next).unwrap(),
+                StitchStepOutcome::Appended {
+                    dy: 140,
+                    total_height: vh + 140,
+                    segments: 2,
+                }
+            );
+            assert!(!stitcher.stalled_hint());
+
+            // 3. 锁定 Down 方向后再次喂入不重叠稀疏页，同样 0 误拼并触发 stalled_hint
+            for step in 0..3 {
+                let diag = stitcher.match_frame_against_canvas(&f_disjoint_after_lock);
+                assert!(
+                    matches!(diag, MatchOutcome::UnmatchedChange),
+                    "expected UnmatchedChange at step {step}, got {diag:?}"
+                );
+                assert_eq!(
+                    stitcher.push_frame(&f_disjoint_after_lock).unwrap(),
+                    StitchStepOutcome::NoChange,
+                    "locked-direction disjoint sparse frame must never false-match at step {step}"
+                );
+            }
+            assert_eq!(stitcher.total_height(), vh + 140);
+            assert!(stitcher.stalled_hint());
+        }
+    }
+
+    #[test]
+    fn downward_back_and_forth_10_times_produces_exact_zero_duplicate_bytes() {
+        // 铁证：0 → 200 → 400 → 600 → 350 → 150 → 300 → 550 → 600 → 800 → 650 → 950
+        // 全程来回上下滚动 10+ 次，最终成品像素必须与真实长文档 [0 .. 950 + H] 逐字节 100% 一致！
+        let width = 360u32;
+        let vh = 300u32;
+        let doc = make_synthetic_document(width, 1600);
+        let row_bytes = (width as usize) * 4;
+
+        let seq: &[(u32, Option<u32>)] = &[
+            (200, Some(200)),
+            (400, Some(200)),
+            (600, Some(200)),
+            (350, None),
+            (150, None),
+            (300, None),
+            (550, None),
+            (600, None),
+            (800, Some(200)),
+            (650, None),
+            (950, Some(150)),
+        ];
+
+        // 场景 A：无固定栏纯正文
+        let mut stitcher =
+            VerticalStitcher::new(width, vh, capture_viewport(&doc, width, vh, 0, 0, 0, None))
+                .unwrap();
+        let mut expected_max_scroll = 0u32;
+        for &(scroll_y, expected_dy) in seq {
+            let frame = capture_viewport(&doc, width, vh, scroll_y, 0, 0, None);
+            let outcome = stitcher.push_frame(&frame).unwrap();
+            match expected_dy {
+                Some(dy) => {
+                    expected_max_scroll += dy;
+                    assert_eq!(
+                        outcome,
+                        StitchStepOutcome::Appended {
+                            dy,
+                            total_height: vh + expected_max_scroll,
+                            segments: stitcher.segment_count(),
+                        },
+                        "expected append dy={dy} at scroll_y={scroll_y}"
+                    );
+                }
+                None => {
+                    assert_eq!(
+                        outcome,
+                        StitchStepOutcome::NoChange,
+                        "rollback/re-scroll inside canvas at scroll_y={scroll_y} must not duplicate"
+                    );
+                }
+            }
+            assert!(
+                !stitcher.stalled_hint(),
+                "back-and-forth inside canvas should never trigger stalled_hint at scroll_y={scroll_y}"
+            );
+        }
+        let (out_w, out_h, out_rgba) = stitcher.finalize_rgba();
+        assert_eq!((out_w, out_h), (width, vh + 950));
+        assert_eq!(out_rgba, doc[..(out_h as usize) * row_bytes]);
+
+        // 场景 B：带吸顶栏 30px + 吸底栏 22px + 右侧移动滚动条，同样 0 重复、逐字节精确一致
+        let sticky_top = 30u32;
+        let sticky_bottom = 22u32;
+        let make_sticky = |y: u32| {
+            capture_viewport(
+                &doc,
+                width,
+                vh,
+                y,
+                sticky_top,
+                sticky_bottom,
+                Some(sticky_top + (y / 8).min(180)),
+            )
+        };
+        let mut sticky_stitcher = VerticalStitcher::new(width, vh, make_sticky(0)).unwrap();
+        let mut expected_max_sticky = 0u32;
+        for &(scroll_y, expected_dy) in seq {
+            let outcome = sticky_stitcher.push_frame(&make_sticky(scroll_y)).unwrap();
+            match expected_dy {
+                Some(dy) => {
+                    expected_max_sticky += dy;
+                    assert_eq!(
+                        outcome,
+                        StitchStepOutcome::Appended {
+                            dy,
+                            total_height: vh + expected_max_sticky,
+                            segments: sticky_stitcher.segment_count(),
+                        },
+                        "sticky expected append dy={dy} at scroll_y={scroll_y}"
+                    );
+                }
+                None => {
+                    assert_eq!(
+                        outcome,
+                        StitchStepOutcome::NoChange,
+                        "sticky rollback at scroll_y={scroll_y} must not duplicate"
+                    );
+                }
+            }
+            assert!(!sticky_stitcher.stalled_hint());
+        }
+        let (_, sticky_out_h, sticky_rgba) = sticky_stitcher.finalize_rgba();
+        assert_eq!(sticky_out_h, vh + 950);
+        let check_len = ((width - 16) as usize) * 4;
+        let body_h = sticky_out_h - sticky_top - sticky_bottom;
+        for r in 0..body_h {
+            let out_off = ((sticky_top + r) as usize) * row_bytes;
+            let doc_off = (r as usize) * row_bytes;
+            assert_eq!(
+                &sticky_rgba[out_off..out_off + check_len],
+                &doc[doc_off..doc_off + check_len],
+                "sticky downward back-and-forth mismatch at body row {r}"
+            );
+        }
+    }
+
+    #[test]
+    fn upward_back_and_forth_scrolling_produces_exact_zero_duplicate_bytes() {
+        // 铁证：聊天窗从底向上 1000 → 800 → 600 → 850 → 700 → 400 → 550 → 200
+        // 最终成品与真实长文档 [200 .. 1000 + H] 逐字节 100% 精确一致！
+        let width = 360u32;
+        let vh = 300u32;
+        let doc = make_synthetic_document(width, 1600);
+        let row_bytes = (width as usize) * 4;
+
+        let seq: &[(u32, Option<u32>)] = &[
+            (800, Some(200)),
+            (600, Some(200)),
+            (850, None),
+            (700, None),
+            (400, Some(200)),
+            (550, None),
+            (200, Some(200)),
+        ];
+
+        let mut stitcher = VerticalStitcher::new(
+            width,
+            vh,
+            capture_viewport(&doc, width, vh, 1000, 0, 0, None),
+        )
+        .unwrap();
+        let mut expected_total = vh;
+        for &(scroll_y, expected_dy) in seq {
+            let frame = capture_viewport(&doc, width, vh, scroll_y, 0, 0, None);
+            let outcome = stitcher.push_frame(&frame).unwrap();
+            match expected_dy {
+                Some(dy) => {
+                    expected_total += dy;
+                    assert_eq!(
+                        outcome,
+                        StitchStepOutcome::Appended {
+                            dy,
+                            total_height: expected_total,
+                            segments: stitcher.segment_count(),
+                        },
+                        "upward expected prepend dy={dy} at scroll_y={scroll_y}"
+                    );
+                }
+                None => {
+                    assert_eq!(
+                        outcome,
+                        StitchStepOutcome::NoChange,
+                        "upward rollback inside canvas at scroll_y={scroll_y} must not duplicate"
+                    );
+                }
+            }
+            assert!(!stitcher.stalled_hint());
+        }
+        assert_eq!(stitcher.direction(), Some(ScrollDirection::Up));
+        let (out_w, out_h, out_rgba) = stitcher.finalize_rgba();
+        assert_eq!((out_w, out_h), (width, vh + 800));
+        let expected_start = 200usize * row_bytes;
+        let expected_end = (1000usize + vh as usize) * row_bytes;
+        assert_eq!(out_rgba, doc[expected_start..expected_end]);
+    }
+
+    #[test]
+    fn fast_scroll_stalled_hint_recovers_inside_canvas_window_and_continues_zero_duplicate() {
+        // 先拼 0 → 200 → 400 -> 滚太快跳到 1100 触发 stalled_hint -> 往回滚入画布内部 280 自动清零
+        // -> 再向下滚到 560 精准续拼 dy=160，成品逐字节与 [0 .. 560 + H] 100% 一致！
+        let width = 360u32;
+        let vh = 280u32;
+        let doc = make_synthetic_document(width, 1600);
+        let row_bytes = (width as usize) * 4;
+        let frame = |y: u32| capture_viewport(&doc, width, vh, y, 0, 0, None);
+
+        let mut stitcher = VerticalStitcher::new(width, vh, frame(0)).unwrap();
+        assert_eq!(
+            stitcher.push_frame(&frame(200)).unwrap(),
+            StitchStepOutcome::Appended {
+                dy: 200,
+                total_height: vh + 200,
+                segments: 2,
+            }
+        );
+        assert_eq!(
+            stitcher.push_frame(&frame(400)).unwrap(),
+            StitchStepOutcome::Appended {
+                dy: 200,
+                total_height: vh + 400,
+                segments: 3,
+            }
+        );
+
+        // 滚太快跨过整屏到 1100 -> 连续 3 帧触发 stalled_hint，不拼任何垃圾像素
+        let fast = frame(1100);
+        for _ in 0..3 {
+            assert_eq!(
+                stitcher.push_frame(&fast).unwrap(),
+                StitchStepOutcome::NoChange
+            );
+        }
+        assert!(stitcher.stalled_hint());
+        assert_eq!(stitcher.total_height(), vh + 400);
+
+        // 往回滚回画布窗口内 280 -> 精准命中画布内部，立即清零 stalled_hint 且 0 重复拼接
+        assert_eq!(
+            stitcher.push_frame(&frame(280)).unwrap(),
+            StitchStepOutcome::NoChange
+        );
+        assert!(!stitcher.stalled_hint());
+        assert_eq!(stitcher.total_height(), vh + 400);
+
+        // 再次向下滚过底端到 560 -> 仅追加净新增 160px，零重复、零错位
+        assert_eq!(
+            stitcher.push_frame(&frame(560)).unwrap(),
+            StitchStepOutcome::Appended {
+                dy: 160,
+                total_height: vh + 560,
+                segments: 4,
+            }
+        );
+        assert!(!stitcher.stalled_hint());
+
+        let (out_w, out_h, out_rgba) = stitcher.finalize_rgba();
+        assert_eq!((out_w, out_h), (width, vh + 560));
+        assert_eq!(out_rgba, doc[..(out_h as usize) * row_bytes]);
     }
 }

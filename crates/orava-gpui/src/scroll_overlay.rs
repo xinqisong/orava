@@ -33,8 +33,8 @@ const BAR_SHADOW_INSET: f32 = 8.0;
 const BAR_OUTER_RADIUS: f32 = 14.0;
 const BAR_INNER_PAD: f32 = 6.0;
 
-const BAR_ACTIVE_W_ZH: f32 = 780.0;
-const BAR_ACTIVE_W_EN: f32 = 820.0;
+const BAR_ACTIVE_W_ZH: f32 = 852.0;
+const BAR_ACTIVE_W_EN: f32 = 868.0;
 const BAR_ACTIVE_H: f32 = 58.0;
 
 const BAR_FINISHING_W: f32 = 300.0;
@@ -1339,9 +1339,9 @@ impl Render for ScrollBarView {
                     Some(if en { "Limit" } else { "已达上限" })
                 } else if stalled {
                     Some(if en {
-                        "Too fast — scroll back"
+                        "Too fast · scroll back"
                     } else {
-                        "滚太快，略微回滚"
+                        "滚太快，请略微回滚"
                     })
                 } else if is_super_long {
                     Some(if en {
